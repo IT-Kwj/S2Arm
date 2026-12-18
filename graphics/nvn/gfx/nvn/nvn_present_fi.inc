@@ -131,7 +131,7 @@ API_AVAILABLE(macos(26.0), ios(26.0))
 static int fi_mv_mode(void) { static int v = -2; if (v == -2) { const char *e = getenv("DM_PRESENT_FI_MV"); v = e ? atoi(e) : 1; if (v) MLOG("present frame interpolation: computed motion vectors (DM_PRESENT_FI_MV=%d), two levels: 1/16-size luma +-16 then 1/4-size luma +-16 around it (about +-320 pixels)", v); } return v; }
 API_AVAILABLE(macos(26.0), ios(26.0))
 static int fi_mv_setup(NvPresentFI *f) {
-    static const char *msl =
+    static const char msl[] =
         "#include <metal_stdlib>\nusing namespace metal;\n"
         "kernel void down(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {\n"
         "  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return; float s = 0;\n"
@@ -173,8 +173,8 @@ static int fi_mv_setup(NvPresentFI *f) {
         "  int2 a = clamp(i0, int2(0), int2(nb) - 1), c = clamp(i0 + 1, int2(0), int2(nb) - 1);\n"
         "  float2 v = mix(mix(blk[a.y * nb.x + a.x], blk[a.y * nb.x + c.x], t.x), mix(blk[c.y * nb.x + a.x], blk[c.y * nb.x + c.x], t.x), t.y);\n"
         "  if (all(abs(cur.read(gp).rgb - prev.read(gp).rgb) < 0.004)) v = float2(0);   // 前后两帧这个像素一样（界面、静止物体）：不动，免得跟着背景被搬走\n"
-        "  mv.write(float4(v * sign, 0, 0), g); }\n";
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(msl) options:nil error:&e];
+        "  mv.write(float4(v * sign, 0, 0), g); }\n"; S2A_HELPER(h_fi_mv, "fi_mv", msl);   // registered helper (nvn_helper.h)
+    NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_fi_mv, g_dev, &e);
     if (!lib) { MLOG("【红】 frame interpolation motion shader: %s", e.localizedDescription.UTF8String); return 0; }
     f->mvDown = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"down"] error:&e];
     f->mvMatch = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"match"] error:&e];
@@ -237,7 +237,7 @@ static void fi_mv_encode(NvPresentFI *f, id cb, int k, int pair, float sign) {
 }
 API_AVAILABLE(macos(26.0), ios(26.0))
 static int fi_copy_setup(NvPresentFI *f) {
-    static const char *msl =
+    static const char msl[] =
         "#include <metal_stdlib>\nusing namespace metal;\n"
         "struct V { float4 p [[position]]; float2 uv; };\n"
         "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }\n"
@@ -245,8 +245,8 @@ static int fi_copy_setup(NvPresentFI *f) {
         "fragment float4 fsCopy(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) { return float4(t.sample(s, clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw)).rgb, 1); }\n"
         // 上补出的帧：切镜头标志为 1 时画这一帧的输入图（t1），不画插值结果
         "fragment float4 fsMid(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> c1 [[texture(1)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]], device const uint* cut [[buffer(1)]]) {\n"
-        "  float2 uv = clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw); return float4((cut[0] ? c1 : t).sample(s, uv).rgb, 1); }\n";
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(msl) options:nil error:&e];
+        "  float2 uv = clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw); return float4((cut[0] ? c1 : t).sample(s, uv).rgb, 1); }\n"; S2A_HELPER(h_fi_copy, "fi_copy", msl);   // registered helper (nvn_helper.h)
+    NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_fi_copy, g_dev, &e);
     if (!lib) { MLOG("【红】 frame interpolation shader: %s", e.localizedDescription.UTF8String); return 0; }
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fsCopy"]; pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;

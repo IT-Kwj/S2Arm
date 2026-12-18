@@ -518,6 +518,9 @@ double nvn_be_gpu_ms(uint64_t f) { return rp_gpu_frame_ms(f); }
 
 // ---------- Metal 侧诊断读数：新层没有对应账本，报 0 ----------
 int nvn_be_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1) { (void)f; if (t0) *t0 = 0; if (t1) *t1 = 0; return 0; }
+// 关键线程上从 MSL 源码现编的库（Metal 辅助着色器 / 直连层，nvn_helper.h）：新层不从 MSL 源码编，恒 0
+void nvn_be_src_compile_stats(uint64_t *sub_n, uint64_t *sub_ns, uint64_t *all_n);
+void nvn_be_src_compile_stats(uint64_t *sub_n, uint64_t *sub_ns, uint64_t *all_n) { if (sub_n) *sub_n = 0; if (sub_ns) *sub_ns = 0; if (all_n) *all_n = 0; }
 void nvn_be_stats(uint64_t *passes, uint64_t *draws) { if (passes) *passes = 0; if (draws) *draws = 0; }
 void nvn_be_args_stats(uint64_t *enc, uint64_t *reuse) { if (enc) *enc = 0; if (reuse) *reuse = 0; }
 void nvn_be_use_stats(uint64_t *call, uint64_t *skip) { if (call) *call = 0; if (skip) *skip = 0; }

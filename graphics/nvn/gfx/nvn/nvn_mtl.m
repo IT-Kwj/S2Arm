@@ -45,6 +45,7 @@
 #include "../tex/nvn_deswizzle.h"
 #include "../tex/nvn_deswizzle_gpu.h"
 #include "nvn_builtin.h"
+#include "../../nvn_helper.h"   // internal helper shaders: registry, offline library, background prewarm, submit-thread compile count
 #include "nvn_dirty.h"
 #include "nvn_refl.h"
 _Static_assert(NVN_REFL_PUSH_SLOTS == NVN2_PUSH_SLOTS && NVN_REFL_PUSH_BYTES == NVN2_PUSH_BYTES, "nvn_refl.h SBUFQ bounds = the NVN2 push slots");
@@ -1053,6 +1054,7 @@ void mtl_init(void) {
 #endif
     g_m3 = nvn_be_pick(getenv("NXGAL_BE"), os26, family4, ios26x, &be_why) == NVN_BE_MTL3;
     MLOG("direct backend: Metal %d (%s)", g_m3 ? 3 : 4, be_why);
+    s2a_helpers_set_m3(g_m3); s2a_helpers_prewarm(g_dev);   // internal helper shaders (nvn_helper.h): offline library, else built in the background now; needs g_m3 (which offline set)
     g_dm_present_link = present_link_from_env();   // 后端定了才定出图方式（Metal 3 不补帧、不关显示链）
     g_mesh_ok = [g_dev supportsFamily:MTLGPUFamilyMetal3];   // object / mesh functions (NVN2 DrawMeshTasks): Apple7+ / Mac2, every Metal 4 GPU; an older GPU on the Metal 3 path has none
     g_barycentric = g_dev.supportsShaderBarycentricCoordinates;
@@ -2152,6 +2154,9 @@ static void up_flush(void);
 // and on mismatch prints the stack and aborts on the spot - so that 'another thread touched the batch' is exposed deterministically on Mac too, not by timing (real iOS device stuck at the main menu: the present thread flushed the submit thread's batch via q_cb).
 static pthread_t g_sub_thread; static _Atomic int g_sub_thread_set;
 static int on_sub_thread(void) { return atomic_load(&g_sub_thread_set) && pthread_equal(pthread_self(), g_sub_thread); }
+id<MTLLibrary> s2a_src_lib(id<MTLDevice> dev, NSString *src, MTLCompileOptions *o, NSError **e) {   // nvn_helper.h：直连层游戏着色器现编，在提交线程上的记进出图路计数
+    return s2a_src_lib_counted(dev ?: g_dev, src, o, e, on_sub_thread(), "游戏着色器（提交线程上）");
+}
 static void up_owner_check(const char *where) {
     if (!atomic_load(&g_sub_thread_set) || on_sub_thread()) return;
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
@@ -5004,9 +5009,10 @@ static int bcd_fmt(uint32_t f) {   // NVN format → the kernel's fmt; 0 = not d
     switch (f) { case 0x41: case 0x42: case 0x45: case 0x46: return 1; case 0x43: case 0x47: return 2; case 0x44: case 0x48: return 3;
                  case 0x49: return 4; case 0x4a: return 5; case 0x4b: return 6; case 0x4c: return 7; case 0x4d: case 0x4e: return 8; case 0x50: return 9; case 0x4f: return 10; default: return 0; }
 }
+S2A_HELPER(h_bcd, "bcd", k_bcd_msl);   // registered helper (nvn_helper.h)
 static id<MTLComputePipelineState> bcd_pso(void) {
     static id<MTLComputePipelineState> ps; static int failed;
-    if (!ps && !failed) { NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_bcd_msl) options:nil error:&e]; id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"bcd"] : nil;
+    if (!ps && !failed) { NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_bcd, g_dev, &e); id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"bcd"] : nil;
         ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&e] : nil;
         if (!ps) { failed = 1; MLOG("【红】 no BC: the GPU decompression pipeline cannot be built (%s); BC1–7 fall back to the CPU", e.localizedDescription.UTF8String); } else MLOG("no BC: BC1–7 are decompressed on the GPU"); }
     return ps;
@@ -9412,13 +9418,15 @@ static void rtdup_note(int i, uint32_t mi, uint32_t mj) {
 static id<MTLDepthStencilState> clr_dss(int dw, unsigned sm);
 static int g_udc_precise;   // the next encode is accounted for already (see udc_encode)
 // 并回管线：全屏三角形，片元按像素读影子（同尺寸，texture.read），颜色写掩码 = 槽 i 写过的通道，不混合。按（像素格式、掩码）缓存
+static const char k_rtdup_msl[] = "#include <metal_stdlib>\nusing namespace metal;\n"
+    "vertex float4 rd_vs(uint i [[vertex_id]]) { return float4(float2(float((i << 1) & 2), float(i & 2)) * 2.0 - 1.0, 0.0, 1.0); }\n"
+    "fragment float4 rd_fs(float4 p [[position]], texture2d<float> s [[texture(0)]]) { return s.read(uint2(p.xy)); }\n";
+S2A_HELPER(h_rtdup, "rtdup", k_rtdup_msl);   // registered helper (nvn_helper.h)
 static id<MTLRenderPipelineState> rtdup_pso(MTLPixelFormat pf, uint32_t mask) {
     static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *cache; static id<MTLLibrary> lib; static int failed;
     NSNumber *key = @(((uint64_t)pf << 4) | (mask & 0xf)); id<MTLRenderPipelineState> ps = cache[key]; if (ps || failed) return ps;
     NSError *e = nil;
-    if (!lib) { lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
-                       "vertex float4 rd_vs(uint i [[vertex_id]]) { return float4(float2(float((i << 1) & 2), float(i & 2)) * 2.0 - 1.0, 0.0, 1.0); }\n"
-                       "fragment float4 rd_fs(float4 p [[position]], texture2d<float> s [[texture(0)]]) { return s.read(uint2(p.xy)); }\n" options:nil error:&e];
+    if (!lib) { lib = s2a_helper_lib(&h_rtdup, g_dev, &e);
         if (!lib) { failed = 1; MLOG("【红】 duplicate color slot merge: shader compile failed: %s", e.localizedDescription.UTF8String); return nil; } }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"rd_vs"]; d.fragmentFunction = [lib newFunctionWithName:@"rd_fs"];
@@ -11001,7 +11009,7 @@ static NvShader *shader_build(NSString *pc, int stage, int layer, int depth_zero
     if (lib && ul) { os_unfair_lock_lock(ulock_p); if (!g_ulibs) g_ulibs = [NSMutableDictionary dictionary]; if (!g_ulibs[ul]) g_ulibs[ul] = lib; else lib = g_ulibs[ul]; os_unfair_lock_unlock(ulock_p); }
     if (!lib && dir != g_msl_dir) {   // S2Arm fallback: MSL source compiled here, same options as the offline chain (dm_msl_opts)
         NSString *sp = [NSString stringWithFormat:@"%@/%@.metal", dir, pc], *src = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:&e];
-        if (src) { MTLCompileOptions *co = dm_msl_opts(); t_lib_layer = [src containsString:@"render_target_array_index"]; uint64_t t0 = stl_now(); lib = [g_dev newLibraryWithSource:src options:co error:&e];
+        if (src) { MTLCompileOptions *co = dm_msl_opts(); t_lib_layer = [src containsString:@"render_target_array_index"]; uint64_t t0 = stl_now(); lib = s2a_src_lib(g_dev, src, co, &e);
             fb_compile_note(stl_now() - t0, pc); mnote = msl_note(pc, src); msrc = sp; }
         if (lib) MLOG("shader %s loaded from the fallback translation (%s)", pc.UTF8String, fb);
     }
@@ -11028,7 +11036,7 @@ static NvShader *shader_build(NSString *pc, int stage, int layer, int depth_zero
             NSDictionary *fj = fjd ? [NSJSONSerialization JSONObjectWithData:fjd options:0 error:nil] : nil;
             NSString *sp = [NSString stringWithFormat:@"%@/%@.metal", fd, pc];
             NSString *src = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:&e];
-            id<MTLLibrary> flib = src ? [g_dev newLibraryWithSource:src options:dm_msl_opts() error:&e] : nil;
+            id<MTLLibrary> flib = src ? s2a_src_lib(g_dev, src, dm_msl_opts(), &e) : nil;
             if ([fj isKindOfClass:[NSDictionary class]] && fb_json_current(fj) && flib && !nvn_refl_from_json(fj, &o->rf, err, sizeof err)) {
                 j = fj; lib = flib; dir = fd; o->pkg_lib = 0; o->pkg_oldx = 0;
                 o->mslnote = msl_note(pc, src); o->mslsrc = sp;
@@ -11479,6 +11487,7 @@ int mtl_shlib_has(const char *key) {
     if (!p && !g_libpack_ok) { struct stat st; return !stat([NSString stringWithFormat:@"%@/%s.json", g_msl_dir, name].UTF8String, &st); }
     int ok; uint64_t k = lp_key(name, &ok); return p && ok && p->idx && lp_find(p, k, LP_K_BJSON) != NULL;
 }
+S2A_HELPER(h_builtin, "builtin", k_nvn_builtin_msl);   // registered helper (nvn_helper.h); its shader objects have no key (par_ckey nil): never in the pipeline archive, offline library fine
 static NvShader *builtin_get(const char *ctl) {
     for (unsigned i = 0; i < sizeof k_nvn_builtin_map / sizeof *k_nvn_builtin_map; i++) {
         if (strcmp(ctl, k_nvn_builtin_map[i].ctl)) continue;
@@ -11486,7 +11495,7 @@ static NvShader *builtin_get(const char *ctl) {
         NvShader *o = g_builtin[@(ctl)];
         if (o) return o;
         if (!g_builtin_lib) {
-            NSError *e = nil; g_builtin_lib = [g_dev newLibraryWithSource:@(k_nvn_builtin_msl) options:nil error:&e];
+            NSError *e = nil; g_builtin_lib = s2a_helper_lib(&h_builtin, g_dev, &e);
             if (!g_builtin_lib) MDIE("embedded compute kernel MSL compile failed: %s", e.localizedDescription.UTF8String);
         }
         o = [NvShader new]; o->fn = [g_builtin_lib newFunctionWithName:@(k_nvn_builtin_map[i].fn)]; o->stage = 5; o->builtin = k_nvn_builtin_map[i].fn;
@@ -11499,11 +11508,13 @@ static NvShader *builtin_get(const char *ctl) {
 #define TESS_BASE 20         // 曲面细分接口槽位起点（与离线dmsh_build.py一致）
 #define TESS_PT_CAP (1u<<20) // 展开容量上限：域点数（超了的片丢弃）
 #define TESS_IX_CAP (1u<<22) // 展开容量上限：索引数
+static const char *tess_msl_c(void) { return strdup(nvn_tess_msl().UTF8String); }   // kept for the process lifetime
+S2A_HELPER_MK(h_tess, "tess", tess_msl_c);   // registered helper (nvn_helper.h)
 static int tess_init(void) {
     if (g_tess_emit) return 1;   // 已编译
     if (!g_tess_lib) {
         NSError *e = nil;
-        g_tess_lib = [g_dev newLibraryWithSource:nvn_tess_msl() options:nil error:&e];
+        g_tess_lib = s2a_helper_lib(&h_tess, g_dev, &e);
         if (!g_tess_lib) {
             static int once; if (!once++) MLOG("【红】 tessellation kernel MSL compile failed: %s; patch draws will be skipped", e.localizedDescription.UTF8String);
             return 0;
@@ -13998,7 +14009,7 @@ static id<MTLFunction> fs_typed_fn(NvShader *fs, uint32_t need) {
         char p[1200]; snprintf(p, sizeof p, "%s/%.16s_t%x_%x.metal", fb, fs->key, need & 0xff, need >> 8);
         NSError *e = nil; NSString *src = [NSString stringWithContentsOfFile:@(p) encoding:NSUTF8StringEncoding error:nil];
         if (src) {
-            id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:dm_msl_opts() error:&e];
+            id<MTLLibrary> lib = s2a_src_lib(g_dev, src, dm_msl_opts(), &e);
             f = lib ? [lib newFunctionWithName:@"main0_t" constantValues:[MTLFunctionConstantValues new] error:&e] : nil;
             if (!f) { MLOG("【红】 fragment shader %s: typed-output variant %#x failed to build: %s", fs->key, need, e.localizedDescription.UTF8String); f = NSNull.null; }
             if (!fs->fn_t) fs->fn_t = [NSMutableDictionary dictionary];
@@ -14052,7 +14063,7 @@ static id<MTLFunction> se_build(NvShader *sh, const uint8_t md[8], uint64_t code
     // A variant an older host made (another format version, still fresh by its source): made again from the guest code when there is some (version 4 added folded textures, 11-03)
     if (src && ![src hasPrefix:ver] && code && !dm_shader_se(md, code, ctl, p, sizeof p)) { snprintf(p, sizeof p, "%s/%.16s_se.metal", fb, sh->key); src = [NSString stringWithContentsOfFile:@(p) encoding:NSUTF8StringEncoding error:nil]; }
     if (!src || ![src hasPrefix:ver]) { snprintf(why, n, "%s %s", p, src ? "is of another format" : "is unreadable"); return nil; }
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:dm_msl_opts() error:&e];
+    NSError *e = nil; id<MTLLibrary> lib = s2a_src_lib(g_dev, src, dm_msl_opts(), &e);
     if (!lib) { snprintf(why, n, "failed to build: %s", e.localizedDescription.UTF8String); return nil; }
     id<MTLFunction> f = lib_entry(lib, @"main0");
     NSUInteger al = fn_arg_len(f, sh);
@@ -14145,7 +14156,7 @@ static id<MTLComputePipelineState> cps_retrans(NvShader *cs, const uint8_t md[8]
         for (size_t i = 0; i < sizeof rt_same_keys / sizeof *rt_same_keys && !why[0]; i++) { NSString *f = @(rt_same_keys[i]); id a = nj[f], b = oj[f];
             if ((a || b) && ![a isEqual:b]) snprintf(why, sizeof why, "its reflection field %s differs from the package's", rt_same_keys[i]); }
         if (why[0]) break;
-        NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:dm_msl_opts() error:&e];
+        NSError *e = nil; id<MTLLibrary> lib = s2a_src_lib(g_dev, src, dm_msl_opts(), &e);
         if (!lib) { snprintf(why, sizeof why, "failed to build: %s", e.localizedDescription.UTF8String); break; }
         NSString *fp = [nj[@"fn_prefix"] isKindOfClass:[NSString class]] ? nj[@"fn_prefix"] : @"";
         id<MTLFunction> f = lib_entry(lib, [fp stringByAppendingString:@"main0"]);
@@ -14209,7 +14220,7 @@ static id<MTLFunction> vp_build(NvShader *vs, const uint8_t md[8], uint64_t code
     if (rc) { snprintf(why, n, "%s", rc == 3 ? "its translation already writes those outputs (or has no main0_out to add them to)" : "the device could not make it"); return nil; }
     NSString *src = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil];
     if (!src || ![src hasPrefix:@"// s2a:vs-pad 1 "]) { snprintf(why, n, "%s %s", path, src ? "is of another format" : "is unreadable"); return nil; }
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:dm_msl_opts() error:&e];
+    NSError *e = nil; id<MTLLibrary> lib = s2a_src_lib(g_dev, src, dm_msl_opts(), &e);
     if (!lib) { snprintf(why, n, "failed to build: %s", e.localizedDescription.UTF8String); return nil; }
     id<MTLFunction> f = lib_entry(lib, vs->ventry);   // the logical entry the library's function is (main0 / main0_z / the layer ones); a source library has no name prefix
     NSUInteger al = fn_arg_len(f, vs);
@@ -14801,7 +14812,7 @@ static NSArray *advb_build(NvShader *sh, const uint8_t md[8], uint64_t code, con
     NSString *msl = [@(head) stringByAppendingString:@(src)]; free(src);
     snprintf(p, sizeof p, "%s/%.16s_ab%02x.metal", fb, sh->key, mode);
     [msl writeToFile:@(p) atomically:YES encoding:NSUTF8StringEncoding error:nil];   // for a look later; the variant is made again from the source at each run's first use
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:msl options:dm_msl_opts() error:&e];
+    NSError *e = nil; id<MTLLibrary> lib = s2a_src_lib(g_dev, msl, dm_msl_opts(), &e);
     if (!lib) { snprintf(why, n, "failed to build: %s", e.localizedDescription.UTF8String); return nil; }
     // the constants as declared: read before specializing (a specialized function lists none, sh_fn_constants); lib_entry gives the specialized one for the argument-buffer check
     NSDictionary *fc = [lib newFunctionWithName:@"main0"].functionConstantsDictionary;
@@ -21734,8 +21745,9 @@ static void ixc_take(const p_draw *dw, const p_draw_idx *di) {
 //   mtl_init) nothing is started and the first use builds as before
 static id<MTLComputePipelineState> g_ixc_ps[2]; static NSError *g_ixc_err;
 static dispatch_group_t g_ixc_pre;   // the background build, NULL = not started
+S2A_HELPER(h_ixc, "ixc", k_ixc_msl);   // registered helper (nvn_helper.h)
 static void ixc_build(void) {
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_ixc_msl) options:nil error:&e];
+    NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_ixc, g_dev, &e);
     for (int k = 0; k < 2 && lib; k++) { id<MTLFunction> f = [lib newFunctionWithName:k ? @"ixc_expand" : @"ixc_arrays"]; g_ixc_ps[k] = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil; }
     g_ixc_err = e;
 }
@@ -21873,10 +21885,11 @@ static const wide_ent *wide_find(const p_draw_idx *di) {
     return NULL;
 }
 static void wide_take(const p_draw_idx *di) { if (g_wide_n < WIDE_MAX && !wide_find(di)) g_wide[g_wide_n++] = (wide_ent){di->ibuf, di->count, 0}; }
+S2A_HELPER(h_wide, "wide", k_wide_msl);   // registered helper (nvn_helper.h)
 static void wide_run(const p_draw_idx *di) {
     static id<MTLComputePipelineState> ps; static id at; static int failed;
     if (failed) return;
-    if (!at) { NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_wide_msl) options:nil error:&e]; id<MTLFunction> f = lib ? [lib newFunctionWithName:@"wide_u8"] : nil;
+    if (!at) { NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_wide, g_dev, &e); id<MTLFunction> f = lib ? [lib newFunctionWithName:@"wide_u8"] : nil;
         ps = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
         at = ps ? rec_table(tab_new(1, 0, 0, &e)) : nil;
         if (!at) { failed = 1; MLOG("【红】 8-bit index GPU expansion: cannot create the compute pipeline %s (the CPU expands them as before)", e.localizedDescription.UTF8String); return; } }
@@ -22050,10 +22063,11 @@ static int mdx_find(uint64_t ind, uint64_t cnt, uint64_t *out) {   // → 1 when
     *out = e->out; return 1;
 }
 typedef struct { mdx_ent *e; uint32_t i, words; uint64_t ib; uint32_t isz; } mdx_qent;   // ib / isz: the draw's index buffer and index size (0: not indexed), for the clamp
+S2A_HELPER(h_mdx, "mdx", k_mdx_msl);   // registered helper (nvn_helper.h)
 static int mdx_pipe(id<MTLComputePipelineState> *pso, id *ato) {
     static id<MTLComputePipelineState> ps; static id at; static int failed;
     if (failed) return 0;
-    if (!at) { NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_mdx_msl) options:nil error:&e]; id<MTLFunction> f = [lib newFunctionWithName:@"mdx_mask"];
+    if (!at) { NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_mdx, g_dev, &e); id<MTLFunction> f = [lib newFunctionWithName:@"mdx_mask"];
         ps = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
         at = ps ? rec_table(tab_new(1, 0, 0, &e)) : nil;
         if (!at) { failed = 1; MLOG("【红】 indirect-count multi-draw masking: cannot create the compute pipeline %s (those draws wait for the GPU)", e.localizedDescription.UTF8String); return 0; } }
@@ -22245,13 +22259,14 @@ static binst_ent *binst_take(const p_draw *dw, const p_draw_idx *di, uint8_t nee
     return NULL;
 }
 static void sub_cut_pass(int can_continue);
+S2A_HELPER(h_binst, "binst", k_binst_msl);   // registered helper (nvn_helper.h)
 static void binst_hoist(const p_draw *dw, const p_draw_idx *di, uint8_t need, int prepass) {
     static id<MTLComputePipelineState> ps; static id at; static int failed;
     if (failed) return;
     if (prepass) { if (g_enc || !g_binst_mask) return; }
     else { if (!need) return; g_binst_mask |= need; }
     if (!at) {
-        NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_binst_msl) options:nil error:&e];
+        NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_binst, g_dev, &e);
         id<MTLFunction> f = lib ? [lib newFunctionWithName:@"binst_copy"] : nil;
         ps = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
         at = ps ? rec_table(tab_new(1, 0, 0, &e)) : nil;
@@ -22394,6 +22409,7 @@ static void *tf_pso_ptr(NvShader *vs) {
 // Instanced draws capture one instance at a time (the feedback stage writes instance j's vertices after instance j - 1's). Indexed draws capture each index in draw order: the
 // vertex function runs over the index range [lo, hi] into scratch (store slot = vertex id - lo), and a gather kernel (tf_gather) copies the records in index order into the
 // feedback buffers; Metal gives a vertex function no ordinal of its index and may share one invocation among repeated indices, so the index list cannot drive the stores itself
+S2A_HELPER(h_tf_gather, "tf_gather", k_tf_gather_msl);   // registered helper (nvn_helper.h)
 static void tf_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     __unsafe_unretained NvShader *vs = pr ? pr->sh[0] : nil;
     if (!S.tf_on) { PD("Z %llu draw skipped: rasterizer discard (vertex %s%s)", g_stat_pass + !g_enc, vs ? vs->key : "-", shader_writes(vs) ? ", writes storage" : ""); return; }
@@ -22437,7 +22453,7 @@ static void tf_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         }
     }
     static id<MTLComputePipelineState> gather;
-    if (di && !gather) { NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_tf_gather_msl) options:nil error:&e];
+    if (di && !gather) { NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_tf_gather, g_dev, &e);
         if (lib) gather = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"tf_gather"] error:&e];
         if (!gather) { free(order); nvn_be_bad_draw_feat(); RED_ONCE(125, "transform feedback gather kernel: %s", e.localizedDescription.UTF8String); return; } }
     __unsafe_unretained id<MTLRenderPipelineState> ps = tf_pso(vs);
@@ -22738,7 +22754,7 @@ static id<MTLComputePipelineState> tess_hull_pso(NvShader *hs, uint32_t dom, NSD
             const char *fb = getenv("DM_MSL_FALLBACK"); NSString *fd = fb && *fb ? @(fb) : nil, *lp = [NSString stringWithFormat:@"%@/%@.metallib", fd, lib];
             if (fd && [NSFileManager.defaultManager fileExistsAtPath:lp]) l = lib_from_file(lp, &e);
             else if (fd) { NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithFormat:@"%@/%@.metal", fd, lib] encoding:NSUTF8StringEncoding error:&e];
-                if (src) { uint64_t t0 = stl_now(); l = [g_dev newLibraryWithSource:src options:dm_msl_opts() error:&e]; fb_compile_note(stl_now() - t0, lib); } }
+                if (src) { uint64_t t0 = stl_now(); l = s2a_src_lib(g_dev, src, dm_msl_opts(), &e); fb_compile_note(stl_now() - t0, lib); } }
             else e = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:@{NSLocalizedDescriptionKey: @"DM_MSL_FALLBACK is not set"}];
         }
         fn = [l newFunctionWithName:entry];
@@ -22972,15 +22988,15 @@ static void draw_tex(const p_draw_tex *t) {
     static int failed, once[6]; static NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *psos;
     if (failed) return;
     if (!g_dt_vs) {
-        static const char *src =
+        static const char src[] =
             "#include <metal_stdlib>\nusing namespace metal;\n"
             "struct V { float4 p [[position]]; float2 uv; };\n"
             // a 4-vertex strip over the whole viewport: (0,0) (1,0) (0,1) (1,1), uv (0,0) at the destination's first corner (top on an upper-left origin)
             "vertex V dt_vs(uint id [[vertex_id]]) { float2 c = float2(id & 1, id >> 1); V o; o.p = float4(c.x * 2 - 1, 1 - c.y * 2, 0, 1); o.uv = c; return o; }\n"
             // r = normalized source u0 u1 v0 v1
             "fragment float4 dt_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 *r [[buffer(0)]]) {\n"
-            "  return t.sample(s, float2(mix(r[0].x, r[0].y, in.uv.x), mix(r[0].z, r[0].w, in.uv.y))); }\n";
-        NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src) options:nil error:&e];
+            "  return t.sample(s, float2(mix(r[0].x, r[0].y, in.uv.x), mix(r[0].z, r[0].w, in.uv.y))); }\n"; S2A_HELPER(h_draw_tex, "draw_tex", src);   // registered helper (nvn_helper.h)
+        NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_draw_tex, g_dev, &e);
         id<MTLFunction> vf = [lib newFunctionWithName:@"dt_vs"], ff = [lib newFunctionWithName:@"dt_fs"];
         g_dt_tab = vf && ff ? rec_table(tab_new(1, 1, 1, &e)) : nil;
         if (!g_dt_tab) { failed = 1; MLOG("【红】 DrawTexture: cannot build its shaders / argument table: %s; DrawTexture draws nothing", e.localizedDescription.UTF8String); return; }
@@ -24037,12 +24053,12 @@ static int rs_read_down_enc(id<MTLCommandBuffer> cb, id<MTLTexture> mt, unsigned
     id<MTLRenderPipelineState> ps = nil;
     pthread_mutex_lock(&mu);
     if (!pso && !failed) {
-        static const char *src = "#include <metal_stdlib>\nusing namespace metal;\n"
+        static const char src[] = "#include <metal_stdlib>\nusing namespace metal;\n"
             "vertex float4 vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); }\n"
             // p = the region's origin in storage texels, storage texels per game texel
             "fragment float4 fs(float4 pos [[position]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 &p [[buffer(0)]]) {\n"
-            "  float2 st = p.xy + pos.xy * p.zw; return t.sample(s, st / float2(t.get_width(), t.get_height()), level(0)); }\n";
-        NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src) options:nil error:&e];
+            "  float2 st = p.xy + pos.xy * p.zw; return t.sample(s, st / float2(t.get_width(), t.get_height()), level(0)); }\n"; S2A_HELPER(h_rs_read_down, "rs_read_down", src);   // registered helper (nvn_helper.h)
+        NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_rs_read_down, g_dev, &e);
         vf = [lib newFunctionWithName:@"vs"]; ff = [lib newFunctionWithName:@"fs"];
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
         samp = [g_dev newSamplerStateWithDescriptor:sd];
@@ -24292,7 +24308,7 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
     if (mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget) || (s.sampleCount > 1 && !ms) || d.sampleCount > 1) {
         g_t2t_draw_why = mtl_fmt_block(d.pixelFormat) ? "目标是压缩格式" : !(d.usage & MTLTextureUsageRenderTarget) ? "目标没有渲染目标用途" : "多重采样"; return 0; }
     if (!pso) {
-        static const char *src =
+        static const char src[] =
             "#include <metal_stdlib>\nusing namespace metal;\n"
             "struct V { float4 p [[position]]; };\n"
             "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
@@ -24317,8 +24333,8 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
             // 多重采样源（T2T_FMS）：这个源纹素的全部采样取平均
             "fragment float4 fsms(V in [[stage_in]], texture2d_ms<float> t [[texture(0)]], constant float4 *p [[buffer(0)]]) {\n"
             "  float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; uint2 c = uint2(st); uint n = t.get_num_samples(); float4 a = 0;\n"
-            "  for (uint i = 0; i < n; i++) a += t.read(c, i); return a / float(n); }\n";
-        NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src) options:nil error:&e];
+            "  for (uint i = 0; i < n; i++) a += t.read(c, i); return a / float(n); }\n"; S2A_HELPER(h_copy_t2t, "copy_t2t", src);   // registered helper (nvn_helper.h)
+        NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_copy_t2t, g_dev, &e);
         vf = [lib newFunctionWithName:@"vs"]; ff = [lib newFunctionWithName:@"fs"]; fd = [lib newFunctionWithName:@"fsd"]; fds = [lib newFunctionWithName:@"fsds"];
         fdc = [lib newFunctionWithName:@"fsdc"]; fcd = [lib newFunctionWithName:@"fscd"]; fu = [lib newFunctionWithName:@"fsu"]; fi = [lib newFunctionWithName:@"fsi"]; fms = [lib newFunctionWithName:@"fsms"];
         MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new]; dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES; dss = [g_dev newDepthStencilStateWithDescriptor:dd];
@@ -24899,24 +24915,29 @@ uint64_t nvn_be_copy_cut_count(void) { return g_copy_cuts; }
 // that attachment, or the depth / the stencil bits of the clear's write mask, inside the scissor, with the depth test ALWAYS and no visibility counting. The value is read from
 // the frame arena through the triangle's own argument tables (the draws' g_vt / g_ft are put back after it), so the pipelines depend only on the pass formats, the slot and the
 // mask. Clears the load action expresses keep it. Adapted from MacNativeGames' clear_quad / clear_ds_quad (github.com/ly05010419/MacNativeGames, MIT).
-static id<MTLLibrary> clr_lib(int slot, int kind) {   // vertex clr_vs (the triangle, depth from buffer 0) and fragment clr_fs (colour slot `slot` of type `kind` from buffer 0)
-    static id<MTLLibrary> libs[8][3]; static uint8_t failed[8][3];
-    if (libs[slot][kind] || failed[slot][kind]) return libs[slot][kind];
-    static const char *ty[3] = {"float", "uint", "int"}; char src[720];
-    snprintf(src, sizeof src, "#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n"
-             "vertex V clr_vs(uint i [[vertex_id]], device const float *z [[buffer(0)]]) { V o; o.p = float4(float2(float((i << 1) & 2), float(i & 2)) * 2.0 - 1.0, z[0], 1.0); return o; }\n"
-             "struct O { %s4 c [[color(%d)]]; };\nfragment O clr_fs(device const %s4 *v [[buffer(0)]]) { O o; o.c = v[0]; return o; }\n", ty[kind], slot, ty[kind]);
-    NSError *e = nil; libs[slot][kind] = [g_dev newLibraryWithSource:@(src) options:nil error:&e];
-    if (!libs[slot][kind]) { failed[slot][kind] = 1; MLOG("【红】 clear-triangle shader compile failed (slot %d kind %d): %s", slot, kind, e.localizedDescription.UTF8String); }
-    return libs[slot][kind];
+// vertex clr_vs (the triangle, depth from buffer 0) and fragment clr_fs_<kind>_<slot> (colour slot `slot` of type float / uint / int from buffer 0): one fixed library for all 24
+//   (registered helper, nvn_helper.h: offline library in the pack, otherwise built in the background at session start, not on the submit thread)
+#define CLR_FS(ty, k, s) "struct O" #k "_" #s " { " #ty "4 c [[color(" #s ")]]; };\nfragment O" #k "_" #s " clr_fs_" #k "_" #s "(device const " #ty "4 *v [[buffer(0)]]) { O" #k "_" #s " o; o.c = v[0]; return o; }\n"
+#define CLR_FS8(ty, k) CLR_FS(ty, k, 0) CLR_FS(ty, k, 1) CLR_FS(ty, k, 2) CLR_FS(ty, k, 3) CLR_FS(ty, k, 4) CLR_FS(ty, k, 5) CLR_FS(ty, k, 6) CLR_FS(ty, k, 7)
+static const char k_clr_msl[] = "#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n"
+    "vertex V clr_vs(uint i [[vertex_id]], device const float *z [[buffer(0)]]) { V o; o.p = float4(float2(float((i << 1) & 2), float(i & 2)) * 2.0 - 1.0, z[0], 1.0); return o; }\n"
+    CLR_FS8(float, 0) CLR_FS8(uint, 1) CLR_FS8(int, 2);
+#undef CLR_FS8
+#undef CLR_FS
+S2A_HELPER(h_clr, "clr", k_clr_msl);
+static id<MTLLibrary> clr_lib(void) {
+    static int failed; if (failed) return nil;
+    NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_clr, g_dev, &e);
+    if (!lib) { failed = 1; MLOG("【红】 clear-triangle shader library failed: %s", e.localizedDescription.UTF8String); }
+    return lib;
 }
 typedef struct { int32_t slot, kind, mask; uint32_t cfmt[8], dfmt, sfmt, samples; } clr_key;   // slot -1: a depth / stencil clear (no fragment function)
 static id<MTLRenderPipelineState> clr_pso(const clr_key *k) {
     static NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *cache; if (!cache) cache = [NSMutableDictionary dictionary];
     NSData *kd = [NSData dataWithBytes:k length:sizeof *k]; id<MTLRenderPipelineState> ps = cache[kd]; if (ps) return ps;
-    id<MTLLibrary> lib = clr_lib(k->slot < 0 ? 0 : k->slot, k->slot < 0 ? 0 : k->kind); if (!lib) return nil;
+    id<MTLLibrary> lib = clr_lib(); if (!lib) return nil;
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [lib newFunctionWithName:@"clr_vs"]; if (k->slot >= 0) d.fragmentFunction = [lib newFunctionWithName:@"clr_fs"];
+    d.vertexFunction = [lib newFunctionWithName:@"clr_vs"]; if (k->slot >= 0) d.fragmentFunction = [lib newFunctionWithName:[NSString stringWithFormat:@"clr_fs_%d_%d", k->kind, k->slot]];
     for (int i = 0; i < 8; i++) if (k->cfmt[i]) { d.colorAttachments[i].pixelFormat = (MTLPixelFormat)k->cfmt[i]; d.colorAttachments[i].writeMask = MTLColorWriteMaskNone; }   // the other attachments stay as they are
     if (k->slot >= 0) d.colorAttachments[k->slot].writeMask = (MTLColorWriteMask)((k->mask & 1 ? MTLColorWriteMaskRed : 0) | (k->mask & 2 ? MTLColorWriteMaskGreen : 0) | (k->mask & 4 ? MTLColorWriteMaskBlue : 0) | (k->mask & 8 ? MTLColorWriteMaskAlpha : 0));
     d.depthAttachmentPixelFormat = (MTLPixelFormat)k->dfmt; d.stencilAttachmentPixelFormat = (MTLPixelFormat)k->sfmt; d.rasterSampleCount = k->samples ? k->samples : 1;
@@ -26175,7 +26196,7 @@ static void present_pso_init(void) {
         //   红绿比 6.9→4.6）；2 = SDR 源（含未答过的 10 位窗）→ PQ 层；3 = float 线性 BT.709 → PQ 层（负值矩阵后才截断，scRGB 广色域保真）；
         //   4 = HDR10 窗 → PQ 层无 metadata 滚降（各通道都 ≤ 膝点码值 xf.y 的像素逐位直通）。转换态 alpha 写 1，mode 0 原样。
         // Crop = UV 常量缓冲：rect/edge 裁切不变；mode =（模式号 / 纸白 / knee / target）；xf =（源峰 / 膝点码值 / SDR gamma）
-        static const char *src_msl =
+        static const char src_msl[] =
             "#include <metal_stdlib>\nusing namespace metal;\n"
             "struct V { float4 p [[position]]; float2 uv; };\n"
             "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }\n"
@@ -26237,9 +26258,9 @@ static void present_pso_init(void) {
             "        v = float4(present_linear_to_pq(lin2, c.mode.y), 1.0);\n"
             "    }\n"
             "    else if (c.mode.x > 0.5) v = float4(present_linear_to_sdr(saturate(present_shoulder(max(kRec2020To709 * present_pq_to_linear(v.rgb, c.mode.y), 0.0), c.mode.z, c.mode.w, c.xf.x)), c.xf.z), 1.0);   // 1：先矩阵后肩部——BT.709 后压缩，保高光层次与色相\n"
-            "    return v; }\n";
+            "    return v; }\n"; S2A_HELPER(h_present, "present", src_msl);   // registered helper (nvn_helper.h)
         NSError *e = nil;
-        id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src_msl) options:nil error:&e];
+        id<MTLLibrary> lib = s2a_helper_lib(&h_present, g_dev, &e);
         if (!lib) MDIE("present shader compile failed %s", e.localizedDescription.UTF8String);
         g_present_vs = [lib newFunctionWithName:@"vs"]; g_present_fs = [lib newFunctionWithName:@"fs"];
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = g_present_nearest ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear; sd.supportArgumentBuffers = YES;
@@ -26568,11 +26589,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     if (bootprof() && (g_present_n == 1 || g_present_n % 120 == 0)) {
         shader_load_stats();
         if (g_present_n == 1) g_bp_first_present = bp_now() - g_bp_t0;
+        uint64_t src_sub_n_, src_sub_ns_, src_all_; nvn_be_src_compile_stats(&src_sub_n_, &src_sub_ns_, &src_all_);
         MLOG("[bootprof] t=%.3f s present #%llu: shader constructions %llu / load %.1f ms (shared wait %.1f ms); pipelines created %llu / %.1f ms (all synchronous on the submit thread); prewarmed and used: shaders %llu / render pipelines %llu / compute pipelines %llu; "
-             "texture uploads %.1f MB / %llu first uploads + %llu re-uploads / %.1f ms; first present t=%.3f s", (bp_now() - g_bp_t0) / 1e9, g_present_n,
+             "texture uploads %.1f MB / %llu first uploads + %llu re-uploads / %.1f ms; compiled from source on the render path %llu / %.1f ms (normal 0, nvn_helper.h); first present t=%.3f s", (bp_now() - g_bp_t0) / 1e9, g_present_n,
              g_bp_lib_n, g_bp_lib_ns / 1e6, g_bp_lib_wait_ns / 1e6, g_bp_pso_n, g_bp_pso_ns / 1e6, g_warm_claim_shaders, g_warm_claim_rps, g_warm_claim_cps,
              g_bp_up_bytes / 1048576.0, g_pkg_uploads, g_pkg_reuploads,
-             g_up_total_ns / 1e6, g_bp_first_present / 1e9);
+             g_up_total_ns / 1e6, (unsigned long long)src_sub_n_, src_sub_ns_ / 1e6, g_bp_first_present / 1e9);
     }
     PD("X ser=%llu", t->serial);
     id<MTLTexture> src = tex_mtl(t);

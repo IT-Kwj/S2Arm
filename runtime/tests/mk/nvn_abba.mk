@@ -8,7 +8,7 @@ ifeq ($(S2A_UNAME),Darwin)
 NVN_ABBA_STUBS := $(NVN_TEST_DIR)/nvn/tests/widen_stubs.inc
 $(NVN_ABBA_STUBS):
 	$(MAKE) -s -C graphics/nvn OUT=$(abspath $(NVN_TEST_DIR)/nvn) widen-stubs
-$(BUILD)/tests/t_nvn_abba: graphics/nvn/tests/t_nvn_abba.m $(NVN_MTL_DEPS) graphics/nvn/tests/host_stubs.h $(NVN_ABBA_STUBS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
+$(BUILD)/tests/t_nvn_abba: graphics/nvn/tests/t_nvn_abba.m $(NVN_MTL_DEPS) graphics/nvn/tools/host_stubs.h $(NVN_ABBA_STUBS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
 	$(CC) $(CFLAGS) -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \
 	  $(NATIVE_INC) -Iruntime/src -Iplatforms -Igraphics/nvn/host -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/third_party/vulkan-headers/include \
 	  -Igraphics/nvn/tests -I$(NVN_TEST_DIR)/nvn/tests \

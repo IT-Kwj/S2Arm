@@ -12,7 +12,7 @@ make -j1 -f tests/vk_indirect_count/Makefile vk-indirect-count-test
 MTL_DEBUG_LAYER=1 GATE_ONLY=vk_indirect bash graphics/gate.sh
 ```
 
-依赖 `glslangValidator`、`spirv-cross` 和 Xcode Metal 工具链。只链直连层 `libnvn.a`（`graphics/nvn/Makefile` 的产物）和宿主替身（`graphics/nvn/tests/host_stubs.h`，与 t_nvn_m3 共用），不链宿主、不发布宽屏 NativeAOT；libnvn 已编好时约 6 秒。产物在 `build/tests/vk_indirect_count`。着色器从测试 GLSL 源码经 glslang 现编 SPIR-V，再用项目 `vk_shaders.py` 生成实际 Metal 库。gate-host 缺少同 OpenGL 子项使用的两个 Homebrew 工具，因此该子项按现有依赖证据登记为本机运行。
+依赖 `glslangValidator`、`spirv-cross` 和 Xcode Metal 工具链。只链直连层 `libnvn.a`（`graphics/nvn/Makefile` 的产物）和宿主替身（`graphics/nvn/tools/host_stubs.h`，与 t_nvn_m3 共用），不链宿主、不发布宽屏 NativeAOT；libnvn 已编好时约 6 秒。产物在 `build/tests/vk_indirect_count`。着色器从测试 GLSL 源码经 glslang 现编 SPIR-V，再用项目 `vk_shaders.py` 生成实际 Metal 库。gate-host 缺少同 OpenGL 子项使用的两个 Homebrew 工具，因此该子项按现有依赖证据登记为本机运行。
 
 测试通过生产 `swhle` 表取得 Vulkan 入口，分别校验 instance/device 查址、AMD 扩展和所需 feature。所有对象、参数缓冲、索引、颜色与深度附件均通过公开 Vulkan API 建立；完成提交后通过公开 Vulkan 拷贝与映射读取 GPU 像素。
 

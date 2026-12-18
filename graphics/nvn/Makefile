@@ -17,8 +17,8 @@ AA_LUT := $(ROOT)/compat/tree/src/Ryujinx.Graphics.Vulkan/Effects/Textures
 AA_LUTH := $(OUT)/gen/nvn_aa_lut.h
 # S2Arm tessellation: CHWTessellator（graphics/metal/gal_tess_d3d.h）嵌成头文件 $(OUT)/gen/gal_tess_msl.h（k_nvn_tess_core），被 nvn_builtin.h include
 GENH  := $(OUT)/gen/gal_tess_msl.h
-SRCS  := $(sort $(wildcard gfx/nvn/*.c gfx/nvn/*.m gfx/nvn/*.S gfx/tex/*.c gfx/tex/*.m gfx/vk/*.m gfx/gl/*.m)) host_adapt.m graphics_session.c   # gfx/vk：Vulkan 款（直连层 hle_vk.m，10-24 搬入）
-HDRS  := $(wildcard gfx/nvn/*.h gfx/nvn/*.inc gfx/nvn/include/*.h gfx/tex/*.h gfx/vk/*.h gfx/vk/*.inc gfx/gl/*.h host/*.h host/*.inc) graphics_session.h ../track/s2a_track.h texture_extent.inc widen_glue.inc widen_fallback.inc fe_stat.h lib_pack.inc lib_pack_core.inc $(ROOT)/graphics/widen/export/s2a_widen.h $(ROOT)/graphics/metal/fit_judge.h $(ROOT)/runtime/src/native.h $(ROOT)/runtime/include/s2a_gfx_mode.h $(AA_MSLH) $(AA_LUTH) $(GENH)
+SRCS  := $(sort $(wildcard gfx/nvn/*.c gfx/nvn/*.m gfx/nvn/*.S gfx/tex/*.c gfx/tex/*.m gfx/vk/*.m gfx/gl/*.m)) host_adapt.m nvn_helper.m graphics_session.c   # gfx/vk：Vulkan 款（直连层 hle_vk.m，10-24 搬入）
+HDRS  := $(wildcard gfx/nvn/*.h gfx/nvn/*.inc gfx/nvn/include/*.h gfx/tex/*.h gfx/vk/*.h gfx/vk/*.inc gfx/gl/*.h host/*.h host/*.inc) graphics_session.h ../track/s2a_track.h nvn_helper.h texture_extent.inc widen_glue.inc widen_fallback.inc fe_stat.h lib_pack.inc lib_pack_core.inc $(ROOT)/graphics/widen/export/s2a_widen.h $(ROOT)/graphics/metal/fit_judge.h $(ROOT)/runtime/src/native.h $(ROOT)/runtime/include/s2a_gfx_mode.h $(AA_MSLH) $(AA_LUTH) $(GENH)
 # 本库源码 include 的运行时头文件也要进依赖：漏了改头文件不重编库，各编译单元对共用结构的理解前后不一（11-18 改 snapfmt.h 的结构，库里还是旧目标文件）
 HDRS  += $(ROOT)/runtime/src/snapfmt.h $(wildcard $(ROOT)/runtime/include/*.h)
 # 源 / 头清单戳（11-05 合入运维线：门禁常驻工作树跨批增量编，某批分支删 / 改名一个源文件后，余下源都比库旧、库不重建，
@@ -97,6 +97,32 @@ $(OUT)/ios/libnvn.a: $(SRCS) $(HDRS) Makefile $(SRCSTAMP) $(PGO_STAMP) $(PGO_DEP
 	  && (cd "$$d" && for f in $(addprefix $(ROOT)/graphics/nvn/,$(SRCS)); do clang $(PFX) -std=gnu11 -Os -g $(PGO_CF) -fobjc-arc $(IOS_FLAGS) $(WARN) $(INC) -c $$f -o $$(echo $$f | sed 's|.*/gfx/nvn/||; s|/|_|g').o || exit 1; done) \
 	  && ar rcs $@.$$$$ "$$d"/*.o && { $(LIBCHK); } && mv -f $@.$$$$ $@
 
+# 内部辅助着色器离线库（12-17，nvn_helper.h）：源码固定的辅助着色器（格式转换 / 缩放拷贝、清除、解压、调格式、上屏后处理……）登记在 __DATA,s2a_helpers 段，
+#   tools/nvn_helpers_export 链整份 Mac 版库把源码导成 .metal，xcrun metal 编成 nvn_helper_<名>.<源码哈希>.metallib（Metal 4 根目录 + Metal 3 的 m3/，关快速数学的几份加 -fno-fast-math）。
+#   Mac 宿主放 build/nvn/nvn_helpers/（宿主可执行文件旁 nvn/nvn_helpers）；iOS 壳拷进 App 的 gal_helpers/（pack/shell_build.sh）。运行时找不到就会话开头后台编，不上提交线程
+#   -u 拉进带登记的目标文件（直连层 mtl_init 连带 Vulkan 层，GL 层 gl_dev_init）；漏拉的由单测 t_nvn_helper「出库份数 = 源码登记名字数」查出
+#   导出工具链法同两路冒烟 t_nvn_m3（宿主替身 tools/host_stubs.h + 源码登记的弱链接放行）：库新引用宿主符号时两边一起由那份登记跟上，不另维护
+$(OUT)/tools/nvn_helpers_export: $(OUT)/mac/libnvn.a tools/nvn_helpers_export.m tools/host_stubs.h $(OUT)/tests/widen_stubs.inc $(ROOT)/tools/weak_link_decl.py
+	@mkdir -p $(OUT)/tools
+	clang $(PFX) -std=gnu11 -O1 -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) $(INC) -I$(OUT)/tests -Itests -include tools/host_stubs.h -o $@ tools/nvn_helpers_export.m \
+	  -Wl,-u,_mtl_init -Wl,-u,_gl_dev_init $(OUT)/mac/libnvn.a -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++ $(NVN_TEST_WEAK)
+# $(1) 输出目录（每次整目录重出：先出到 $(1).new 再换上，旧哈希的库不残留）$(2) SDK $(3) Metal 4 下限 $(4) Metal 3 下限
+define NVN_HELPERS_BUILD
+	rm -rf $(1).new && mkdir -p $(1).new/src $(1).new/m3 && $(OUT)/tools/nvn_helpers_export $(1).new/src
+	for f in $(1).new/src/*.metal $(1).new/src/safe/*.metal; do [ -f "$$f" ] || continue; case $$f in */safe/*) fm=-fno-fast-math ;; *) fm= ;; esac; b=$$(basename $$f .metal); \
+	  xcrun -sdk $(2) metal -std=metal4.0 $(3) $$fm -o $(1).new/$$b.metallib $$f && xcrun -sdk $(2) metal -std=metal3.2 $(4) $$fm -o $(1).new/m3/$$b.metallib $$f || exit 1; done
+	touch $(1).new/.stamp && rm -rf $(1) && mv $(1).new $(1)
+endef
+METAL_SDK ?= iphoneos
+METAL_MIN ?= -mios-version-min=$(IPHONEOS_DEPLOYMENT_TARGET)
+METAL_MIN3 = $(if $(filter iphoneos,$(METAL_SDK)),-mios-version-min=18.0,$(METAL_MIN))
+$(OUT)/nvn_helpers/.stamp: $(OUT)/tools/nvn_helpers_export
+	$(call NVN_HELPERS_BUILD,$(OUT)/nvn_helpers,macosx,-mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET),-mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET))
+$(OUT)/ios/nvn_helpers/.stamp: $(OUT)/tools/nvn_helpers_export
+	$(call NVN_HELPERS_BUILD,$(OUT)/ios/nvn_helpers,$(METAL_SDK),$(METAL_MIN),$(METAL_MIN3))
+mac-helpers: $(OUT)/nvn_helpers/.stamp
+ios-helpers: $(OUT)/ios/nvn_helpers/.stamp
+
 # GL 层运行时兜底的 GLSL 翻译（gfx/gl/gl_xlate.c，含改写层 gl_glsl_es.c）+ glslang 静态库 → libglx.a：只链进宿主与 iOS App（graphics/build.mk）。
 #   不进 libnvn（只链 libnvn 的单测不带 glslang / SPIRV-Cross，GL 层弱引用 s2a_gl_xlate）；spvc_* 在最终链接时取直连翻译库 libdsx 那份 SPIRV-Cross（graphics/build.mk 链 build/dsx/{mac,ios}/libdsx.a）。
 #   glslang 官方 tag 原样构建、按脚本内容缓存（graphics/third_party/glslang/build.sh，要 cmake / ninja）
@@ -116,7 +142,7 @@ $(OUT)/ios/libglx.a: $(GLX_DEP) $(SRCSTAMP)
 	  && libtool -static -o $@.$$$$ "$$d/gl_xlate.o" "$$L" 2> /dev/null && mv -f $@.$$$$ $@
 
 # 两路后端冒烟（tests/t_nvn_m3.m，#277）：链本库、宿主符号在单测里打桩；要 Metal 4 设备（26 起），Metal 3 一路用 NXGAL_BE=mtl3 强制
-# 宽屏核心入口的桩按头文件逐个生成（s2a_widen_init 与返回 float 的三个入口在 tests/host_stubs.h 里手写）：库里新用到一个入口不用再手补桩表
+# 宽屏核心入口的桩按头文件逐个生成（s2a_widen_init 与返回 float 的三个入口在 tools/host_stubs.h 里手写）：库里新用到一个入口不用再手补桩表
 # 生成规则写在本 Makefile 里，规则一改（如 c59151647 把返回 float 的三个入口挪去手写）旧 inc 必须重生成：依赖本文件（11-02 合入线：gate-host 持久构建目录
 #   留着 14:21 生成的旧 inc，头文件没变不重生，与 host_stubs.h 手写的 s2a_widen_k / ky / frag_scale_y 类型冲突，graphics/gate 直连冒烟编译红）
 $(OUT)/tests/widen_stubs.inc: $(ROOT)/graphics/widen/export/s2a_widen.h Makefile
@@ -128,11 +154,21 @@ widen-stubs: $(OUT)/tests/widen_stubs.inc
 # 直连层要链的系统框架 / 库也在用到它的源文件里登记「// 系统库[nvntest]：-framework Xxx」（同一工具一起输出）：这一行不再随功能增减改动
 # 延迟求值（=）：只有链 t_nvn_m3 时才起 python3 扫登记；make mac 只编库不该读全部宿主源码（它算进只链库的单测的实读输入）
 NVN_TEST_WEAK = $(shell python3 $(ROOT)/tools/weak_link_decl.py flags nvntest)
-$(OUT)/tests/t_nvn_m3: $(OUT)/mac/libnvn.a tests/t_nvn_m3.m tests/host_stubs.h $(OUT)/tests/widen_stubs.inc $(ROOT)/tools/weak_link_decl.py
+$(OUT)/tests/t_nvn_m3: $(OUT)/mac/libnvn.a tests/t_nvn_m3.m tools/host_stubs.h $(OUT)/tests/widen_stubs.inc $(ROOT)/tools/weak_link_decl.py
 	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -I$(OUT)/tests -Itests -o $@ tests/t_nvn_m3.m $(OUT)/mac/libnvn.a \
 	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++ $(NVN_TEST_WEAK)
-test: $(OUT)/tests/t_nvn_m3
+# 内部辅助着色器（tests/t_nvn_helper.m）：登记名字数从源码 grep（不经被测实现）；离线库一遍、空目录（后台预编）一遍
+#   模式里不写括号：make 数 $(shell …) 的括号时不认引号和转义，「(」会让调用不闭合
+NVN_HELPER_GREP = grep -rhoE 'S2A_HELPER[A-Z_]*.h_[a-z0-9_]+, "[a-z0-9_]+"' gfx widen_glue.inc widen_fallback.inc host_adapt.m
+NVN_HELPER_NAMES = $(shell $(NVN_HELPER_GREP) | grep -v '^S2A_HELPER_SRC' | sed -E 's/.*"(.*)"/\1/' | sort -u | wc -l)   # 出离线库的
+NVN_HELPER_SRC_NAMES = $(shell $(NVN_HELPER_GREP) | grep '^S2A_HELPER_SRC' | sed -E 's/.*"(.*)"/\1/' | sort -u | wc -l)   # 函数进管线归档、固定现编的（nvn_helper.h src_only）
+$(OUT)/tests/t_nvn_helper: $(OUT)/mac/libnvn.a tests/t_nvn_helper.m tools/host_stubs.h $(OUT)/tests/widen_stubs.inc $(ROOT)/tools/weak_link_decl.py
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -I$(OUT)/tests -Itests -include tools/host_stubs.h -o $@ tests/t_nvn_helper.m $(OUT)/mac/libnvn.a \
+	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++ $(NVN_TEST_WEAK)
+test: $(OUT)/tests/t_nvn_m3 $(OUT)/tests/t_nvn_helper $(OUT)/nvn_helpers/.stamp
 	timeout 120 $(OUT)/tests/t_nvn_m3
+	timeout 200 $(OUT)/tests/t_nvn_helper $(OUT)/nvn_helpers $(NVN_HELPER_NAMES) $(NVN_HELPER_SRC_NAMES) off
+	mkdir -p $(OUT)/tests/helper_empty && timeout 200 $(OUT)/tests/t_nvn_helper $(OUT)/tests/helper_empty $(NVN_HELPER_NAMES) $(NVN_HELPER_SRC_NAMES) none
 	# 几何着色器变换反馈三个核（nvn_geometry.h k_nvn_geo_tf_msl）：手造记录 / 列表 / 计数
 	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall -o $(OUT)/tests/t_geo_tf tests/t_geo_tf.m -framework Metal -framework Foundation
 	timeout 60 $(OUT)/tests/t_geo_tf

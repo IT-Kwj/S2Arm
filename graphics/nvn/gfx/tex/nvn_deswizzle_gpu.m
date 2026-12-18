@@ -1,8 +1,9 @@
 #import "nvn_deswizzle_gpu.h"
+#include "../../nvn_helper.h"   // internal helper shaders: offline library / background prewarm
 
 static id<MTLComputePipelineState> g_nvn_deswz_pipeline;
 
-static const char *const k_nvn_deswz_msl =
+static const char k_nvn_deswz_msl[] =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct P { ulong src_off, dst_off, base, pitch; uint row_bytes, rows, slices, th, td, gobs_x, gob2; };\n"   // gob2: the Switch 2's order inside a GOB (nvn_gob_switch2)
@@ -15,11 +16,12 @@ static const char *const k_nvn_deswz_msl =
     " else for (uint i = 0; i < n; i++) dst[doff + i] = src[so + i];\n"
     "}\n";
 
+S2A_HELPER(h_deswz, "deswz", k_nvn_deswz_msl);   // registered helper (nvn_helper.h)
 int nvn_deswz_gpu_init(id<MTLDevice> dev) {
     if (g_nvn_deswz_pipeline) return 0;
     if (!dev) return -1;
     NSError *error = nil;
-    id<MTLLibrary> library = [dev newLibraryWithSource:@(k_nvn_deswz_msl) options:nil error:&error];
+    id<MTLLibrary> library = s2a_helper_lib(&h_deswz, dev, &error);
     if (!library) return -1;
     id<MTLFunction> function = [library newFunctionWithName:@"deswz"];
     if (!function) return -1;

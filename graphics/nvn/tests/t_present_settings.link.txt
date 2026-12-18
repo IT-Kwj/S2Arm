@@ -375,6 +375,8 @@ lib graphics/nvn/host/pic_watch.inc
 lib graphics/nvn/host_adapt.m
 lib graphics/nvn/lib_pack.inc
 lib graphics/nvn/lib_pack_core.inc
+lib graphics/nvn/nvn_helper.h
+lib graphics/nvn/nvn_helper.m
 lib graphics/nvn/texture_extent.inc
 lib graphics/nvn/third_party/bcdec/bcdec.h
 lib graphics/nvn/third_party/vulkan-headers/include/vulkan/vulkan_core.h

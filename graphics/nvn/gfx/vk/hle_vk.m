@@ -18,6 +18,7 @@
 #define VK_NO_PROTOTYPES
 #include "../../host/hle.h"
 #include "../nvn/nvn_mtl.h"
+#include "../../nvn_helper.h"   // internal helper shaders: offline library / background prewarm
 #include "../nvn/nvn_fps.h"
 #include "vk_lib.h"
 #include "../tex/nvn_bcdec.h"   // 显卡不认 BC 时在 CPU 上解（vk_no_bc）
@@ -2112,6 +2113,7 @@ static uint32_t indirect_dependency(uint32_t deps, const chdr *h) {
     return deps;
 }
 // Walks the pass's commands from start to its end (into the secondary command buffers it executes, in the order they run); returns 1 at the end of the pass
+S2A_HELPER(h_vk_indirect, "vk_indirect", indirect_msl);   // registered helper (nvn_helper.h)
 static int prep_walk(rs_t *s, VkCommandBuffer cb, size_t start, id<MTLComputeCommandEncoder> __strong *ce, uint32_t *deps) {
     static id<MTLComputePipelineState> ps;   // replay is serialized by g_qmu
     for (size_t o = start; o < cb->n;) {
@@ -2129,7 +2131,7 @@ static int prep_walk(rs_t *s, VkCommandBuffer cb, size_t start, id<MTLComputeCom
                 if (!(*deps & ID_BLOCKED) && !s->indirect_failed && indirect_valid(x)) {
                     if (!ps) {
                         NSError *e = nil;
-                        id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(indirect_msl) options:nil error:&e];
+                        id<MTLLibrary> lib = s2a_helper_lib(&h_vk_indirect, g_dev, &e);
                         id<MTLFunction> fn = [lib newFunctionWithName:@"vk_indirect_mask"];
                         ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&e] : nil;
                         if (!ps) { indirect_error(e.localizedDescription.UTF8String ?: "cannot create indirect masking pipeline"); s->indirect_failed = 1; }

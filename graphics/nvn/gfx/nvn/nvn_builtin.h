@@ -14,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *const k_nvn_builtin_msl =
+static const char k_nvn_builtin_msl[] =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "#define HEAD uint id = (cta.x << 5) + tid.x; if (id >= n[0]) return;\n"

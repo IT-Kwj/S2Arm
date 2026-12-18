@@ -31,7 +31,7 @@
 #define S2A_TEST_REAL_NATIVE 1  // include 了 native.h：模块名表按真实类型定义
 #define S2A_TEST_REAL_WIDEN 1   // 同一 TU 里编了 nvn_mtl.m：宽屏入口按 s2a_widen.h 的真实原型给
 #include "native.h"
-#include "host_stubs.h"       // 其余宿主替身（与 t_nvn_m3 共用）
+#include "../tools/host_stubs.h"       // 其余宿主替身（与 t_nvn_m3 共用）
 #include NVN_ABBA_SOURCE       // 产品的 nvn_mtl.m：拿 g_rmu / nvn_be_tex_release / mtl_vc_drop
 
 extern void *h_nvnBootstrapLoader(const char *name);
