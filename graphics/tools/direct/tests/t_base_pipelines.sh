@@ -27,6 +27,10 @@
 #   ⑧ 全装（11-20：撤掉原件 10% 预算）：假 metal-tt 每对写 1000 字节、预热对写 100 字节，-j 1。夹具：顶点 V1–V8 都用 A 的拉取库，片元 P、Q；
 #      种子表 R 行 V1×P，配对表 11 对（见下），并集 12 对：12 个对文件 + 预热对两份全部随包，读数「出 12 对」、随包 12100 + W 字节（W = 预热库字节），
 #      读数里不再有「预算」「原件」字样。反证：把上限加回去（只出前 4 对）的实现，这条红。
+#   ⑨ 超时记账（同 t_cs_pipelines ⑧）：⑧ 的夹具，上限改 1 秒，假 metal-tt 编片元 Q 的对时睡 5 秒，其余写 1000 字节，-j 1、带缓存。Q 的对 5 对（V1、V7、V6、V5、V2）
+#      顶点都是 A 那份拉取库，同输入 → 缓存键同一个：
+#      头一次：退出 3、出 7 对、Q 的对只调 1 次（第一对超时，同键其余 4 对当场跳过）、超时标记 1 个内容 1、读数「失败 1 对、上次超时跳过 4 对」；
+#      同上限再跑：不再调（仍 1 次）、读数「上次超时跳过 5 对」「缓存命中 7」、打黄；上限放宽到 2：重新调 1 次（共 2 次，其余 4 对按新标记跳过）、标记改记 2
 set -u; H=$(cd "$(dirname "$0")/../../../.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/t_base_pipelines.XXXXXX"); trap 'rm -rf "$T"' EXIT
 n=0; fail=0
 ck() { n=$((n + 1)); if eval "$2"; then echo "✓ $1"; else echo "✗ $1"; fail=$((fail + 1)); fi; }
@@ -243,5 +247,19 @@ PG="$T/progress.tsv"; : > "$PG"
 o=$(S2A_PROGRESS="$PG" BB "$T/b3p" 2>&1); r=$?
 pg=$(awk -F'\t' '$2 == "直连库·拉取基础管线" { print $3 "/" $4 }' "$PG" | tr '\n' ' ')
 ck "⑧f 进度：直连库·拉取基础管线 ${pg}（期望 0/12 起、12/12 止）" '[ $r = 0 ] && [ "${pg%% *}" = 0/12 ] && [ "$(awk "{print \$NF}" <<< "$pg")" = 12/12 ]'
+# ⑨ 超时记账
+printf '#!/bin/bash\nwhile [ $# -gt 1 ]; do case $1 in -o) o=$2;; *.mtl4-json) js=$1;; esac; shift; done\nif grep -q "s%s_main0" "$js"; then echo x >> "%s"; sleep 5; exit 0; fi\nhead -c 1000 /dev/zero > "$o"\n' $Q "$T/n9" > "$T/slowtt"; chmod +x "$T/slowtt"
+BT() { S2A_METAL_TT=$T/slowtt python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import cs_pipelines as cs; cs.TT_TIMEOUT = int(sys.argv[2]); import base_pipelines as bp; sys.argv = sys.argv[2:]; sys.exit(bp.main())' \
+       "$H/graphics/tools/direct" "$1" "$FB" "$2" --plat macos --os "$MAJ" --arch "$ARCH" --cache "$T/cache9" -j 1 2>&1; }
+marks() { find "$T/cache9" -name '*.t' | sort; }
+nq() { wc -l < "$T/n9" | tr -d ' '; }
+o=$(BT 1 "$T/b9a"); r=$?
+ck "⑨ 头一次超时：退出 ${r}（期望 3）、出 $(pfiles "$T/b9a" | wc -l | tr -d ' ') 对（期望 7）、Q 的对调 $(nq) 次（期望 1）、标记 $(marks | wc -l | tr -d ' ') 个（期望 1）内容 $(cat $(marks) 2> /dev/null)（期望 1）、读数（$(tail -1 <<< "$o" | grep -o '失败[^；]*')）" \
+   '[ $r = 3 ] && [ "$(pfiles "$T/b9a" | wc -l | tr -d " ")" = 7 ] && [ "$(nq)" = 1 ] && [ "$(marks | wc -l | tr -d " ")" = 1 ] && [ "$(cat $(marks))" = 1 ] && [[ "$(tail -1 <<< "$o")" == *"失败 1 对、上次超时跳过 4 对"* ]]'
+o=$(BT 1 "$T/b9b"); r=$?
+ck "⑨ 同上限再跑：Q 的对不再调（共 $(nq) 次，期望 1）、退出 ${r}（期望 3）、读数「上次超时跳过 5 对」「缓存命中 7」、有黄（$(tail -1 <<< "$o" | grep -o '出 [0-9]* 对[^；]*；')）" \
+   '[ "$(nq)" = 1 ] && [ $r = 3 ] && [ "$(pfiles "$T/b9b" | wc -l | tr -d " ")" = 7 ] && [[ "$(tail -1 <<< "$o")" == *"上次超时跳过 5 对"* ]] && [[ "$(tail -1 <<< "$o")" == *"缓存命中 7"* ]] && grep -aq "^【黄】.*上次编满 1 秒" <<< "$o"'
+o=$(BT 2 "$T/b9c"); r=$?
+ck "⑨ 上限放宽到 2：重新调（共 $(nq) 次，期望 2）、标记改记 $(cat $(marks) 2> /dev/null)（期望 2）" '[ "$(nq)" = 2 ] && [ "$(cat $(marks))" = 2 ]'
 echo "t_base_pipelines：$n 项，失败 $fail"
 [ $fail = 0 ]
