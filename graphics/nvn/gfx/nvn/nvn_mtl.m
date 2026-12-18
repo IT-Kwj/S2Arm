@@ -14412,6 +14412,9 @@ static void pso_key_norm(pso_key *k, NvShader *vs, NvShader *fs, int merged) {
     }
 }
 // Pipeline key: current state S + pass formats (normal pass; a merged pass additionally carries lmap / specialized function, filled in by pso_get)
+// 游戏最近一次 BindVertexAttribState 绑的条数（不截）：状态表只收 16 条，16 号起的属性顶点描述符里绑零缓冲（pso_desc ZERO_ATTR），着色器读到就是 0。
+//   D-P3D5（12-18，Mac 一款 Switch 2 游戏 n=17）：原先绑定时一律报「后 N 条不生效」，读不读都报，定不了是不是画面错的原因；改成在建键处按着色器实际读的输入号核，只提交线程用
+static int g_vattr_bound;
 static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t cfmt[8], uint32_t dfmt, uint32_t sfmt, uint32_t samples, int lmap) {
     memset(k, 0, sizeof *k);
     k->vs = (__bridge void *)vs; k->fs = (__bridge void *)fs;
@@ -14424,6 +14427,8 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
     for (int i = 0; i < 8; i++) if (k->cfmt[i] || lmap) { k->blend[i] = S.blend[i]; k->blend[i].adv_normdst = 0; }
     const nvn_refl *rf = &vs->rf;
     for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 16 && a < S.nattr) { k->attr[a] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }
+    for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a >= 16 && a < g_vattr_bound) { static int nred; if (nred++ < 8)
+        MLOG("【红】 顶点着色器 %s 读第 %d 号输入：游戏绑了 %d 条属性，状态表只收 16 条，这个输入读到的是 0", vs->key, a, g_vattr_bound); } }
     pso_key_norm(k, vs, fs, lmap);
 }
 // ---- Parallel precompile: pipelines met for the first time used to be compiled synchronously one by one on the submit thread; 9 misses in a row in one frame = 284 ms (heavy scene on a real device).
@@ -19244,8 +19249,9 @@ static int state_op_other(uint32_t op, const void *a, uint32_t size) {
             break; }
         case OP_BIND_VATTR: {   // formats as the vertex fetch reads them (nvn_vattr_fmt_canon: RGBX → RGB), compared after that so a rebind of the same state stays clean
             const p_bind_vattr *b = a; va_st at[16];
-            const int n = b->n > 16 ? 16 : b->n;   // 本文件的状态表（S.attr / PSO 键）只收 16 条；Metal 本身支持 31 条，NVN2 的 16 条以上待两端对齐
-            if (b->n > 16) { static int once; if (!once++) MLOG("【红】 BindVertexAttribState n=%d：iOS 状态表只收 16 条，后 %d 条属性不生效", b->n, b->n - 16); }
+            const int n = b->n > 16 ? 16 : b->n;   // 本文件的状态表（S.attr / PSO 键）只收 16 条：Metal 顶点属性号 16–30 给影子整数输入（DshVin SLOT0）
+            g_vattr_bound = b->n;   // 游戏绑了几条：16 号起只有顶点着色器读到才缺，读到的那支在 pso_key_fill 报红（D-P3D5）
+            if (b->n > 16) { static int once; if (!once++) MLOG("BindVertexAttribState n=%d：状态表收前 16 条；第 16 号起的属性只有顶点着色器读到才缺（读到时建管线处报红、带着色器名）", b->n); }
             memcpy(at, b->st, 4 * n); for (int i = 0; i < n; i++) at[i].fmt = nvn_vattr_fmt_canon(at[i].fmt);
             if (S.nattr != n || memcmp(S.attr, at, 4 * n)) { memcpy(S.attr, at, 4 * n); S.nattr = n; g_pso_dirty = 1; } break; }
         case OP_BIND_TEX: case OP_BIND_TEX1: { p_bind_handles t1; const p_bind_handles *b = bind_rec(op, a, &t1);
