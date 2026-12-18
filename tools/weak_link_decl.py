@@ -17,7 +17,7 @@ DECL_GLOBS = ("runtime/src/*.c", "ios/*.m", "graphics/nvn/gfx/*/*.m", "graphics/
 #   时把安卓源码也读进来，壳输入表 shell.tsv 就得登记 48 个安卓文件，安卓每加一个 .c 出壳就红，如 92517a319）。
 #   安卓在 Mac 上跑的宿主单测（androiddraw、poolahb_test …）登记在安卓源码里：场合不是苹果侧的那几个时，再加扫安卓目录
 APPLE_PLACES = ("host", "ios", "nvntest", "autoplay", "lab", "touchtest")   # 苹果 / 共用构建取放行参数的场合（runtime/build.mk、tests/build.mk、Mac 图形测试）
-ANDROID_DECL_GLOBS = ("android/native/*.c", "android/native/nvn/*.c", "android/native/direct/*.c", "graphics/nvn/replay/*.c")   # direct/：W2 导出门 / 诊断的弱引用（11-06）；replay/：Vulkan 回放核心对后端可选件的弱引用（安卓 / 鸿蒙，iOS 不编，所以不进苹果侧场合）
+ANDROID_DECL_GLOBS = ("android/native/*.c", "android/native/nvn/*.c", "android/native/direct/*.c", "graphics/nvn/replay/*.c", "graphics/nvn/replay/*.inc")   # direct/：W2 导出门 / 诊断的弱引用（11-06）；replay/：Vulkan 回放核心对后端可选件的弱引用（安卓 / 鸿蒙，iOS 不编，所以不进苹果侧场合）
 REG = re.compile(r"弱链接\[([^\]]*)\]：([A-Za-z0-9_]+)")
 SYSLIB = re.compile(r"系统库\[([^\]]*)\]：(-l[A-Za-z0-9_+.-]+|-framework [A-Za-z0-9_]+)")
 SYSLIB_EXTRA_GLOBS = ("graphics/nvn/gfx/*/*.inc",)   # 系统库登记另扫直连层的 .inc（被 .m / .c 收进来编的那几份，如贴图快照压缩 nvn_frame_rec.inc）；弱链接登记范围不变
