@@ -1,0 +1,46 @@
+diff --git a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+index 26607e0e59a7db3c176382031b333d4107199d4c..67518b11b72e129b4c65e5d6a54e350dbed6f84d 100644
+--- a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
++++ b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+@@ -42,6 +42,10 @@ namespace Ryujinx.Graphics.Shader
+         /// <summary>Whether the host can look up a dynamically loaded guest uniform handle in the descriptor pools.</summary>
+         bool QueryHostSupportsBindlessUniformHandles() => false;
+ 
++        /// <summary>S2A（直连）：追不到槽的贴图缓冲句柄按整池描述符数组回退时，把声明的数值类定为浮点。
++        ///   真机纹理缓冲池（NVN 贴图池里 target=BUFFER 的项）按浮点类建缓冲视图；只有直连翻译器答真，通用模式缺省假（缺事实）。</summary>
++        bool QueryS2APoolTextureBufferFallback() => false;
++
+         /// <summary>
+         /// S2A：特化状态运行时化（点大小、DepthMode、alpha 测试、绘制参数来源、贴图坐标归一化改读支持缓冲 s2a_flags / s2a_point）。缺省 = 进程开关
+         /// TranslatorContext.S2ARuntimeState（通用模式，S2A_RUNTIME_STATE=0 关）；直连翻译器答假：直连宿主不填这几个字段，编成运行时判断只会多读多分支。
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+index 4d6d27544279c11737180d424329dba9fb87d694..ac0d15a00aeb2e16ad107ec4489351220e2ce866 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+@@ -495,7 +495,13 @@ namespace Ryujinx.Graphics.Shader.Translation
+ 
+             if (!isImage && (type & SamplerType.Mask) == SamplerType.TextureBuffer)
+             {
+-                sampledType = _gpuAccessor.QueryTextureFormat(handle, cbufSlot).GetComponentType();
++                // 采样缓冲句柄追不到槽（回退为整池数组）时，池里每项各自有自己的缓冲格式；
++                // 声明按浮点类翻译，宿主池快照只把浮点类缓冲项绑成真实视图，其余项给同类型零缓冲。
++                bool poolFallback = cbufSlot == 0 && arrayLength > 1 &&
++                    handle == TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct);
++                sampledType = poolFallback && _gpuAccessor.QueryS2APoolTextureBufferFallback()
++                    ? AggregateType.FP32
++                    : _gpuAccessor.QueryTextureFormat(handle, cbufSlot).GetComponentType();
+             }
+             else if (!isImage && type != SamplerType.None && arrayLength == 1)
+             {
+@@ -749,6 +755,11 @@ namespace Ryujinx.Graphics.Shader.Translation
+             {
+                 if (meta.Set == setAndBinding.SetIndex && meta.Binding == setAndBinding.Binding)
+                 {
++                    // 整池回退的伪句柄不是某一个贴图字：没有单一格式可查（SNORM 规范化等逐槽改写跳过）。
++                    if (info.CbufSlot == 0 && info.Handle == TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct))
++                    {
++                        break;
++                    }
+                     cbufSlot = info.CbufSlot;
+                     handle = info.Handle;
+ 

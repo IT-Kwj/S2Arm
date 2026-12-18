@@ -191,6 +191,10 @@ internal static unsafe class Program
     private static ulong TexBindless2D(int dest, int coord, int handle) =>
         0xDE80000000000000UL | (7UL << 16) | (2UL << 28) | (0xFUL << 31) |
         ((ulong)handle << 20) | ((ulong)coord << 8) | (uint)dest;
+    // TLD.B：绑定句柄的纹素缓冲读（Dim 0 = 1D，bindless + IntCoords 按纹理缓冲解释；InstTldB 顶层操作码 0xDD）
+    private static ulong TldB1D(int dest, int coord, int handle) =>
+        0xDD00000000000000UL | (7UL << 16) | (0xFUL << 31) |
+        ((ulong)handle << 20) | ((ulong)coord << 8) | (uint)dest;
     private static ulong Ast4Pos(int reg) =>
         0xEFF0000000000000UL | (0xFFUL << 39) | (3UL << 47) | (0x70UL << 20) | (7UL << 16) | (0xFFUL << 8) | (uint)reg;
     private static byte[] Guest(bool fragment, ulong[] ops, int[] reads = null)
@@ -1582,6 +1586,29 @@ internal static unsafe class Program
             // 负对照：池长到 16 位布局表达不了（65535）时不收成池绑定，照旧具名拒
             string bigPool = Encoding.UTF8.GetString(poolReq).Replace("\"textureArrayLength\":64", "\"textureArrayLength\":65535");
             Throws("UNSUPPORTED_PROGRAM", () => DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(bigPool)), "texture pool of 65535 entries is not taken as a pool binding");
+        }
+
+        // 纹素缓冲句柄追不到槽（TLD.B 的句柄来自属性）：整池回退不能拿伪句柄 0x40000000 / cbufSlot 0 去查贴图格式，
+        //   也不生成普通贴图池：编译结果是一条整池纹素缓冲（pool = "buffer-texture"，声明值类浮点）+ 采样器池（同 GenerateBindlessAccess）。
+        {
+            byte[] fsTbufPool = Guest(true, new[] { Ald(1, 0, 4), Fadd32i(2, 0f), TldB1D(0, 2, 4) }, new[] { 1 });
+            try
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "tbuf-pool-array", vs, fsTbufPool)));
+                JsonElement[] binds = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray().ToArray();
+                JsonElement[] tbufPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "buffer-texture").ToArray();
+                JsonElement[] sampPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "sampler").ToArray();
+                Check(tbufPool.Length == 1 && tbufPool[0].GetProperty("stage").GetString() == "fs" &&
+                      tbufPool[0].GetProperty("source").GetString() == "buffer-texture" &&
+                      tbufPool[0].GetProperty("count").GetInt32() == 64 && !tbufPool[0].TryGetProperty("slot", out _),
+                      "buffer texture pool array: one fs binding, source buffer-texture, count 64, no slot (" + string.Join(" ", binds.Select(b => b.GetRawText())) + ")");
+                Check(sampPool.Length == 1 && sampPool[0].GetProperty("count").GetInt32() == 8,
+                      "buffer texture pool array keeps the sampler pool binding (" + string.Join(" ", binds.Select(b => b.GetRawText())) + ")");
+                Check(!doc.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray().Any(d =>
+                      d.GetProperty("method").GetString() == "QueryTextureFormat" && d.GetProperty("arguments").GetString().Contains("1073741824")),
+                      "buffer texture pool array does not query legacy QueryTextureFormat for the pool pseudo-handle");
+            }
+            catch (Exception error) { Check(false, "buffer texture pool array compiles to pool bindings: " + error.Message); }
         }
 
         // 句柄数组在游戏自己的 UBO 里、按运行时下标取（LDC R4 = c[9][R5 + 0x40]，R5 来自属性、取值不可证）：#3109 一款 Switch 2 游戏片头的片元

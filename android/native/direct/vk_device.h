@@ -139,6 +139,9 @@ struct s2a_vk_device {
     int device_fault_ext_state;  // 仅诊断：1 已列出，0 未列出，-1 枚举失败
     int descriptor_indexing_runtime, descriptor_indexing_partial, descriptor_indexing_sampled_nonuniform;
     int descriptor_indexing_storage_nonuniform, descriptor_indexing_variable_count, descriptor_indexing_sampled_update_after_bind;
+    // 纹素缓冲数组按变量 / 非一致索引（整池纹素缓冲 NVN_GPU_POOL_IMAGE_TBUF 要）：tbuf_nonuniform = 设备两位都支持；
+    //   tbuf_array_indexing_enabled = 描述符索引整组启用且这两位一起开了（池表与 SPIR-V 合规核对只认它）
+    int descriptor_indexing_tbuf_nonuniform, tbuf_array_indexing_enabled;
     // #1199：逐格式 BC 能力位（bit i 对应 NVN 格式 0x41+i）。
     // native=optimal-tiling 有 SAMPLED_IMAGE；decode=要走 compute 解码（native 补集，force 时全 1）。
     uint32_t bc_native_mask;

@@ -349,14 +349,24 @@ static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *s
               // 整池数组（编译器 ResolvePoolSlots）：按池编号读整个 NVN 贴图池 / 采样器池。只认 v2 的贴图绑定，不能同时带任何槽位来源；
               //   count 是池长，上限 65534（布局项 count 16 位，还要一项表尾 dummy）。形状不对整份拒，不退化成「从槽 0 起的数组」
               struct s2a_jv cnt = { NULL, 0 }, tmp; uint32_t cnt_v = 0;
-              if (s2a_jv_str(pool, pool_text, sizeof pool_text) || (strcmp(pool_text, "texture") && strcmp(pool_text, "sampler")) ||
+              const int stage_idx = nvn_vk_program_graphics_stage_index(dst->stage);
+              const int is_buf = !s2a_jv_str(pool, pool_text, sizeof pool_text) && !strcmp(pool_text, "buffer-texture");
+              if (s2a_jv_str(pool, pool_text, sizeof pool_text) || (!is_buf && strcmp(pool_text, "texture") && strcmp(pool_text, "sampler")) ||
                   !v2 || dst->kind != 2 || has_slot || !s2a_jv_obj_find(b, "samp_slot", &tmp) || !s2a_jv_obj_find(b, "constSampler", &tmp) ||
                   !s2a_jv_obj_find(b, "uboSlot", &tmp) || s2a_jv_obj_find(b, "count", &cnt) || s2a_jv_u32(cnt, &cnt_v) || cnt_v < 2 || cnt_v > 0xfffe ||
-                  nvn_vk_program_graphics_stage_index(dst->stage) < 0 || nvn_vk_program_graphics_stage_index(dst->stage) > 4)   // 只认图形阶段（计算分发不建池快照）
+                  stage_idx < 0 || stage_idx > 4)   // 只认图形阶段（计算分发不建池快照）
                   return fail(why, why_size, "invalid pool array binding");
-              dst->pool = (uint8_t)(strcmp(pool_text, "texture") ? 2 : 1);
+              if (is_buf) {
+                  // 整池纹素缓冲（NVN_RB_TEXP，描述符 UNIFORM_TEXEL_BUFFER）：SPIR-V 必须确实声明 Dim=Buffer 采样图；
+                  //   浮点类由编译器浮点声明固定，回放池快照只把浮点类缓冲贴图项绑成真实缓冲视图，其余项用零缓冲。
+                  const struct image_slot *slot = stage_image_slot(&stages[stage_idx], set_v, binding_v);
+                  if (!slot || slot->sampled_buffer != 1)
+                      return fail(why, why_size, "buffer pool array requires a Buffer-dim image declaration");
+                  dst->texel_buffer = 1;
+              }
+              dst->pool = (uint8_t)(!strcmp(pool_text, "sampler") ? 2 : 1);
               dst->count = (uint16_t)cnt_v;
-              dst->stage_idx = (int8_t)nvn_vk_program_graphics_stage_index(dst->stage);
+              dst->stage_idx = (int8_t)stage_idx;
               dst->tex_slot = -1; dst->samp_slot = -1;
               (*count)++;
               continue;

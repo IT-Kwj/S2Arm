@@ -736,7 +736,7 @@ nvn_gpu_rc nvn_gpu_view_create_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes, 
     (void)err; *out = NULL;
     if (g_tbuf_no_snorm && (fmt == NVN_FORMAT_RGBA8SN || fmt == NVN_FORMAT_RG16SN)) return (nvn_gpu_rc){NVN_GPU_E_UNSUPPORTED};
     // 本单测用到的格式（SNORM 两种也收：负对照时看得到「绑的格式不对」，而不是建视图失败；R16 / R32F：顶点转计算的属性缓冲纹理）
-    if (!b || (fmt != NVN_FORMAT_R32UI && fmt != NVN_FORMAT_R16 && fmt != NVN_FORMAT_R32F && fmt != NVN_FORMAT_RGBA8UI && fmt != NVN_FORMAT_RGBA8I && fmt != NVN_FORMAT_RG16I &&
+    if (!b || (fmt != NVN_FORMAT_R32UI && fmt != NVN_FORMAT_R32I && fmt != NVN_FORMAT_R16 && fmt != NVN_FORMAT_R32F && fmt != NVN_FORMAT_RGBA8UI && fmt != NVN_FORMAT_RGBA8I && fmt != NVN_FORMAT_RG16I &&
                fmt != NVN_FORMAT_RGBA8SN && fmt != NVN_FORMAT_RG16SN) || !bytes || (off & 3) || (bytes & 3) || off > b->bytes || bytes > b->bytes - off)
         return (nvn_gpu_rc){NVN_GPU_E_ARG};
     nvn_gpu_view v = calloc(1, sizeof *v); if (!v) return (nvn_gpu_rc){NVN_GPU_E_OOM};
@@ -4464,6 +4464,33 @@ static void t_pool_table(void) {
           g_pool_last[0].state == NVN_GPU_POOL_EMPTY && g_pool_last[3].state == NVN_GPU_POOL_EMPTY);
     CHECK(!rp_pool_table(&g_fake_cmd, 0, 0, 0xffff, NVN_TEXTURE_TARGET_2D + 1, 0, &why) && why);   // 池长表达不了：具名原因
     nvn_be_unreg_tex_range(0, 8);
+}
+
+// 整池纹素缓冲（pool = "buffer-texture"）：池里 target=BUFFER 且数值类与声明浮点一致的贴图项建缓冲视图；非缓冲 / 数值类不符 / 未登记项 EMPTY（后端绑零缓冲）。
+//   建表后回放把临时视图全部 release 掉（池快照各持一份引用）；表按整表缓存，同键同纪元不重建。
+static void t_pool_table_tbuf(void) {
+    nvn_be_sub_begin(); res_fresh(); nvn_unimpl_reset();
+    nvn_be_pool_add(g_tmem, sizeof g_tmem);
+    const int c0 = g_pool_creates, r0 = g_pool_releases, v0 = g_view_releases;
+    nvn_be_set_tex_pool_n(8);
+    tex_t a; memset(&a, 0, sizeof a); a.magic = MAGIC('T', 'E', 'X', 'T'); a.serial = 51; a.pool = &g_tp; a.off = 0; a.mem = g_tmem;
+    a.d.target = NVN_TEXTURE_TARGET_BUFFER; a.d.format = NVN_FORMAT_R32F; a.d.width = 4; a.d.height = 1; a.d.depth = 1; a.d.levels = 1;
+    tex_t u; memset(&u, 0, sizeof u); u.magic = MAGIC('T', 'E', 'X', 'T'); u.serial = 52; u.pool = &g_tp; u.off = 0x100; u.mem = g_tmem + 0x100;
+    u.d.target = NVN_TEXTURE_TARGET_BUFFER; u.d.format = NVN_FORMAT_R32UI; u.d.width = 4; u.d.height = 1; u.d.depth = 1; u.d.levels = 1;
+    tex_t n = mk_tex(53, 0x200, NVN_FORMAT_RGBA8, 4, 4, 1, 0);
+    nvn_be_reg_tex(2, &a, NULL); nvn_be_reg_tex(3, &u, NULL); nvn_be_reg_tex(4, &n, NULL);
+    const char *why = NULL;
+    nvn_gpu_pool_table t = rp_pool_table(&g_fake_cmd, 0, 0, 8, NVN_TEXTURE_TARGET_BUFFER + 1, 0, &why);
+    CHECK(t && !why && g_pool_creates - c0 == 1 && g_pool_last_kind == NVN_GPU_POOL_IMAGE_TBUF && g_pool_last_n == 8);
+    CHECK(g_pool_last[2].state == NVN_GPU_POOL_READY && g_pool_last[2].resource.view != NULL);
+    CHECK(g_pool_last[3].state == NVN_GPU_POOL_EMPTY && g_pool_last[4].state == NVN_GPU_POOL_EMPTY && g_pool_last[0].state == NVN_GPU_POOL_EMPTY);
+    CHECK(g_view_releases - v0 == 2);   // 临时零缓冲视图 + 浮点纹素缓冲项视图，建表后各 release 一次
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 0, 8, NVN_TEXTURE_TARGET_BUFFER + 1, 0, &why) == t && g_pool_creates - c0 == 1);
+    res_fresh();   // 清池快照缓存：放掉这张表（r0 账在释放后=1），下面不用悬着的表指针
+    CHECK(g_pool_releases - r0 == 1);
+    nvn_be_unreg_tex_range(0, 8);
+    nvn_be_pool_del(g_tmem);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
 }
 
 struct bindless_churn { const tex_t *a, *b; _Atomic int start, done; };
@@ -16210,6 +16237,11 @@ int main(int argc, char **argv) {
         printf("bindless incremental: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--pool-tbuf")) {
+        t_pool_table_tbuf();
+        printf("pool tbuf: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--pool-snapshot-lifetime")) {
         t_compute_pool_lifetime();
         t_pool_snapshot_owner();
@@ -16401,6 +16433,7 @@ int main(int argc, char **argv) {
     CASE(t_registry);
     CASE(t_alias_builder_swizzle);
     CASE(t_pool_table);
+    CASE(t_pool_table_tbuf);
     CASE(t_pool_wake_targeted);
     CASE(t_pool_wake_clears_patched);
 #ifdef S2A_TEST_TREG_SCRUB

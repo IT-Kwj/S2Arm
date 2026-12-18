@@ -98,6 +98,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public bool IsMainFunction { get; private set; }
         public bool MayHaveReturned { get; set; }
         public bool WasNonUniformAccessDeclared { get; set; }
+        // S2A：非一致索引的纹素缓冲数组（整池纹素缓冲回退）另要 UniformTexelBufferArrayNonUniformIndexing，每个模块只声明一次
+        public bool WasTexelBufferNonUniformDeclared { get; set; }
 
         public CodeGenContext(
             StructuredProgramInfo info,

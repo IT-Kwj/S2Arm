@@ -706,6 +706,99 @@ gpu_done:
     CHECK(nvn_gpu_ok(r) && table, "samplers must not count against maxPerStageResources: rc=%d %s", r.code, err.why);
     g_dev.properties.limits.maxPerStageResources = saved_resources;
     if (table) nvn_gpu_pool_release(table);
+    {   // 整池纹素缓冲（#2662，NVN_GPU_POOL_IMAGE_TBUF）：真 Vulkan + 校验层，按池号读 UNIFORM_TEXEL_BUFFER 数组。
+        //   期望值只由写进缓冲的数手算：就绪项读到它自己缓冲的那个元素；空槽、数值类不符（R32UI 绑进浮点表）、表尾都读零缓冲 → (0,0,0,1)；
+        //   改一项（nvn_gpu_pool_update）后新快照读到新视图，旧快照不变
+        const int bad_before = g_fail;
+        const float a_init[4] = {1.5f, 2.5f, 3.5f, 4.5f}, b_init[4] = {7.f, 8.f, 9.f, 10.f}, zero_init[4] = {0};
+        const uint32_t u_init[4] = {11u, 12u, 13u, 14u};
+        nvn_gpu_buf ba = make_buf(sizeof a_init, NVN_GPU_MEM_SHARED, a_init), bb = make_buf(sizeof b_init, NVN_GPU_MEM_SHARED, b_init);
+        nvn_gpu_buf bz = make_buf(sizeof zero_init, NVN_GPU_MEM_SHARED, zero_init), bu = make_buf(sizeof u_init, NVN_GPU_MEM_SHARED, u_init);
+        nvn_gpu_view va = NULL, vb = NULL, vz = NULL, vu = NULL;
+        nvn_gpu_rc tr = {0};
+        if (ba && bb && bz && bu) {
+            tr = nvn_gpu_view_create_buf(ba, 0, sizeof a_init, NVN_FORMAT_R32F, &va, &err);
+            if (nvn_gpu_ok(tr)) tr = nvn_gpu_view_create_buf(bb, 0, sizeof b_init, NVN_FORMAT_R32F, &vb, &err);
+            if (nvn_gpu_ok(tr)) tr = nvn_gpu_view_create_buf(bz, 0, 4, NVN_FORMAT_R32F, &vz, &err);
+            if (nvn_gpu_ok(tr)) tr = nvn_gpu_view_create_buf(bu, 0, sizeof u_init, NVN_FORMAT_R32UI, &vu, &err);
+        }
+        CHECK(va && vb && vz && vu, "tbuf pool fixture views: rc=%d %s", tr.code, err.why);
+        nvn_gpu_pool_item ti[65] = {{0}};
+        ti[0] = (nvn_gpu_pool_item){.state = NVN_GPU_POOL_READY, .resource.view = va};
+        ti[2] = (nvn_gpu_pool_item){.state = NVN_GPU_POOL_READY, .resource.view = vu};
+        ti[64] = (nvn_gpu_pool_item){.state = NVN_GPU_POOL_READY, .resource.view = vb};
+        nvn_gpu_pool_desc td = {.kind = NVN_GPU_POOL_IMAGE_TBUF, .count = 65, .items = ti}; td.dummy.view = vz;
+        nvn_gpu_pool_table tt = NULL, tt2 = NULL;
+        if (va && vb && vz && vu) {
+            memset(&err, 0, sizeof err); tr = nvn_gpu_pool_create(&td, &tt, &err);
+            CHECK(nvn_gpu_ok(tr) && tt, "tbuf pool create: rc=%d %s", tr.code, err.why);
+            const nvn_gpu_pool_patch up = {1, {.state = NVN_GPU_POOL_READY, .resource.view = va}};
+            if (tt) { memset(&err, 0, sizeof err); tr = nvn_gpu_pool_update(tt, &up, 1, &tt2, &err); }
+            CHECK(tt2 && tt2 != tt, "tbuf pool update: new snapshot rc=%d %s", tr.code, err.why);
+            // 图像表的 dummy 换成缓冲视图：类别对不上要具名拒
+            nvn_gpu_pool_desc wrong_dummy = {.kind = NVN_GPU_POOL_IMAGE_TBUF, .count = 65, .items = ti}; wrong_dummy.dummy.view = dv;
+            nvn_gpu_pool_table wt = NULL; memset(&err, 0, sizeof err); tr = nvn_gpu_pool_create(&wrong_dummy, &wt, &err);
+            CHECK(!nvn_gpu_ok(tr) && !wt && err.why[0], "tbuf pool with an image dummy must reject: rc=%d %s", tr.code, err.why);
+            if (wt) nvn_gpu_pool_release(wt);
+            // 设备没开纹素缓冲数组的非一致索引：整池纹素缓冲表具名拒建（图像 / 采样器表不受影响）
+            const int tbuf_on = g_dev.tbuf_array_indexing_enabled; g_dev.tbuf_array_indexing_enabled = 0;
+            wt = NULL; memset(&err, 0, sizeof err); tr = nvn_gpu_pool_create(&td, &wt, &err);
+            g_dev.tbuf_array_indexing_enabled = tbuf_on;
+            CHECK(tr.code == NVN_GPU_E_UNSUPPORTED && !wt && strstr(err.why, "TexelBufferArrayNonUniformIndexing"),
+                  "tbuf pool without texel buffer non-uniform indexing must reject by name: rc=%d %s", tr.code, err.why);
+            if (wt) nvn_gpu_pool_release(wt);
+            CHECK(tbuf_on, "tbuf pool test device: lavapipe must enable texel buffer non-uniform indexing (vk_device.c)");
+        }
+        nvn_gpu_layout_ent te[2] = {0};
+        te[0] = (nvn_gpu_layout_ent){.set=0, .cls=NVN_GPU_RES_TBUF, .access=NVN_GPU_ACC_R, .binding=0, .count=66, .stages=1u<<NVN_GPU_SH_CS};
+        te[0].src_kind = NVN_RB_TEXP;
+        te[1] = (nvn_gpu_layout_ent){.set=0, .cls=NVN_GPU_RES_SSBO, .access=NVN_GPU_ACC_W, .binding=1, .count=1, .stages=1u<<NVN_GPU_SH_CS};
+        nvn_gpu_layout tl = {.ent=te, .nent=2}; nvn_gpu_shader tsh = NULL;
+        nvn_gpu_pipe tp = tt && tt2 ? mk_cpipe(argv[1], "pool_tbuf.comp", &tl, &tsh) : NULL;
+        CHECK(!tt || !tt2 || tp, "tbuf pool pipeline must build");
+        uint32_t nan_init[20]; for (unsigned i = 0; i < 20; i++) nan_init[i] = 0x7fc00000u;
+        nvn_gpu_buf to1 = make_buf(sizeof nan_init, NVN_GPU_MEM_SHARED, nan_init), to2 = make_buf(sizeof nan_init, NVN_GPU_MEM_SHARED, nan_init);
+        if (tp && to1 && to2) {
+            nvn_gpu_cmd c = begin_cmd(); nvn_gpu_set_pipe(c, tp);
+            nvn_gpu_binding b = {.ent=1, .cls=NVN_GPU_RES_SSBO}; b.u.b.buf = to1; b.u.b.len = 5 * 16;
+            nvn_gpu_bind(c, NVN_GPU_SH_CS, &b, 1);
+            memset(&err, 0, sizeof err); tr = nvn_gpu_pool_bind(c, NVN_GPU_SH_CS, 0, tt, &err);
+            CHECK(nvn_gpu_ok(tr), "tbuf pool bind: rc=%d %s", tr.code, err.why);
+            nvn_gpu_dispatch(c, tp, 5, 1, 1, NULL, 0);
+            b.u.b.buf = to2; nvn_gpu_bind(c, NVN_GPU_SH_CS, &b, 1);
+            memset(&err, 0, sizeof err); tr = nvn_gpu_pool_bind(c, NVN_GPU_SH_CS, 0, tt2, &err);
+            CHECK(nvn_gpu_ok(tr), "tbuf pool bind updated snapshot: rc=%d %s", tr.code, err.why);
+            nvn_gpu_dispatch(c, tp, 5, 1, 1, NULL, 0);
+            const uint64_t ticket = g_pool_memo_ticket++;
+            tr = nvn_gpu_cmd_commit(c, ticket, on_done, NULL, &err);
+            CHECK(nvn_gpu_ok(tr), "tbuf pool commit: rc=%d %s", tr.code, err.why);
+            if (nvn_gpu_ok(tr)) {
+                tr = nvn_gpu_fence_wait(ticket, S2A_TEST_FENCE_NS, &err);
+                CHECK(nvn_gpu_ok(tr), "tbuf pool fence: rc=%d %s", tr.code, err.why);
+                const float want1[20] = {2.5f,0,0,1, 0,0,0,1, 0,0,0,1, 9.f,0,0,1, 0,0,0,1};
+                const float want2[20] = {2.5f,0,0,1, 1.5f,0,0,1, 0,0,0,1, 9.f,0,0,1, 0,0,0,1};
+                const float *g1 = (const float *)buf_cpu(to1), *g2 = (const float *)buf_cpu(to2);
+                for (unsigned i = 0; i < 20; i++) {
+                    CHECK(g1[i] >= want1[i] - .001f && g1[i] <= want1[i] + .001f, "tbuf pool output[%u]: expected %.2f got %.2f", i, want1[i], g1[i]);
+                    CHECK(g2[i] >= want2[i] - .001f && g2[i] <= want2[i] + .001f, "tbuf pool updated output[%u]: expected %.2f got %.2f", i, want2[i], g2[i]);
+                }
+            }
+        }
+        printf("tbuf pool table: failures=%d\n", g_fail - bad_before);
+        if (to2) nvn_gpu_buf_release(to2, NULL, NULL);
+        if (to1) nvn_gpu_buf_release(to1, NULL, NULL);
+        if (tsh) nvn_gpu_shader_release(tsh);
+        if (tt2) nvn_gpu_pool_release(tt2);
+        if (tt) nvn_gpu_pool_release(tt);
+        if (vu) nvn_gpu_view_release(vu);
+        if (vz) nvn_gpu_view_release(vz);
+        if (vb) nvn_gpu_view_release(vb);
+        if (va) nvn_gpu_view_release(va);
+        if (bu) nvn_gpu_buf_release(bu, NULL, NULL);
+        if (bz) nvn_gpu_buf_release(bz, NULL, NULL);
+        if (bb) nvn_gpu_buf_release(bb, NULL, NULL);
+        if (ba) nvn_gpu_buf_release(ba, NULL, NULL);
+    }
  done:
     if (linear) nvn_gpu_samp_release(linear);
     if (samp) nvn_gpu_samp_release(samp);

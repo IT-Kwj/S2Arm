@@ -42,6 +42,10 @@ namespace Ryujinx.Graphics.Shader
         /// <summary>Whether the host can look up a dynamically loaded guest uniform handle in the descriptor pools.</summary>
         bool QueryHostSupportsBindlessUniformHandles() => false;
 
+        /// <summary>S2A（直连）：追不到槽的贴图缓冲句柄按整池描述符数组回退时，把声明的数值类定为浮点。
+        ///   真机纹理缓冲池（NVN 贴图池里 target=BUFFER 的项）按浮点类建缓冲视图；只有直连翻译器答真，通用模式缺省假（缺事实）。</summary>
+        bool QueryS2APoolTextureBufferFallback() => false;
+
         /// <summary>
         /// S2A：特化状态运行时化（点大小、DepthMode、alpha 测试、绘制参数来源、贴图坐标归一化改读支持缓冲 s2a_flags / s2a_point）。缺省 = 进程开关
         /// TranslatorContext.S2ARuntimeState（通用模式，S2A_RUNTIME_STATE=0 关）；直连翻译器答假：直连宿主不填这几个字段，编成运行时判断只会多读多分支。

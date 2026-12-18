@@ -523,17 +523,19 @@ namespace S2A.DirectCompiler
                 // 整池数组：翻译器对追不到槽的句柄（算术 / 共享内存 / 全局内存 / phi 汇合拼出的）回退成按池编号读的两个数组
                 //   （compat BindlessElimination：贴图数组长 = max(2, 贴图池长)、采样器数组（类型 None）长 = max(2, 采样器池长)，
                 //   句柄 PackOffsets(0, 0, Direct) = 0x40000000、cbuf 0）。这不是从 c0 / c2 读句柄，不需要逐句柄事实；宿主按 NVN 池建快照绑整表。
-                //   只认长度恰好等于请求里的池长的那一对（别的 cbuf 0 数组照旧走下面的拒绝），贴图缓冲不在池里（按槽绑）
-                if (binding.Kind == "texture" && binding.Source == "texture" && resolved.CbufSlot == 0 &&
+                //   只认长度恰好等于请求里的池长的那一对（别的 cbuf 0 数组照旧走下面的拒绝）；纹素缓冲回退记成 pool = "buffer-texture"
+                //   （宿主按 UNIFORM_TEXEL_BUFFER 整池绑定，其余仍按普通贴图池 / 采样器池）
+                if (binding.Kind == "texture" && (binding.Source == "texture" || binding.Source == "buffer-texture") && resolved.CbufSlot == 0 &&
                     resolved.HandleIndex == TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct) &&
                     resolved.ArrayLength > 1 && binding.Count == resolved.ArrayLength)
                 {
                     bool sampPool = (resolved.Type & SamplerType.Mask) == SamplerType.None;
+                    bool tbufPool = (resolved.Type & SamplerType.Mask) == SamplerType.TextureBuffer;
                     int poolLength = Math.Max(2, sampPool ? entry.accessor.SamplerPoolLength : entry.accessor.TexturePoolLength);
                     // 布局项的 count 是 16 位，且要多一项表尾 dummy（nvn_backend.h nvn_gpu_pool_*）：池长到 0xffff 及以上表达不了，落到下面照旧具名拒
                     if (resolved.ArrayLength == poolLength && poolLength < 0xffff)
                     {
-                        binding.Pool = sampPool ? "sampler" : "texture";
+                        binding.Pool = sampPool ? "sampler" : tbufPool ? "buffer-texture" : "texture";
                         binding.Slot = -1;
                         continue;
                     }

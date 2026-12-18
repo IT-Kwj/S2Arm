@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real producer -> real Maxwell compiler -> result parser; synthetic inputs only."""
+import base64
 import json
 from pathlib import Path
 import shutil
@@ -18,12 +19,13 @@ SRC = OUT / 'maxwell'
 SRC.mkdir()
 
 
-def guest(fragment, ops):
+def guest(fragment, ops, reads=()):
     blocks = (len(ops) + 3) // 3
     code = bytearray(0x50 + blocks * 32)
     struct.pack_into('<I', code, 0, (2 if fragment else 1) | (3 << 5) | ((5 if fragment else 1) << 10))
     if fragment:
         struct.pack_into('<I', code, 72, 15)
+        for loc in reads: code[24 + loc] = 0xAA
     for i in range(blocks * 4):
         oi = (i // 4) * 3 + i % 4 - 1
         op = 0x001f8000fc0007e0 if i % 4 == 0 else ops[oi] if oi < len(ops) else 0xe30000000007000f
@@ -47,6 +49,10 @@ def lop_or(dest, a, b):
 def tld_bindless_1d(dest, coord, handle):
     # InstTable TldB opcode 0xdd; InstTldB fields: dim=0 (1D), lod=0, RGBA mask.
     return 0xdd00000000000000 | (7 << 16) | (15 << 31) | (handle << 20) | (coord << 8) | dest
+
+
+def ald_at(reg, loc):
+    return 0xefd8000000000000 | (0xff << 39) | ((0x80 + loc * 16) << 20) | (7 << 16) | (0xff << 8) | reg
 
 
 def emit(cut=False):
@@ -150,6 +156,75 @@ else:
     else:
         print('PASS: production BUFFER fact reaches real compiler', flush=True)
 
+# 追不到槽的纹素缓冲句柄（TLD.B 句柄来自属性位置 1）：整池回退声明浮点类，不能拿伪句柄 0x40000000 / cbufSlot 0 去查贴图格式。
+pool_req = json.loads(json.dumps(req))
+for st in pool_req['program']['stages']:
+    if st and st['stage'] == 'fs':
+        st['code'] = base64.b64encode(guest(True, [ald_at(4, 1), fadd(2, 0), tld_bindless_1d(0, 2, 4)], [1])).decode()
+        st['constantBufferUse'] = 0
+pool_req['requestId'] = 'pool-tbuf'
+pool_req['program']['textures'] = []
+pool_res = compile_request(pool_req, 'pool-tbuf')
+pool_result = OUT/'pool-tbuf'/'program.json'
+if pool_res.returncode:
+    print('FAIL: buffer texture pool request must compile without per-handle format fact:', pool_res.stderr, file=sys.stderr)
+    failed += 1
+else:
+    pool_content = json.loads(pool_result.read_text())['content']
+    pool_binds = [b for b in pool_content['bindings'] if b.get('pool')]
+    tbuf = [b for b in pool_binds if b.get('pool') == 'buffer-texture']
+    samp = [b for b in pool_binds if b.get('pool') == 'sampler']
+    if len(tbuf) != 1 or tbuf[0]['source'] != 'buffer-texture' or len(samp) != 1:
+        print('FAIL: buffer texture pool request must compile to buffer-texture pool + sampler pool:', pool_binds, file=sys.stderr)
+        failed += 1
+    else:
+        print('PASS: real compiler emits float-class buffer texture pool array', flush=True)
+
+# 非一致索引的纹素缓冲数组要声明 UniformTexelBufferArrayNonUniformIndexing（5311）：设备据此开特性（vk_device.c）、合规核对据此认
+#   （spirv_compliance.h）；只声明 SampledImageArrayNonUniformIndexing（5307）时设备不开这一位、校验层也查不出。
+#   上面的设备档没开描述符索引（生成器不标非一致）：这里另出一份四位全开的设备档，同一段整池纹素缓冲客体码再翻一遍
+def spv_caps(b64):
+    w = base64.b64decode(b64)
+    words = [int.from_bytes(w[i:i+4], 'little') for i in range(0, len(w), 4)]
+    found, i = set(), 5
+    while i < len(words) and words[i] >> 16:
+        if words[i] & 0xFFFF == 17:   # OpCapability
+            found.add(words[i + 1])
+        i += words[i] >> 16
+    return found
+
+
+def fs_caps(program_json):
+    stages = json.loads(Path(program_json).read_text())['content']['stages']
+    fs_stage = [st for st in stages if st and st.get('stage') == 'fs' and st.get('spirv')]
+    return spv_caps(fs_stage[0]['spirv']) if fs_stage else None
+
+
+if not pool_res.returncode:
+    off = fs_caps(pool_result)
+    if off is None or 5311 in off or 5307 in off:
+        print('FAIL: profile without descriptor indexing must not declare non-uniform array capabilities:', off, file=sys.stderr)
+        failed += 1
+caps_di = json.loads(json.dumps(caps))
+caps_di['descriptorIndexing'] = {k: True for k in ('enabled', 'runtimeArray', 'partiallyBound', 'sampledImageArrayNonUniformIndexing',
+                                                   'storageImageArrayNonUniformIndexing', 'variableDescriptorCount', 'sampledImageUpdateAfterBind')}
+(OUT/'caps-di.json').write_text(json.dumps(caps_di, separators=(',', ':')))
+dotnet_chain.run(cli, ['profile', '--caps', OUT/'caps-di.json', '--output', OUT/'profile-di.json'], OUT)
+subprocess.run([sys.executable, str(ROOT/'android/tests/nvk_shader_pool_test.py'), '--emit-real-tbuf', str(OUT/'profile-di.json'),
+                identity['translatorClosure'], str(SRC), str(OUT/'production-di.json')], check=True)
+pool_di = json.loads((OUT/'production-di.json').read_text())
+pool_di['program']['stages'] = pool_req['program']['stages']
+pool_di['program']['textures'] = []
+pool_di['requestId'] = 'pool-tbuf-di'
+di_res = compile_request(pool_di, 'pool-tbuf-di')
+di = fs_caps(OUT/'pool-tbuf-di'/'program.json') if not di_res.returncode else None
+if di is None or 5311 not in di or 5307 not in di:
+    print('FAIL: buffer texture pool SPIR-V must declare UniformTexelBufferArrayNonUniformIndexing (5311) with 5307:',
+          di_res.stderr.strip()[-300:] if di_res.returncode else sorted(di or ()), file=sys.stderr)
+    failed += 1
+else:
+    print('PASS: buffer texture pool SPIR-V declares UniformTexelBufferArrayNonUniformIndexing (5311) only with descriptor indexing on', flush=True)
+
 exe = OUT/'parse'
 subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I'+str(ROOT/'android/native'),
                 str(ROOT/'android/tests/tbuf_result_test.c'), str(ROOT/'android/native/nvn/nvn_vk_program_result.c'),
@@ -165,6 +240,15 @@ sys.stderr.write(parsed.stderr)
 if parsed.returncode == 2:
     sys.exit(2)
 failed += parsed.returncode != 0
+if pool_result.exists():
+    for args in (['--pool', str(pool_result)],):
+        result = subprocess.run([str(exe), *args], text=True, capture_output=True)
+        sys.stdout.write(result.stdout); sys.stderr.write(result.stderr)
+        failed += result.returncode != 0
+    result = subprocess.run([sys.executable, str(ROOT/'android/tests/nvk_shader_pool_test.py'), '--tbuf-layout', str(pool_result), '--pool'])
+    failed += result.returncode != 0
+else:
+    failed += 1
 # A source that disagrees with proven SPIR-V does not reject the program: SPIR-V wins.
 for source_index, lie, want_rc, want in [(0, 'texture', 0, 'remain distinguishable'), (1, 'buffer-texture', 1, 'parsed bindings are identical')]:
     data = json.loads(controls[source_index].read_text())

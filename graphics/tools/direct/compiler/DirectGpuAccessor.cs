@@ -273,6 +273,8 @@ namespace S2A.DirectCompiler
         //   只影响「游戏 UBO + 运行时下标」这一种形状（BindlessToArray 第 178 行的分支）：c2 句柄表与常量偏移的句柄照旧。
         //   出包 Vulkan 库（dsh DshVk.cs）仍传假：那里编不出的程序运行时走现编，结果一致；改出包那边会换掉全部离线库指纹，单独定。
         public bool QueryHostSupportsBindlessUniformHandles() => Record("QueryHostSupportsBindlessUniformHandles", "", true, "direct-v1:uniform handles index the descriptor pools (NVN_RB_TEXP / SAMPP)");
+        // 追不到槽的贴图缓冲句柄回退为整池数组：池快照按浮点类绑浮点缓冲项；宿主侧 NVN_GPU_RES_TBUF 池表写 UNIFORM_TEXEL_BUFFER。
+        public bool QueryS2APoolTextureBufferFallback() => Record("QueryS2APoolTextureBufferFallback", "stage=" + _stage.Stage, !_stage.IsCompute, "direct-v1:graphics buffer texture pool array declares float class");
         // 0 = 回退数组一律按池长（上游原样）：安卓宿主 textureArrayLength / samplerArrayLength 就是真实描述符池容量（vk_record.c OP_SET_TEX_POOL），
         //   贴图缓冲 / 图像也按池编号取；没有 nvn_mtl.m TEXD 那种按槽绑的约定，答 32 会把编号 ≥ 32 的贴图缓冲 / 图像夹到第 31 项读错图
         public bool QueryS2ARuntimeState() => Record("QueryS2ARuntimeState", "", false, "direct-v1:host does not fill s2a_flags / s2a_point");

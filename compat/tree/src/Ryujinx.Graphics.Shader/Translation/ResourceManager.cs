@@ -495,7 +495,13 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             if (!isImage && (type & SamplerType.Mask) == SamplerType.TextureBuffer)
             {
-                sampledType = _gpuAccessor.QueryTextureFormat(handle, cbufSlot).GetComponentType();
+                // 采样缓冲句柄追不到槽（回退为整池数组）时，池里每项各自有自己的缓冲格式；
+                // 声明按浮点类翻译，宿主池快照只把浮点类缓冲项绑成真实视图，其余项给同类型零缓冲。
+                bool poolFallback = cbufSlot == 0 && arrayLength > 1 &&
+                    handle == TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct);
+                sampledType = poolFallback && _gpuAccessor.QueryS2APoolTextureBufferFallback()
+                    ? AggregateType.FP32
+                    : _gpuAccessor.QueryTextureFormat(handle, cbufSlot).GetComponentType();
             }
             else if (!isImage && type != SamplerType.None && arrayLength == 1)
             {
@@ -749,6 +755,11 @@ namespace Ryujinx.Graphics.Shader.Translation
             {
                 if (meta.Set == setAndBinding.SetIndex && meta.Binding == setAndBinding.Binding)
                 {
+                    // 整池回退的伪句柄不是某一个贴图字：没有单一格式可查（SNORM 规范化等逐槽改写跳过）。
+                    if (info.CbufSlot == 0 && info.Handle == TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct))
+                    {
+                        break;
+                    }
                     cbufSlot = info.CbufSlot;
                     handle = info.Handle;
 
