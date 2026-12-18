@@ -59,6 +59,8 @@ void s2a_boot_rebase(const char *why);   // boot.c：起局计时起点改为此
 const char *s2a_host_pre_ui_checks(void);   // host_main.c：起 UIKit 前读游戏相关值的检查（多款容器在选游戏之后调）
 #include <stdatomic.h>
 #include <pthread.h>
+#include <time.h>   // clock_gettime_nsec_np（收音会话关掉的时刻）
+#include "mic_session.h"   // 收音会话要不要 PlayAndRecord（D-XAF9）
 // UIKit lifecycle events publish on the main thread, independently of the
 // background-only GPU/guest pause policy. now_ns is also the NVN clock.
 static _Atomic int display_focused;
@@ -821,12 +823,23 @@ int s2a_ios_mouse_lock_wanted(void);   // ios/mouse.m
 //   两项都开 = Playback + MixWithOthers：既混音、静音键也不静音游戏（#2273：原先混音优先走 Ambient，「静音键下照样出声」开着也被静音键静音）
 //   游戏库设置页（S2ArmShellHost ShellSettingsView「声音」）也能改：库与游戏同一进程，改完不经过回前台，听偏好变更即设（只在这两个值真变了才设）
 static atomic_int g_audio_play = -1;   // 上次按哪组值设的（静音键下出声 | 混音 << 1；-1 = 还没设过）
-// 正在用麦克风的收音会话数（#2151，s2a_mic_begin / s2a_mic_end）：> 0 时类别 = PlayAndRecord（只有它能收音；外放走扬声器、不走听筒，
+// 正在用麦克风的收音会话数（#2151，s2a_mic_begin / s2a_mic_end）：要不要 PlayAndRecord 按 ios/mic_session.h 判（只有它能收音；外放走扬声器、不走听筒，
 //   混音开关照旧带上），用完回到上面三选一。收音期间静音键不静音游戏（PlayAndRecord 不跟随静音键）
+//   D-XAF9：权限被拒不切；最后一个会话关掉后保持 S2A_MIC_HOLD_MS 再切回（一款体育游戏每秒开关一次收音，原先一局切 170 次类别、声音断断续续）
 static atomic_int g_mic_users;
+static _Atomic int64_t g_mic_last_end = -1;   // 最后一个收音会话关掉的时刻（单调钟毫秒；-1 = 还没关过）
+static int64_t mic_now_ms(void) { return (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000ull); }
 static int audio_choice(void) { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; return [d boolForKey:@"S2APlayInSilentMode"] | [d boolForKey:@"S2AMixWithOthers"] << 1; }
+#if !TARGET_OS_TV
+int s2a_mic_state(void);
+#endif
 static void audio_category_set(int choice) {
-        BOOL play = choice & 1, mix = (choice >> 1) & 1, mic = atomic_load(&g_mic_users) > 0;
+#if TARGET_OS_TV   // 电视不收音
+        BOOL mic = NO;
+#else
+        BOOL mic = s2a_mic_want_record(atomic_load(&g_mic_users), s2a_mic_state(), mic_now_ms(), atomic_load(&g_mic_last_end));
+#endif
+        BOOL play = choice & 1, mix = (choice >> 1) & 1;
         AVAudioSession *s = AVAudioSession.sharedInstance;
         NSString *want = mic ? AVAudioSessionCategoryPlayAndRecord : play ? AVAudioSessionCategoryPlayback : mix ? AVAudioSessionCategoryAmbient : AVAudioSessionCategorySoloAmbient;
         // 混音靠选项：Ambient 本身就和别的 App 混；Playback / PlayAndRecord 要带 MixWithOthers（两项都开、或收音时开着混音）
@@ -873,11 +886,16 @@ int s2a_mic_begin(void) {
     int st = s2a_mic_state();
     if (st == 1) s2a_mic_notice(1);
     if (st == 2) [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
-        LOG("[声] 麦克风权限询问：玩家%s", granted ? "允许" : "拒绝"); if (!granted) s2a_mic_notice(1); }];
+        LOG("[声] 麦克风权限询问：玩家%s", granted ? "允许" : "拒绝");
+        if (!granted) { s2a_mic_notice(1); audio_category_set(audio_choice()); } }];   // 问着的时候已切到 PlayAndRecord，被拒就切回（之后不再切）
     return st;
 }
+// 关会话不当场切回（D-XAF9）：记下时刻，S2A_MIC_HOLD_MS 后重判；这期间又开了就一直是 PlayAndRecord，不来回切
 void s2a_mic_end(void) {
-    if (atomic_fetch_sub(&g_mic_users, 1) == 1) audio_category_set(audio_choice());
+    if (atomic_fetch_sub(&g_mic_users, 1) != 1) return;
+    atomic_store(&g_mic_last_end, mic_now_ms());
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(S2A_MIC_HOLD_MS + 50) * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                   ^{ audio_category_set(audio_choice()); });
 }
 // 收不到声音时告诉玩家（各原因每次启动只说一次）：1 没有麦克风权限（去「设置 › 隐私与安全性 › 麦克风」）、2 收音设备打不开
 void s2a_mic_notice(int reason) {
