@@ -233,7 +233,15 @@ with tempfile.TemporaryDirectory(prefix='romfs readers img ') as t:
     h = hashlib.sha256(b's2arm-resource-inputs-v1\0'); h.update(hashlib.sha256((D / 'exefs/main').read_bytes()).digest())
     for k in sorted(FILES, key=lambda k: os.fsencode('romfs/' + k)):
         rel = os.fsencode('romfs/' + k); h.update(len(rel).to_bytes(8, 'little') + rel + len(FILES[k]).to_bytes(8, 'little') + bytes.fromhex(dig(FILES[k])))
-    kd, ki = attempt(lambda: rik.resource_key(D)), attempt(lambda: rik.resource_key(I))
+    kd = attempt(lambda: rik.resource_key(D))
+    # #3185：镜像形态按数据偏移、一个句柄顺着读——每个成员走 read_span_digest 且偏移不减（空文件与下一个同起点），read_digest 只剩 exefs/main（期望按夹具手数：len(FILES) 个成员）
+    starts, direct = [], []; real_sd, real_d = rik.read_span_digest, rik.read_digest
+    rik.read_span_digest = lambda st, im, start, ex: starts.append(start) or real_sd(st, im, start, ex)
+    rik.read_digest = lambda *a: direct.append(Path(a[0]).name) or real_d(*a)
+    try: ki = attempt(lambda: rik.resource_key(I))
+    finally: rik.read_span_digest, rik.read_digest = real_sd, real_d
+    ck(len(starts) == len(FILES) and all(a <= b for a, b in zip(starts, starts[1:])) and direct == ['main'],
+       f'⑤ 镜像形态算键按偏移顺序读：{len(starts)} 个成员（期望 {len(FILES)}）偏移不减、逐个读只剩 exefs/main（{direct}）')
     reads = []; real = rik.read_digest
     rik.read_digest = lambda *a: reads.append(a) or real(*a)
     try: ki2 = attempt(lambda: rik.resource_key(I))
