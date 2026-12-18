@@ -51,8 +51,9 @@ int nvn_plat_flag(const char *name, int fallback) {
     if (cmds_mode && !strcmp(name, "nvk_cmd_pool_keep_kcmds")) return 4;
     return fallback;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *component, const char *line) {
-    (void)level; fprintf(stderr, "[%s] %s\n", component, line);
+    (void)level; s2a_test_logf("[%s] %s\n", component, line);
 }
 
 void nvn_vk_dbg_dq_drain(void);

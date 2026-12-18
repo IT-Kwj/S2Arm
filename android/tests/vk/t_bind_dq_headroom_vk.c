@@ -49,9 +49,10 @@ int nvn_plat_flag(const char *n, int d) {
     if (!strcmp(n, "nvk_hitch_log")) return g_hitch_log_flag;
     return d;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int l, const char *c, const char *s) {
     (void)l;
-    fprintf(stderr, "[%s] %s\n", c ? c : "", s ? s : "");
+    s2a_test_logf("[%s] %s\n", c ? c : "", s ? s : "");
 }
 
 static void on_done_ok(void *u, const nvn_gpu_done *d) {

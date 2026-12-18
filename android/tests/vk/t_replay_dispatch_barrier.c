@@ -35,7 +35,8 @@ static int dq_mode=-1;
 int nvn_plat_flag(const char *n,int d){
  if(!strcmp(n,"nvk_dq")){const char *e=getenv("S2A_REPLAY_DB_DQ");if(e&&strcmp(e,"0")&&strcmp(e,"1")){fprintf(stderr,"S2A_REPLAY_DB_DQ 只能是 0 / 1\n");s2a_vk_die(2);}dq_mode=e?atoi(e):d;return dq_mode;}   // 两级录制：缺省同产品；S2A_REPLAY_DB_DQ=0/1 两档都跑
  return !strcmp(n,"nvk_buf_dirtylog")&&getenv("S2A_REPLAY_DIRTYLOG_OFF")?0:d;}   // 脏页日志缺省开（同产品）；S2A_REPLAY_DIRTYLOG_OFF 跑关那一档
-void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l,const char *c,const char *s){(void)l;s2a_test_logf("[%s] %s\n",c?c:"",s?s:"");}
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
 void rp_buf_reset(void);
 static nvn_gpu_shader shader(const char *dir,const char *name,const nvn_gpu_layout *layout){

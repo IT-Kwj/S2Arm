@@ -41,8 +41,9 @@ int nvn_plat_flag(const char *n,int d){return n && !strcmp(n, "nvn_tensor_standi
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 // 日志：tensor 类别的行留下来给断言数（红行数、局末统计行）
 static char g_log[64][512]; static unsigned g_nlog;
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int l,const char *c,const char *s){
-    fprintf(stderr,"[%s%s] %s\n",c?c:"",l==NVN_PLAT_LOG_RED?" 红":"",s?s:"");
+    s2a_test_logf("[%s%s] %s\n",c?c:"",l==NVN_PLAT_LOG_RED?" 红":"",s?s:"");
     if (c && !strcmp(c, "tensor") && g_nlog < 64) { snprintf(g_log[g_nlog++], sizeof g_log[0], "%s%s", l == NVN_PLAT_LOG_RED ? "RED " : "", s ? s : ""); }
 }
 static unsigned log_count(const char *needle, int red_only) {

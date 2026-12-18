@@ -63,11 +63,12 @@ int nvn_plat_flag(const char *name, int dflt) {
     }
     return dflt;
 }
+#include "s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)cls;
     if (level == NVN_PLAT_LOG_RED || strstr(text, "RED") || strstr(text, "【红】")) {
         if (strstr(text, "a drain waits over 1 s")) { atomic_fetch_add(&g_drain_slow, 1); return; }
-        atomic_fetch_add(&g_red_logs, 1); fprintf(stderr, "队列自报红：%s\n", text);
+        atomic_fetch_add(&g_red_logs, 1); s2a_test_logf("队列自报红：%s\n", text);
     }
 }
 

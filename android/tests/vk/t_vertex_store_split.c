@@ -24,7 +24,8 @@ VkResult nvn_plat_vk_surface_create(VkInstance i, void *w, VkSurfaceKHR *s) { (v
 int nvn_plat_window_size(void *w, uint32_t *x, uint32_t *y) { (void)w; (void)x; (void)y; return 0; }
 void nvn_plat_safepoint(void) {}
 int nvn_plat_flag(const char *name, int dflt) { if (!strcmp(name, "nvk_pipe_cache")) return 0; return dflt; }
-void nvn_plat_log(int level, const char *cls, const char *text) { (void)level; fprintf(stderr, "[%s] %s\n", cls ? cls : "", text ? text : ""); }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int level, const char *cls, const char *text) { (void)level; s2a_test_logf("[%s] %s\n", cls ? cls : "", text ? text : ""); }
 static void done(void *u, const nvn_gpu_done *d) { (void)u; (void)d; }
 
 static uint32_t *read_shader(const char *dir, const char *name, size_t *bytes) {

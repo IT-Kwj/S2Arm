@@ -385,6 +385,12 @@ s2a_gate_step "$PY" "$android_dir/native/jni_abi.py" "$android_dir/app/src/main/
 s2a_gate_step "${CC:-cc}" -std=gnu11 -DS2A_UNIT_TEST -DS2A_HOST_FIELDS_ONLY -I "$repo_dir/runtime/include" \
     "$android_dir/tests/host_fields_test.c" "$android_dir/native/plat_android.c" -o "$out/host-fields-test"
 s2a_gate_step "$out/host-fields-test"
+# 测试宿主日志一行一次写出（android/tests/s2a_test_log.h，各 Vulkan 夹具宿主的 nvn_plat_log 用它）：两线程同管道逐行不劈、4096 字节截断在字边界；
+# 负对照：长行改回 fprintf(stderr) → ① 必红（stderr 无缓冲时长行分几次 write，12-18 main android-vk 偶发红的成因）
+s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -pthread "$android_dir/tests/s2a_test_log_test.c" -o "$out/s2a-test-log-test"
+s2a_gate_step "$out/s2a-test-log-test"
+s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -pthread -DS2A_TEST_LOG_NEG "$android_dir/tests/s2a_test_log_test.c" -o "$out/s2a-test-log-neg"
+s2a_gate_step bash -c '"$1" > "$1.log" 2>&1; rc=$?; if [ $rc = 1 ] && grep -q "FAIL ① 被劈开的行" "$1.log"; then echo "负对照 s2a-test-log-neg：如期红（$(grep -c FAIL "$1.log") 项）"; else echo "【红】负对照 s2a-test-log-neg 没红（rc=$rc）：fprintf 长行竟没被劈，① 的判据测不出劈行"; exit 1; fi' _ "$out/s2a-test-log-neg"
 # NVN→Vulkan 格式映射纯函数：ASTC 全 14 尺寸 × UNORM/SRGB + 压缩块表，未知格式必须 UNDEFINED。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
     -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn/include" \

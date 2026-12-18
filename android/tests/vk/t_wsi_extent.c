@@ -54,8 +54,9 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_upscale")) return probe_upscale;
     return dflt;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
-    (void)level; fprintf(stderr, "[%s] %s\n", cls ? cls : "", text ? text : "");
+    (void)level; s2a_test_logf("[%s] %s\n", cls ? cls : "", text ? text : "");
 }
 static void done(void *u, const nvn_gpu_done *d) { (void)u; (void)d; }
 
