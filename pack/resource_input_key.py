@@ -237,6 +237,50 @@ def read_digest(path, expected, full, image=None):
     return h.hexdigest()
 
 
+
+# 顺着读时，下一段在当前位置之后不远就连同中间一起读过去、不寻道：机械盘一次寻道约 10 ms ≈ 顺序读 1.2 MB（#3185）
+GAP_READ = 1 << 20
+
+
+class SeqReader:
+    """镜像的一个不带缓冲的句柄，按偏移递增取段：前跳 ≤ GAP_READ 读穿过去（一次读请求），更远或回跳才 seek"""
+    def __init__(self, f):
+        self.f, self.pos = f, None
+
+    def read_at(self, off, n):
+        gap = off - self.pos if self.pos is not None else -1
+        if 0 <= gap <= GAP_READ:
+            data = self.f.read(gap + n)[gap:]
+        else:
+            self.f.seek(off)
+            data = self.f.read(n)
+        self.pos = off + len(data) if data else None   # 读不到（越界 / 被截短）→ 位置不明，下一段 seek
+        return data
+
+
+def read_span_digest(reader, image, start, expected):
+    """镜像成员按数据偏移直接读（#3185）：抽样口径与 read_digest 相同（≤ 2 × BLOCK 整读，否则首尾各 BLOCK），摘要逐字节一样；
+    前后核镜像签名，同 read_digest 的「changed before / while hashing」。reader 是调用方按偏移顺序走的同一个 SeqReader"""
+    size = expected[2]
+    if image_signature(image, size) != expected:
+        raise OSError('resource changed before hashing')
+    h = hashlib.sha256()
+    if size <= 2 * BLOCK:
+        data = reader.read_at(start, size)
+        if len(data) != size:
+            raise OSError('resource changed while hashing')
+        h.update(data)
+    else:
+        head = reader.read_at(start, BLOCK)
+        tail = reader.read_at(start + size - BLOCK, BLOCK)
+        if len(head) != BLOCK or len(tail) != BLOCK:
+            raise OSError('short resource sample read')
+        h.update(head)
+        h.update(tail)
+    if image_signature(image, size) != expected:
+        raise OSError('resource changed while hashing')
+    return h.hexdigest()
+
 SIG_FIELDS = ('设备', 'inode', '大小', '修改时间', '变更时间', '类型')
 
 
@@ -296,11 +340,34 @@ def resource_key(root, *, handoff=False):
                if name != 'exefs/main' and name not in old and name in same and same[name][:2] == [sig[2], sig[3]] and same[name][2:4] != [sig[0], sig[1]]}
         entries.update(hit)
         changed = [row for row in changed if row[0] not in hit]
-    workers = min(env_jobs('S2A_JOBS'), max(1, len(changed)))
     # 进度（S2A_PROGRESS）：新解包 / 新克隆的根要逐个文件读首尾抽样（一款大作 4.8 万个文件约 6 GB、二十多秒），原先没有计数，界面在抽取开工前停半分钟
+    workers = min(env_jobs('S2A_JOBS'), max(1, len(changed)))
     tk = Ticker('游戏输入键', len(changed))
+    # 镜像里的成员按数据偏移排、一个句柄顺着读（#3185：一款 18.6 万个文件在一个 26 GB 镜像里，原先按路径名 + 多线程并行读，
+    #   外接机械盘上几乎每次都寻道，这一遍 106 分钟；本机历史整步中位 521 秒）。同 romfs_list._read_heads_image 的读法；
+    #   读的时候被改（签名变）的那个退回 sample 照旧重试。散文件（目录形态）照旧多线程
+    spans = {top: romfs_list.image_spans(image) for top, image in images.items() if image}
+    seq, rest = {}, []
+    for row in changed:
+        top, _, rel = row[0].partition('/')
+        span = spans.get(top, {}).get(rel) if row[0] != 'exefs/main' else None
+        if span is None:
+            rest.append(row)
+        else:
+            seq.setdefault(images[top], []).append((span[0], row))
+    for image, rows in seq.items():
+        with open(image, 'rb', buffering=0) as raw:
+            stream = SeqReader(raw)
+            for start, (name, sig) in sorted(rows, key=lambda x: x[0]):
+                try:
+                    entries[name] = {'signature': sig, 'digest': read_span_digest(stream, image, start, sig)}
+                except OSError as e:
+                    if 'resource changed' not in str(e):
+                        raise
+                    entries[name] = sample((name, sig))[1]
+                tk.step()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for name, entry in pool.map(sample, changed):
+        for name, entry in pool.map(sample, rest):
             entries[name] = entry; tk.step()
     after = inventory(root)
     if set(after) != set(current):
