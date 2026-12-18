@@ -50,4 +50,16 @@ only() { grep -m1 '^# 门禁只看：' "$1"; }
 for k in 0 1 2 3 4 5 6 7; do
     ck "⑥ 夹具第 ${k} 份与主套件的「门禁只看」相同" '[ -n "$(only "$repo/tests/android_vk_test.sh")" ] && [ "$(only "$repo/tests/android_vk_test.sh")" = "$(only "$repo/tests/android_vk_fixtures'"${k}"'_test.sh")" ]'
 done
+# ⑦ fixtures 各份按用时表算的负载：最重一份 ≤ 平均 × 1.25（12-17 按序号分时一份占全部一半、撞 40 分钟）。
+#    期望只由用时表与份数定：负载 = 该份夹具在 fixture_times.tsv 里的秒数之和（表里没有的按 0 计，只会让偏差显小）
+nfx=$(sed -n 's/^ *shard: \[\(.*\)\]$/\1/p' "$repo/.github/workflows/android-vk.yml" | tr ',' '\n' | grep -c 'fixtures-')
+load() { awk -F '\t' 'NR==FNR { if ($0 !~ /^#/) t[$1] = $2; next } { s += t[$1] } END { print s + 0 }' "$here/fixture_times.tsv" -; }
+loads=$(for k in $(seq 0 $((nfx - 1))); do S2A_VK_PART=fixtures:$k/$nfx bash "$here/run.sh" --list | load; done | tr '\n' ' ')
+skew() { awk '{ m = 0; s = 0; for (i = 1; i <= NF; i++) { s += $i; if ($i > m) m = $i } printf "%d", (s ? m * 100 * NF / s : 0) }' <<< "$1"; }   # 最重一份 / 平均 × 100
+ck "⑦ fixtures ${nfx} 份负载（秒/档）${loads}：最重 / 平均 = $(skew "$loads")% ≤ 125%" '[ "$(skew "$loads")" -le 125 ]'
+# 负对照：按旧规则（序号 % n）分，同一张表下最重一份远超 125%
+old=$(i=0; for f in "$here"/standalone/*.sh; do b=${f##*/}; echo "$((i % nfx)) ${b%.sh}"; i=$((i + 1)); done)
+oldloads=$(for k in $(seq 0 $((nfx - 1))); do awk -v k=$k '$1 == k { print $2 }' <<< "$old" | load; done | tr '\n' ' ')
+echo '【负对照开始】'; echo "按序号分的负载：${oldloads}（最重 / 平均 = $(skew "$oldloads")%）"; echo '【负对照结束】'
+ck "⑦ 负对照：按序号 % n 分的最重 / 平均 > 125%" '[ "$(skew "$oldloads")" -gt 125 ]'
 [ $bad = 0 ] && echo "✓ sim_shard_test" || { echo "✗ sim_shard_test"; exit 1; }
