@@ -11,10 +11,9 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);
-uint64_t rp_pool_fast_hits(void);
+void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups);
 
 enum {
     OUTER_SIZE = 4096,
@@ -28,15 +27,13 @@ enum {
 };
 static uint8_t outer[OUTER_SIZE], other[OTHER_SIZE], swp[INNER_LONG];
 // outer 里常驻一个内层池（outer + INNER_OFFSET）：同一片内存只认外层池，内层池里的地址永远答 outer。
-// 反复换大小的是另一个独立的池 swp（不与别的池重叠）：快照撕裂读（新起点配旧长度）会把 swp 短池之后的尾区答成 swp。
+// 反复换大小的是另一个独立的池 swp（不与别的池重叠）：查找走各线程自己的备忘（缺省开），换池推进池表代际，
+// 旧代际的条目（swp 长池）必须作废——否则 swp 短池之后的尾区会被答成 swp、长度也会是旧的。
 static _Atomic unsigned ready;
 static _Atomic int start;
 
 int rp_hot_own(void) { return 0; }
-int nvn_plat_flag(const char *name, int dflt) {
-    // 跳过线程内备忘，让查找一定经过全局快照或锁内回退。
-    return strcmp(name, "nvk_pool_memo") == 0 ? 0 : dflt;
-}
+int nvn_plat_flag(const char *name, int dflt) { (void)name; return dflt; }   // 备忘缺省开，同产品
 void rp_buf_pool_gone(const void *mem) { (void)mem; }
 void nvn_plat_log(int level, const char *cls, const char *text) { (void)level; (void)cls; (void)text; }   // [池重叠] 行（rp_entry.c pool_overlap_report）
 uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) {
@@ -58,7 +55,7 @@ static void *read_pools(void *arg) {
     atomic_fetch_add_explicit(&ready, 1, memory_order_release);
     while (!atomic_load_explicit(&start, memory_order_acquire)) sched_yield();
     for (int i = 0; i < READ_ROUNDS; i++) {
-        // 不同稳定池反复替换全局快照。外池始终存在，内池允许两种大小或暂时不存在。
+        // 几个稳定池轮流查（各线程的备忘里来回换），外池始终存在；swp 允许两种大小或暂时不存在。
         expect_pool(outer + 16, outer, OUTER_SIZE);
         expect_pool(other + 16, other, OTHER_SIZE);
         expect_pool(inner + 16, outer, OUTER_SIZE);
@@ -78,12 +75,15 @@ int main(void) {
     expect_pool(inner + 16, outer, OUTER_SIZE);
     nvn_be_pool_add(swp, INNER_LONG);
     expect_pool(swp + INNER_SHORT, swp, INNER_LONG);
-    const uint64_t hits = rp_pool_fast_hits();
+    uint64_t hits = 0, lookups = 0;
+    rp_pool_memo_stats(&hits, &lookups);
+    const uint64_t hits0 = hits;
     expect_pool(swp + INNER_SHORT, swp, INNER_LONG);
-    assert(rp_pool_fast_hits() == hits + 1);
+    rp_pool_memo_stats(&hits, &lookups);
+    assert(hits == hits0 + 1);   // 这一次由备忘答出：下面换池后的尾区断言测的正是备忘作废
     nvn_be_pool_del(swp);
     nvn_be_pool_add(swp, INNER_SHORT);
-    // 同址换成短池后，旧快照覆盖的尾区必须查不到。
+    // 同址换成短池后，旧备忘条目覆盖的尾区必须查不到。
     assert(!rp_pool_find((uintptr_t)(swp + INNER_SHORT), 16, NULL, NULL));
 
     pthread_t readers[READER_COUNT];
@@ -103,7 +103,7 @@ int main(void) {
     nvn_be_pool_del(other);
     nvn_be_pool_del(outer);
     assert(!rp_pool_find((uintptr_t)outer, 16, NULL, NULL));
-    printf("✓ t_pool_find_fast：%d 读线程，%d 次并发查找，%d 次换池，池身份和长度均正确\n",
+    printf("✓ t_pool_find_concurrent：%d 读线程，%d 次并发查找，%d 次换池，池身份和长度均正确\n",
            READER_COUNT, READER_COUNT * READ_ROUNDS * 4, SWAP_ROUNDS);
     return 0;
 }
