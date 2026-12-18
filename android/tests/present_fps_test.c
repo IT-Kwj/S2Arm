@@ -3,7 +3,10 @@
 //
 // 上屏帧率行（android/native/present_fps.c）：三条呈现路径打出的行能被同一个判据（S2A_PRESENT_FPS_ERE）解析，期望值手算；
 // 旧写法（「实际 x 帧/秒」「呈现 x 帧/s」、GPU 提频的帧间隔直方图行）不被认成帧率行；
-// 三处上屏点（argv：hle_nvn.c、direct_vk.c、AndroidGameRuntime.cs）都接到这一个函数、路径号与头文件一致。
+// 上屏点接线（argv：rp_present.c direct_vk.c direct_wsi.inc AndroidGameRuntime.cs hle_nvn.c）：帧率行与浮层上屏计数在同一处记——
+//   NVN 在 rp_present.c 的 g_n_shown++ 旁（12-18 真机：原先打在 hle_nvn.c 游戏交帧处，丢帧时与浮层计数不一致）；
+//   Vulkan 直连的计数只在 count_present() 里递增、它打帧率行（12-18 真机：VI 上屏 vi_present 另有一处递增没接，Hades 一行都没有）；
+//   通用 GPU 挂在 FramePresented 上、常量等于头文件；hle_nvn.c 不再打。
 #include "present_fps.h"
 #include <regex.h>
 #include <stdio.h>
@@ -29,6 +32,8 @@ static int parse(const char *line, char *fps, char *path) {
     snprintf(path, 32, "%.*s", (int)(m[4].rm_eo - m[4].rm_so), line + m[4].rm_so);
     return 1;
 }
+
+static int count(const char *s, const char *needle) { int n = 0; for (const char *p = s; p && (p = strstr(p, needle)); p++) n++; return n; }
 
 static char *slurp(const char *p) {
     FILE *f = fopen(p, "rb"); if (!f) return NULL;
@@ -72,16 +77,28 @@ int main(int argc, char **argv) {
         "[s2a] [s2a-gpu-turbo] 帧间隔 5.1 s：≤17:5 ≤25:10 | p50 ≤25 p99 ≤51 ms",
     };
     for (int i = 0; i < 3; i++) { char f[16], p[32]; CHECK(!parse(old[i], f, p)); }
-    // 三处上屏点接线：各自带自己的路径号调这一个函数；C# 的常量等于头文件里的值
-    if (argc == 4) {
-        char *nvn = slurp(argv[1]), *vk = slurp(argv[2]), *cs = slurp(argv[3]);
-        CHECK(nvn && strstr(nvn, "s2a_present_fps_note(S2A_PRESENT_NVN)"));
-        CHECK(vk && strstr(vk, "s2a_present_fps_note(S2A_PRESENT_DIRECT_VK)"));
-        char want[64]; snprintf(want, sizeof want, "PresentFpsGeneric = %d;", S2A_PRESENT_GENERIC);
-        CHECK(cs && strstr(cs, want) && strstr(cs, "s2a_present_fps_note(PresentFpsGeneric)"));
-        free(nvn); free(vk); free(cs);
+    // 上屏点接线：帧率行与浮层上屏计数同一处记；路径号与头文件一致
+    if (argc == 6) {
+        char *rp = slurp(argv[1]), *vk = slurp(argv[2]), *wsi = slurp(argv[3]), *cs = slurp(argv[4]), *hle = slurp(argv[5]);
+        CHECK(rp && vk && wsi && cs && hle);
+        if (rp && vk && wsi && cs && hle) {
+            char want[64];
+            snprintf(want, sizeof want, "#define S2A_PRESENT_NVN %d", S2A_PRESENT_NVN); CHECK(strstr(rp, want));
+            const char *note = strstr(rp, "s2a_present_fps_note(S2A_PRESENT_NVN);"), *shown = strstr(rp, "g_n_shown++");
+            CHECK(count(rp, "g_n_shown++") == 1 && count(rp, "s2a_present_fps_note(S2A_PRESENT_NVN)") == 1);
+            CHECK(note && shown && shown > note && shown - note < 200);   // 紧挨着计数递增
+            CHECK(!strstr(hle, "s2a_present_fps_note"));
+            CHECK(count(vk, "atomic_fetch_add(&presents") + count(wsi, "atomic_fetch_add(&presents") + count(wsi, "presents++") == 1);
+            const char *fn = strstr(vk, "static void count_present(void)"), *inc = strstr(vk, "atomic_fetch_add(&presents"),
+                       *vnote = strstr(vk, "s2a_present_fps_note(S2A_PRESENT_DIRECT_VK)");
+            CHECK(fn && inc && vnote && inc > fn && vnote > inc && vnote - fn < 200 && count(vk, "s2a_present_fps_note(S2A_PRESENT_DIRECT_VK)") == 1);
+            CHECK(strstr(wsi, "count_present();") && strstr(vk, "count_present(); }"));
+            snprintf(want, sizeof want, "PresentFpsGeneric = %d;", S2A_PRESENT_GENERIC);
+            CHECK(strstr(cs, want) && strstr(cs, "s2a_present_fps_note(PresentFpsGeneric)"));
+        }
+        free(rp); free(vk); free(wsi); free(cs); free(hle);
     } else {
-        fprintf(stderr, "FAIL 要三个源文件参数（hle_nvn.c direct_vk.c AndroidGameRuntime.cs）\n"); failed++;
+        fprintf(stderr, "FAIL 要五个源文件参数（rp_present.c direct_vk.c direct_wsi.inc AndroidGameRuntime.cs hle_nvn.c）\n"); failed++;
     }
     regfree(&re);
     printf("present_fps：%d 项，%s\n", checks, failed ? "有红" : "全过");

@@ -20,6 +20,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ANDROID__) || defined(__OHOS__)
+// android/native/present_fps.c：上屏帧率行（三条呈现路径同一函数、同一格式；1 = S2A_PRESENT_NVN）。OHOS 为空桩；Mac 本机单测不链它
+void s2a_present_fps_note(int path);
+#define S2A_PRESENT_NVN 1
+#endif
 // 弱链接[replay]：rp_shader_live_compile_take
 #pragma weak rp_shader_live_compile_take
 // 弱链接[replay]：nvn_dirty_mp_breakdown_stats
@@ -798,6 +803,9 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
         rp_lrw_present();        // 开关 nvk_lwb_readwait：每 600 帧一行读数（缺省关直接返回）
         frame_gap_note();
         rp_capture_on_present(g_n_shown + 1);   // 调试开关 nvk_capture_frame：缺省关，先读开关就返回
+#if defined(__ANDROID__) || defined(__OHOS__)
+        s2a_present_fps_note(S2A_PRESENT_NVN);   // 上屏帧率行：与浮层计数 g_n_shown（rp_present_stats）同一处记
+#endif
         if (!g_n_shown++ || g_n_shown % 600 == 0) {   // 首帧一行，之后每 600 帧一行
             uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
             char b[300]; snprintf(b, sizeof b, "第 %llu 帧已交给呈现：源 #%llu（格式 %#x，%s）%ux%u 裁剪 %d,%d %dx%d → 屏 %ux%u 的 %d,%d %dx%d（丢 %llu）；累计绘制 %llu 笔、跳过 %llu 笔", (unsigned long long)g_n_shown,

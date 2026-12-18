@@ -627,9 +627,11 @@ else()
     target_compile_options(present_fps_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(present_fps_test PRIVATE Threads::Threads)
     add_test(NAME android_present_fps COMMAND present_fps_test
-        "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/nvn/gfx/nvn/hle_nvn.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/nvn/replay/rp_present.c"
         "${CMAKE_CURRENT_SOURCE_DIR}/native/direct_vk.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/core-runtime/AndroidGameRuntime.cs")
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/direct_wsi.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core-runtime/AndroidGameRuntime.cs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/nvn/gfx/nvn/hle_nvn.c")
     # wsi_lease.c 用 pthread_condattr_setclock（Linux 专属）：同一门。
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(wsi_lease_test tests/wsi_lease_test.c native/wsi_lease.c)
