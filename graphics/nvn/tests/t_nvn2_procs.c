@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <CommonCrypto/CommonDigest.h>
 
 extern void *h_nvnBootstrapLoader(const char *name);
 typedef struct { _Atomic uint64_t cnt; void *fn; } slot_t;
@@ -385,6 +386,50 @@ static void bind_program_freed_control(void) {
     munmap(ctl, 0x4000);
 }
 
+// D-P3D5（12-18，Mac 一款 Switch 2 游戏）：NVN2 控制段只有 0xd8 / 0xe0 字节（nvn2.h）。游戏把控制段一份挨一份排（相隔 0x1c0），最后几份离映射末尾不到 0x880：
+//   SetShaders 里 keys_hash 先按 Switch 1 的 0x880 核可读，报两行「shader bytes … are not mapped … / shader control section … is not readable: no key, the stage is reported
+//   missing」，可同一调用里 ctl_hold_len 按 NVN2 长度核过、照常自持，首用照样算出键——红行说的「阶段缺失」并不存在，误导诊断。
+//   期望（不跑被测实现得出）：控制段放在一页末尾 0xe0 字节、下一页不可读；SetShaders + 首用取键不出「is not readable」；首用的键 = nvn2_key(控制段, 代码区)
+extern int g_s2a_logfd;
+static void nvn2_ctl_at_map_end(void) {
+    phase = "D-P3D5 控制段在映射末尾（NVN2 0xe0 / Switch 1 0x850）";
+    long pg = getpagesize();
+    uint8_t *m = mmap(NULL, 2 * (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); CHECK(m != MAP_FAILED);
+    CHECK(mprotect(m + pg, (size_t)pg, PROT_NONE) == 0);   // 控制段之后没有映射
+    uint8_t *ctl = m + pg - NVN2_CTL_COPY; memset(ctl, 0, NVN2_CTL_COPY);
+    uint32_t magic = NVN2_CTL_MAGIC, ver = NVN2_CTL_VERSION, ncode = 64; memcpy(ctl, &magic, 4); memcpy(ctl + 4, &ver, 4); memcpy(ctl + 0x44, &ncode, 4);
+    for (int i = 0; i < 16; i++) ctl[0x20 + i] = (uint8_t)(0xa0 + i);
+    ctl[0x56] = 5;   // 计算阶段
+    static uint8_t code[64]; for (int i = 0; i < 64; i++) code[i] = (uint8_t)(i * 5 + 3);
+    union { NVNprogram p; char raw[512]; } prog; memset(&prog, 0, sizeof prog);
+    NVNshaderData sd = { (NVNbufferAddress)(uintptr_t)code, ctl };
+    char path[1024]; const char *td = getenv("TMPDIR"); snprintf(path, sizeof path, "%s/t_nvn2_ctl_end_XXXXXX", td && *td ? td : "/tmp");
+    int fd = mkstemp(path); CHECK(fd >= 0); int old = g_s2a_logfd; g_s2a_logfd = fd;
+    API(nvnProgramSetShaders)(&prog.p, 1, &sd);
+    uint8_t key[8] = {0}; int got = prog_key((const prog_t *)&prog.p, 0, key);
+    g_s2a_logfd = old;
+    char buf[8192] = {0}; ssize_t r = pread(fd, buf, sizeof buf - 1, 0); close(fd); unlink(path); (void)r;
+    CHECK(!strstr(buf, "is not readable"));   // 改前：SetShaders 报控制段读不了
+    uint8_t want[8]; nvn2_key(ctl, code, want);
+    CHECK(got == 1 && !memcmp(key, want, 8));
+    // Switch 1 同类（诊断里两款 Switch 1 游戏）：控制段 +0x20 自描述 0x850 字节（SDK 10，nvn_key.h），正好贴着映射末尾（地址 + 0x850 = 页界）。
+    //   期望：SetShaders 不报读不了、键在 SetShaders 就算出 = sha256(控制段 0x850 ‖ 代码区)[:8]（两段易变字段本来是 0，置零不变）。改前按 0x880 核：报红、不算键
+    uint8_t *c1 = m + pg - 0x850; memset(c1, 0, 0x850);
+    uint32_t own = 0x850, n1 = 64; memcpy(c1 + 0x20, &own, 4); memcpy(c1 + 0x704, &n1, 4);
+    for (int i = 0; i < 16; i++) c1[0x100 + i] = (uint8_t)(0x30 + i);
+    union { NVNprogram p; char raw[512]; } prog1; memset(&prog1, 0, sizeof prog1);
+    NVNshaderData sd1 = { (NVNbufferAddress)(uintptr_t)code, c1 };
+    snprintf(path, sizeof path, "%s/t_nvn1_ctl_end_XXXXXX", td && *td ? td : "/tmp"); fd = mkstemp(path); CHECK(fd >= 0); old = g_s2a_logfd; g_s2a_logfd = fd;
+    API(nvnProgramSetShaders)(&prog1.p, 1, &sd1);
+    uint8_t key1[8] = {0}; int got1 = prog_key((const prog_t *)&prog1.p, 0, key1);
+    g_s2a_logfd = old;
+    memset(buf, 0, sizeof buf); r = pread(fd, buf, sizeof buf - 1, 0); close(fd); unlink(path); (void)r;
+    CHECK(!strstr(buf, "is not readable"));
+    uint8_t md[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_CTX hc; CC_SHA256_Init(&hc); CC_SHA256_Update(&hc, c1, 0x850); CC_SHA256_Update(&hc, code, 64); CC_SHA256_Final(md, &hc);
+    CHECK(got1 == 1 && !memcmp(key1, md, 8));
+    munmap(m, 2 * (size_t)pg);
+}
+
 int main(void) {
     char map[1024]; const char *td = getenv("TMPDIR"); snprintf(map, sizeof map, "%s/t_nvn2_procs_XXXXXX", td && *td ? td : "/tmp");
     int fd = mkstemp(map); CHECK(fd >= 0); close(fd); setenv("DM_NVN_SHMAP", map, 1);
@@ -397,7 +442,7 @@ int main(void) {
     API(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
     API(nvnMemoryPoolBuilderSetStorage)(&pb, memory, 65536);
     CHECK(API(nvnMemoryPoolInitialize)(&pool, &pb));
-    drv_names(); program_builder(); dirty_tile_map(); window(); multisample(); queue_builder(); device_objects(); dlss(); recording(); draw_device_bytes(); mesh_recording(); bind_program_freed_control(); red_stub();
+    nvn2_ctl_at_map_end(); drv_names(); program_builder(); dirty_tile_map(); window(); multisample(); queue_builder(); device_objects(); dlss(); recording(); draw_device_bytes(); mesh_recording(); bind_program_freed_control(); red_stub();
     unlink(map);
     printf("✓ t_nvn2_procs：NVN2 驱动按名可取的 767 个入口全部取得到，未实现桩正好是写明原因的 %d 个；程序构建器 / 脏块图 / 窗口 / 多重采样 / 队列构建器 / 设备命令与消息缓冲 / DLSS / 快速清除 / NVX 地址按驱动布局与公式；"
            "HDR 元数据栈上参数；延后推常量录成指针记录 → 通过（%u 项检查）\n", NRED, checks);
