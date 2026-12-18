@@ -238,6 +238,18 @@ sec_unpack() {
   ck "解包⑤ 原件变一个字节 → 不命中、重解（rc=${r}，nx_unpack 累计 $(grep -c "^EXTRACT" $T/nxlog5) 次）" '[ $r = 0 ] && [[ "$o" != *缓存命中* ]] && [ "$(grep -c "^EXTRACT" $T/nxlog5)" = 2 ]'
   : > $T/ucro; o=$(S2A_UNPACK_CACHE=$T/ucro/sub U extract --src $T/src --title-id 0100AAAA00000000 --out $T/x8 2>&1); r=$?
   ck "解包⑤ 缓存目录建不了 → 照样解完（rc=${r}）、打黄不挡" '[ $r = 0 ] && [ -f $T/x8/exefs/main ] && [[ "$o" == *没存进缓存* ]]'
+  # ⑦ 缓存落点按维护方布局文件（12-18：布局把缓存放在工作盘，解包却按运行区缺省写进内置盘 24 GB）。手算期望：
+  #   a 运行区 rr1 下有 s2arm/env/layout.env 给 S2A_UNPACK_CACHE=ucl → 条目落 ucl/、运行区缺省目录不出现；b S2A_LAYOUT_ENV 指另一份 → 落那份给的 ucl2/
+  #   c 环境里显式设了 S2A_UNPACK_CACHE=ucx → 落 ucx/、不看布局；d 没有布局文件（单机）→ 落运行区缺省 rr4/s2arm/cache/unpack/
+  UL() { local o=$1; shift; env -u S2A_UNPACK_CACHE -u S2A_LAYOUT_ENV S2A_NX_UNPACK=$R/fake/nx_unpack S2A_SRC_IDS=$T/ids.tsv S2A_KEYS=$T/keys "$@" bash $R/pack/stages/unpack.sh extract --src $T/src --title-id 0100AAAA00000000 --out "$o" > /dev/null 2>&1; }   # UL <输出目录> [变量=值…]
+  hit() { ls -d "$1"/0100AAAA00000000-*/ > /dev/null 2>&1; }
+  mkdir -p $T/rr1/s2arm/env; printf 'export S2A_UNPACK_CACHE=%s\n' "$T/ucl" > $T/rr1/s2arm/env/layout.env
+  UL $T/x11 S2A_RUN_ROOT=$T/rr1; ra=$?
+  printf 'export S2A_UNPACK_CACHE=%s\n' "$T/ucl2" > $T/lay2.env; UL $T/x12 S2A_RUN_ROOT=$T/rr2 S2A_LAYOUT_ENV=$T/lay2.env; rb=$?
+  UL $T/x13 S2A_RUN_ROOT=$T/rr1 S2A_UNPACK_CACHE=$T/ucx; rc=$?
+  UL $T/x14 S2A_RUN_ROOT=$T/rr4; rd=$?
+  ck "解包⑦ 缓存落点：a 运行区布局 → ucl（rc=${ra}）；b S2A_LAYOUT_ENV → ucl2（rc=${rb}）；c 显式设的优先 → ucx（rc=${rc}）；d 没布局 → 运行区缺省（rc=${rd}）" \
+     '[ $ra$rb$rc$rd = 0000 ] && hit $T/ucl && [ ! -d $T/rr1/s2arm/cache/unpack ] && hit $T/ucl2 && [ ! -d $T/rr2/s2arm/cache/unpack ] && hit $T/ucx && hit $T/rr4/s2arm/cache/unpack'
 }
 U() { env S2A_NX_UNPACK=$R/fake/nx_unpack S2A_SRC_IDS=$T/ids.tsv S2A_KEYS=$T/keys S2A_UNPACK_CACHE=${S2A_UNPACK_CACHE:-off} bash $R/pack/stages/unpack.sh "$@"; }   # 缺省关全机解包缓存：不往本机真缓存写夹具
 

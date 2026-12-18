@@ -107,7 +107,11 @@ fi
 #   按「程序号-内容键」放 S2A_UNPACK_CACHE（缺省 run/s2arm/cache/unpack/<程序号>-<内容键>/，设 off 关；整目录改名落地，在即完整），命中就克隆过来（同卷 APFS 克隆几秒、不占新空间），
 #   没命中照常解，解完克隆一份进缓存（解到 .tmp.<pid> 再改名，并发后到的丢弃；旁边 <条目>.size 记 KB 数供清扫器算总量）。只读使用；维护方内部清扫器每个程序号留最新 1 份、总量设上限
 #   缓存键只看内容、不看路径（中段同长度的位翻转认不出：原件只读，坏件都是截断 / 大小不同；上面的阶段键 K 含路径：普查把原件拷到暂存目录、出包队列软链原件，同一份原件 K 不同）：每个选中包「程序号 字节数 头 1 MB 哈希 尾 1 MB 哈希」+ nx_unpack 内容
-UC=${S2A_UNPACK_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/unpack}; UCE=
+#   落点：环境里设了 S2A_UNPACK_CACHE 就用它；没设而本机有维护方布局文件（${S2A_LAYOUT_ENV:-运行区 s2arm/env/layout.env}，tools/s2a_machine.sh 同一判据）
+#   且其中给了 S2A_UNPACK_CACHE 就按布局来（缓存放进内置盘、和原件不同卷时克隆退化成整份拷贝，一局写满系统盘）；都没有走运行区缺省
+UC=${S2A_UNPACK_CACHE:-}; UCL=${S2A_LAYOUT_ENV:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/env/layout.env}
+[ -n "$UC" ] || [ ! -f "$UCL" ] || UC=$( . "$UCL" > /dev/null 2>&1; echo "${S2A_UNPACK_CACHE:-}")
+UC=${UC:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/unpack}; UCE=
 if [ "$UC" != off ] && [ -z "$NUPF" ]; then
   UK=$( { while IFS=$'\t' read -r f sz _ id; do [ -n "$f" ] || continue; printf '%s %s %s %s\n' "$id" "$sz" "$(head -c 1048576 "$f" | shasum -a 256 | cut -c1-16)" "$(tail -c 1048576 "$f" | shasum -a 256 | cut -c1-16)"; done <<< "$SEL" | LC_ALL=C sort
           for t in "$SRC_N" "$SRC_N.dll"; do [ -f "$t" ] && shasum -a 256 < "$t"; done; } | shasum -a 256 | cut -c1-16) && UCE=$UC/$TID-$UK
