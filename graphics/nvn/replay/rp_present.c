@@ -261,6 +261,8 @@ static void fseg_out(const char *line) { nvn_plat_log(NVN_PLAT_LOG_INFO, "presen
 //   exec_ns / submits = 开着以来最外层回放（每条提交的命令列表）的累计用时，与队列提交次数（rp_exec_totals 的差：与长帧日志同源，回放侧不另记）
 //   pool_nest / pool_part = 当前池表里嵌套（被别的池整段包住、只认外层池）/ 部分重叠（互不包含）的池数；pool_redirect = 内层池也盖住、改答外层池的锁内查找累计；
 //   pool_part_hit = 两个外层池都盖住同一段的锁内查找累计（rp_pool_overlap_stats，全进程累计，不是线程内）
+//   xo_res / xo_copy / xo_kb / xo_q / xo_both / xo_unk = 虚拟池跨段绑定（同一批字节两个对象，rp_buf_xobj_stats，全进程累计）：映射段自己的镜像被解析的次数 /
+//     从别的对象按 GPU 顺序拷来没落地写的次数与 KB / 查询因别的对象上的写判「有」的次数 / 两边都有在途写没拷 / 说不清按有算
 // 计数都是回放线程自己的（线程内）；收尾那一行用最后一帧的快照（收尾可能不在回放线程上跑）。
 static struct { int on; unsigned frames; uint64_t fast, memo_h, memo_l, span_h, ns0, sb0; } g_ps;
 static void ps_snap(void) {
@@ -271,11 +273,14 @@ static void ps_snap(void) {
 static void ps_line(const char *why) {
     uint64_t ens = 0, en = 0; rp_exec_totals(&ens, &en); ens -= g_ps.ns0; en -= g_ps.sb0;
     uint64_t ov[6]; rp_pool_overlap_stats(ov);
-    char b[400]; snprintf(b, sizeof b, "S2A_POOLSTATS v=1 why=%s frames=%u fast_hits=%llu memo_hits=%llu lookups=%llu span_index_hits=%llu exec_ns=%llu submits=%llu"
-                          " pool_nest=%llu pool_part=%llu pool_redirect=%llu pool_part_hit=%llu",
+    uint64_t xo[6]; rp_buf_xobj_stats(xo);
+    char b[512]; snprintf(b, sizeof b, "S2A_POOLSTATS v=1 why=%s frames=%u fast_hits=%llu memo_hits=%llu lookups=%llu span_index_hits=%llu exec_ns=%llu submits=%llu"
+                          " pool_nest=%llu pool_part=%llu pool_redirect=%llu pool_part_hit=%llu"
+                          " xo_res=%llu xo_copy=%llu xo_kb=%llu xo_q=%llu xo_both=%llu xo_unk=%llu",
                           why, g_ps.frames, (unsigned long long)g_ps.fast, (unsigned long long)g_ps.memo_h, (unsigned long long)g_ps.memo_l, (unsigned long long)g_ps.span_h,
                           (unsigned long long)ens, (unsigned long long)en,
-                          (unsigned long long)ov[0], (unsigned long long)ov[2], (unsigned long long)ov[4], (unsigned long long)ov[5]);
+                          (unsigned long long)ov[0], (unsigned long long)ov[2], (unsigned long long)ov[4], (unsigned long long)ov[5],
+                          (unsigned long long)xo[0], (unsigned long long)xo[1], (unsigned long long)xo[2], (unsigned long long)xo[3], (unsigned long long)xo[4], (unsigned long long)xo[5]);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "poolstats", b);
 }
 void rp_pool_stats_frame(void) {

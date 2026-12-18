@@ -59,7 +59,8 @@ struct mirror_exact { uint64_t sub, fence; unsigned n; struct byte_range ranges[
 struct buf_limbo { struct buf_limbo *next; nvn_gpu_buf buf; };
 struct mirror { nvn_gpu_buf buf; struct buf_limbo *lnode; /* 放 buf 时进待放链的节点：和 buf 同时备好，放出路径不分配 */ uint64_t *synced, *sub, *checked; uint64_t seen_map; uint8_t seen_ok, path; uint64_t use_sub, use_fence, prev_fence;
                 uint64_t *stale, *stale_sum; uint64_t log_cur, log_id, alias_sub; uint64_t rd_ser, rd_k;   // rd_*：读数（nvk_draw_same 比对档）：上次读这份镜像日志时的日志序号 / 第几次读
-                uint64_t rd_clean_ser, rd_clean_map; uint8_t rd_clean_ok;   // 成功读日志之前取到的已发布序号 / 映射代号
+                uint64_t rd_clean_ser, rd_clean_map; uint8_t rd_clean_ok;
+                uint64_t xs_ser;   // 从游戏内存同步进这份镜像的次数（sync_cpu_run 加一）：跨对象拷贝的备忘按它判「拷过之后又被同步盖过没有」   // 成功读日志之前取到的已发布序号 / 映射代号
                 struct read_set reads; struct mirror_exact *exact; };
 // 每个池最多两份镜像。正常只建第 0 份。小池第一次绑定时，若要改写上一提交仍在用的已初始化页，才换到空闲的另一份。
 // 两份各记各的页代号。一个提交内用同一份，GPU 写的登记从录制一直留到落地完成。
@@ -106,6 +107,7 @@ static inline struct shadow *shadow_lookup_locked(const uint8_t *mem) {
 static uint64_t g_sync_bytes, g_sync_runs;
 static nvn_gpu_buf g_null_storage;
 _Alignas(64) static int g_gw_live;   // 所有池的未落地登记数（含正在落地的项）
+static uint64_t g_gw_ep;   // GPU 写登记代号（g_bmu）：每登记一次加一，跨对象拷贝的备忘按它作废（xo_resolve）
 // 有未落地 GPU 写的池（ngw > 0；正在落地的项也在 ngw 里）。rp_buf_gpu_pending 每个常量缓冲问一次、一帧上万次，
 // 绝大多数所在的池根本没有未落地的写：先比这几个池的范围，都不相交就不必找池、查镜像表。持 g_bmu 读写。
 static struct shadow **g_act; static int g_nact, g_cact, g_act_all;   // g_act_all：表长不了（内存不足），之后一律走完整判定
@@ -660,6 +662,7 @@ static uint64_t gpu_write_note(uint64_t addr, uint64_t len, uint64_t copy_len, u
     const int merge_on = g_gw_merge_on;
     pthread_mutex_lock(&g_bmu);
     ep_bump();
+    g_gw_ep++;   // 跨对象拷贝的备忘随之作废：这一段之后可能又被 GPU 写了
     struct shadow *s = shadow_get(mem, size); uint64_t id = 0;
     if (s) {
         const uint64_t off = addr - (uint64_t)(uintptr_t)mem, sub = rp_sub_serial();
@@ -749,6 +752,97 @@ static int gpu_write_hit(const struct shadow *s, uint64_t lo, uint64_t hi) {
     return 0;
 }
 
+// 同一批客体字节只认一个对象（docs/对照_iOS回放层语义.md 4.6）：安卓 / 鸿蒙的虚拟池把物理池的页别名进自己的地址段，
+//   每段连续映射另登记成回放池（hle_nvn.c vpool）。绑定整段落在一个物理段里时 buf_address 换成物理池地址，和物理池同一份镜像；
+//   跨两段的换不了（字节在物理池里不连续，安卓镜像是拷贝、没有零拷贝视图可拼），只能落到这段映射自己的整池镜像——同一批字节两个对象。
+//   规矩按物理地址统一：GPU 写登记在哪个对象上，查询都按物理字节看全部对象；读者镜像缺别的对象上没落地的写时，按 GPU 顺序从写者镜像拷过来。
+//   两边都有没落地的写碰同一批字节时先后说不清：不拷、记数（xo[4]）。
+// 一段地址拆成物理块：别名表里的部分换成物理地址，其余是它自己的字节（at = 块在这段里的偏移）。块太多返回 -1。
+enum { XO_PIECES = 16 };
+struct xo_piece { uint64_t phys, n, at; };
+// 0 跨段解析（虚拟池映射段自己的镜像被解析）1 跨对象拷贝次数 2 拷贝 KB 3 查询因别的对象上的写判「有」 4 两边都有在途写没拷 5 说不清（块太多 / 活动表不全 / 镜像没建 / 取不到传输段）
+static uint64_t g_xo[6];
+void rp_buf_xobj_stats(uint64_t out[6]) { for (int i = 0; i < 6; i++) out[i] = __atomic_load_n(&g_xo[i], __ATOMIC_RELAXED); }
+static inline void xo_add(int i, uint64_t n) { __atomic_add_fetch(&g_xo[i], n, __ATOMIC_RELAXED); }
+static int xo_pieces(uint64_t addr, uint64_t len, struct xo_piece *p) {
+    const uint64_t end = addr + len;
+    size_t i = alias_count ? alias_lower_bound(addr) : 0;   // 第一个 hi > addr 的段
+    int k = 0;
+    for (uint64_t cur = addr; cur < end;) {
+        if (k == XO_PIECES) return -1;
+        if (i < alias_count && aliases[i].lo <= cur) {
+            const uint64_t e = aliases[i].hi < end ? aliases[i].hi : end;
+            p[k++] = (struct xo_piece){aliases[i].phys + (cur - aliases[i].lo), e - cur, cur - addr};
+            cur = e; i++;
+        } else {
+            const uint64_t e = i < alias_count && aliases[i].lo < end ? aliases[i].lo : end;
+            p[k++] = (struct xo_piece){cur, e - cur, cur - addr};
+            cur = e;
+        }
+    }
+    return k;
+}
+// 别的对象（不是 s）上没落地的 GPU 写里，落在 [addr, addr + len) 同一批字节上的段数；-1 = 说不清（调用方按有算）。
+//   m 非空（m 是 s 的镜像，addr 在 s 的池里）：每段按 GPU 顺序从写者镜像拷进 m。持 g_bmu。
+static int xo_scan(const struct shadow *s, struct mirror *m, uint64_t addr, uint64_t len) {
+    if (!alias_count || !g_gw_live) return 0;
+    if (g_act_all) { xo_add(5, 1); return -1; }
+    const int reader_aliased = !alias_outside(addr, len);
+    struct xo_piece r[XO_PIECES], w[XO_PIECES];
+    int nr = -2, hits = 0;
+    for (int ai = 0; ai < g_nact; ai++) {
+        const struct shadow *S = g_act[ai];
+        if (S == s || !S->ngw) continue;
+        if (!reader_aliased && alias_outside((uint64_t)(uintptr_t)S->mem, S->size)) continue;   // 两边都不碰别名：同一批字节不会在两个对象里
+        if (nr == -2 && (nr = xo_pieces(addr, len, r)) < 0) { xo_add(5, 1); return -1; }
+        for (int gi = 0; gi < S->ngw; gi++) {
+            const struct gpu_write *g = &S->gw[gi];
+            const int nw = xo_pieces((uint64_t)(uintptr_t)S->mem + g->off, g->len, w);
+            if (nw < 0) { xo_add(5, 1); return -1; }
+            for (int a = 0; a < nr; a++) for (int b = 0; b < nw; b++) {
+                const uint64_t x0 = r[a].phys > w[b].phys ? r[a].phys : w[b].phys;
+                const uint64_t x1 = r[a].phys + r[a].n < w[b].phys + w[b].n ? r[a].phys + r[a].n : w[b].phys + w[b].n;
+                if (x0 >= x1) continue;
+                hits++;
+                if (!m) continue;
+                const uint64_t n = x1 - x0, dst = addr - (uint64_t)(uintptr_t)s->mem + r[a].at + (x0 - r[a].phys);
+                const uint64_t src = g->off + w[b].at + (x0 - w[b].phys);
+                if (gpu_write_hit(s, dst, dst + n)) { xo_add(4, 1); continue; }
+                const nvn_gpu_buf sb = S->m[g->mi].buf;
+                uint64_t last = rp_sub_serial();   // 排在本次提交已录的命令之后（写者的派发在前）
+                const nvn_gpu_cmd xc = sb && m->buf ? rp_xfer_cmd(&last) : NULL;
+                if (!xc) { xo_add(5, 1); continue; }
+                nvn_gpu_copy_buf(xc, sb, src, m->buf, dst, n);
+                const size_t ps = nvn_dirty_page_size();
+                const uint64_t sub = rp_sub_serial(), p = ((uintptr_t)s->mem + dst - s->page0) / ps, q = ((uintptr_t)s->mem + dst + n - 1 - s->page0) / ps;
+                for (uint64_t k = p; k <= q && k < s->npages; k++) m->sub[k] = sub;   // 这几页本次提交 GPU 写过：之后的同步不能直写
+                mirror_touch(m, dst, dst + n);
+                xo_add(1, 1); xo_add(2, (n + 1023) / 1024);
+            }
+        }
+    }
+    return hits;
+}
+// 解析后补齐：备忘（同一份镜像、同一段、同一次提交、之后没有新登记也没再同步过）命中就不再扫。持 g_bmu。
+struct xo_memo { const struct mirror *m; uint64_t addr, len, sub, ep, ser; };
+static struct xo_memo g_xo_memo[64];
+static void xo_resolve(const struct shadow *s, struct mirror *m, uint64_t addr, uint64_t len) {
+    if (!alias_count) return;
+    if (!alias_outside(addr, len)) xo_add(0, 1);
+    if (!g_gw_live) return;
+    struct xo_memo *e = &g_xo_memo[(addr * 0x9E3779B97F4A7C15ull) >> 58];
+    const uint64_t sub = rp_sub_serial();
+    if (e->m == m && e->addr == addr && e->len == len && e->sub == sub && e->ep == g_gw_ep && e->ser == m->xs_ser) return;
+    if (xo_scan(s, m, addr, len) < 0) { e->m = NULL; return; }
+    *e = (struct xo_memo){m, addr, len, sub, g_gw_ep, m->xs_ser};
+}
+// 查询：别的对象上有没有没落地的写碰这批字节（说不清按有）。持 g_bmu。
+static int xo_pending(const struct shadow *s, uint64_t addr, uint64_t len) {
+    const int x = xo_scan(s, NULL, addr, len);
+    if (x) xo_add(3, 1);
+    return x != 0;
+}
+
 static int mirror_snapshot(nvn_gpu_buf b, const void *pool, uint64_t off, uint64_t bytes, void *dst) {
     pthread_mutex_lock(&g_bmu);
     // Finalize 可以销毁 shadow、仅将 VkBuffer 延迟释放；同地址复建池时也必须对上原镜像。
@@ -756,6 +850,7 @@ static int mirror_snapshot(nvn_gpu_buf b, const void *pool, uint64_t off, uint64
     const int readable = s && (s->m[0].buf == b || s->m[1].buf == b) &&
                          off <= s->size && bytes <= s->size - off &&
                          !gpu_write_hit(s, off, off + bytes) && !landing_hit(s, off, off + bytes) &&
+                         !xo_pending(s, (uint64_t)(uintptr_t)s->mem + off, bytes) &&
                          rp_cpu_peek(s->mem + off, dst, (size_t)bytes);
     pthread_mutex_unlock(&g_bmu);
     return readable;
@@ -770,6 +865,7 @@ int rp_buf_gpu_write_pending(uint64_t addr, uint64_t len) {
     pthread_mutex_lock(&g_bmu);
     struct shadow *s = shadow_lookup_locked(mem);
     if (s) hit = gpu_write_hit(s, off, off + len) || landing_hit(s, off, off + len);
+    if (!hit) hit = xo_pending(s, addr, len);
     pthread_mutex_unlock(&g_bmu);
     return hit;
 }
@@ -789,6 +885,7 @@ static int cpu_read_source_locked(uint64_t addr, uint64_t len, const uint8_t **s
     const uint64_t off = addr - (uintptr_t)mem;
     const struct shadow *s = shadow_lookup_locked(mem);
     if (s && (gpu_write_hit(s, off, off + len) || landing_hit(s, off, off + len))) return 1;
+    if (xo_pending(s, addr, len)) return 1;
     *source = (const uint8_t *)(uintptr_t)addr;
     return 0;
 }
@@ -1139,6 +1236,7 @@ static inline int sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_t
             }
         }
         for (uint64_t k = i; k <= j; k++) { m->synced[k] = st; m->sub[k] = last; }
+        m->xs_ser++;
         g_sync_bytes += b - a; g_sync_runs++; rp_perf_add(RP_PERF_BUF_SYNC_KB, (b - a) / 1024);
         g_tl_sync++; g_tl_sync_at = a; g_tl_sync_how = (m->path == MP_LOG ? 1 : 0) | (s->untracked ? 2 : 0);
         return armed;
@@ -1369,6 +1467,7 @@ static struct mirror *resolve_shadow_locked(uint64_t addr, uint64_t len, const u
         // 按整个绑定范围记读，着色器实际用了其中哪些字节不用猜。
         const uint64_t off = addr - (uintptr_t)mem;
         mirror_touch(m, off, off + len);
+        xo_resolve(s, m, addr, len);   // 同一批字节在别的对象上有没落地的写：按 GPU 顺序拷进这份
     } else g_exact_unknown = 1;
     return ok ? m : NULL;
 }
@@ -1647,7 +1746,7 @@ int rp_buf_gpu_pending(uint64_t addr, uint64_t len) {
         }
         pthread_mutex_unlock(&g_bmu);
     }
-    if (!any) return 0;   // 这一段不碰任何有未落地写的池
+    if (!any && !__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE)) return 0;   // 这一段不碰任何有未落地写的池，也没有别名（同一批字节不会在别的对象里）
     const uint8_t *mem; uint64_t size;
     if (!rp_pool_find(addr, len, &mem, &size)) return 0;
     uint64_t k = (uint64_t)(uintptr_t)mem, a = addr - k, b = a + len; int hit = 0;
@@ -1658,6 +1757,7 @@ int rp_buf_gpu_pending(uint64_t addr, uint64_t len) {
         if (!hit) hit = s->landing > s->nlr;
         for (int i = 0; i < s->nlr && !hit; i++) hit = s->lr[i].off < b && a < s->lr[i].off + s->lr[i].len;
     }
+    if (!hit) hit = xo_pending(s, addr, len);
     pthread_mutex_unlock(&g_bmu);
     return hit;
 }

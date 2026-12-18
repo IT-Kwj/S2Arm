@@ -42,7 +42,7 @@ static int g_red_lines; static char g_last_red[200];
 static int g_pf_red; static char g_pf_last[640];   // 图形管线失败分类的红行（rp_pfail_note）
 static int g_arena_truncated_lines;
 static int g_arena_detail_lines; static char g_arena_detail[256]; static char g_arena697_lines[32][256];
-static char g_ps_lines[8][400]; static int g_ps_n;   // 池统计行（cls "poolstats"）收下来给 t_pool_stats 核
+static char g_ps_lines[8][512]; static int g_ps_n;   // 池统计行（cls "poolstats"）收下来给 t_pool_stats 核
 static char g_tdiag_lines[32][320], g_tdiag_summary[320]; static int g_tdiag_n, g_tdiag_summaries, g_flag_tdiag;
 static int g_csd_lines; static char g_csd_line[256];   // 类型 3 句柄的采样器号没登记、绑默认采样器：每局首次的那一行（#1594 片 6）
 static int g_ubo_zero_lines; static char g_ubo_zero_line[256];   // 常量缓冲句柄指向没登记的号、绑零贴图：每局首次的那一行（#1594 片 4）
@@ -5428,6 +5428,53 @@ static void t_alias_rcu(void) {
     rp_buf_gpu_write_land(k, id, 0);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     nvn_be_pool_del(phys); nvn_be_shutdown_session(); g_buf_cpu_auto = 0;
+}
+
+// 虚拟池跨段绑定（docs/对照_iOS回放层语义.md 4.6「同一片客体内存只认一个对象」）：虚拟池两段映射在物理池里倒着放，
+//   跨两段的绑定换不成物理地址，落到映射段自己的镜像——同一批物理字节在两个对象上。
+//   ① 经虚拟（跨段）登记 GPU 写，经物理地址查：要判「有」；经物理解析：要按 GPU 顺序从映射段镜像拷来那几页。
+//   ② 反过来经物理写、经虚拟（跨段）查与解析。改前：查询只看解析到的那一个对象（读到 0），也不拷（读到 0 次）。
+static void t_xobj_alias(void) {
+    extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
+    extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
+    extern int rp_buf_gpu_pending(uint64_t, uint64_t);
+    extern int rp_buf_gpu_write_pending(uint64_t, uint64_t);
+    extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
+    static uint8_t phys[8192] __attribute__((aligned(4096))), virt[8192] __attribute__((aligned(4096)));
+    const uint64_t P = (uint64_t)(uintptr_t)phys, V = (uint64_t)(uintptr_t)virt;
+    nvn_be_shutdown_session(); nvn_unimpl_reset(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_buf_cpu_auto = 1;
+    nvn_be_pool_add(phys, sizeof phys); nvn_be_pool_add(virt, sizeof virt);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_alias_set(V, 4096, P + 4096) == 1);          // 虚拟前 4 KB → 物理后 4 KB
+    CHECK(rp_buf_alias_set(V + 4096, 4096, P) == 1);          // 虚拟后 4 KB → 物理前 4 KB
+    nvn_gpu_buf pb = NULL, vb = NULL; uint64_t po = 1, vo = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, P, sizeof phys, &pb, &po) == 1 && po == 0);
+    CHECK(rp_buf_resolve(&g_fake_cmd, V + 0xC00, 0x800, &vb, &vo) == 1 && vb && vb != pb && vo == 0xC00);   // 跨段：映射段自己的镜像
+    // ① 经虚拟写：V+0xC00..0x1400 = 物理 P+0x1C00..0x2000 与 P+0..0x400
+    uint64_t k = 0; const uint64_t id = rp_buf_gpu_write_note(V + 0xC00, 0x800, &k); CHECK(id && k == V);
+    const int q1 = rp_buf_gpu_write_pending(P + 0x1C00, 16) == 1 && rp_buf_gpu_pending(P + 0x100, 16) != 0;
+    CHECK(rp_buf_gpu_write_pending(P + 0x800, 16) == 0 && !rp_buf_gpu_pending(P + 0x800, 16));   // 没被写的字节仍判无
+    g_gx_rec = 1; g_ngx = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, P + 0x1800, 0x800, NULL, NULL) == 1);
+    const int c1 = g_ngx == 1 && g_gx[0].op == 'c' && g_gx[0].s == vb && g_gx[0].soff == 0xC00 && g_gx[0].d == pb && g_gx[0].doff == 0x1C00 && g_gx[0].n == 0x400;
+    CHECK(rp_buf_resolve(&g_fake_cmd, P + 0x1800, 0x800, NULL, NULL) == 1);
+    CHECK(g_ngx == (c1 ? 1 : 0));                                // 同一提交再解析：不重拷
+    g_gx_rec = 0;
+    rp_buf_gpu_write_land(k, id, 0);
+    CHECK(!rp_buf_gpu_write_pending(P + 0x1C00, 16));
+    // ② 经物理写 P+0x100..0x140（= 虚拟 V+0x1100），经虚拟跨段查与解析
+    uint64_t k2 = 0; const uint64_t id2 = rp_buf_gpu_write_note(P + 0x100, 0x40, &k2); CHECK(id2 && k2 == P);
+    const int q2 = rp_buf_gpu_write_pending(V + 0xC00, 0x800) == 1 && rp_buf_gpu_pending(V + 0xC00, 0x800) != 0;
+    g_gx_rec = 1; g_ngx = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, V + 0xC00, 0x800, NULL, NULL) == 1);
+    const int c2 = g_ngx == 1 && g_gx[0].op == 'c' && g_gx[0].s == pb && g_gx[0].soff == 0x100 && g_gx[0].d == vb && g_gx[0].doff == 0x1100 && g_gx[0].n == 0x40;
+    g_gx_rec = 0;
+    printf("  虚拟池跨段：经虚拟写经物理查 %d、拷进物理镜像 %d、经物理写经虚拟查 %d、拷进映射段镜像 %d（期望 1 / 1 / 1 / 1）\n", q1, c1, q2, c2);
+    CHECK(q1 && c1 && q2 && c2);
+    rp_buf_gpu_write_land(k2, id2, 0);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_buf_alias_set(V, 8192, 0) == 1);
+    nvn_be_pool_del(virt); nvn_be_pool_del(phys); nvn_be_shutdown_session(); g_buf_cpu_auto = 0;
 }
 
 static void t_gwp_seq(void) {
@@ -15961,7 +16008,7 @@ int main(int argc, char **argv) {
     t_buf_read_exact();
     t_mirror_selected();
     t_buf_mirror_fail_once();
-    t_buf_multi_tail(); t_buf_multi_mirror(); t_samp_memo(); t_gpu_pending_pools(); t_gwp_seq(); t_alias_rcu();
+    t_buf_multi_tail(); t_buf_multi_mirror(); t_samp_memo(); t_gpu_pending_pools(); t_gwp_seq(); t_alias_rcu(); t_xobj_alias();
     t_buf_ops();
     t_copy_b2t();
     t_pass_shared_extent();
