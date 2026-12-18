@@ -1477,10 +1477,12 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
         e->cls = NVN_GPU_RES_TBUF; e->src_kind = NVN_RB_TBUF; e->src_reg = (uint16_t)b->tex_slot; return 1;
     }
     // 整池数组（解析器 pool = 1 贴图池 / 2 采样器池）：布局来源 NVN_RB_TEXP / NVN_RB_SAMPP，整表一个绑定，count = 池长 + 1（表尾 dummy，
-    //   nvn_backend.h nvn_gpu_pool_*）；资源半边分开（贴图池只是贴图、采样器池只是采样器），回放按池建快照绑（rp_draw.c）
+    //   nvn_backend.h nvn_gpu_pool_*）；资源半边分开（贴图池只是贴图、采样器池只是采样器），回放按池建快照绑（rp_draw.c）。
+    //   贴图池里声明为纹理缓冲（texel_buffer，SPIR-V Dim=Buffer）时类别是 NVN_GPU_RES_TBUF，池表写 UNIFORM_TEXEL_BUFFER 描述符数组。
     if (b->kind == 2 && b->pool) {
         if (b->count >= 0xffff) return 0;
-        e->cls = b->pool == 1 ? NVN_GPU_RES_TEX : NVN_GPU_RES_SAMP;
+        const int tbuf_pool = b->pool == 1 && b->texel_buffer;
+        e->cls = b->pool == 1 ? (tbuf_pool ? NVN_GPU_RES_TBUF : NVN_GPU_RES_TEX) : NVN_GPU_RES_SAMP;
         e->src_kind = b->pool == 1 ? NVN_RB_TEXP : NVN_RB_SAMPP;
         e->src_reg = 0; e->count = (uint16_t)(b->count + 1);
         return 1;
@@ -1767,7 +1769,7 @@ static struct rp_vac *build_vac(struct fd_vertex_compute *vc, uint32_t support_b
             with_program_key(wy, sizeof wy, "vs", k); red1(nm, wy); goto fail;
         }
         if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(p, b, le)) { red1("too_many_uniform_handles", "vs"); goto fail; }
-        if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF) { red1("texture_buffer_replay_unsupported", "vs"); goto fail; }
+        if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && !(le->src_kind == NVN_RB_TEXP && le->count > 1)) { red1("texture_buffer_replay_unsupported", "vs"); goto fail; }
         le->stages = 1u << NVN_GPU_SH_CS;
         const uint32_t n = p->nent[0];
         if (b->kind == 2 || b->kind == 3) sampled_decl(&vc->stage, (uint32_t)b->set, (uint32_t)b->binding, &p->dtt[0][n], &p->dcls[0][n], &p->difmt[0][n]);
@@ -2028,7 +2030,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
                 red1(nm, wy); e->failed = 1; break;
             }
             if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", b->stage); e->failed = 1; break; }
-            if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU) { red1("texture_buffer_replay_unsupported", b->stage); e->failed = 1; break; }
+            if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU && !(le->src_kind == NVN_RB_TEXP && le->count > 1)) { red1("texture_buffer_replay_unsupported", b->stage); e->failed = 1; break; }
             le->stages = b->is_support ? stages : 1u << st;
             if (opt && opt->fixed && !lp_fixed_binding(le, &fp.stage[st], opt->v2)) opt->fixed = 0;
             if (le->src_kind == NVN_RB_FBC) e->prog.adv_blend = 1;   // 片元自算高级混合：管线对目标 0 不再混合（rp_draw.c）
@@ -4864,7 +4866,7 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
         // 贴图字在游戏用户常量缓冲里的类型 3 句柄（#1594 片 10）：同图形阶段，贴图字所在的常量槽 / 偏移和常量采样器来源进程序的 usrc 表（src_reg2 = 表下标），
         //   回放派发时从计算阶段绑的常量缓冲读贴图字（rp_draw.c rp_dispatch）
         if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }
-        if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU) { red1("texture_buffer_replay_unsupported", "cs"); e->failed = 1; break; }
+        if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU && !(le->src_kind == NVN_RB_TEXP && le->count > 1)) { red1("texture_buffer_replay_unsupported", "cs"); e->failed = 1; break; }
         le->stages = 1u << NVN_GPU_SH_CS;
         if (b->kind == 2 || b->kind == 3) sampled_decl(&cp.stage, (uint32_t)b->set, (uint32_t)b->binding,   // 3 = 存储图像：数值类与声明格式给回放选视图格式
             &e->prog.dtt[0][e->prog.nent[0]], &e->prog.dcls[0][e->prog.nent[0]], &e->prog.difmt[0][e->prog.nent[0]]);

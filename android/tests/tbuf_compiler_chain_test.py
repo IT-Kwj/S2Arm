@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real producer -> real Maxwell compiler -> result parser; synthetic inputs only."""
+import base64
 import json
 from pathlib import Path
 import shutil
@@ -18,12 +19,13 @@ SRC = OUT / 'maxwell'
 SRC.mkdir()
 
 
-def guest(fragment, ops):
+def guest(fragment, ops, reads=()):
     blocks = (len(ops) + 3) // 3
     code = bytearray(0x50 + blocks * 32)
     struct.pack_into('<I', code, 0, (2 if fragment else 1) | (3 << 5) | ((5 if fragment else 1) << 10))
     if fragment:
         struct.pack_into('<I', code, 72, 15)
+        for loc in reads: code[24 + loc] = 0xAA
     for i in range(blocks * 4):
         oi = (i // 4) * 3 + i % 4 - 1
         op = 0x001f8000fc0007e0 if i % 4 == 0 else ops[oi] if oi < len(ops) else 0xe30000000007000f
@@ -47,6 +49,10 @@ def lop_or(dest, a, b):
 def tld_bindless_1d(dest, coord, handle):
     # InstTable TldB opcode 0xdd; InstTldB fields: dim=0 (1D), lod=0, RGBA mask.
     return 0xdd00000000000000 | (7 << 16) | (15 << 31) | (handle << 20) | (coord << 8) | dest
+
+
+def ald_at(reg, loc):
+    return 0xefd8000000000000 | (0xff << 39) | ((0x80 + loc * 16) << 20) | (7 << 16) | (0xff << 8) | reg
 
 
 def emit(cut=False):
@@ -150,6 +156,30 @@ else:
     else:
         print('PASS: production BUFFER fact reaches real compiler', flush=True)
 
+# 追不到槽的纹素缓冲句柄（TLD.B 句柄来自属性位置 1）：整池回退声明浮点类，不能拿伪句柄 0x40000000 / cbufSlot 0 去查贴图格式。
+pool_req = json.loads(json.dumps(req))
+for st in pool_req['program']['stages']:
+    if st and st['stage'] == 'fs':
+        st['code'] = base64.b64encode(guest(True, [ald_at(4, 1), fadd(2, 0), tld_bindless_1d(0, 2, 4)], [1])).decode()
+        st['constantBufferUse'] = 0
+pool_req['requestId'] = 'pool-tbuf'
+pool_req['program']['textures'] = []
+pool_res = compile_request(pool_req, 'pool-tbuf')
+pool_result = OUT/'pool-tbuf'/'program.json'
+if pool_res.returncode:
+    print('FAIL: buffer texture pool request must compile without per-handle format fact:', pool_res.stderr, file=sys.stderr)
+    failed += 1
+else:
+    pool_content = json.loads(pool_result.read_text())['content']
+    pool_binds = [b for b in pool_content['bindings'] if b.get('pool')]
+    tbuf = [b for b in pool_binds if b.get('pool') == 'buffer-texture']
+    samp = [b for b in pool_binds if b.get('pool') == 'sampler']
+    if len(tbuf) != 1 or tbuf[0]['source'] != 'buffer-texture' or len(samp) != 1:
+        print('FAIL: buffer texture pool request must compile to buffer-texture pool + sampler pool:', pool_binds, file=sys.stderr)
+        failed += 1
+    else:
+        print('PASS: real compiler emits float-class buffer texture pool array', flush=True)
+
 exe = OUT/'parse'
 subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I'+str(ROOT/'android/native'),
                 str(ROOT/'android/tests/tbuf_result_test.c'), str(ROOT/'android/native/nvn/nvn_vk_program_result.c'),
@@ -165,6 +195,15 @@ sys.stderr.write(parsed.stderr)
 if parsed.returncode == 2:
     sys.exit(2)
 failed += parsed.returncode != 0
+if pool_result.exists():
+    for args in (['--pool', str(pool_result)],):
+        result = subprocess.run([str(exe), *args], text=True, capture_output=True)
+        sys.stdout.write(result.stdout); sys.stderr.write(result.stderr)
+        failed += result.returncode != 0
+    result = subprocess.run([sys.executable, str(ROOT/'android/tests/nvk_shader_pool_test.py'), '--tbuf-layout', str(pool_result), '--pool'])
+    failed += result.returncode != 0
+else:
+    failed += 1
 # A source that disagrees with proven SPIR-V does not reject the program: SPIR-V wins.
 for source_index, lie, want_rc, want in [(0, 'texture', 0, 'remain distinguishable'), (1, 'buffer-texture', 1, 'parsed bindings are identical')]:
     data = json.loads(controls[source_index].read_text())

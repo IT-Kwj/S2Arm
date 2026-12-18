@@ -764,3 +764,4 @@
 20261217-1902-armeilleure-arm64-fcmp-zero-rm.patch
 20261218-0930-shader-switch-formation.patch
 20261217-1347-save-write-native-copy.patch
+20261218-1547-tbuf-pool-array.patch

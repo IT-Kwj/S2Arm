@@ -535,6 +535,7 @@ struct nvn_gpu_pool_table_s {
     uint32_t *changed, nchanged;
     void **objects;
     VkDescriptorImageInfo *images;
+    VkBufferView *tbufs;        // NVN_GPU_POOL_IMAGE_TBUF：每项（含表尾 dummy）的缓冲视图，images 不用
     // 图像池的「按图索引」（建表时一次建好，表不可变）：同一张 VkImage 的视图（按视图指针去重）串成链。
     // 反馈检测只需看和本通道附件同图的那几项，不必每笔绘制逐项扫整表（整池 8448 项）。没有索引（ikey == NULL，宿主夹具手造的表）退回逐项扫。
     uint32_t nuniq, idx_cap;

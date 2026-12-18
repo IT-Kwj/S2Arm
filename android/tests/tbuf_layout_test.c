@@ -8,7 +8,8 @@ void nvn_plat_log(int level, const char *cls, const char *text) { (void)level; (
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) return 2;
     int compute = argc == 3 && !strcmp(argv[2], "--compute");
-    if (argc == 3 && !compute) return 2;
+    int pool = argc == 3 && !strcmp(argv[2], "--pool");
+    if (argc == 3 && !compute && !pool) return 2;
     FILE *f = fopen(argv[1], "rb");
     if (!f || fseek(f, 0, SEEK_END)) return 2;
     long n = ftell(f);
@@ -24,16 +25,38 @@ int main(int argc, char **argv) {
         if (compute) nvn_vk_program_free_compute(&cp); else nvn_vk_program_free(&p);
         free(data); return 2;
     }
-    int found = 0, ok = 0;
+    int found = 0, ok = 0, tex_pool = 0, samp_pool = 0;
     for (int i = 0; i < (compute ? cp.binding_count : p.binding_count); ++i) {
         const struct fd_binding *b = compute ? &cp.bindings[i] : &p.bindings[i];
         if (b->kind != 2 || strcmp(b->stage, compute ? "cs" : "fs")) continue;
         nvn_gpu_layout_ent e;
         found++;
-        ok = layout_ent(b, &e) && e.cls == NVN_GPU_RES_TBUF && e.src_kind == NVN_RB_TBUF &&
-             e.src_reg == (compute ? 0 : 128) && e.src_reg2 == UINT16_MAX && e.count == 1;
-        if (!ok) fprintf(stderr, "FAIL: BUFFER layout must be TBUF at texture slot %u without sampler (cls=%u src=%u slot=%u sampler=%u)\n",
-                         compute ? 0u : 128u, e.cls, e.src_kind, e.src_reg, e.src_reg2);
+        if (pool) {
+            if (b->pool == 1 && b->texel_buffer) {
+                tex_pool++;
+                ok = layout_ent(b, &e) && e.cls == NVN_GPU_RES_TBUF && e.src_kind == NVN_RB_TEXP &&
+                     e.src_reg == 0 && e.src_reg2 == UINT16_MAX && e.count == b->count + 1;
+                if (!ok) fprintf(stderr, "FAIL: buffer pool layout must be TBUF/TEXP count=%u (cls=%u src=%u count=%u)\n", b->count + 1, e.cls, e.src_kind, e.count);
+            } else if (b->pool == 2) {
+                samp_pool++;
+                ok = layout_ent(b, &e) && e.cls == NVN_GPU_RES_SAMP && e.src_kind == NVN_RB_SAMPP &&
+                     e.src_reg == 0 && e.src_reg2 == UINT16_MAX && e.count == b->count + 1;
+                if (!ok) fprintf(stderr, "FAIL: sampler pool layout must be SAMP/SAMPP count=%u (cls=%u src=%u count=%u)\n", b->count + 1, e.cls, e.src_kind, e.count);
+            } else { ok = 0; fprintf(stderr, "FAIL: unexpected pool binding pool=%u texel=%u\n", b->pool, b->texel_buffer); }
+        } else {
+            ok = layout_ent(b, &e) && e.cls == NVN_GPU_RES_TBUF && e.src_kind == NVN_RB_TBUF &&
+                 e.src_reg == (compute ? 0 : 128) && e.src_reg2 == UINT16_MAX && e.count == 1;
+            if (!ok) fprintf(stderr, "FAIL: BUFFER layout must be TBUF at texture slot %u without sampler (cls=%u src=%u slot=%u sampler=%u)\n",
+                             compute ? 0u : 128u, e.cls, e.src_kind, e.src_reg, e.src_reg2);
+        }
+    }
+    if (pool) {
+        if (compute) nvn_vk_program_free_compute(&cp); else nvn_vk_program_free(&p);
+        free(data);
+        if (found != 2 || tex_pool != 1 || samp_pool != 1) { fprintf(stderr, "SETUP FAILED: expected FS buffer pool + sampler pool bindings (found=%d tex=%d samp=%d)\n", found, tex_pool, samp_pool); return 2; }
+        if (!ok) return 1;
+        puts("PASS: real buffer texture pool result maps to TBUF/TEXP pool layout");
+        return 0;
     }
     if (compute) nvn_vk_program_free_compute(&cp); else nvn_vk_program_free(&p);
     free(data);

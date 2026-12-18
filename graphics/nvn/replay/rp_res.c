@@ -4362,7 +4362,7 @@ static void pool_watch_drop_locked(struct rp_pool_cache *p) {
 }
 
 static void pool_watch_init_locked(struct rp_pool_cache *p) {
-    if (p->samp || !nvn_gpu_pool_texture_at) return;
+    if (p->samp || p->dtt == NVN_TEXTURE_TARGET_BUFFER + 1 || !nvn_gpu_pool_texture_at) return;
     p->watch = calloc(p->n, sizeof *p->watch);
     p->wake = calloc((p->n + 63) / 64, sizeof *p->wake);
     if (!p->watch || !p->wake) { pool_watch_drop_locked(p); return; }
@@ -4605,6 +4605,7 @@ static void pool_seen_wake_locked(int id) {
         struct rp_pool_cache *p = &g_pcache[k];
         if (!p->used || p->samp || id < p->base || id >= p->base + (int)p->n) continue;
         const uint32_t slot = (uint32_t)(id - p->base);
+        if (!p->samp && p->dtt == NVN_TEXTURE_TARGET_BUFFER + 1) { p->backing_gen = 0; continue; }   // 纹素缓冲表非增量：登记缓存失效让下一笔整表重建
         if (p->wake) { p->wake[slot / 64] |= UINT64_C(1) << (slot % 64); p->wake_pending = 1; }
         else p->backing_gen = 0;
     }
@@ -4838,14 +4839,70 @@ void rp_res_tex_evict(nvn_gpu_cmd c) {
     pthread_mutex_unlock(&g_rmu);
 }
 
+enum { POOL_TBUF_EMPTY = 0, POOL_TBUF_READY = 1, POOL_TBUF_BAD = 2 };
+// 整池纹素缓冲项：池里 target=BUFFER 的贴图在它的池镜像缓冲上建一个缓冲视图（只读采样用途，不需要对齐副本时直接建在池内偏移上；
+//   需要对齐副本的项照实记 UNAVAILABLE —— 池快照跨段持有视图，不能借用单笔绘制的临时副本）。非缓冲 / 未登记 / 数值类不符项返回 EMPTY（后端绑零缓冲）。
+static nvn_gpu_view pool_tbuf_view(nvn_gpu_cmd c, int id, uint8_t dcls, uint64_t align, uint32_t max_elems, int *state) {
+    *state = POOL_TBUF_EMPTY;
+    tex_t t; view_t v; int hv = 0;
+    if (!rp_tex_snap_by_id(id, &t, &v, &hv) || t.d.target != NVN_TEXTURE_TARGET_BUFFER) return NULL;
+    if (!t.mem || !t.pool || !t.d.width || t.d.levels > 1 || t.d.samples > 1 ||
+        (hv && v.set_target && v.target != NVN_TEXTURE_TARGET_BUFFER) ||
+        (hv && v.set_levels && (v.base_level || v.nlevels > 1)) ||
+        (hv && v.set_layers && (v.min_layer || v.nlayers > 1))) { *state = POOL_TBUF_BAD; return NULL; }
+    for (int i = 0; i < 4; i++) {
+        unsigned sw = hv && v.set_swizzle ? v.swz[i] : t.set_swz ? (t.swz >> (3 * i) & 7) : (unsigned)(2 + i);
+        if (sw != (unsigned)(2 + i)) { *state = POOL_TBUF_BAD; return NULL; }
+    }
+    const uint32_t fmt = hv && v.set_format ? (uint32_t)v.format : (uint32_t)t.d.format;
+    nvn_fmt_info base, view;
+    if (!nvn_fmt_info_of((uint32_t)t.d.format, &base) || !nvn_fmt_info_of(fmt, &view) ||
+        !base.bytes || base.bw != 1 || base.bh != 1 || base.depth || base.stencil ||
+        view.bw != 1 || view.bh != 1 || view.bytes != base.bytes || view.depth || view.stencil) {
+        *state = POOL_TBUF_BAD; return NULL;
+    }
+    unsigned cls = view.kind == NVN_FMT_UINT ? 1u : view.kind == NVN_FMT_SINT ? 2u : 0u;
+    if (cls != dcls) { nvn_unimpl("tex", "pool_tbuf_numeric_mismatch", NULL); return NULL; }
+    const uint64_t bytes = (uint64_t)t.d.width * base.bytes;
+    if (max_elems && (uint64_t)t.d.width > max_elems) { *state = POOL_TBUF_BAD; return NULL; }
+    nvn_gpu_buf buf = NULL; uint64_t off = 0;
+    if (!rp_buf_resolve(c, (uint64_t)(uintptr_t)t.mem, bytes, &buf, &off)) { *state = POOL_TBUF_BAD; return NULL; }
+    if (align > 1 && off % align) { *state = POOL_TBUF_BAD; return NULL; }
+    nvn_gpu_view out = NULL; nvn_gpu_err err = {0};
+    if (!nvn_gpu_ok(nvn_gpu_view_create_buf(buf, off, bytes, fmt, &out, &err)) || !out) {
+        static _Atomic unsigned said;
+        if (atomic_fetch_add(&said, 1) < 4) {
+            char m[640]; snprintf(m, sizeof m, "整池纹素缓冲项建不出视图：号 %d 格式 %#x 池偏移 %llu 字节 %llu：%s",
+                id, fmt, (unsigned long long)off, (unsigned long long)bytes, err.why);
+            nvn_plat_log(NVN_PLAT_LOG_RED, "tex", m);
+        }
+        *state = POOL_TBUF_BAD; return NULL;
+    }
+    *state = POOL_TBUF_READY;
+    return out;
+}
+static nvn_gpu_view pool_tbuf_dummy(uint8_t dcls, const char **why) {
+    nvn_gpu_buf zb = rp_buf_for_null_storage();
+    if (!zb) { *why = "pool_tbuf_zero_buffer_failed"; return NULL; }
+    const uint32_t fmt = dcls == 1 ? NVN_FORMAT_R32UI : dcls == 2 ? NVN_FORMAT_R32I : NVN_FORMAT_R32F;
+    nvn_gpu_view v = NULL; nvn_gpu_err err = {0};
+    if (!nvn_gpu_ok(nvn_gpu_view_create_buf(zb, 0, 4, fmt, &v, &err)) || !v) {
+        *why = "pool_tbuf_dummy_view_failed";
+        if (err.why[0]) { char m[512]; snprintf(m, sizeof m, "整池纹素缓冲零缓冲视图建不出（格式 %#x）：%s", fmt, err.why); nvn_plat_log(NVN_PLAT_LOG_RED, "tex", m); }
+        return NULL;
+    }
+    return v;
+}
+
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why) {
     *why = NULL;
     const int full = !samp && g_rtls.pool_full; g_rtls.pool_full = 0;   // 不带已读标记的程序要的表（rp_pool_unmarked_note）：整表全建
     if (!n || n >= 0xffff) { *why = "pool_length_unsupported"; return NULL; }
+    const int is_tbuf = !samp && dtt == NVN_TEXTURE_TARGET_BUFFER + 1;
     if (!samp) (void)rp_pool_mark_buf();   // 读到才建要已读位图：头一张图像组表之前就建好（建不出来 → 照旧全建）
     pthread_mutex_lock(&g_rmu);
     if (g_pool_delta_on < 0) g_pool_delta_on = nvn_gpu_pool_update && nvn_plat_flag("nvk_bindless_inc_sync", 1) != 0;
-    const int incremental = g_pool_delta_on;
+    const int incremental = g_pool_delta_on && !is_tbuf;   // 纹素缓冲表按整表重建（缓冲视图由回放临时持有，不参与增量改写）
     const uint64_t tg = rp_tex_reg_gen();
     const uint64_t bg = atomic_load_explicit(&g_pool_backing_gen, memory_order_acquire);
     const uint64_t content = sample_content_load(), ws = g_pool_wake_seq;
@@ -4872,12 +4929,32 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     nvn_gpu_pool_item *items = calloc(n, sizeof *items);
     if (!items) { *why = "pool_table_alloc_failed"; return NULL; }
     nvn_gpu_pool_desc d; memset(&d, 0, sizeof d);
-    d.kind = samp ? NVN_GPU_POOL_SAMPLER : NVN_GPU_POOL_IMAGE; d.count = n; d.items = items;
+    d.kind = samp ? NVN_GPU_POOL_SAMPLER : is_tbuf ? NVN_GPU_POOL_IMAGE_TBUF : NVN_GPU_POOL_IMAGE; d.count = n; d.items = items;
+    nvn_gpu_view *tmp_views = NULL;
     if (samp) {
         d.dummy.samp = rp_sampler_for_query();
         if (!d.dummy.samp) { free(items); *why = "pool_dummy_sampler_failed"; return NULL; }
         for (uint32_t i = 0; i < n; i++) { nvn_gpu_samp sp = rp_samp_by_id(base + (int)i);
             if (sp) { items[i].state = NVN_GPU_POOL_READY; items[i].resource.samp = sp; } else items[i].state = NVN_GPU_POOL_EMPTY; }
+    } else if (is_tbuf) {
+        d.dummy.view = pool_tbuf_dummy(dcls, why);
+        tmp_views = calloc(n, sizeof *tmp_views);
+        if (!d.dummy.view || !tmp_views) {
+            free(tmp_views);
+            if (d.dummy.view) nvn_gpu_view_release(d.dummy.view);
+            free(items);
+            if (!*why) *why = "pool_tbuf_alloc_failed";
+            return NULL;
+        }
+        nvn_gpu_caps cap; nvn_gpu_caps_get(&cap);
+        for (uint32_t i = 0; i < n; i++) {
+            pthread_mutex_lock(&g_rmu); const int build = full || pool_gate_build_locked(base + (int)i); pthread_mutex_unlock(&g_rmu);
+            if (!build) { items[i].state = NVN_GPU_POOL_EMPTY; continue; }
+            int st = POOL_TBUF_EMPTY;
+            nvn_gpu_view v = pool_tbuf_view(c, base + (int)i, dcls, cap.min_texel_align, cap.max_texel_elems, &st);
+            if (st == POOL_TBUF_READY) { tmp_views[i] = v; items[i].state = NVN_GPU_POOL_READY; items[i].resource.view = v; }
+            else items[i].state = st == POOL_TBUF_BAD ? NVN_GPU_POOL_UNAVAILABLE : NVN_GPU_POOL_EMPTY;
+        }
     } else {
         d.dummy.view = decl_zero(dtt, dcls, c);
         if (!d.dummy.view) { free(items); *why = "pool_dummy_texture_failed"; return NULL; }
@@ -4898,6 +4975,11 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     }
     nvn_gpu_pool_table t = NULL; nvn_gpu_err err = {0};
     nvn_gpu_rc rc = nvn_gpu_pool_create(&d, &t, &err);
+    if (is_tbuf) {
+        for (uint32_t i = 0; i < n; i++) if (tmp_views && tmp_views[i]) nvn_gpu_view_release(tmp_views[i]);
+        free(tmp_views);
+        if (d.dummy.view) nvn_gpu_view_release(d.dummy.view);   // 建表后标记释放；池表各持一份引用，随池表销毁
+    }
     free(items);
     if (!nvn_gpu_ok(rc)) {
         *why = rc.code == NVN_GPU_E_UNSUPPORTED ? "pool_table_unsupported" : "pool_table_create_failed";

@@ -27,6 +27,19 @@ static const struct fd_binding *texture(const struct fd_program *p) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--pool")) {
+        struct fd_program pool = {0};
+        int rc = load(argv[2], &pool);
+        const struct fd_binding *a = texture(&pool);
+        if (rc || !a) { fprintf(stderr, "parser setup failed: expected real FS set=2 binding=0 pool\n"); rc = 2; }
+        else if (a->pool != 1 || !a->texel_buffer || a->count < 2 || a->slot >= 0) {
+            fprintf(stderr, "FAIL: buffer pool binding must carry pool=1, texel_buffer=1, count>=2, no slot (pool=%u texel=%u count=%u slot=%d)\n",
+                    a->pool, a->texel_buffer, a->count, a->slot);
+            rc = 1;
+        } else { puts("PASS: parsed buffer texture pool binding keeps pool=texture + texel_buffer classification"); rc = 0; }
+        nvn_vk_program_free(&pool);
+        return rc;
+    }
     if (argc != 3) return 2;
     struct fd_program buffer = {0}, texture2d = {0};
     int rc = load(argv[1], &buffer) || load(argv[2], &texture2d);
