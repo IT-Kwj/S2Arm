@@ -11,6 +11,10 @@
 //   2) 优先级 2：若安装包带 shader_pairs.tsv / pso_manifest.tsv / pso_late.tsv，在 programs-v6
 //      入队封口后继续走 stages=3（zremap = !dcc + vsdepth_ 回退）并按 sh->content[32] 去重；
 //   3) 0-file 冷局（既无 programs-v6 也无 TSV）：启动时跳过并打 skip_reason=no_pairs，绝不盲扫。
+//   4) 包内规范配方（nvk_gfx_canon_warm.inc 的计划，nvn_warm 清单做完后交过来，nvk_gpl_warm_canon）：
+//      不支持 GPL 的设备上整池只建它（不读标记 / TSV、不设驱动缓存预算，完成与落盘归配方自己）；
+//      用池子的路数 / nice / 停局收齐，不走下面的「前台首遇让路」与「效率降路」（那两条给 GPL 子库调，配方照用会饿死，
+//      见 gpl_warm_build_canon）；让路靠 nvk_gfx_warm_build 自己的 300 毫秒规矩，取哪一份由配方自己的取份锁定。读数见 nvn_warm.h 头注。
 //
 // 调度、预算与防重热：
 //   · 独立后台线程池与 nvn_warm 主循环并发运行，绝不阻塞清单/配方预热；
@@ -74,6 +78,10 @@ struct gpl_warm_state {
     nvn_hmap seen_vs_content;
     nvn_hmap seen_fs_content;
     int sealed;
+    // 规范配方（来源 4）：canon_head 在 q_mu 下取；canon_done = 已建完的份数（nvk_gpl_warm_canon_poll 读）
+    struct nvk_gfx_warm_plan *canon;
+    size_t canon_head, canon_count;
+    _Atomic size_t canon_done;
 
     _Atomic int stop_req;
     _Atomic int budget_stop;
@@ -283,7 +291,7 @@ static void gpl_warm_maybe_log_progress(struct gpl_warm_state *p) {
                                                  memory_order_relaxed, memory_order_relaxed))
         return;
     pthread_mutex_lock(&p->q_mu);
-    const size_t total = p->prog_count + p->tsv_count;
+    const size_t total = p->prog_count + p->tsv_count + p->canon_count;
     pthread_mutex_unlock(&p->q_mu);
     const size_t done = atomic_load_explicit(&p->done_items, memory_order_relaxed);
     const size_t bp = atomic_load_explicit(&p->built_pre, memory_order_relaxed);
@@ -486,6 +494,15 @@ static void gpl_warm_build_tsv_item(struct gpl_warm_state *p, const struct gpl_w
     entry_free(e);
 }
 
+// 规范配方不进 eff_limit 并发门、不采效率样本：让路只靠配方自己的规矩（nvk_gfx_warm_build：绘制路径在建或刚建完不到 300 毫秒不开新的一条）。
+//   池子的「效率低降到 1 路」与「首遇排队就整体等」是给 GPL 子库调的：规范配方照用时开局 0.1 秒就降到 1 路，
+//   打起来首遇一直在排队又整体停住（20 分钟建 827/5355，首遇慢 213 次），配方没建、首遇更多、更建不了
+static void gpl_warm_build_canon(struct gpl_warm_state *p, size_t index) {
+    if (gpl_warm_halting(p)) return;
+    nvk_gfx_warm_build(p->canon, index);
+    atomic_fetch_add_explicit(&p->canon_done, 1, memory_order_release);
+}
+
 static void gpl_warm_log_summary(struct gpl_warm_state *p, const char *skip_override) {
     if (atomic_exchange_explicit(&p->summary_logged, 1, memory_order_acq_rel)) return;
     uint64_t ins[2] = {0, 0}, hit[2] = {0, 0};
@@ -494,8 +511,8 @@ static void gpl_warm_log_summary(struct gpl_warm_state *p, const char *skip_over
     const size_t pp = atomic_load_explicit(&p->prog_pairs, memory_order_relaxed);
     const size_t tp = atomic_load_explicit(&p->tsv_pairs, memory_order_relaxed);
     const size_t pairs = pp + tp;
-    const char *src_tag = (pp && tp) ? "programs_v6+tsv" : pp ? "programs_v6" : tp ? "tsv_pairs" : "none";
-    const char *skip_reason = skip_override ? skip_override : (pairs == 0 ? "no_pairs" : "none");
+    const char *src_tag = (pp && tp) ? "programs_v6+tsv" : pp ? "programs_v6" : tp ? "tsv_pairs" : p->canon_count ? "canon" : "none";
+    const char *skip_reason = skip_override ? skip_override : (pairs == 0 && !p->canon_count ? "no_pairs" : "none");
     const char *stop_reason = atomic_load_explicit(&p->budget_stop, memory_order_acquire) ? "blob_budget"
                               : gpl_warm_stopping(p) ? "stop" : "done";
 
@@ -511,12 +528,12 @@ static void gpl_warm_log_summary(struct gpl_warm_state *p, const char *skip_over
     const int64_t rss_d_kb = (rss_now && p->base_rss_kb) ? ((int64_t)rss_now - (int64_t)p->base_rss_kb) : 0;
     const double wall_ms = (double)(now_ns() - p->start_ns) / 1e6;
 
-    char msg[640];
+    char msg[704];
     snprintf(msg, sizeof msg,
              "nvk gpl warm: src=%s pairs=%zu uniq_pre=%zu uniq_fs=%zu built_pre=%zu built_fs=%zu "
              "skip=%zu padded_pairs=%zu wall_ms=%.1f cap=%d workers_eff=%d eff=%.2f/%.2f "
              "blob_mb=%.1f budget_check_ms=%.1f rss_d=%.1f skip_reason=%s stop_reason=%s "
-             "warm_hit_pre=%llu warm_hit_fs=%llu warm_self_evict=%llu",
+             "warm_hit_pre=%llu warm_hit_fs=%llu warm_self_evict=%llu canon=%zu/%zu",
              src_tag, pairs,
              atomic_load_explicit(&p->uniq_pre, memory_order_relaxed),
              atomic_load_explicit(&p->uniq_fs, memory_order_relaxed),
@@ -533,7 +550,8 @@ static void gpl_warm_log_summary(struct gpl_warm_state *p, const char *skip_over
              (double)rss_d_kb / 1024.0,
              skip_reason, stop_reason,
              (unsigned long long)hit[0], (unsigned long long)hit[1],
-             (unsigned long long)self_ev);
+             (unsigned long long)self_ev,
+             atomic_load_explicit(&p->canon_done, memory_order_acquire), p->canon_count);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", msg);
     fprintf(stderr, "[s2a] %s\n", msg);
 }
@@ -572,13 +590,15 @@ static void *gpl_warm_worker_main(void *arg) {
     gpl_warm_thread_name("nvk-gpl-warm");
     for (;;) {
         if (gpl_warm_halting(p)) break;
-        while (!gpl_warm_halting(p) && nvn_vk_pipe_demand_pending() > 0) {
+        // 首遇排队时整体等：只对 GPL 子库（只跑规范配方的池不等，见 gpl_warm_build_canon）
+        while (!gpl_warm_halting(p) && !p->canon && nvn_vk_pipe_demand_pending() > 0) {
             sched_yield();
             nanosleep(&(const struct timespec){.tv_nsec = 5000000L}, NULL);
         }
         if (gpl_warm_halting(p)) break;
 
-        int have_kind = 0; // 1 = prog_q, 2 = tsv_q
+        int have_kind = 0; // 1 = prog_q, 2 = tsv_q, 3 = 规范配方
+        size_t canon_idx = 0;
         struct gpl_warm_shader_item sh_it;
         struct gpl_warm_tsv_item tsv_it;
         memset(&sh_it, 0, sizeof sh_it);
@@ -590,6 +610,11 @@ static void *gpl_warm_worker_main(void *arg) {
             if (p->prog_head < p->prog_count) {
                 sh_it = p->prog_items[p->prog_head++];
                 have_kind = 1;
+                break;
+            }
+            if (p->canon_head < p->canon_count) {
+                canon_idx = p->canon_head++;
+                have_kind = 3;
                 break;
             }
             if (p->sealed && p->tsv_head < p->tsv_count) {
@@ -611,6 +636,8 @@ static void *gpl_warm_worker_main(void *arg) {
             if (sh_it.sh[0]) nvn_gpu_shader_release(sh_it.sh[0]);
             if (sh_it.sh[1]) nvn_gpu_shader_release(sh_it.sh[1]);
             shader_leave();
+        } else if (have_kind == 3) {
+            gpl_warm_build_canon(p, canon_idx);   // 配方自己进出 shader_enter（nvk_gfx_warm_build）
         } else {
             if (shader_enter()) break;
             gpl_warm_build_tsv_item(p, &tsv_it);
@@ -689,16 +716,10 @@ static void nvk_gpl_warm_enqueue_retained(nvn_gpu_shader sh_vs, nvn_gpu_shader s
     }
 }
 
-int nvk_gpl_warm_start(int have_programs, int (*stopping)(void *), void *user) {
-    if (!nvn_plat_flag("nvk_gpl_warm", 1) || nvn_plat_flag("no_libpack", 0)) return 0;
-    if (!nvn_gpu_vk_gpl_warm_supported() || shader_enter()) return 0;
-
-    pthread_mutex_lock(&g_gplw_mu);
-    if (g_gplw) { pthread_mutex_unlock(&g_gplw_mu); shader_leave(); return 1; }
-    pthread_mutex_unlock(&g_gplw_mu);
-
+// 建池状态（不起线程）：路数 = min(debug.s2a.nvk_gpl_warm_workers 缺省 3, 大核数 − 1, 4)，先 1 路校准再放开
+static struct gpl_warm_state *gpl_warm_alloc(int (*stopping)(void *), void *user) {
     struct gpl_warm_state *p = calloc(1, sizeof *p);
-    if (!p) { shader_leave(); return 0; }
+    if (!p) return NULL;
     p->start_ns = now_ns();
     atomic_store_explicit(&p->last_prog_ns, p->start_ns, memory_order_relaxed);
     p->base_rss_kb = gpl_warm_read_rss_kb();
@@ -722,6 +743,57 @@ int nvk_gpl_warm_start(int have_programs, int (*stopping)(void *), void *user) {
     pthread_cond_init(&p->eff_cv, NULL);
     nvn_hm_init(&p->seen_vs_content, 32);
     nvn_hm_init(&p->seen_fs_content, 32);
+    return p;
+}
+
+static void gpl_warm_free(struct gpl_warm_state *p) {
+    s2a_libpack_close(p->lp);
+    free(p->prog_items);
+    free(p->tsv_items);
+    free(p->seen_vs_content.slots);
+    free(p->seen_fs_content.slots);
+    pthread_cond_destroy(&p->eff_cv);
+    pthread_mutex_destroy(&p->eff_mu);
+    pthread_cond_destroy(&p->q_cv);
+    pthread_mutex_destroy(&p->q_mu);
+    free(p);
+}
+
+// 挂上全局、起工作线程；accepting = 1 时开始收 GPL 成对着色器。返回 0 = 已有池 / 停局 / 一路都没起来（p 归调用方释放）
+static int gpl_warm_launch(struct gpl_warm_state *p, int accepting) {
+    pthread_mutex_lock(&g_gplw_mu);
+    if (g_gplw || gpl_warm_stopping(p)) {
+        pthread_mutex_unlock(&g_gplw_mu);
+        return 0;
+    }
+    g_gplw = p;
+    const int target_w = p->workers_max < 4 ? p->workers_max : 4;
+    pthread_mutex_lock(&p->eff_mu);
+    for (int i = 0; i < target_w; ++i) {
+        if (nvk_driver_thread_create(&p->workers[p->workers_spawned], gpl_warm_worker_main, p, 0) == 0)
+            p->workers_spawned++;
+    }
+    pthread_mutex_unlock(&p->eff_mu);
+    if (!p->workers_spawned) {
+        g_gplw = NULL;
+        pthread_mutex_unlock(&g_gplw_mu);
+        return 0;
+    }
+    if (accepting) atomic_store_explicit(&g_gplw_accepting, 1, memory_order_release);
+    pthread_mutex_unlock(&g_gplw_mu);
+    return 1;
+}
+
+int nvk_gpl_warm_start(int have_programs, int (*stopping)(void *), void *user) {
+    if (!nvn_plat_flag("nvk_gpl_warm", 1) || nvn_plat_flag("no_libpack", 0)) return 0;
+    if (!nvn_gpu_vk_gpl_warm_supported() || shader_enter()) return 0;
+
+    pthread_mutex_lock(&g_gplw_mu);
+    if (g_gplw) { pthread_mutex_unlock(&g_gplw_mu); shader_leave(); return 1; }
+    pthread_mutex_unlock(&g_gplw_mu);
+
+    struct gpl_warm_state *p = gpl_warm_alloc(stopping, user);
+    if (!p) { shader_leave(); return 0; }
 
     const char *root = getenv("S2A_SHADER_REVISION_ROOT");
     const int have_pc = s2a_direct_provider_compile_context(&p->pc) == 0 && p->pc.profile_hash && p->pc.translator_closure;
@@ -769,42 +841,52 @@ int nvk_gpl_warm_start(int have_programs, int (*stopping)(void *), void *user) {
         goto abort_clean;
     }
 
-    pthread_mutex_lock(&g_gplw_mu);
-    if (g_gplw || gpl_warm_stopping(p)) {
-        pthread_mutex_unlock(&g_gplw_mu);
-        goto abort_clean;
-    }
-    g_gplw = p;
-    const int target_w = p->workers_max < 4 ? p->workers_max : 4;
-    pthread_mutex_lock(&p->eff_mu);
-    for (int i = 0; i < target_w; ++i) {
-        if (nvk_driver_thread_create(&p->workers[p->workers_spawned], gpl_warm_worker_main, p, 0) == 0)
-            p->workers_spawned++;
-    }
-    pthread_mutex_unlock(&p->eff_mu);
-    if (!p->workers_spawned) {
-        g_gplw = NULL;
-        pthread_mutex_unlock(&g_gplw_mu);
-        goto abort_clean;
-    }
-    atomic_store_explicit(&g_gplw_accepting, 1, memory_order_release);
-    pthread_mutex_unlock(&g_gplw_mu);
+    if (!gpl_warm_launch(p, 1)) goto abort_clean;
     shader_leave();
     return 1;
 
 abort_clean:
-    s2a_libpack_close(p->lp);
-    free(p->prog_items);
-    free(p->tsv_items);
-    free(p->seen_vs_content.slots);
-    free(p->seen_fs_content.slots);
-    pthread_cond_destroy(&p->eff_cv);
-    pthread_mutex_destroy(&p->eff_mu);
-    pthread_cond_destroy(&p->q_cv);
-    pthread_mutex_destroy(&p->q_mu);
-    free(p);
+    gpl_warm_free(p);
     shader_leave();
     return 0;
+}
+
+int nvk_gpl_warm_canon(struct nvk_gfx_warm_plan *plan, size_t count, int (*stopping)(void *), void *user) {
+    if (!plan || !count || shader_enter()) return 0;
+    struct gpl_warm_state *p = gpl_warm_alloc(stopping, user);
+    if (!p) { shader_leave(); return 0; }
+    p->canon = plan;
+    p->canon_count = count;
+    // 路数取大核上限（不用 GPL 缺省 3）：配方原先预热线程自己也算一路，并池后预热线程只等，少一路就是少一路（12-18 真机 3 路比 4 路首遇慢 48 比 26）
+    p->workers_max = p->cap_w;
+    p->sealed = 1;   // 没有边跑边送的 GPL 成对来源：取完配方就收工
+    if (!gpl_warm_launch(p, 0)) {
+        // 已有池只会是 GPL 池（GPL 设备上配方计划为空，见 nvn_gpu_vk_gfx_warm_supported），到这里是缺陷，响亮报
+        nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "nvk warm：包内配方没交进并行预热池（已有池 / 停局 / 工作线程起不来），本局不预建配方");
+        gpl_warm_free(p);
+        shader_leave();
+        return 0;
+    }
+    char msg[192];
+    snprintf(msg, sizeof msg, "nvk warm：包内配方 %zu 份交并行预热池，%d 路建（上限 %d，nice 5，绘制路径在建或刚建完 300 毫秒内不开新的一份）",
+             count, p->workers_spawned, p->cap_w);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", msg);
+    shader_leave();
+    return 1;
+}
+
+int nvk_gpl_warm_canon_poll(size_t *done) {
+    pthread_mutex_lock(&g_gplw_mu);
+    struct gpl_warm_state *p = g_gplw;
+    int idle = -1;
+    if (p) {
+        *done = atomic_load_explicit(&p->canon_done, memory_order_acquire);
+        pthread_mutex_lock(&p->eff_mu);
+        idle = p->workers_done == p->workers_spawned;
+        pthread_mutex_unlock(&p->eff_mu);
+    }
+    pthread_mutex_unlock(&g_gplw_mu);
+    return idle;
 }
 
 void nvk_gpl_warm_seal(void) {
@@ -874,15 +956,5 @@ void nvk_gpl_warm_stop(void) {
         shader_leave();
     }
     gpl_warm_log_summary(p, NULL);
-
-    s2a_libpack_close(p->lp);
-    free(p->prog_items);
-    free(p->tsv_items);
-    free(p->seen_vs_content.slots);
-    free(p->seen_fs_content.slots);
-    pthread_cond_destroy(&p->eff_cv);
-    pthread_mutex_destroy(&p->eff_mu);
-    pthread_cond_destroy(&p->q_cv);
-    pthread_mutex_destroy(&p->q_mu);
-    free(p);
+    gpl_warm_free(p);
 }

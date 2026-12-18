@@ -543,18 +543,24 @@ static void *warm_main(void *unused) {
                 if (loaded >= 0) warm_progress(retry_left ? "清单完成（在途重试到期）" : "清单完成");
                 gfx_at = 0;
                 gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL);
-                if (gfx_count) {
+                // 配方交并行预热池多路建（nvk_gpl_warm.inc；路数与让路见 nvn_warm.h 头注），本线程只等它建完再收尾落盘
+                if (gfx_count && nvk_gpl_warm_canon(gfx, (size_t)gfx_count, warm_gfx_stopping, NULL)) {
+                    gpl_warm_active = 1;   // 停局时 nvk_gpl_warm_stop 先收齐各路，计划才释放
                     atomic_fetch_add(&g_wp_total, gfx_count);
                     atomic_store(&g_gfx_total, (long)gfx_count);
                     atomic_store(&g_wp_why, WARM_WHY_CONFIG);
                     atomic_store(&g_wp_phase, WARM_BG);
-                }
+                } else gfx_count = 0;
             }
             if (list_done && gfx_at < gfx_count) {
-                nvk_gfx_warm_build(gfx, (size_t)gfx_at++);
-                atomic_fetch_add(&g_gfx_done, 1);
-                did = 1;
-                if (gfx_at == gfx_count && !warm_stopping()) { nvk_gfx_warm_finished(gfx); nvk_gfx_warm_persist(gfx); }
+                size_t built = 0;
+                const int idle = nvk_gpl_warm_canon_poll(&built);
+                atomic_store(&g_gfx_done, (long)built);
+                if (idle) {   // 1 = 池里各路都退了；-1 = 池已不在（只有停局会撤池）
+                    gfx_at = gfx_count;
+                    did = 1;
+                    if ((long)built >= gfx_count && !warm_stopping()) { nvk_gfx_warm_finished(gfx); nvk_gfx_warm_persist(gfx); }
+                } else (void)warm_sleep_or_stop(WARM_IDLE_MS);   // 池在建：每 250 毫秒看一次进度，照常定期落盘
             } else if (list_done) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("全部完成"); }
             if (drained) atomic_store(&g_wp_phase, WARM_DONE);
             if (more) idle_rounds = 0;

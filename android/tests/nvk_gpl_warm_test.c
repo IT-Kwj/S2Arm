@@ -10,6 +10,8 @@
 //   3. Budget check defers vkGetPipelineCacheData while nvn_vk_pipe_demand_pending() > 0
 //      and executes once demand drains to 0, reporting budget_check_ms.
 //   4. Rapid start + immediate stop under -fsanitize=thread -> 0 data races, 0 UAF.
+//   5. 规范配方进池（nvk_gpl_warm_canon）：每份恰好建一次、同时在建不超过池的路数且真的多路、首遇排队时不开新的、
+//      poll 读数（在建 0 / 建完 1 / 撤池 -1）、停局返回时没有一份还在建且之后不再建；已有 GPL 池时不交（响亮报）。
 #define _GNU_SOURCE
 #include <assert.h>
 #include <pthread.h>
@@ -108,9 +110,10 @@ int nvn_plat_flag(const char *name, int dflt) {
 
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_last_summary[1024];
-static _Atomic int g_summary_seq;
+static _Atomic int g_summary_seq, g_canon_refused;
 void nvn_plat_log(int level, const char *cls, const char *text) {
-    (void)level; (void)cls;
+    (void)cls;
+    if (text && strstr(text, "没交进并行预热池") && level == NVN_PLAT_LOG_RED) atomic_fetch_add(&g_canon_refused, 1);
     if (text && strstr(text, "nvk gpl warm: src=")) {
         pthread_mutex_lock(&g_log_mu);
         snprintf(g_last_summary, sizeof g_last_summary, "%s", text);
@@ -215,6 +218,35 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp, const uint8_t keys[6][8
                            uint8_t **out_b, size_t *out_sz, char *why, size_t wsz) {
     (void)lp; (void)keys; (void)mask; (void)gfx; (void)abi; (void)ph; (void)tc;
     (void)out_b; (void)out_sz; (void)why; (void)wsz; return -1;
+}
+
+// 规范配方计划替身：nvk_gfx_warm_build 记每份建了几次、同时在建几份（忙等 g_canon_spin_us 微秒，让效率采样像真编译）
+#define CANON_N 64
+struct nvk_gfx_warm_plan { int tag; };
+static struct nvk_gfx_warm_plan g_canon_plan = {7};
+static _Atomic int g_canon_seen[CANON_N], g_canon_inflight, g_canon_peak, g_canon_built, g_canon_spin_us;
+static _Atomic int g_canon_after_stop, g_canon_stopped, g_canon_while_demand;
+void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *plan, size_t index) {
+    assert(plan == &g_canon_plan && index < CANON_N);
+    if (atomic_load(&g_canon_stopped)) atomic_fetch_add(&g_canon_after_stop, 1);
+    if (atomic_load(&g_demand_pending) > 0) atomic_fetch_add(&g_canon_while_demand, 1);
+    const int in = atomic_fetch_add(&g_canon_inflight, 1) + 1;
+    for (int pk = atomic_load(&g_canon_peak); in > pk && !atomic_compare_exchange_weak(&g_canon_peak, &pk, in);) {}
+    const uint64_t until = now_ns() + (uint64_t)atomic_load(&g_canon_spin_us) * 1000u;
+    while (now_ns() < until) {}
+    atomic_fetch_add(&g_canon_seen[index], 1);
+    atomic_fetch_sub(&g_canon_inflight, 1);
+    atomic_fetch_add(&g_canon_built, 1);
+}
+static void canon_reset(int spin_us) {
+    for (int i = 0; i < CANON_N; i++) atomic_store(&g_canon_seen[i], 0);
+    atomic_store(&g_canon_inflight, 0);
+    atomic_store(&g_canon_peak, 0);
+    atomic_store(&g_canon_built, 0);
+    atomic_store(&g_canon_after_stop, 0);
+    atomic_store(&g_canon_stopped, 0);
+    atomic_store(&g_canon_while_demand, 0);
+    atomic_store(&g_canon_spin_us, spin_us);
 }
 
 #include "nvk_gpl_warm.inc"
@@ -400,5 +432,50 @@ int main(void) {
         assert(nvk_shader_inflight() == 0);
     }
     printf("PASS Test 5 (50x rapid start+stop TSan)\n");
+
+    // ---- Test 6 (canon pool): 每份恰好一次、真的多路且不超池路数、首遇一直排队也照建（不走 GPL 的整体让路，12-18 真机饿死之鉴）、poll 读数 ----
+    atomic_store(&g_flag_workers, 1);     // GPL 路数开关给 1：配方池照样取大核上限
+    atomic_store(&g_demand_pending, 1);   // 全程压着首遇排队：配方池照样建完
+    canon_reset(2000);
+    size_t done = 99;
+    assert(nvk_gpl_warm_canon_poll(&done) == -1);
+    seq = atomic_load(&g_summary_seq);
+    assert(nvk_gpl_warm_canon(&g_canon_plan, CANON_N, NULL, NULL) == 1);
+    const int workers = g_gplw->workers_max;
+    assert(workers == g_gplw->cap_w && workers >= 1 && workers <= 4 && !atomic_load(&g_gplw_accepting));   // 配方池取大核上限、不看 GPL 路数开关；只建配方的池不收 GPL 成对着色器
+    wait_workers_done(seq);
+    assert(nvk_gpl_warm_canon_poll(&done) == 1 && done == CANON_N);
+    for (int i = 0; i < CANON_N; i++) assert(atomic_load(&g_canon_seen[i]) == 1);
+    assert(atomic_load(&g_canon_peak) <= workers && (workers == 1 || atomic_load(&g_canon_peak) >= 2));
+    assert(atomic_load(&g_canon_while_demand) == CANON_N);
+    atomic_store(&g_demand_pending, 0);
+    assert(summary_has("src=canon") && summary_has("canon=64/64") && summary_has("skip_reason=none"));
+    nvk_gpl_warm_stop();
+    assert(nvk_gpl_warm_canon_poll(&done) == -1 && !nvk_shader_inflight());
+    printf("PASS Test 6 (canon pool: workers=%d peak=%d built=%d each once, built through demand)\n",
+           workers, atomic_load(&g_canon_peak), atomic_load(&g_canon_built));
+
+    // ---- Test 7 (canon stop): 停局返回时没有一份在建，之后也不再建 ----
+    canon_reset(5000);
+    assert(nvk_gpl_warm_canon(&g_canon_plan, CANON_N, NULL, NULL) == 1);
+    for (int i = 0; i < 2000 && atomic_load(&g_canon_built) < 3; i++) usleep(1000);
+    assert(nvk_gpl_warm_canon_poll(&done) == 0 && done >= 3 && done < CANON_N);   // 还在建：未闲
+    nvk_gpl_warm_stop();
+    atomic_store(&g_canon_stopped, 1);
+    assert(!atomic_load(&g_canon_inflight));
+    const int at_stop = atomic_load(&g_canon_built);
+    usleep(30000);
+    assert(atomic_load(&g_canon_built) == at_stop && at_stop < CANON_N && !atomic_load(&g_canon_after_stop));
+    assert(!nvk_shader_inflight());
+    printf("PASS Test 7 (canon stop: built=%d of %d, none in flight after stop)\n", at_stop, CANON_N);
+
+    // ---- Test 8 (GPL pool present): 已有池时配方不交，响亮报，GPL 池不受影响 ----
+    canon_reset(0);
+    assert(nvk_gpl_warm_start(1, NULL, NULL) == 1);
+    struct gpl_warm_state *gp = g_gplw;
+    assert(nvk_gpl_warm_canon(&g_canon_plan, CANON_N, NULL, NULL) == 0 && g_gplw == gp && atomic_load(&g_canon_refused) == 1);
+    nvk_gpl_warm_stop();
+    assert(!atomic_load(&g_canon_built) && !nvk_shader_inflight());
+    printf("PASS Test 8 (canon refused while a GPL pool exists)\n");
     return 0;
 }

@@ -34,6 +34,11 @@ int nvk_gpl_warm_start(int have_programs, int (*stopping)(void *), void *user);
 void nvk_gpl_warm_seal(void);
 void nvk_gpl_warm_persist(void);
 void nvk_gpl_warm_stop(void);
+// 包内规范配方交同一个池建（不支持 GPL 的设备上起一个只建配方的池）：返回 1 = 已交；0 = 没交（本局不预建配方）。
+//   计划在 nvk_gpl_warm_stop 返回之后才能 nvk_gfx_warm_end。
+int nvk_gpl_warm_canon(struct nvk_gfx_warm_plan *plan, size_t count, int (*stopping)(void *), void *user);
+// *done = 已建完的配方份数；返回 1 = 池里各路都已退出（建完或停局），0 = 还在建，-1 = 没有池
+int nvk_gpl_warm_canon_poll(size_t *done);
 int nvk_gpl_warm_cap_from_freqs(const unsigned long *freqs, int ncpu);
 
 // 纯频点聚类算法（供 nvk_gpl_warm.inc 与宿主单测共享零重复实现）：
