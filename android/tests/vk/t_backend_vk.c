@@ -10938,7 +10938,8 @@ static void c89_midrun_save(const char *sdir) {
     nvn_gpu_rc rc6 = nvn_gpu_close(200000000ull, &e);
     double ms6 = c89_now_ms() - t0;
     CHECK(OK(rc6), "C89 ⑥ 后台写卡着时 close(200 ms) 应返回 OK（到期放弃这次写，不报超时）：%d %s", rc6.code, e.why);
-    CHECK(ms6 >= 150.0 && ms6 < 3000.0, "C89 ⑥ close 应等了后台写（算进 200 ms 截止时间）又没挂住 → 用了 %.0f ms（期望 150–3000）", ms6);
+    // 没挂住不卡墙钟上沿：close 要是没到期放弃、等着这次写，3.5 s 后放管道写完会改掉旧文件，下面「旧文件应原样」就红；这里只留下沿
+    CHECK(ms6 >= 150.0, "C89 ⑥ close 应等了后台写（算进 200 ms 截止时间）→ 只用了 %.0f ms（期望 ≥ 150）", ms6);
     atomic_store(&ub.go, 1);
     struct c89_dir x6 = c89_scan(d6);
     CHECK(c89_same_file(&a6, &x6), "C89 ⑥ 放弃这次写后旧文件应原样（大小 / 修改时间 / 内容不变）");

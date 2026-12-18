@@ -1,5 +1,6 @@
 #include "wsi_lease.h"
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -107,8 +108,10 @@ int main(void) {
 
     // Revoking a generation the render thread never took returns at once.
     CHECK(s2a_wsi_offer(l, &w2) == 3);
-    long long start = now_ms();
-    CHECK(s2a_wsi_revoke(l, 1000) == 0 && now_ms() - start < 50);
+    // Judged by the event, not "< 50 ms" (load made such bounds go red): with a ~24-day timeout and nobody
+    // ever signalling `released`, a revoke that waited here would never return (the step timeout fails it).
+    CHECK(s2a_wsi_revoke(l, INT_MAX) == 0);
+    long long start;
 
     // A render thread that does not let go: the revoke times out (never reported as released).
     CHECK(s2a_wsi_offer(l, &w2) == 4);
@@ -175,8 +178,10 @@ int main(void) {
     s2a_wsi_peek(l, &s);
     CHECK(s.window == NULL && s.generation == 1 && s.revision == 1 && s.width == 2712 && s.transform == 8);
     CHECK(atomic_load(&retains) == before);
-    long long t0 = now_ms();
-    CHECK(s2a_wsi_revoke(l, 1000) == 0 && now_ms() - t0 < 100);   // nothing held: no wait
+    // Nothing held: no wait. Judged by the event, not a wall-clock bound (load made "< 100 ms" go red):
+    // the timeout is ~24 days and nobody ever signals `released`, so an implementation that waits
+    // whenever nothing is held never returns here and the test's own step timeout fails it.
+    CHECK(s2a_wsi_revoke(l, INT_MAX) == 0);
     s2a_wsi_peek(l, &s);
     CHECK(s.window == NULL && s.width == 2712 && s.height == 1220 && s.refresh_hz == 120.0f);
     s2a_wsi_destroy(l);
