@@ -137,8 +137,15 @@ s2a_gate_note "🔴 门禁找不到 JDK 17 的 javac"; exit 1'''
         result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         # 成功也打一行射程（跑了几步、红几步），在标准输出；标准错误保持为空
-        self.assertEqual(result.stdout.strip().splitlines(), ['ok', '子项 bash -c echo ok 0 秒', '子项用时前 10（秒）：', '  0\tbash -c echo ok',
-                                                               '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）'])
+        #   计时取 $SECONDS 整秒差：echo 跨一个秒边界就记 1 秒（12-17 门禁机上记成 1 秒），同 test_each_child_is_timed… 给 1 秒余量
+        lines = result.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 5, lines)
+        self.assertEqual(lines[0], 'ok')
+        self.assertIn(lines[1], ('子项 bash -c echo ok 0 秒', '子项 bash -c echo ok 1 秒'))
+        self.assertEqual(lines[2], '子项用时前 10（秒）：')
+        self.assertIn(lines[3], ('  0\tbash -c echo ok', '  1\tbash -c echo ok'))
+        self.assertEqual(lines[3].split('\t')[0].strip(), lines[1].split()[-2], '用时表与子项行记的秒数要一致')
+        self.assertEqual(lines[4], '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）')
         self.assertEqual(result.stderr, '')
 
     def test_each_child_is_timed_and_slowest_listed_first(self):
