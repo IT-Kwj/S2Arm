@@ -52,6 +52,7 @@ static _Atomic int g_steal_active;   // 在 g_q_mu 下接管，构建和结果�
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
 static _Atomic int g_workers;
 static _Atomic int g_test_workers;
+static _Atomic int g_test_after_build_ms;
 #endif
 static struct dem_worker g_w[NVK_DEMAND_MAX_WORKERS];
 static pthread_mutex_t g_q_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -80,7 +81,10 @@ static _Atomic uint64_t g_gen;
 static _Atomic int g_fu_reflection;
 int nvk_fu_reflect_on(void) { return atomic_load_explicit(&g_fu_reflection, memory_order_relaxed); }
 static int dem_gen_live(uint64_t gen) { return atomic_load_explicit(&g_gen, memory_order_acquire) == gen; }
+// 一笔活结束（建成 / 失败）：先从首遇在编计数里减掉，再发布。等方从发布醒来时计数已不含这笔；
+//   原先 worker / 提交线程在 dem_build 返回后才减，等方能读到「已建成但还在编」（12-17 门禁 ASan 遍读到 1）
 static void dem_publish(uint64_t gen, int h, void *obj, int code, const char *why) {
+    atomic_fetch_sub_explicit(&g_pend, 1, memory_order_release);
     pthread_mutex_lock(&g_life_mu);   // start 在这把锁下换代 + reset：判代号与发布之间不会插进换代
     if (atomic_load_explicit(&g_accepting, memory_order_acquire) && dem_gen_live(gen)) {
         nvk_pp_publish(&g_pp, h, obj, code, why);
@@ -153,7 +157,7 @@ static int dem_build_fail(uint64_t gen, int h, int code, const char *message, ch
 static int dem_build(int h, nvn_gpu_pipe *out, char *why, size_t why_cap) {
     struct dem_job j = g_jobs[h];   // 入队前写好，取到后独占读
     g_jobs[h].used = 0;
-    if (!dem_gen_live(j.gen)) return 2;   // 上一局的活：不建、不发布
+    if (!dem_gen_live(j.gen)) { atomic_fetch_sub_explicit(&g_pend, 1, memory_order_release); return 2; }   // 上一局的活：不建、不发布
     const struct rp_prog *prog = NULL;
     int br = rp_shader_prog_borrow(j.ident, &prog);
     if (br == 0) {
@@ -206,8 +210,11 @@ static void *dem_main(void *arg) {
         int h = uqn > 0 ? q_pop_locked(uq, &uqh, &uqn) : q_pop_locked(q, &qh, &qn);
         g_jobs[h].qstate = DEM_Q_NONE;
         pthread_mutex_unlock(&g_q_mu);
-        dem_build(h, NULL, NULL, 0);
-        atomic_fetch_sub_explicit(&g_pend, 1, memory_order_relaxed);
+        dem_build(h, NULL, NULL, 0);   // 在编计数在 dem_build 里（发布前）减
+#if defined(S2A_NVN_PIPE_DEMAND_TEST)
+        { int ms = atomic_load_explicit(&g_test_after_build_ms, memory_order_acquire);
+          if (ms > 0) { struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L}; nanosleep(&ts, NULL); } }
+#endif
     }
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
     atomic_fetch_sub_explicit(&g_workers, 1, memory_order_release);
@@ -368,6 +375,7 @@ void nvn_vk_pipe_demand_test_set_on(int on) {
     atomic_store_explicit(&g_test_on, on ? 1 : 0, memory_order_release);
 }
 
+void nvn_vk_pipe_demand_test_set_after_build_ms(int ms) { atomic_store_explicit(&g_test_after_build_ms, ms, memory_order_release); }
 void nvn_vk_pipe_demand_test_set_workers(int n) {
     atomic_store_explicit(&g_test_workers, n, memory_order_release);
 }
@@ -564,8 +572,7 @@ int nvn_vk_pipe_demand_claim(const nvn_gpu_pipe_desc *d, const uint8_t prog_iden
     int h = dem_claim_queued(&key, gen);
     if (h < 0) return 1;
 
-    int ret = dem_build(h, out, why, why_cap);
-    atomic_fetch_sub_explicit(&g_pend, 1, memory_order_relaxed);
+    int ret = dem_build(h, out, why, why_cap);   // 在编计数在 dem_build 里（发布前）减
     if (!dem_gen_live(gen)) {
         *out = NULL;
         if (why && why_cap) snprintf(why, why_cap, "会话已停止");
@@ -610,7 +617,7 @@ int nvn_vk_pipe_demand_marks(const nvn_gpu_pipe_desc *d, const uint8_t prog_iden
     return nvk_pp_marks(&g_pp, &key, dem_eq, late, stuck);
 }
 
-long nvn_vk_pipe_demand_pending(void) { return atomic_load_explicit(&g_pend, memory_order_relaxed); }
+long nvn_vk_pipe_demand_pending(void) { return atomic_load_explicit(&g_pend, memory_order_acquire); }
 
 void nvn_vk_pipe_demand_stats(struct nvn_pipe_demand_stats *out) {
     if (!out) return;

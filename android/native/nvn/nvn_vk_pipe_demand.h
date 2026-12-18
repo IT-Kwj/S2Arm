@@ -44,6 +44,7 @@ int  nvn_vk_pipe_demand_test_lifecycle_busy(void);
 int  nvn_vk_pipe_demand_test_lock_lifecycle(void);
 void nvn_vk_pipe_demand_test_unlock_lifecycle(void);
 void nvn_vk_pipe_demand_test_set_workers(int n);   // >0 时代替 debug.s2a.nvk_pipe_workers（下一次 start 生效）
+void nvn_vk_pipe_demand_test_set_after_build_ms(int ms);   // >0：worker 建完一笔、回到取活前停这么久（把「发布」与之后的步骤拉开，竞争必现）
 #endif
 int  nvn_vk_pipe_demand_on(void);
 
