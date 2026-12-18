@@ -338,6 +338,7 @@
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramInfo.cs
+文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/SwitchFormation.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/TailChainFlattening.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/TextureDefinition.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/SupportBuffer.cs
