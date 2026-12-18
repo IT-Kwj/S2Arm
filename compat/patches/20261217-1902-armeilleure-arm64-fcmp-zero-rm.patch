@@ -1,0 +1,16 @@
+diff --git a/src/ARMeilleure/CodeGen/Arm64/CodeGeneratorIntrinsic.cs b/src/ARMeilleure/CodeGen/Arm64/CodeGeneratorIntrinsic.cs
+index e7871289bf7fd5a18c79645920420c9ebc89e93b..c3192e63c4f891bbb3f8f775a91086156f4e5cb4 100644
+--- a/src/ARMeilleure/CodeGen/Arm64/CodeGeneratorIntrinsic.cs
++++ b/src/ARMeilleure/CodeGen/Arm64/CodeGeneratorIntrinsic.cs
+@@ -445,8 +445,10 @@ namespace ARMeilleure.CodeGen.Arm64
+ 
+             if (rm.Kind == OperandKind.Constant && rm.Value == 0)
+             {
++                // FCMP/FCMPE <n>, #0.0: the Rm field is should-be-zero. Encoding Rn there is CONSTRAINED UNPREDICTABLE;
++                // Apple cores ignore it, HiSilicon cores raise UNDEFINED (SIGILL whenever Rn is not register 0).
+                 instruction |= 0b1000;
+-                rm = rn;
++                rm = Operand.Factory.Register(0, RegisterType.Vector, rn.Type);
+             }
+ 
+             context.Assembler.WriteInstructionRm16NoRet(instruction, rn, rm);
