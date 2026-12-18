@@ -106,6 +106,6 @@ run_mut M3-fill-tab-1024 nvn_vk_dq.inc \
 run_mut M4-drop-dq-timed nvn_vk_dq.inc \
     'if (h->op < OP_N) {' \
     'if (0 && h->op < OP_N) { (void)dt;' \
-    'c6b top3 missing fill OP'
+    'c6b top3 has no timed DQ op'
 
 exit "$failed"
