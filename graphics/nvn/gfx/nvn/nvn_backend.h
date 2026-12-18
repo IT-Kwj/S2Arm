@@ -164,6 +164,7 @@ typedef struct {
     size_t caps_record_bytes;
     const char *cache_dir;   // 管线 / 着色器二进制缓存目录；NULL = 不落盘。后端有界维护、收尾时写，不逐帧写盘，不提供公共 checkpoint
     const char *app_label;
+    const char *diag_dir;    // 诊断输出目录（诊断开关落盘，如安卓 nvk_spv_dump）；NULL = 不写诊断文件。平台层给，后端不反查平台层
 } nvn_gpu_open_desc;
 // 接管平台层已建好的设备与队列（单队列、单队列族，首版不扩多队列）。先后：平台 Prepare（建设备 / 选 profile）→ nvn_gpu_open → 平台给窗口 → nvn_gpu_surface_attach。
 // 语义：进程内同时只有一个打开着的后端；重复调用返回 NVN_GPU_E_ORDER。不拥有 host_device 的寿命（close 不销毁它，交还平台）。

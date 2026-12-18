@@ -77,6 +77,7 @@
 #include "nvn_vk_pipe_warm.h"     // 预热清单：warm 标记 / 命中计数的口径
 #include "nvk_atomic_file.h"       // 跨局清单原子落盘（rp_pre / teximg_pre 共用；见头文件）
 #include "nvn_vk_pipe_diag.h"     // 计算管线现建慢行的文本（带阶段键与出库标记）
+#include "nvn_vk_spv_dump.h"      // 诊断：按程序键导出交给驱动的 SPIR-V（nvk_spv_dump，缺省关）
 #include "nvn_vk_driver_cache.h"   // 驱动管线缓存的落盘文件层（见「驱动管线缓存」一节）
 #include "nvn_vk_gfx_warm.h"
 #include "nvn_fmt_info.h"
@@ -4574,6 +4575,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     struct s2a_vk_device *dev = d->host_device;
     if (!dev->instance || !dev->physical || !dev->device || !dev->queue)
         return fail(err, NVN_GPU_E_ARG, "host_device 不是已建好的 Vulkan 设备上下文");
+    nvk_spv_dump_set_dir(d->diag_dir);   // 诊断目录由平台层经开后端描述交进来（nvk_spv_dump 落盘用）
 
     memset(&g, 0, sizeof g);
     diag_open();
@@ -7632,6 +7634,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             sh->late_depth_safe = !sh->late_depth_facts &&
                 nvk_late_depth_rewrite(ci.pCode, words, sh->entry, NULL, NULL) == 1;
         }
+        nvk_spv_dump(sh->src_key, s->stage, "base", ci.pCode, ci.codeSize);   // 装载时改写全做完、交给驱动的那一份
         VkResult module_result = vkCreateShaderModule(g.d, &ci, NULL, &sh->mod);
         if (module_result == VK_SUCCESS) sh->xfb = spv_declares_xfb(ci.pCode, ci.codeSize);
         // 鸿蒙（Maleoon 916 阶段接口实际 12 槽，点大小占 1 槽）：顶点模块另备一份不带点大小的，建管线时不画点就用它。
@@ -7642,6 +7645,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             if (ps) {
                 const VkShaderModuleCreateInfo ps_ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                     .pCode = ps, .codeSize = (size_t)ps_words * sizeof *ps};
+                nvk_spv_dump(sh->src_key, sh->stage, "nops", ps_ci.pCode, ps_ci.codeSize);
                 if (vkCreateShaderModule(g.d, &ps_ci, NULL, &sh->mod_no_ps) != VK_SUCCESS) sh->mod_no_ps = VK_NULL_HANDLE;
                 free(ps);
             } else if (strcmp(ps_why, "no PointSize member")) {
@@ -8661,6 +8665,7 @@ static nvn_gpu_rc float_blend_nan_module(const struct nvn_gpu_shader_s *sh, uint
             const VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 .pCode = patched.words, .codeSize = patched.count * sizeof *patched.words};
             VkShaderModule module = VK_NULL_HANDLE;
+            nvk_spv_dump(sh->src_key, sh->stage, "nanblend", ci.pCode, ci.codeSize);
             VkResult vr = vkCreateShaderModule(g.d, &ci, NULL, &module);
             free(patched.words);
             if (vr != VK_SUCCESS) {
@@ -8717,6 +8722,7 @@ static nvn_gpu_rc late_depth_module(struct nvn_gpu_shader_s *sh, int blend, int 
             const VkShaderModuleCreateInfo ci = {.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 .pCode=words, .codeSize=count * sizeof *words};
             VkShaderModule module = VK_NULL_HANDLE;
+            nvk_spv_dump(sh->src_key, sh->stage, blend ? "latedepth_nan" : "latedepth", ci.pCode, ci.codeSize);
             VkResult vr = vkCreateShaderModule(g.d, &ci, NULL, &module);
             if (vr == VK_SUCCESS) guard->late_module[blend] = module;
             else r = fail(err, pipe_vk_res_code(vr, NVN_GPU_E_COMPILE), "深度替换：vkCreateShaderModule 失败（%d）", (int)vr);
@@ -13509,6 +13515,7 @@ static VkPipeline half_store_compute_pipeline(struct nvn_gpu_cmd_s *c, struct nv
         .pCode = words,
     };
     VkShaderModule module;
+    if (p->cshader) nvk_spv_dump(p->cshader->src_key, NVN_GPU_SH_CS, "half_store", ci.pCode, ci.codeSize);
     VkResult result = vkCreateShaderModule(g.d, &ci, NULL, &module);
     if (result == VK_SUCCESS) {
         result = cpipe_create_handle(module, p->cshader->entry, p->layout, &variant->pipeline);
