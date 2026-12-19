@@ -25519,8 +25519,8 @@ static void nvn_mem_detail(unsigned long long frame) {
     last = frame;
     @autoreleasepool {
         uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        enum { MU_LIVE, MU_GHOST, MU_ALIAS, MU_POOLS, MU_VIEWS, MU_RESIDENCY, MU_DEFERRED, MU_UPLOAD, MU_ARENAS, MU_BANKS, MU_ALLOCATORS, MU_N };
-        const char *names[MU_N] = {"live", "ghost", "alias", "pools", "views", "residency", "deferred", "upload", "arenas", "banks", "command-allocators"};
+        enum { MU_LIVE, MU_GHOST, MU_ALIAS, MU_POOLS, MU_VIEWS, MU_RESIDENCY, MU_DEFERRED, MU_UPLOAD, MU_ARENAS, MU_BANKS, MU_ALLOCATORS, MU_HEAPS, MU_N };
+        const char *names[MU_N] = {"live", "ghost", "alias", "pools", "views", "residency", "deferred", "upload", "arenas", "banks", "command-allocators", "heaps"};
         NSHashTable *snap[MU_N]; for (int k = 0; k < MU_N; k++) snap[k] = nvn_mem_account_snapshot();
         NSHashTable *owners[3]; for (int m = 0; m < 3; m++) owners[m] = nvn_mem_account_snapshot();
         pthread_mutex_lock(&g_smu);
@@ -25567,6 +25567,19 @@ static void nvn_mem_detail(unsigned long long frame) {
         // Submit-owned main/upload slots; present slots are initialized before the queue starts.
         for (int i = 0; i < g_alloc_n; i++) if (g_alloc4[i]) [snap[MU_ALLOCATORS] addObject:g_alloc4[i]];
         for (int i = 0; i < 3; i++) { if (g_up_alloc4[i]) [snap[MU_ALLOCATORS] addObject:g_up_alloc4[i]]; if (g_present_alloc4[i]) [snap[MU_ALLOCATORS] addObject:g_present_alloc4[i]]; }
+        // 堆（12-18）：稀疏贴图的块存储与等待复用的回收堆不在上面哪张表里（驻留集只收堆里的贴图或直接按堆提交），原先整块漏算。
+        //   稀疏堆 = 共享块堆（nvn_stex.inc，记放了块的页）+ 每张稀疏贴图自己的堆（nvn_sparse_tex.inc，挂在贴图上）
+        NSHashTable *sparse = nvn_mem_account_snapshot();
+        NSMapTable *heap_used = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory capacity:0];
+        os_unfair_lock_lock(&g_rh_lk);
+        for (unsigned i = 0; i < g_rh_n; i++) if (g_rh[i].heap) [snap[MU_HEAPS] addObject:(__bridge id)g_rh[i].heap];
+        os_unfair_lock_unlock(&g_rh_lk);
+        pthread_mutex_lock(&g_stx_mu);
+        for (unsigned i = 0; i < g_stx_nheaps; i++) { stx_heap *h = g_stx_heaps[i]; if (!h || !h->heap) continue;
+            uint64_t used = 0; for (unsigned k = 0; k < STX_HEAP_PAGES; k++) if (h->ref[k]) used += STX_TILE;
+            id o = (__bridge id)h->heap; [snap[MU_HEAPS] addObject:o]; [sparse addObject:o]; [heap_used setObject:@(used) forKey:o]; }
+        pthread_mutex_unlock(&g_stx_mu);
+        for (int k = 0; k < MU_HEAPS; k++) for (id o in snap[k]) { id<MTLHeap> sh = objc_getAssociatedObject(o, &g_sp_heap_key); if (sh) { [snap[MU_HEAPS] addObject:sh]; [sparse addObject:sh]; } }
         // mincore does not dereference guest memory; an unmapped snapshot range is reported unknown.
         uint64_t pool_resident = 0; unsigned pool_unknown = 0; size_t page = (size_t)getpagesize();
         for (NSArray<NSNumber *> *range in pool_ranges) {
@@ -25600,7 +25613,7 @@ static void nvn_mem_detail(unsigned long long frame) {
             g[0] = @([g[0] unsignedLongLongValue] + bytes); g[1] = @([g[1] unsignedLongLongValue] + 1); grouped_bytes += bytes;
         }
         for (NSString *key in groups) MLOG("[mem_detail_roots] F%llu %s bytes=%llu count=%llu", frame, key.UTF8String, groups[key][0].unsignedLongLongValue, groups[key][1].unsignedLongLongValue);
-        MLOG("[mem_detail_roots] F%llu grouped_bytes=%llu counted_bytes=%llu owner_bits=live:1,ghost:2,alias:4,pools:8,views:16,residency:32,deferred:64,upload:128,arenas:256,banks:512,command-allocators:1024; capacity queries,not physical residency or permission to evict", frame, (unsigned long long)grouped_bytes, (unsigned long long)all.bytes);
+        MLOG("[mem_detail_roots] F%llu grouped_bytes=%llu counted_bytes=%llu owner_bits=live:1,ghost:2,alias:4,pools:8,views:16,residency:32,deferred:64,upload:128,arenas:256,banks:512,command-allocators:1024,heaps:2048; capacity queries,not physical residency or permission to evict", frame, (unsigned long long)grouped_bytes, (unsigned long long)all.bytes);
         uint64_t gpu = g_dev.currentAllocatedSize, footprint = 0, available = 0;
         task_vm_info_data_t info; mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) footprint = info.phys_footprint;
@@ -25613,6 +25626,44 @@ static void nvn_mem_detail(unsigned long long frame) {
              frame, (unsigned long long)all.bytes, (unsigned long)all.buffers, (unsigned long long)all.bufferBytes, (unsigned long)all.textures, (unsigned long long)all.textureBytes, (unsigned long)all.heaps, (unsigned long long)all.heapBytes, (unsigned long)all.others, (unsigned long long)all.otherBytes,
              (unsigned long)all.duplicateReferences, (unsigned long)all.ignored, (unsigned long long)gpu, (long long)residual, (unsigned long long)footprint, (unsigned long long)available, (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begin) / 1000));
         MLOG("[mem_detail] F%llu no_copy_mapped_logical_bytes=%llu no_copy_resident_virtual_range_bytes=%llu unknown_ranges=%u; ranges may alias physical pages,never add to allocation-object totals", frame, (unsigned long long)pool_mapped, (unsigned long long)pool_resident, pool_unknown);
+        // 按类拆 + 前 10 大（nvn_mem_account.inc nvn_mem_cls / nvn_mem_tag）。驻留：共享缓冲按 contents 逐页 mincore（在内存的页；零拷贝池的页就是游戏内存）；
+        //   私有对象（贴图 / 私有缓冲 / 堆）Metal 不给逐页数，没被丢弃按已分配计、已丢弃（可丢弃状态 Empty）计 0。稀疏堆另报放了块的字节（共享块堆按页表算，其余不知道记 -）
+        {   enum { TOPN = 10 }; nvn_mem_top_ent top[TOPN]; memset(top, 0, sizeof top);
+            uint64_t cb[NVN_MEMCLS_N] = {0}, cr[NVN_MEMCLS_N] = {0}, cn[NVN_MEMCLS_N] = {0}, sp_used = 0, pool_b = 0;
+            NSMapTable *res_of = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory capacity:0];
+            for (id root in all.roots) {
+                unsigned kind = 0; if (!nvn_mem_account_root(root, &kind)) continue;
+                uint64_t bytes = [[all.allocationBytes objectForKey:root] unsignedLongLongValue], res = bytes;
+                if ([root respondsToSelector:@selector(setPurgeableState:)] && [(id<MTLResource>)root setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty) res = 0;
+                else if (kind == NVN_MEM_BUFFER && ((id<MTLBuffer>)root).storageMode != MTLStorageModePrivate) {
+                    id<MTLBuffer> b = root; uint64_t len = b.length; size_t pages = (size_t)((len + page - 1) / page); char *vec = pages && pages <= 8 * 1024 * 1024 ? malloc(pages) : NULL;
+                    if (vec && b.contents && !mincore(b.contents, (size_t)len, vec)) { res = 0; for (size_t j = 0; j < pages; j++) if (vec[j] & 1) res += page; }
+                    free(vec); }
+                unsigned c = nvn_mem_cls(kind, [sparse containsObject:root]);
+                cb[c] += bytes; cr[c] += res; cn[c]++; [res_of setObject:@(res) forKey:root];
+                if (c == NVN_MEMCLS_SPHEAP) sp_used += [[heap_used objectForKey:root] unsignedLongLongValue];
+                if ([[all.owners objectForKey:root] unsignedLongLongValue] & NVN_MO_POOLS) pool_b += bytes;
+                nvn_mem_top_put(top, TOPN, bytes, root);
+            }
+            MLOG("[mem_split] F%llu Metal 按类（已分配 / 驻留 MB）：贴图 %llu 个 %llu / %llu；缓冲 %llu 个 %llu / %llu（其中零拷贝池 %llu MB，存储就是游戏内存）；放置堆 %llu 个 %llu / %llu；"
+                 "稀疏堆 %llu 个 %llu / %llu（共享块堆放了块的 %llu MB）；其他 %llu 个 %llu / %llu；Metal 计已分配 %llu MB", frame,
+                 cn[0], cb[0] >> 20, cr[0] >> 20, cn[1], cb[1] >> 20, cr[1] >> 20, pool_b >> 20, cn[2], cb[2] >> 20, cr[2] >> 20,
+                 cn[3], cb[3] >> 20, cr[3] >> 20, sp_used >> 20, cn[4], cb[4] >> 20, cr[4] >> 20, (unsigned long long)(gpu >> 20));
+            for (int i = 0; i < TOPN && top[i].obj; i++) { id o = top[i].obj; unsigned kind = 0; nvn_mem_account_root(o, &kind);
+                unsigned c = nvn_mem_cls(kind, [sparse containsObject:o]); uint64_t owners = [[all.owners objectForKey:o] unsignedLongLongValue];
+                char own[160]; int ol = 0; own[0] = 0; for (int k = 0; k < MU_N && ol < (int)sizeof own; k++) if (owners & (1ull << k)) ol += snprintf(own + ol, sizeof own - ol, "%s%s", ol ? "," : "", names[k]);
+                char desc[200]; int rt = 0;
+                if (kind == NVN_MEM_TEXTURE) { id<MTLTexture> t = o; rt = (t.usage & MTLTextureUsageRenderTarget) != 0;
+                    snprintf(desc, sizeof desc, "%lux%lux%lu 层 %lu 级 %lu 格式 %lu 存储 %lu usage %#lx", (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth,
+                             (unsigned long)t.arrayLength, (unsigned long)t.mipmapLevelCount, (unsigned long)t.pixelFormat, (unsigned long)t.storageMode, (unsigned long)t.usage); }
+                else if (kind == NVN_MEM_BUFFER) snprintf(desc, sizeof desc, "长 %llu 存储 %lu", (unsigned long long)((id<MTLBuffer>)o).length, (unsigned long)((id<MTLBuffer>)o).storageMode);
+                else if (kind == NVN_MEM_HEAP) { id h = [heap_used objectForKey:o];
+                    if (h) snprintf(desc, sizeof desc, "堆类型 %ld 放了块的 %llu MB", (long)((id<MTLHeap>)o).type, [h unsignedLongLongValue] >> 20);
+                    else snprintf(desc, sizeof desc, "堆类型 %ld 放了块的 -", (long)((id<MTLHeap>)o).type); }
+                else snprintf(desc, sizeof desc, "-");
+                MLOG("[mem_top] F%llu #%d %s %llu MB 驻留 %llu MB：%s 用途=%s 属主=%s", frame, i + 1, nvn_memcls_name[c], top[i].bytes >> 20,
+                     [[res_of objectForKey:o] unsignedLongLongValue] >> 20, desc, nvn_mem_tag(c, rt, owners), own[0] ? own : "-"); }
+        }
 
     }
     return;
