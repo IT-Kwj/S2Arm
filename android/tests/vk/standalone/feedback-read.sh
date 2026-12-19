@@ -4,7 +4,8 @@
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑（run.sh 末段 for 循环），单独跑用 run.sh --<名>
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
-out="$repo/build/vk-feedback-read"
+# 带参数的跑法（别的夹具 exec 进来）各用自己的输出目录：run.sh 并行跑夹具，同一目录里的 test / 着色器 / 日志会被另一跑法覆盖
+out="$repo/build/vk-feedback-read${1:+-${1#--}}"
 mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}"
 : "${S2A_VK_LAYER_DIR:?validation required}"
