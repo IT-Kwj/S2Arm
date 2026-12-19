@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 门禁：模拟机型档的分片（.github/workflows/android-vk.yml 的 matrix.shard × sim_tiers.sh --list）。不要 Vulkan，任何系统都能跑。期望手写：
-# ① 各片合起来 =（基线 + profiles 里定义的每一档）×（主套件 + standalone/ 下每个独立夹具），一格不少、一格不重；
-#    例外：no_depth_clamp 只归主套件（夹具里有依赖深度夹取的对照）
+# ① 各片合起来 =（基线 + profiles 里定义的每一档）×（主套件 + standalone/ 下每个独立夹具），一格不少、一格不重
 # ② 负对照：名单里去掉一片、重复一片，① 的比对都要红
 # ③ 写错的片名（旧写法 7/8、k 不小于 n）退 64，不当成「全跑」或「不跑」
 # ④ 独立夹具凡自己设了校验层的，最后一次设完之后都引了 profile_env.sh，否则模拟层被盖掉、15 档等于把基线重跑 15 遍（12-13：79 个全漏）；负对照：删掉引用、引在前面都要点名
@@ -14,7 +13,7 @@ ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 shards=$(sed -n 's/^ *shard: \[\(.*\)\]$/\1/p' "$repo/.github/workflows/android-vk.yml" | tr -d ' ' | tr ',' ' ')
 # 期望表不经 sim_tiers / run.sh：档名从 profiles 的 json 取，夹具从目录取
 tiers="基线 $(grep -o '"VP_S2A_SIM_[a-z0-9_]*"' "$here/profiles/s2a_sim_tiers.json" | tr -d '"' | sed 's/^VP_S2A_SIM_//' | sort -u | tr '\n' ' ')"
-for t in $tiers; do echo "$t main"; [ "$t" != no_depth_clamp ] || continue; for f in "$here"/standalone/*.sh; do f=${f##*/}; echo "$t ${f%.sh}"; done; done | sort > "$T/want"
+for t in $tiers; do echo "$t main"; for f in "$here"/standalone/*.sh; do f=${f##*/}; echo "$t ${f%.sh}"; done; done | sort > "$T/want"
 cover() { local s; for s in "$@"; do S2A_SIM_SHARD=$s bash "$here/sim_tiers.sh" --list || echo "坏片 $s"; done | sort; }
 cover $shards > "$T/got"
 n=$(wc -l < "$T/want" | tr -d ' ')

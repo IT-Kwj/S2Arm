@@ -5,7 +5,7 @@
 # 档的定义在 android/tests/vk/profiles/s2a_sim_tiers.json：只按 Vulkan 规范的特性名 / 格式名手写，不含任何设备报告数据。
 #
 # 用法：
-#   bash android/tests/vk/sim_tiers.sh            # 基线 + 全部模拟档 + 负对照
+#   bash android/tests/vk/sim_tiers.sh            # 基线 + 全部模拟档
 #   bash android/tests/vk/sim_tiers.sh no_bc ...  # 只跑点名的档（基线照跑）
 #   bash android/tests/vk/sim_tiers.sh --list     # 只列这一片要跑什么（每行「档 部分」），不跑
 # 环境：
@@ -51,10 +51,8 @@ if [ -n "${S2A_SIM_SHARD:-}" ]; then
         for i in "${!want[@]}"; do [ $(((i + 1) % shard_n)) -ne "$shard_k" ] || picked+=("${want[$i]}"); done
         want=(${picked[@]+"${picked[@]}"})
         [ "$shard_k" -eq 0 ] || run_baseline=0
-    else   # no_depth_clamp 归主套件（设备能建、整套契约照跑）；夹具里有依赖深度夹取的对照，不在这一档重跑（退化由 gpl-eds --no-depth-clamp 核）
-        part=fixtures:$shard_k/$shard_n; picked=()
-        for t in "${want[@]}"; do [ "$t" = no_depth_clamp ] || picked+=("$t"); done
-        want=(${picked[@]+"${picked[@]}"})
+    else
+        part=fixtures:$shard_k/$shard_n
     fi
     [ -n "$list" ] || echo "分片 ${S2A_SIM_SHARD}：基线$([ "$run_baseline" -eq 1 ] && echo 跑 || echo 不跑)，档 ${want[*]:-（无）}"
 fi

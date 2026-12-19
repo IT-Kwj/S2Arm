@@ -193,7 +193,9 @@ static void check_gpl_fs_ds_ri(const char *tag) {
 }
 
 static void run_main_suite(const char *shader_dir, const char *mode) {
-    const int no_dclamp  = !strcmp(mode, "--no-depth-clamp");   // 设备当作没有 depthClamp：要夹深度的管线按不夹建
+    // 设备没有 depthClamp（模拟机型档 no_depth_clamp 真没有，或 --no-depth-clamp 把这一位清掉）：要夹深度的管线按不夹建。
+    //   期望跟设备事实走，不跟参数走：同一夹具在缺这项特性的机型档上照常绿。
+    const int no_dclamp  = !g_dev.depth_clamp_enabled;
     const int mode_on    = !strcmp(mode, "--gpl-eds-on") || no_dclamp;
     const int mode_off   = !strcmp(mode, "--gpl-eds-off") || !strcmp(mode, "--driver-default");
     const int mode_nogpl = !strcmp(mode, "--no-gpl");
