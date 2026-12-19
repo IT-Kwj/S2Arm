@@ -108,6 +108,7 @@ final class GameInstall {
         long storedBytes, sharedBytes;   // copied in this time / already stored (unchanged files)
         boolean linked;                  // revision files are hard links to shared objects (else plain copies)
         String inPlaceRoot;              // 原地来源的根（内容没复制），否则 null
+        String retiredTitleId;           // 旧应用号安装目录迁到程序本体号后删掉的旧号（没有迁移 = null）
         Result(String titleId, String contentRoot, String previousContentRoot, GamePack.Info info, boolean alreadyActive) {
             this.titleId = titleId; this.contentRoot = contentRoot; this.previousContentRoot = previousContentRoot;
             this.info = info; this.alreadyActive = alreadyActive;
@@ -295,12 +296,20 @@ final class GameInstall {
         List<GamePack.Entry> entries = GamePack.readIndex(manifest, index);
         String contentRoot = "sha256-" + GamePack.sha256(index);
 
-        // The title id names the directory, so read control.nacp first (checked against the index like every file).
+        // The title id names the directory: package identity comes from exefs/main.npdm (same as Apple, #3306),
+        // falling back to control.nacp 0x3038 when the NPDM is unreadable (legacy fixtures).
         GamePack.Info info = new GamePack.Info();
-        GamePack.describe(info, verified(source, entry(entries, "ctl/control.nacp")));
-        // 只锁这一款（不堵门）：别的游戏在跑不挡本款导入；本款正在跑 / 正在装才报忙
-        try (GameStorage lease = GameStorage.acquireIn(library, info.titleId)) {
-            return installLocked(library, source, progress, linker, manifest, index, artifact, entries, contentRoot, info);
+        GamePack.describe(info, verified(source, entry(entries, "ctl/control.nacp")),
+            verifiedIfPresent(source, entries, "exefs/main.npdm"));
+        // 只锁这一款（不堵门）：别的游戏在跑不挡本款导入；本款正在跑 / 正在装才报忙。
+        // 旧包按应用号装、存档也按旧号存；新包按程序本体号装时同时锁旧号（旧款正在跑就先等它退出），激活后迁存档并收旧目录。
+        String oldTitle = info.controlTitleId;
+        boolean migrate = oldTitle != null && !oldTitle.isEmpty() && !oldTitle.equals(info.titleId);
+        try (GameStorage lease = GameStorage.acquireIn(library, info.titleId);
+             GameStorage oldLease = migrate ? GameStorage.acquireIn(library, oldTitle) : null) {
+            Result result = installLocked(library, source, progress, linker, manifest, index, artifact, entries, contentRoot, info);
+            if (migrate) migrateIdentity(library, info, result);
+            return result;
         }
     }
 
@@ -433,6 +442,55 @@ final class GameInstall {
             }
         }
         return delta;
+    }
+
+    // 旧安卓包按 control.nacp 应用号安装，存档根也在旧号下；新包按程序本体号（#3306）安装时把旧安装目录与存档迁到新号。
+    // 只有旧目录的 exefs/main.npdm 程序号确实等于新号才删旧目录；旧包在跑时外层已拿不到旧号锁，不会走到这里。
+    private static void migrateIdentity(File library, GamePack.Info info, Result result) throws IOException {
+        String oldTitle = info.controlTitleId, newTitle = info.titleId;
+        if (oldTitle == null || oldTitle.isEmpty() || oldTitle.equals(newTitle)) return;
+        // 先迁存档根 user/0/saves/<titleId>（含 ryujinx-android 里的存档、mod、金手指与缓存）和存档事务目录；目标已有内容时不覆盖。
+        // 迁不动就保留旧包目录（旧号仍能访问旧存档），重导同一新包时会再试一次迁移。
+        File privateRoot = library.getParentFile();
+        File oldSaves = GameSession.saveRoot(privateRoot, oldTitle), newSaves = GameSession.saveRoot(privateRoot, newTitle);
+        if (Files.isDirectory(oldSaves.toPath(), LinkOption.NOFOLLOW_LINKS)
+                && !Files.exists(newSaves.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(newSaves.getParentFile().toPath());
+            try {
+                Files.move(oldSaves.toPath(), newSaves.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+                Files.move(oldSaves.toPath(), newSaves.toPath());
+            }
+        }
+        File oldWork = new File(privateRoot, "save-transfer/" + oldTitle), newWork = new File(privateRoot, "save-transfer/" + newTitle);
+        if (Files.isDirectory(oldWork.toPath(), LinkOption.NOFOLLOW_LINKS)
+                && !Files.exists(newWork.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(newWork.getParentFile().toPath());
+            Files.move(oldWork.toPath(), newWork.toPath());
+        }
+        // 旧安卓包的安装目录在旧号下；只有它的 exefs/main.npdm 程序号确实等于新号才删，避免误删别的包。
+        File oldRoot = new File(library, oldTitle);
+        if (Files.isDirectory(oldRoot.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                BootContract.Game old = BootContract.open(oldRoot);
+                byte[] npdm = GamePack.read(new File(old.contentDir(oldRoot), old.npdm));
+                if (GamePack.programId(npdm) == Long.parseUnsignedLong(newTitle, 16)) {
+                    deleteTree(oldRoot);
+                    result.retiredTitleId = oldTitle;
+                }
+            } catch (BootContract.BadGame | IOException | RuntimeException notSameGame) {
+                System.err.println("S2Arm: old game directory " + oldTitle + " was not migrated: " + notSameGame.getMessage());
+            }
+        }
+    }
+
+    /** 旧应用号游戏目录删掉后，共享存储媒体目录里的 game.img / game.img.prev 也收掉（同 uninstall 的媒体收尾）。 */
+    static void removeMediaFiles(File mediaGames, String titleId) {
+        if (mediaGames == null || titleId == null) return;
+        File media = new File(mediaGames, titleId);
+        new File(media, BootContract.IMAGE).delete();
+        new File(media, BootContract.IMAGE + ".prev").delete();
+        media.delete();
     }
 
     private static Result installLocked(File gamesDir, Source source, Progress progress, Linker linker, byte[] manifest, byte[] index,
@@ -1010,9 +1068,15 @@ final class GameInstall {
         List<GamePack.Entry> entries = GamePack.readIndex(manifest, index);
         String contentRoot = "sha256-" + GamePack.sha256(index);
         GamePack.Info info = new GamePack.Info();
-        GamePack.describe(info, verified(source, entry(entries, "ctl/control.nacp")));
-        try (GameStorage lease = GameStorage.acquireIn(library, info.titleId)) {
-            return installInPlaceLocked(library, canonical, progress, manifest, index, artifact, entries, contentRoot, info);
+        GamePack.describe(info, verified(source, entry(entries, "ctl/control.nacp")),
+            verifiedIfPresent(source, entries, "exefs/main.npdm"));
+        String oldTitle = info.controlTitleId;
+        boolean migrate = oldTitle != null && !oldTitle.isEmpty() && !oldTitle.equals(info.titleId);
+        try (GameStorage lease = GameStorage.acquireIn(library, info.titleId);
+             GameStorage oldLease = migrate ? GameStorage.acquireIn(library, oldTitle) : null) {
+            Result result = installInPlaceLocked(library, canonical, progress, manifest, index, artifact, entries, contentRoot, info);
+            if (migrate) migrateIdentity(library, info, result);
+            return result;
         }
     }
 
@@ -1316,6 +1380,21 @@ final class GameInstall {
         if (data.length != e.size || !GamePack.sha256(data).equals(e.sha256))
             throw new GamePack.BadPack(e.path + " does not match index.tsv (size / SHA-256)");
         return data;
+    }
+
+    // 只用于读包身份：APK-only 刷新只传元数据，不带 exefs/main.npdm 的字节（文件本来就在已装版本里）。
+    private static byte[] verifiedIfPresent(Source source, List<GamePack.Entry> entries, String path)
+            throws IOException, GamePack.BadPack {
+        GamePack.Entry e = null;
+        for (GamePack.Entry item : entries) if (item.path.equals(path)) { e = item; break; }
+        if (e == null) return null;
+        try (InputStream in = source.open(path)) {
+            if (in == null) return null;
+            byte[] data = GamePack.readAll(in);
+            if (data.length != e.size || !GamePack.sha256(data).equals(e.sha256))
+                throw new GamePack.BadPack(path + " does not match index.tsv (size / SHA-256)");
+            return data;
+        }
     }
 
     private static byte[] required(Source source, String path) throws IOException, GamePack.BadPack {

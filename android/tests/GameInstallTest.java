@@ -36,6 +36,16 @@ public final class GameInstallTest {
         return n;
     }
 
+    private static byte[] npdm(long programId) {
+        byte[] n = new byte[128];
+        n[0] = 'M'; n[1] = 'E'; n[2] = 'T'; n[3] = 'A';
+        int aci = 0x58;
+        n[0x70] = (byte) aci;
+        n[aci] = 'A'; n[aci + 1] = 'C'; n[aci + 2] = 'I'; n[aci + 3] = '0';
+        for (int i = 0; i < 8; i++) n[aci + 0x10 + i] = (byte) (programId >>> (8 * i));
+        return n;
+    }
+
     /** A package as tools/make_pack.py writes it; romfs text varies the content root. */
     private static File pack(String romfs, long artifactTitle, boolean withArtifact) throws IOException {
         return pack(romfs, artifactTitle, withArtifact, java.util.Collections.emptyMap());
@@ -43,10 +53,19 @@ public final class GameInstallTest {
 
     private static File pack(String romfs, long artifactTitle, boolean withArtifact,
                              Map<String, byte[]> extra) throws IOException {
+        return pack(romfs, 0x0100000000ABCDEFL, new byte[128], artifactTitle, withArtifact, extra);
+    }
+
+    private static File packIdentity(String romfs, long controlTitle, long programTitle, long artifactTitle) throws IOException {
+        return pack(romfs, controlTitle, npdm(programTitle), artifactTitle, true, java.util.Collections.emptyMap());
+    }
+
+    private static File pack(String romfs, long controlTitle, byte[] npdm, long artifactTitle, boolean withArtifact,
+                             Map<String, byte[]> extra) throws IOException {
         Map<String, byte[]> files = new LinkedHashMap<>(extra);
-        files.put("exefs/main.npdm", new byte[128]);
+        files.put("exefs/main.npdm", npdm);
         files.put("romfs/readme.txt", romfs.getBytes(StandardCharsets.UTF_8));
-        files.put("ctl/control.nacp", nacp(0x0100000000ABCDEFL));
+        files.put("ctl/control.nacp", nacp(controlTitle));
         files.put("modules/main.patched.bin", new byte[4096]);
         files.put("modules/main.fixups.tsv", ("# BUILD_ID\t5332412d73656c667465737400000000\n# TARGET\tandroid\n# REWRITE_ABI\t"
             + BootContract.REWRITE_ABI + "\n# PATCH_OFF\t0x10000\n").getBytes(StandardCharsets.UTF_8));
@@ -116,6 +135,52 @@ public final class GameInstallTest {
         }
         check(current(gameRoot).equals(activeBefore), why + ": current.json changed to " + current(gameRoot));
         check(Arrays.equals(revisions(gameRoot), before), why + ": revisions changed to " + Arrays.toString(revisions(gameRoot)));
+    }
+
+    // #3306：程序本体号和 control 应用号不同时按程序本体号安装；旧应用号目录与存档迁到新号。
+    private static void identityMigration() throws Exception {
+        long oldTitle = 0x0100FE701475A000L, newTitle = 0x0100BB8017F24000L;
+        File privateRoot = Files.createTempDirectory("s2a-identity").toFile();
+        File games = new File(privateRoot, "games");
+        // 旧安卓包：按 control 应用号装（旧生成器 artifact 也写旧号，NPDM 先放无效占位再换成程序本体号）
+        File oldPack = pack("old identity", oldTitle, new byte[128], oldTitle, true, java.util.Collections.emptyMap());
+        GameInstall.Result oldResult = GameInstall.install(games, GameInstall.directory(oldPack), null);
+        check(oldResult.titleId.equals("0100FE701475A000"), "legacy package installed under control id");
+        File oldRoot = new File(games, "0100FE701475A000");
+        String oldRootName = root(oldPack);
+        File oldNpdm = new File(oldRoot, "revisions/" + oldRootName + "/exefs/main.npdm");
+        Files.delete(oldNpdm.toPath());
+        Files.write(oldNpdm.toPath(), npdm(newTitle));
+        // 旧号下的存档（含 state 目录里的存档与 mod）
+        File oldSave = new File(privateRoot, "user/0/saves/0100FE701475A000");
+        File saveFile = new File(oldSave, "ryujinx-android/bis/user/save/0000000000000001/save.dat");
+        saveFile.getParentFile().mkdirs(); Files.write(saveFile.toPath(), new byte[] {1, 2, 3});
+        File oldWork = new File(privateRoot, "save-transfer/0100FE701475A000");
+        oldWork.mkdirs(); Files.write(new File(oldWork, "pending").toPath(), new byte[] {4});
+
+        File newPack = packIdentity("new identity", oldTitle, newTitle, newTitle);
+        GameInstall.Result migrated = GameInstall.install(games, GameInstall.directory(newPack), null);
+        File newRoot = new File(games, "0100BB8017F24000");
+        check(migrated.titleId.equals("0100BB8017F24000")
+              && migrated.info.controlTitleId.equals("0100FE701475A000")
+              && "0100FE701475A000".equals(migrated.retiredTitleId),
+              "program id chooses install dir and records the retired control id");
+        check(BootContract.open(newRoot).titleId.equals("0100BB8017F24000") && !oldRoot.exists(),
+              "new program id dir active, old control id dir retired");
+        File newSave = new File(privateRoot, "user/0/saves/0100BB8017F24000/ryujinx-android/bis/user/save/0000000000000001/save.dat");
+        check(!oldSave.exists() && Files.readAllBytes(newSave.toPath())[0] == 1
+              && new File(privateRoot, "save-transfer/0100BB8017F24000/pending").isFile(),
+              "old control id save root and transfer work dir moved to the program id");
+        // 新号存档已存在时不覆盖（不丢新档）
+        File newPack2 = packIdentity("new identity 2", oldTitle, newTitle, newTitle);
+        File strayOld = new File(privateRoot, "user/0/saves/0100FE701475A000/old-marker");
+        strayOld.getParentFile().mkdirs(); Files.write(strayOld.toPath(), new byte[] {9});
+        File newMarker = new File(privateRoot, "user/0/saves/0100BB8017F24000/current-marker");
+        Files.write(newMarker.toPath(), new byte[] {7});
+        GameInstall.install(games, GameInstall.directory(newPack2), null);
+        check(Files.readAllBytes(newMarker.toPath())[0] == 7 && strayOld.isFile(),
+              "existing new-id save root is never overwritten");
+        GameInstall.deleteTree(privateRoot);
     }
 
     private static void importInboxes() throws Exception {
@@ -1123,6 +1188,7 @@ public final class GameInstallTest {
         lockedImports();
         importInboxes();
         uninstallKeepsSaves();
+        identityMigration();
         File games = Files.createTempDirectory("s2a-games").toFile();
         File gameRoot = new File(games, "0100000000ABCDEF");
         File v1 = pack("one\n"), v2 = pack("two\n"), v3 = pack("three\n");

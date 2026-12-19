@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import sys
 from pathlib import Path
 
@@ -179,6 +180,14 @@ def main():
             fail(f"package file is missing or does not match its SHA-256: {rel}")
 
     title_id, name, version = read_nacp(os.path.join(root, "ctl", "control.nacp"))
+    try:
+        with open(os.path.join(root, "exefs", "main.npdm"), "rb") as stream:
+            npdm = stream.read()
+        aci = struct.unpack_from("<I", npdm, 0x70)[0]
+        if npdm[:4] == b"META" and aci + 0x18 <= len(npdm) and npdm[aci:aci + 4] == b"ACI0":
+            title_id = f"{struct.unpack_from('<Q', npdm, aci + 0x10)[0]:016X}"
+    except (OSError, struct.error):
+        pass
     if os.path.basename(root) != title_id:
         fail(f"game root is {os.path.basename(root)}, expected titleId {title_id}")
     modules = module_list(root)

@@ -105,6 +105,7 @@ final class GameLibrary {
     /** 装好 / 登记好：日志（与电脑回报口）照旧记英文技术行（工具按它认），界面只给玩家一句（同 iOS「已安装完成，祝您玩得愉快」）。 */
     private void reportInstalled(String logText, GameInstall.Result r) {
         tell(logText);
+        if (r.retiredTitleId != null) GameInstall.removeMediaFiles(mediaGames(), r.retiredTitleId);
         listener.onStatus(context.getString(r.alreadyActive ? R.string.library_already_installed
             : r.inPlaceRoot != null && !r.artifactRefreshed ? R.string.library_registered_in_place
             : r.artifactRefreshed ? R.string.library_updated : R.string.library_installed, r.info.name));
@@ -599,6 +600,7 @@ final class GameLibrary {
             try {   // 起局要的 game.img 不在了：照常列出这款（名字、封面从内容目录照读），界面说怎么放回；不再从库里悄悄消失
                 GamePack.Info info = new GamePack.Info();
                 GamePack.describe(info, GamePack.read(new File(missing.content, missing.control)));
+                info.titleId = g.getName();
                 File banner = new File(missing.content, "banner.jpg"), icon = new File(missing.content, "icon.jpg");
                 listener.onGameImageMissing(info.titleId, info.name, banner.isFile() ? banner : icon.isFile() ? icon : null);
                 sb.append("\n").append(info.name).append(" [").append(info.titleId).append("]: game.img missing (").append(missing.getMessage()).append(")");

@@ -159,6 +159,7 @@ final class TwoFileImport {
         try {
             GameInstall.Result installed = GameInstall.install(new File(privateFiles, "games"),
                 GameInstall.withImage(GameInstall.staged(stage), target), progress);   // 暂存目录与 games/ 同卷：核过就改名，不复制
+            if (installed.retiredTitleId != null) GameInstall.removeMediaFiles(new File(media, "games"), installed.retiredTitleId);
             if (!pack.delete()) System.err.println("S2Arm: imported " + pack + " but could not delete it");
             previous.delete();
             failed.remove(pack.getPath());

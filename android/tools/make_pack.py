@@ -987,26 +987,26 @@ def fixups_header(path):
     return out
 
 
-def program_title(out, nacp_id):
-    """这个包的程序号 + 出包期身份交叉核（玩家帖：程序和元数据来自不同区域的拼装转包，装上后起局被身份校验以 -104 拦下）。
-    程序号认程序本体 exefs/main.npdm 的 ACI0；ctl/control.nacp 0x3038 是应用号。多程序合集的各支共用应用的 control（#3254 真文件：
-    序号 1 的 NPDM 是 …C001、control 是 …C000），子程序号 = 应用号 + 序号（1..MAX_PROGRAMS-1），这是同一应用、不是拼装。
-    别的对不上只打一行【红】说清哪个号来自哪一层，程序号照旧取应用号、出包照常（起局那道身份校验照旧拦，这里只是把原因提前、讲明白）。
-    读不出 NPDM 就取应用号、不比"""
+def npdm_program_id(npdm):
+    """程序本体 exefs/main.npdm 的 ACI0 程序号；不是合法 META / ACI0 返回 None。"""
     try:
-        npdm = Path(out, 'exefs', 'main.npdm').read_bytes()
         aci = struct.unpack_from('<I', npdm, 0x70)[0]
-        if npdm[:4] != b'META' or npdm[aci:aci + 4] != b'ACI0':
-            return nacp_id
-        npdm_id = struct.unpack_from('<Q', npdm, aci + 0x10)[0]
-    except (OSError, struct.error):
+        if npdm[:4] != b'META' or aci + 0x18 > len(npdm) or npdm[aci:aci + 4] != b'ACI0':
+            return None
+        return struct.unpack_from('<Q', npdm, aci + 0x10)[0]
+    except struct.error:
+        return None
+
+
+def program_title(out, nacp_id):
+    """这个包的程序号：取程序本体 exefs/main.npdm 的 ACI0，和苹果端同一身份（#3306）。
+    ctl/control.nacp 0x3038 是应用号；原件两部分来自不同区域 / 版本时两个号会不同，安卓仍按程序本体号建包，
+    这样同一份原件在苹果 / 安卓出的包存档外层 game.id 一致、能互相恢复。读不出 NPDM 才退回应用号。"""
+    try:
+        npdm_id = npdm_program_id(Path(out, 'exefs', 'main.npdm').read_bytes())
+    except OSError:
         return nacp_id
-    if 0 <= npdm_id - nacp_id < MAX_PROGRAMS:
-        return npdm_id
-    print(f'【红】程序号对不上：程序本体 exefs/main.npdm（ACI0）是 {npdm_id:016X}，元数据 ctl/control.nacp（0x3038）是 {nacp_id:016X}。'
-          '这份源的程序和元数据来自不同区域 / 版本（拼装过的转包），装上后起局会被身份校验拦下（-104）。'
-          '换一份同区域、没拼装过的原件重新出包；本包照常出完。', file=sys.stderr, flush=True)
-    return nacp_id
+    return nacp_id if npdm_id is None else npdm_id
 
 
 MAX_PROGRAMS = 16   # runtime/include/s2a_programs.h S2A_PROGRAMS_MAX；services Application.MaxPrograms

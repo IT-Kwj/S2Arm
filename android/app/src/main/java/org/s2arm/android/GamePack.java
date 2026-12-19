@@ -47,6 +47,7 @@ final class GamePack {
     /** What the panel shows for an installed game. */
     static final class Info {
         String titleId = "", name = "", version = "";
+        String controlTitleId = "";   // ctl/control.nacp 0x3038 的应用号（旧包安装目录 / 存档迁移用）
         int files;
         long bytes;
         final List<String> modules = new ArrayList<>();
@@ -188,8 +189,26 @@ final class GamePack {
         throw new BadPack(path + " was not rewritten for Android (no '# TARGET android'; rewrite with S2A_TARGET=android)");
     }
 
+    /** Program id from the package body exefs/main.npdm (ACI0); 0 when absent or not a valid META/ACI0. */
+    static long programId(byte[] npdm) {
+        if (npdm == null || npdm.length < 0x78 || npdm[0] != 'M' || npdm[1] != 'E'
+                || npdm[2] != 'T' || npdm[3] != 'A') return 0;
+        long aci = (npdm[0x70] & 0xffL) | ((npdm[0x71] & 0xffL) << 8)
+            | ((npdm[0x72] & 0xffL) << 16) | ((npdm[0x73] & 0xffL) << 24);
+        if (aci < 0 || aci + 0x18 > npdm.length || npdm[(int) aci] != 'A' || npdm[(int) aci + 1] != 'C'
+                || npdm[(int) aci + 2] != 'I' || npdm[(int) aci + 3] != '0') return 0;
+        long id = 0;
+        for (int i = 7; i >= 0; i--) id = (id << 8) | (npdm[(int) aci + 0x10 + i] & 0xffL);
+        return id;
+    }
+
     /** Title id, name and version from legacy or bounded raw-DEFLATE NACP names. */
     static void describe(Info info, byte[] nacp) throws BadPack {
+        describe(info, nacp, null);
+    }
+
+    /** Same as describe(nacp), with package identity from exefs/main.npdm when valid (same rule as make_pack, #3306). */
+    static void describe(Info info, byte[] nacp, byte[] npdm) throws BadPack {
         if (nacp.length < 0x3070) throw new BadPack("ctl/control.nacp is too short");
         byte[] names = nacp;
         int count = 16;
@@ -225,10 +244,12 @@ final class GamePack {
         }
         long id = 0;
         for (int i = 7; i >= 0; i--) id = (id << 8) | (nacp[0x3038 + i] & 0xff);
-        info.titleId = String.format(Locale.ROOT, "%016X", id);
+        if (id == 0) throw new BadPack("ctl/control.nacp has no application id");
+        info.controlTitleId = String.format(Locale.ROOT, "%016X", id);
+        long program = programId(npdm);
+        info.titleId = String.format(Locale.ROOT, "%016X", program != 0 ? program : id);
         try { info.version = cString(nacp, 0x3060, 0x10, false); }
         catch (BadPack unreadable) { info.version = ""; System.err.println("S2Arm: NACP version unreadable: " + unreadable.getMessage()); }
-        if (id == 0) throw new BadPack("ctl/control.nacp has no application id");
         if (info.name.isEmpty()) info.name = info.titleId;
     }
 
@@ -295,7 +316,7 @@ final class GamePack {
         List<String> stray = new ArrayList<>();
         collectStray(dir, "", listed, stray);
         if (!stray.isEmpty()) throw new BadPack("files outside index.tsv: " + stray.subList(0, Math.min(3, stray.size())));
-        describe(info, read(new File(dir, "ctl/control.nacp")));
+        describe(info, read(new File(dir, "ctl/control.nacp")), read(new File(dir, "exefs/main.npdm")));
         info.files = entries.size();
         info.bytes = total;
         return info;

@@ -84,6 +84,16 @@ public final class GamePackTest {
         byte[] invalid = nacp(); invalid[0] = 1; invalid[1] = 'A'; invalid[2] = 0;   // 名字带控制字符：退回程序号
         { GamePack.Info shown = new GamePack.Info(); GamePack.describe(shown, invalid);   // 名字解不出不挡导入（不堵门）
           check(!shown.titleId.isEmpty() && !shown.name.isEmpty() && shown.name.chars().noneMatch(c -> c < 32), "invalid controls: imported, name falls back"); }
+        byte[] npdm = new byte[128];
+        npdm[0] = 'M'; npdm[1] = 'E'; npdm[2] = 'T'; npdm[3] = 'A';
+        int aci = 0x58; npdm[0x70] = (byte) aci;
+        npdm[aci] = 'A'; npdm[aci + 1] = 'C'; npdm[aci + 2] = 'I'; npdm[aci + 3] = '0';
+        long program = 0x0100BB8017F24000L;
+        for (int i = 0; i < 8; i++) npdm[aci + 0x10 + i] = (byte) (program >>> (8 * i));
+        GamePack.Info resolved = new GamePack.Info();
+        GamePack.describe(resolved, nacp(), npdm);
+        check(resolved.titleId.equals("0100BB8017F24000") && resolved.controlTitleId.equals("0100000000ABCDEF"),
+              "package identity follows exefs/main.npdm and keeps the control id for migration");
     }
 
     private static Map<String, byte[]> valid() {
