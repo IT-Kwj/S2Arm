@@ -1820,31 +1820,34 @@ namespace S2A.Services.Tests
             if (Directory.Exists(Path.Combine(game, "romfs")))
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                // 旧翻译器版本的着色器磁盘缓存（夹具：01006F8002326000实局写出的 9370 支，头里版本 7354 ≠ 当前）：登记前放进数据根
-                string staleFixture = Path.Combine(Environment.GetEnvironmentVariable("S2A_RUN_ROOT") ?? Path.Combine(Environment.GetEnvironmentVariable("HOME"), ".s2arm/run"), "s2arm/fixtures/acnh_shader_cache_7354");
+                // 旧翻译器版本的着色器磁盘缓存：测试自己在数据根造一份（原先拷本机运行区的实局夹具 s2arm/fixtures/acnh_shader_cache_7354，
+                //   跟着 S2A_RUN_ROOT / HOME 走，换台、换运行区就「未测」红）。作废判定在读条目之前：只看共享目录头（TOCS 魔数、
+                //   文件格式 1.2、翻译器版本）和程序数（目录长度 − 32 字节头）/ 8，条目内容不读，所以头 + 9370 个空偏移就是同一判定面
                 string shaderCacheDir = Path.Combine(Ryujinx.Common.Configuration.AppDataManager.GamesDirPath, "01006f8002326000", "cache", "shader");
-                bool haveStale = Directory.Exists(staleFixture);
-                long staleCount = 0;
+                const long staleCount = 9370;
+                Directory.CreateDirectory(shaderCacheDir);
 
-                if (haveStale)
+                using (var toc = new BinaryWriter(File.Create(Path.Combine(shaderCacheDir, "shared.toc"))))
                 {
-                    Directory.CreateDirectory(shaderCacheDir);
+                    toc.Write((uint)('T' | 'O' << 8 | 'C' << 16 | 'S' << 24));   // 魔数 TOCS
+                    toc.Write((uint)(1 << 16 | 2));                                  // 文件格式 1.2
+                    toc.Write(7354u);                                                // 旧翻译器版本（当前更高）
+                    toc.Write(0u); toc.Write(0UL); toc.Write(0UL);                   // 填充、时间戳、保留：头共 32 字节
 
-                    foreach (string f in Directory.GetFiles(staleFixture, "*.*"))
+                    for (long i = 0; i < staleCount; i++)
                     {
-                        if (!f.EndsWith(".txt"))
-                        {
-                            File.Copy(f, Path.Combine(shaderCacheDir, Path.GetFileName(f)), overwrite: true);
-                        }
+                        toc.Write(0UL);
                     }
+                }
 
-                    staleCount = (new FileInfo(Path.Combine(shaderCacheDir, "shared.toc")).Length - 32) / 8;   // 程序目录：32 字节头 + 每支一个 8 字节偏移
+                foreach (string f in new[] { "shared.data", "guest.toc", "guest.data" })
+                {
+                    File.WriteAllBytes(Path.Combine(shaderCacheDir, f), Array.Empty<byte>());   // 只读打开要求文件在；内容不读
                 }
 
                 Application.Register(Host.Device, game);
 
                 // 开局初始化着色器缓存（渲染循环起来时调的同一入口）：旧版本缓存不许让游戏等整批重编——整份作废、报红计数、立即返回
-                if (haveStale)
                 {
                     int discarded0 = Ryujinx.Graphics.Gpu.Shader.DiskCache.S2AShaderCacheGuard.Discarded;
                     var swc = System.Diagnostics.Stopwatch.StartNew();
@@ -1857,10 +1860,6 @@ namespace S2A.Services.Tests
                     bool cleared = Empty(Path.Combine(shaderCacheDir, "shared.toc")) && Empty(Path.Combine(shaderCacheDir, "guest.toc")) && Empty(Path.Combine(shaderCacheDir, "shared.data")) && Empty(Path.Combine(shaderCacheDir, "guest.data"));
                     Check("旧版本着色器缓存：开局不重编", $"5 秒内返回、作废 {staleCount} 支、旧缓存已清空",
                         $"{(initMs < 5000 ? "5 秒内返回" : $"用时 {initMs} ms")}、作废 {discarded} 支、旧缓存{(cleared ? "已清空" : "还在")}");
-                }
-                else
-                {
-                    Check("旧版本着色器缓存：开局不重编", "已测", $"未测（没有夹具 {staleFixture}）");
                 }
                 long regMs = sw.ElapsedMilliseconds;
                 Check("动森登记（npdm 程序号）", "0x1006F8002326000", $"0x{Application.ProgramId:X}");
