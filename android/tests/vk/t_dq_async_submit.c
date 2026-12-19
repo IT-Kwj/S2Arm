@@ -351,8 +351,18 @@ static int run_fault_inject(const char *mode, VkResult inject_err) {
     atomic_store_explicit(&g_fault_code, (int)inject_err, memory_order_relaxed);
     atomic_store_explicit(&g_fault_arm, 1, memory_order_release);
 
+    // committed = 实际交了 commit 的段数（段 2 起）。begin 已看到失败状态时 break，后面的段没交、不会有回调：
+    //   注入的失败在段 2 提交后 15ms 触发，主线程通常赶在它前面交完段 2..5，但机器忙时失败先到、begin 先失败
+    //   （12-19 main 0dbdfb6e5 门禁 02fc14bf：这里原先固定等 5 次回调，10 秒超时红）。之后的判据都按 committed 算。
+    uint32_t committed = 0;
     for (uint32_t i = 1; i <= 4; i++) {
         // 段 2..5 中前几段可能异步返回 OK，后面的可能已观察到 failed_state 直接返回 E_FAILED；两者均合法
+        // 慢 begin 档（夹具第二遍）：段 3 起等注入的失败真触发、再等 20ms 让失败状态传开，确定性地走「begin 先失败」那条路
+        if (i >= 2 && getenv("S2A_TEST_DQ_ASYNC_SLOW_BEGIN")) {
+            const struct timespec ms1 = {0, 1000000}, ms20 = {0, 20000000};   // 夹具按 _POSIX_C_SOURCE=200809L 编，没有 usleep
+            for (int t = 0; t < 2000 && !atomic_load_explicit(&g_fault_fired, memory_order_acquire); t++) nanosleep(&ms1, NULL);
+            nanosleep(&ms20, NULL);
+        }
         nvn_gpu_cmd_desc cd = {0};
         nvn_gpu_cmd cmd = NULL;
         nvn_gpu_rc brc = nvn_gpu_cmd_begin(&cd, &cmd, &err);
@@ -369,10 +379,14 @@ static int run_fault_inject(const char *mode, VkResult inject_err) {
         nvn_gpu_pass_end(cmd);
         nvn_gpu_rc crc = nvn_gpu_cmd_commit(cmd, (uint64_t)i + 1u, on_done_log, &log, &err);
         REQUIRE(nvn_gpu_ok(crc) || crc.code == NVN_GPU_E_FAILED || crc.code == NVN_GPU_E_DEVICE);
+        committed++;
     }
+    // 段 2 的 begin 在注入失败之前（失败要段 2 提交后才触发），所以至少交了段 2
+    REQUIRE(committed >= 1u);
+    if (getenv("S2A_TEST_DQ_ASYNC_SLOW_BEGIN")) printf("dq-async-submit mode=%s dq=%d committed=%u（慢 begin 档）\n", mode, g_dq_on, committed);
 
-    // 至少段 2 与其后的在途段均须收到回调（因为延迟 15ms，段 2..5 全部进入 commit）
-    REQUIRE(wait_done_count(&log, 5, 10000));
+    // 段 1 + 交了 commit 的每一段都须收到回调（成功提交的段失败回调，已看到失败状态的 commit 也回调）
+    REQUIRE(wait_done_count(&log, 1u + committed, 10000));
     REQUIRE(atomic_load_explicit(&g_fault_fired, memory_order_acquire) == 1);
     const uint32_t after_fault = atomic_load_explicit(&g_submits_after_fault, memory_order_relaxed);
     printf("dq-async-submit mode=%s dq=%d done_count=%u submits_after_fault=%u\n",
@@ -381,12 +395,12 @@ static int run_fault_inject(const char *mode, VkResult inject_err) {
     REQUIRE(after_fault == 0u);
     if (inject_err == VK_ERROR_DEVICE_LOST)
         REQUIRE(atomic_load_explicit(&g_loss_report_seen, memory_order_relaxed) == 1u);
-    REQUIRE(log.count == 5u);
-    for (uint32_t i = 1; i < 5u; i++) {
+    REQUIRE(log.count == 1u + committed);
+    for (uint32_t i = 1; i <= committed; i++) {
         REQUIRE(log.sigs[i] == (uint64_t)i + 1u);
         REQUIRE(log.statuses[i] == NVN_GPU_DONE_FAILED);
     }
-    for (uint64_t sig = 2; sig <= 5; sig++) {
+    for (uint64_t sig = 2; sig <= 1u + committed; sig++) {
         nvn_gpu_rc wrc = nvn_gpu_fence_wait(sig, S2A_TEST_FENCE_NS, &err);
         REQUIRE(wrc.code == NVN_GPU_E_FAILED);
     }
