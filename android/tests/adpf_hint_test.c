@@ -376,27 +376,30 @@ static void test_pipeline_limit(void) {
 
 static void set_tasks(const struct s2a_adpf_task *t, int n) { memcpy(tasks, t, sizeof t[0] * (size_t)n); ntasks = n; }
 
+// 本局最短周期（期望手算）：按接受帧登记，只降不升；30 帧档跑再久（满档 30 FPS 也好、落后到 21 FPS 也好）都不升回；
+//   先 30 帧开局再切 60 帧：第一帧就降到 60 帧；退后台 / 回前台（pause）不改目标；reset 清零。
 static void test_confirm_period(void) {
     const uint64_t sec = 1000000000, p30 = 33333333, p60 = 16666667;
     s2a_android_session_period_reset();
     s2a_android_session_frame(p60, sec);
-    // 连续慢档但只有 21 FPS，不能把落后本身当作达到低档上限。
+    CHECK(s2a_android_session_period_ns() == p60);
     for (unsigned i = 1; i <= 315; ++i) s2a_android_session_frame(p30, sec + i * sec / 21);
     CHECK(s2a_android_session_period_ns() == p60);
-    for (unsigned i = 1; i <= 449; ++i) s2a_android_session_frame(p30, 16 * sec + i * sec / 30);
+    for (unsigned i = 1; i <= 900; ++i) s2a_android_session_frame(p30, 16 * sec + i * sec / 30);   // 满档 30 帧 30 秒：仍不升
     CHECK(s2a_android_session_period_ns() == p60);
-    s2a_android_session_frame(p30, 31 * sec);
-    CHECK(s2a_android_session_period_ns() == p30);
-    for (unsigned i = 1; i <= 59; ++i) s2a_android_session_frame(p60, 31 * sec + i * sec / 60);
-    CHECK(s2a_android_session_period_ns() == p30);
-    s2a_android_session_frame(p60, 32 * sec);
-    CHECK(s2a_android_session_period_ns() == p60);
-    for (unsigned i = 1; i <= 240; ++i) s2a_android_session_frame(p30, 32 * sec + i * sec / 30);
+    const uint64_t c0 = s2a_android_session_progress().changes;
+    s2a_android_session_frame(p60, 47 * sec);
+    CHECK(s2a_android_session_progress().changes == c0 + 1);   // 请求档变了：计数 +1
     s2a_android_session_period_pause();
-    for (unsigned i = 1; i <= 240; ++i) s2a_android_session_frame(p30, 42 * sec + i * sec / 30);
+    for (unsigned i = 1; i <= 240; ++i) s2a_android_session_frame(p30, 50 * sec + i * sec / 30);
     CHECK(s2a_android_session_period_ns() == p60);
     s2a_android_session_period_reset();
     CHECK(!s2a_android_session_progress().frames && !s2a_android_session_period_ns());
+    s2a_android_session_frame(p30, sec);                       // 30 帧开局
+    CHECK(s2a_android_session_period_ns() == p30);
+    s2a_android_session_frame(p60, sec + sec / 30);            // 切 60 帧：第一帧就降
+    CHECK(s2a_android_session_period_ns() == p60);
+    s2a_android_session_period_reset();
 }
 
 static void test_target(void) {

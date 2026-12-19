@@ -259,15 +259,12 @@ static void test_present_period(void) {
 
     world_reset(); atomic_store(&prop_gpu, "auto");
     start_game(); CHECK(WAIT_UNTIL(s2a_gpu_turbo_test_ticks() >= 1));
+    // 本局最短周期只降不升（维护者定，不自动降目标）：60 帧开局后改请求 30 帧并稳在 30 帧，目标仍是 60 帧；
+    //   提频照常出手、量不出收益（游戏自己锁在 30 帧）就按「没有收益」松开并暂缓，不靠升目标来止损。
     paced(5, 60, 16666667);
-    paced(14, 30, PERIOD30);
+    paced(40, 30, PERIOD30);
     CHECK(s2a_android_session_period_ns() == 16666667);
-    paced(1, 30, PERIOD30);
-    CHECK(s2a_android_session_period_ns() == PERIOD30 && !atomic_load(&turbo_state));
-    paced(20, 30, PERIOD30);
-    CHECK(!log_has("没有收益"));
-    paced(3, 21, PERIOD30);
-    CHECK(atomic_load(&turbo_state));
+    CHECK(log_has("没有收益") && !atomic_load(&turbo_state));
     s2a_gpu_turbo_stop();
 }
 

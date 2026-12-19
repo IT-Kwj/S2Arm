@@ -17,8 +17,9 @@ uint64_t s2a_android_limit_frame_period(uint64_t period_ns);
 void s2a_android_present_note(uint64_t period_ns);
 uint64_t s2a_android_present_ns(void);
 
-// GPU 提频只看被后端接受的主呈现。瞬时掉档保留原目标，连续换档才重新定标。
-// 帧数、目标和请求档变化次数一起取，避免把两个目标的窗口拼在一起。ADPF 独立计算。
+// 本局最短周期：只按被后端接受的主呈现登记，本局登记过的最短周期，不短于 60 帧（16,666,667 ns），再按省电档取上限；只降不升。
+// 动态间隔的游戏掉到 30 / 20 帧后「实际帧率 = 当前周期」，按当前周期判永远不慢；托底判定对本局最短周期比，时钟才留在游戏能升回去的位置。
+// 0 = 本局还没登记，或当前请求的是 0（无上限路径）。帧数、目标和请求档变化次数一起取，避免把两个请求档的窗口拼在一起。开局 / 停局清零。
 #define S2A_ANDROID_PERIOD_FLOOR_NS 16666667ull
 struct s2a_present_progress {
     uint64_t frames, period_ns, changes;

@@ -17,15 +17,14 @@ uint64_t s2a_android_limit_frame_period(uint64_t period_ns) {
 void s2a_android_present_note(uint64_t period_ns) { atomic_store(&present_ns, period_ns); }
 uint64_t s2a_android_present_ns(void) { return atomic_load(&present_ns); }
 
-// 取图会在游戏第一次指定交换间隔之前调用 present_period；它不能证明出过一帧。
-// 只有被接受的帧参与估计。切到更快的请求档只要持续 1 秒就应追回，即使当前帧率不足。
-// 较慢档先给调频器 15 秒追回机会，期间平均达到该档 98% 才认作稳定的目标变更。
-#define FAST_CONFIRM_NS 1000000000ull
-#define SLOW_CONFIRM_NS 15000000000ull
+// 本局最短周期（参照 BananaNative vka_dev.c vka_floor_period_ns）：只按被后端接受的主呈现登记（取图在游戏第一次指定交换间隔之前
+//   也会求 present_period，它不能证明出过一帧），登记值只降不升，开局 / 停局清零。
+//   不自动升回较慢的周期：动态间隔的游戏掉到 30 / 20 帧后「实际帧率 = 当前周期」，按当前周期判永远不慢，时钟会被放回游戏升不回去的位置。
+//   请求档变化计数照记（提频窗口不把两个请求档拼在一起）。
 static pthread_mutex_t period_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct period_history {
     struct s2a_present_progress progress;
-    uint64_t last, requested, since, samples;
+    uint64_t last, requested;
 } history;
 
 void s2a_android_session_period_reset(void) {
@@ -35,7 +34,7 @@ void s2a_android_session_period_reset(void) {
 }
 void s2a_android_session_period_pause(void) {
     pthread_mutex_lock(&period_mu);
-    history.last = history.since = history.samples = 0;
+    history.last = 0;
     history.progress.changes++;   // 短暂离开又回来，监控线程可能没看见门关闭
     pthread_mutex_unlock(&period_mu);
 }
@@ -50,26 +49,8 @@ uint64_t s2a_android_session_frame(uint64_t period, uint64_t now) {
     if (period != h->requested) {
         h->requested = period;
         h->progress.changes++;
-        h->samples = h->since = 0;
     }
-    uint64_t target = h->progress.period_ns;
-    if (!target) h->progress.period_ns = period;
-    else if (period && period != target) {
-        if (!dt || dt >= 1000000000ull) {
-            h->since = now;
-            h->samples = 0;
-        } else {
-            if (!h->since) h->since = now - dt;
-            h->samples++;
-            uint64_t span = now - h->since;
-            if (period < target && span >= FAST_CONFIRM_NS) h->progress.period_ns = period;
-            if (period > target && span >= SLOW_CONFIRM_NS) {
-                if (h->samples * period * 100 >= span * 98) h->progress.period_ns = period;
-                h->since = now;
-                h->samples = 0;
-            }
-        }
-    }
+    if (period && (!h->progress.period_ns || period < h->progress.period_ns)) h->progress.period_ns = period;
     pthread_mutex_unlock(&period_mu);
     return dt;
 }
