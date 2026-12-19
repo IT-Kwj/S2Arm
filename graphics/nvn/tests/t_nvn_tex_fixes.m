@@ -29,7 +29,8 @@ static NVNmemoryPool pool;
 static NVNcommandBuffer commands;
 static uint8_t *memory;
 
-static void fault(int s, siginfo_t *si, void *uc) { if (s2a_direct_fault(si->si_addr, 1, uc)) return; signal(s, SIG_DFL); }
+static void fault(int s, siginfo_t *si, void *uc) { const int wr = (((ucontext_t *)uc)->uc_mcontext->__es.__esr >> 6) & 1;   // 读写位照宿主崩溃处理那样从现场取
+    if (s2a_direct_fault(si->si_addr, wr, uc)) return; signal(s, SIG_DFL); }
 static void begin_cmd(void) { API(nvnCommandBufferAddCommandMemory)(&commands, &pool, 0, 1 << 20); API(nvnCommandBufferBeginRecording)(&commands); }
 static void submit_cmd(void) {
     NVNcommandHandle h = API(nvnCommandBufferEndRecording)(&commands); REQUIRE(h != 0);
@@ -571,7 +572,8 @@ static void test_eager_land(void) {
     // ⑪ 游戏 CPU 直接读 GPU 渲染过的贴图存储，中间没有任何新描述从这段内存上传（12-02 0100F2C0115B6000 草 D-8D8D 余下那批：gpu_land 只在上传前落回，
     //   游戏自己在 CPU 上从渲染过的存储拷图块，读到渲染前的 0）。A = 64×64 RGBA8（存储 16384 字节）整张清成 0x5A，提交做完；换一帧再起一次提交，
     //   游戏内存这 16384 字节期望手算：清色的四个通道都是 0x5A，块线性只换顺序，所以全部 16384 个都是 0x5A。负对照关掉主动落回：一个 0x5A 都没有（仍是 0）
-    const int W = 64, H = 64;
+    //   ⑪–⑬ 守的是主动落回本身（被 CPU 读过的贴图仍走这条）：这里关掉「没人读就不落」，那条另见 ⑪a 起的 test_land_on_read
+    const int W = 64, H = 64; g_lazy_off = 1;
     for (int pass = 0; pass < 2; pass++) {
         const size_t off = (size_t)(14 + pass) << 20;
         g_eager_off = pass == 0;   // 先负对照（关），再正式（开）
@@ -879,6 +881,119 @@ static void test_eager_land_no_stale_cooldown(void) {
     API(nvnTextureFinalize)(&ta);
 }
 
+static size_t count_of(const uint8_t *p, size_t n, uint8_t v) { size_t c = 0; for (size_t i = 0; i < n; i++) c += p[i] == v; return c; }
+static void clear_rgba8(NVNtexture *t, int w, int h, uint8_t v, uint64_t frame) {
+    NVNcopyRegion r = {0, 0, 0, w, h, 1}; const float f = v / 255.0f, c[4] = {f, f, f, f};
+    nvn_be_set_frame(frame); begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, t, NULL, &r, c, 15); submit_cmd(); }
+static void tick(uint64_t frame) { nvn_be_set_frame(frame); begin_cmd(); submit_cmd(); nvn_be_land_drain(); }
+static uint64_t land_total(void) { return g_land_async_n + __atomic_load_n(&g_lazy_n, __ATOMIC_RELAXED); }
+// 这两个函数当「游戏代码」：缺页按 pc 落在不落在模块表里分游戏 / 宿主（loader.c module_of），所以单独放一节、整节登记成一个模块
+#define GAME_CODE __attribute__((noinline, section("__TEXT,__s2a_game")))
+extern uint8_t game_code_lo[] __asm("section$start$__TEXT$__s2a_game"), game_code_hi[] __asm("section$end$__TEXT$__s2a_game");
+static void game_code_on(int on) { static module_t m; m.base = game_code_lo; m.size = (size_t)(game_code_hi - game_code_lo); REQUIRE(m.size > 0); g_mod = on ? &m : NULL; g_nmod = on; }
+GAME_CODE static void *peek_th(void *p) { return (void *)(uintptr_t)*(volatile uint8_t *)p; }
+GAME_CODE static void *poke9_th(void *p) { *(volatile uint8_t *)p = 9; return NULL; }
+static uint8_t game_rd(uint8_t *p) { pthread_t t; void *r = NULL; REQUIRE(!pthread_create(&t, NULL, peek_th, p)); pthread_join(t, &r); return (uint8_t)(uintptr_t)r; }   // 「游戏线程」直接拿指针读：本单测主线程就是提交线程，另开一条
+static uint8_t *g_gap_p; static int g_gap_got = -1; static void gap_read(void) { if (g_gap_got < 0) g_gap_got = game_rd(g_gap_p); }   // 合并窗口的停顿点里，游戏正好来读
+static void test_land_on_read(void) {
+    // 没人读就不落，有人读才落（#2560）。期望值全部手算：整张清成一个字节值，块线性只换顺序，所以存储里每个字节都是那个值
+    g_lazy_off = 0; g_eager_off = 0; game_code_on(1);
+    const size_t off = 10u << 20; uint8_t *const m = memory + off;
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, 64, 64); API(nvnTextureBuilderSetLevels)(&b, 1);
+    API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
+    REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == 16384); memset(m, 0, 16384);
+    NVNtexture ta = {0}; REQUIRE(API(nvnTextureInitialize)(&ta, &b));
+    // ⑪a 没人读：写 10 遍、过 100 帧，一次都不落；内存里仍是旧内容（从别名映射看，不碰陷阱）
+    uint64_t n0 = land_total();
+    for (int i = 0; i < 10; i++) { clear_rgba8(&ta, 64, 64, 0x5A, 5000 + 10 * (uint64_t)i); tick(5001 + 10 * (uint64_t)i); }
+    const uint8_t *al = nvn_dirty_lw_host(m);
+    CHECK(land_total() == n0 && al && count_of(al, 16384, 0x5A) == 0, "⑪a 没人读：10 遍 GPU 写、100 帧，落回 %llu 次（期望 0）、陷阱%s", (unsigned long long)(land_total() - n0), al ? "在" : "不在");
+    // ⑪b 直接拿指针读：当场等到 GPU 内容，绝不先给旧的；只落 1 次
+    uint8_t first = game_rd(m + 12345);
+    CHECK(first == 0x5A && count_of(m, 16384, 0x5A) == 16384 && land_total() == n0 + 1, "⑪b 第一次读就是 GPU 内容 %#x（期望 0x5a）、全部 %zu 个（期望 16384）、落 %llu 次（期望 1）", first, count_of(m, 16384, 0x5A), (unsigned long long)(land_total() - n0));
+    // ⑪c 读过一次以后回到主动落回：再写，下一帧起头就落好，不再等
+    clear_rgba8(&ta, 64, 64, 0x33, 5200); uint64_t an = g_land_async_n; tick(5201);
+    CHECK(!nvn_dirty_lw_hit(m, 16384) && g_land_async_n == an + 1 && count_of(m, 16384, 0x33) == 16384, "⑪c 读过的贴图主动落：0x33 %zu 个（期望 16384）、主动落 +%llu（期望 1）", count_of(m, 16384, 0x33), (unsigned long long)(g_land_async_n - an));
+    API(nvnTextureFinalize)(&ta);
+    // ⑪d 同一整页里的邻居：A 占前 8192 字节（GPU 画的、没落回），B 占后 8192 字节（CPU 给的 0x77）。上传 B 不许放开陷阱、不许落 A、取到的是 B 自己的内容
+    const size_t o2 = 11u << 20, rd = o2 + 0x80000; memset(memory + o2, 0, 8192); memset(memory + o2 + 8192, 0x77, 8192);
+    API(nvnTextureBuilderSetSize2D)(&b, 64, 32); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o2); REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == 8192);
+    NVNtexture a2 = {0}, b2 = {0}; REQUIRE(API(nvnTextureInitialize)(&a2, &b)); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)(o2 + 8192)); REQUIRE(API(nvnTextureInitialize)(&b2, &b));
+    clear_rgba8(&a2, 64, 32, 0x5A, 5300); tick(5301); n0 = land_total();
+    int armed0 = nvn_dirty_lw_hit(memory + o2, 8192);
+    NVNcopyRegion r = {0, 0, 0, 64, 32, 1}; NVNbufferAddress base = API(nvnMemoryPoolGetBufferAddress)(&pool); memset(memory + rd, 0xEE, 8192);
+    begin_cmd(); API(nvnCommandBufferCopyTextureToBuffer)(&commands, &b2, NULL, &r, base + rd, 0); submit_cmd();
+    CHECK(armed0 && nvn_dirty_lw_hit(memory + o2, 8192) && land_total() == n0 && count_of(memory + rd, 8192, 0x77) == 8192, "⑪d 上传同页邻居：取到 0x77 %zu 个（期望 8192）、落回 +%llu（期望 0）、陷阱还在", count_of(memory + rd, 8192, 0x77), (unsigned long long)(land_total() - n0));
+    // ⑪e 再写一遍还没等做完就读：读到的是最后交出去的那次写
+    NVNcopyRegion w = {0, 0, 0, 64, 32, 1}; const float c[4] = {60 / 255.0f, 60 / 255.0f, 60 / 255.0f, 60 / 255.0f};
+    begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &a2, NULL, &w, c, 15); submit_cmd();
+    first = game_rd(memory + o2 + 100);
+    CHECK(first == 60 && count_of(memory + o2, 8192, 60) == 8192 && count_of(memory + o2 + 8192, 8192, 0x77) == 8192, "⑪e 读到最后一次写 %u（期望 60），邻居没被碰 %zu（期望 8192）", first, count_of(memory + o2 + 8192, 8192, 0x77));
+    API(nvnTextureFinalize)(&a2); API(nvnTextureFinalize)(&b2);
+    // ⑪f CPU 只改一个字节：其余仍是 GPU 的内容（先落再写）
+    const size_t o3 = 10u * (1u << 20) + 0x40000; API(nvnTextureBuilderSetSize2D)(&b, 64, 64); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o3); memset(memory + o3, 0, 16384);
+    NVNtexture a3 = {0}; REQUIRE(API(nvnTextureInitialize)(&a3, &b)); clear_rgba8(&a3, 64, 64, 0x5A, 5400); tick(5401); int armed3 = nvn_dirty_lw_hit(memory + o3, 16384);
+    { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, memory + o3 + 7)); pthread_join(t, NULL); }
+    CHECK(armed3 && memory[o3 + 7] == 9 && count_of(memory + o3, 16384, 0x5A) == 16383, "⑪f 只改一个字节：其余 0x5A %zu 个（期望 16383）", count_of(memory + o3, 16384, 0x5A));
+    // ⑪i 写不算读：⑪f 是第 1 次写，GPU 再画仍压着不落；画完又被写（第 2 次）说明是反复写，才回主动落回
+    n0 = land_total(); clear_rgba8(&a3, 64, 64, 0x61, 5430); tick(5431); int held = nvn_dirty_lw_hit(memory + o3, 16384); uint64_t extra = land_total() - n0;
+    { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, memory + o3 + 7)); pthread_join(t, NULL); }
+    size_t rest = count_of(memory + o3, 16384, 0x61); clear_rgba8(&a3, 64, 64, 0x62, 5600); an = g_land_async_n; tick(5601);
+    CHECK(held && extra == 0 && memory[o3 + 7] != 9 && rest == 16383 && !nvn_dirty_lw_hit(memory + o3, 16384) && g_land_async_n == an + 1 && count_of(memory + o3, 16384, 0x62) == 16384,
+          "⑪i 写不算读：写 1 次后再画仍压着 %d（期望 1）、提前落 %llu（期望 0）；第 2 次写后其余是 GPU 的 %zu（期望 16383）、之后主动落 +%llu（期望 1）", held, (unsigned long long)extra, rest, (unsigned long long)(g_land_async_n - an));
+    API(nvnTextureFinalize)(&a3);
+    // ⑪j 只按碰到的页退回：T1 占第 0 页前 8192 字节，T2 从 8192 起 32768 字节（第 0–2 页），同页相连所以是一个窗口。游戏只读第 2 页 → T2 回主动落回，T1 仍算没人读过
+    const size_t o6 = 12u << 20; memset(memory + o6, 0, 3 * 16384); NVNtexture t1 = {0}, t2x = {0};
+    API(nvnTextureBuilderSetSize2D)(&b, 64, 32); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o6); REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == 8192); REQUIRE(API(nvnTextureInitialize)(&t1, &b));
+    API(nvnTextureBuilderSetSize2D)(&b, 128, 64); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)(o6 + 8192)); REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == 32768); REQUIRE(API(nvnTextureInitialize)(&t2x, &b));
+    clear_rgba8(&t1, 64, 32, 0x21, 5610); clear_rgba8(&t2x, 128, 64, 0x22, 5611); tick(5612); int whole = nvn_dirty_lw_hit(memory + o6, 16384) && nvn_dirty_lw_hit(memory + o6 + 2 * 16384, 16384);
+    uint8_t g2 = game_rd(memory + o6 + 2 * 16384 + 100); size_t c1 = count_of(memory + o6, 8192, 0x21), c2 = count_of(memory + o6 + 8192, 32768, 0x22);
+    clear_rgba8(&t1, 64, 32, 0x23, 5620); clear_rgba8(&t2x, 128, 64, 0x24, 5621); tick(5622);
+    CHECK(whole && g2 == 0x22 && c1 == 8192 && c2 == 32768 && nvn_dirty_lw_hit(memory + o6, 16384) && !nvn_dirty_lw_hit(memory + o6 + 2 * 16384, 8192), "⑪j 只按碰到的页退回：一个窗口 %d、读到 %#x（期望 0x22）、T1 %zu T2 %zu（期望 8192 32768）；再画后 T1 那页压着 %d（期望 1）、T2 独占的第 2 页压着 %d（期望 0）",
+          whole, g2, c1, c2, nvn_dirty_lw_hit(memory + o6, 16384), nvn_dirty_lw_hit(memory + o6 + 2 * 16384, 8192));
+    uint8_t g1 = game_rd(memory + o6 + 50); CHECK(g1 == 0x23 && count_of(memory + o6, 8192, 0x23) == 8192 && count_of(memory + o6 + 8192, 32768, 0x24) == 32768, "⑪j 再读 T1 %#x（期望 0x23）、T2 %zu 个 0x24（期望 32768）", g1, count_of(memory + o6 + 8192, 32768, 0x24));
+    API(nvnTextureFinalize)(&t1); API(nvnTextureFinalize)(&t2x); API(nvnTextureBuilderSetSize2D)(&b, 64, 64);
+    // ⑪k 合并相邻窗口的当口游戏来读：U1 的窗口武装着，U2 和它同页、要并成一段。停在「新窗口已登记、新陷阱还没设」那一刻读 U1 → 必须是 GPU 的 0x51，不是内存里的 0
+    const size_t o7 = 13u << 20; memset(memory + o7, 0, 16384); NVNtexture u1 = {0}, u2 = {0};
+    API(nvnTextureBuilderSetSize2D)(&b, 64, 32); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o7); REQUIRE(API(nvnTextureInitialize)(&u1, &b));
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)(o7 + 8192)); REQUIRE(API(nvnTextureInitialize)(&u2, &b));
+    clear_rgba8(&u1, 64, 32, 0x51, 5630); tick(5631); int k1 = nvn_dirty_lw_hit(memory + o7, 8192);
+    g_gap_p = memory + o7 + 77; g_lazy_gap = gap_read; clear_rgba8(&u2, 64, 32, 0x52, 5632); tick(5633); g_lazy_gap = NULL;
+    CHECK(k1 && g_gap_got == 0x51 && game_rd(memory + o7 + 8192 + 5) == 0x52, "⑪k 合并窗口的当口来读：先前压着 %d（期望 1）、读到 %#x（期望 0x51）、另一张之后读 %#x（期望 0x52）", k1, g_gap_got, memory[o7 + 8192 + 5]);
+    API(nvnTextureFinalize)(&u1); API(nvnTextureFinalize)(&u2); API(nvnTextureBuilderSetSize2D)(&b, 64, 64);
+    // ⑪l 游戏在 GPU 写之后、陷阱武装之前写了一个字节，之后才有人读：读到时落回的那一路（2）照样过「游戏写后不盖」核对（gpw_land_ok），
+    //   与主动落回（DM_NVN_LAND_LAZY=0，main 现行）同一场景结果逐字节相同；游戏写的字节 7 = 9 不被盖
+    static uint8_t lz8[16384], eg8[16384]; uint64_t ln8[2] = {0, 0};
+    for (int arm = 0; arm < 2; arm++) {
+        const size_t o8 = (14u << 20) + (size_t)arm * 0x40000; memset(memory + o8, 0, 16384); NVNtexture a8 = {0};
+        g_lazy_off = arm;   // 臂 0 按读落回，臂 1 关掉它（= main 现行主动落回）
+        API(nvnTextureBuilderSetSize2D)(&b, 64, 64); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o8); REQUIRE(API(nvnTextureInitialize)(&a8, &b));
+        clear_rgba8(&a8, 64, 64, 0x5A, 5640 + 10 * (uint64_t)arm);
+        { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, memory + o8 + 7)); pthread_join(t, NULL); }
+        n0 = land_total(); tick(5641 + 10 * (uint64_t)arm); (void)game_rd(memory + o8 + 8000); ln8[arm] = land_total() - n0;
+        memcpy(arm ? eg8 : lz8, memory + o8, 16384);
+        API(nvnTextureFinalize)(&a8);
+    }
+    g_lazy_off = 0;
+    CHECK(lz8[7] == 9 && eg8[7] == 9 && !memcmp(lz8, eg8, 16384), "⑪l 游戏写后再读：按读落回字节 7 = %u、主动落回 %u（期望都 9），两路逐字节相同 %d（期望 1）；0x5A 按读 %zu / 主动 %zu，落回 %llu / %llu",
+          lz8[7], eg8[7], !memcmp(lz8, eg8, 16384), count_of(lz8, 16384, 0x5A), count_of(eg8, 16384, 0x5A), (unsigned long long)ln8[0], (unsigned long long)ln8[1]);
+    // ⑪h 即时存档：压着的先落进内存（存到的是 GPU 内容），但不算有人读过——之后再写照旧不落
+    const size_t o5 = o3 + 0x80000; API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o5); memset(memory + o5, 0, 16384);
+    NVNtexture a5 = {0}; REQUIRE(API(nvnTextureInitialize)(&a5, &b)); clear_rgba8(&a5, 64, 64, 0x5A, 5650); tick(5651); t_lw_back = 0;
+    { extern void *flush_th(void *); pthread_t t; REQUIRE(!pthread_create(&t, NULL, flush_th, NULL)); pthread_join(t, NULL); }
+    size_t got5 = count_of(memory + o5, 16384, 0x5A); n0 = land_total(); clear_rgba8(&a5, 64, 64, 0x44, 5660); tick(5661); tick(5700);
+    CHECK(got5 == 16384 && nvn_dirty_lw_hit(memory + o5, 16384) && land_total() == n0, "⑪h 存档前落好 0x5A %zu 个（期望 16384）、之后再写又压住、落回 +%llu（期望 0）", got5, (unsigned long long)(land_total() - n0));
+    API(nvnTextureFinalize)(&a5);
+    // ⑪g 负对照：关掉（DM_NVN_LAND_EAGER=0）时没有陷阱、也不落，直接读到旧的 0 —— 证明上面读到的内容确实来自这条路
+    g_eager_off = 1; const size_t o4 = o3 + 0x40000; API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o4); memset(memory + o4, 0, 16384);
+    NVNtexture a4 = {0}; REQUIRE(API(nvnTextureInitialize)(&a4, &b)); clear_rgba8(&a4, 64, 64, 0x5A, 5750); tick(5751);
+    CHECK(!nvn_dirty_lw_hit(memory + o4, 16384) && count_of(memory + o4, 16384, 0x5A) == 0, "⑪g 负对照（落回整条关掉）：0x5A %zu 个（期望 0）", count_of(memory + o4, 16384, 0x5A));
+    API(nvnTextureFinalize)(&a4); g_eager_off = 0; g_lazy_off = 1;
+    game_code_on(0);
+}
+
+void *flush_th(void *u) { (void)u; lazy_flush_all(); return NULL; }   // 即时存档在自己的线程上调
 static void test_alias_usage_remember(void) {
     // ⑭ 同一池+偏移+描述（alias_key）升级出 PixelFormatView 后即使被动态分辨率 / 同存储接管挤出 g_alias，
     //   下次同描述贴图按 alias_key 重建时直接自带学到的用途（不反复触发 tex_upgrade 与 D-67FG 告警），且池销毁时清理记录
@@ -1072,6 +1187,7 @@ int main(void) { @autoreleasepool {
     test_eager_array_padding();
     test_eager_row_padding(255, 17 << 20);
     test_eager_row_padding(256, 19 << 20);
+    test_land_on_read();
     test_alias_usage_remember();
     test_pool_cover_neighbor_texture();
     test_volume_once_per_check();

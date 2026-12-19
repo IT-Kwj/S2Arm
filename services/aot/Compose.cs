@@ -62,6 +62,7 @@ namespace S2A.Aot
                     S2A.Services.GuestMemory.WriteHook = null;
                     S2A.Services.GuestMemory.WriteQuietHook = null;
                     S2A.Services.GuestMemory.GpuModifiedHook = null;
+                    S2A.Services.GuestMemory.ReadPrepHook = null;
                     s_sessionState = SessionState.Empty;
                     return 0;
                 }
@@ -70,6 +71,10 @@ namespace S2A.Aot
         }
 
         private static int CamHook(float* o) => s_widen != null && s_widen.TryCamera(new System.Span<float>(o, 8)) ? 1 : 0;
+        // 服务取游戏内存视图前：直连层还没落回的贴图内容先落完（runtime/src/direct_host.c，#2560）
+        private static void ReadPrep(ulong va, ulong size) => s2a_guest_read_prep(va, size);
+        [DllImport("s2a_native")] private static extern void s2a_guest_read_prep(ulong addr, ulong size);
+
         private static void BindTrackingHooks()
         {
             S2A.Services.GuestMemory.ReprotectHook = &NxGal.NxTrack.Reprotect;
@@ -77,6 +82,7 @@ namespace S2A.Aot
             S2A.Services.GuestMemory.WriteHook = &NxGal.NxTrack.Write;
             S2A.Services.GuestMemory.WriteQuietHook = &NxGal.NxTrack.WriteQuiet;
             S2A.Services.GuestMemory.GpuModifiedHook = &NxGal.NxTrack.GpuModified;
+            S2A.Services.GuestMemory.ReadPrepHook = &ReadPrep;
         }
 
         [ModuleInitializer]

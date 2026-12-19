@@ -84,6 +84,10 @@ int s2a_track_fault(void *addr, int is_write);
 // 宿主写游戏内存前的外挂通知（双轨直连：原生层 direct_host.c 把直连写跟踪的写前回调接到这里）：s2a_track_write / _quiet / _untracked 进门先调；NULL = 不调。
 //   约束：回写回调期间（t_in_touch、渲染线程上的回写）也会经 write_untracked 调到，回调里不许再写游戏内存、不许拿 RegionHandle 的锁，否则重入 / 死锁
 void s2a_track_set_write_prep(void (*fn)(uint64_t addr, uint64_t size));
+// 直连图形层「GPU 画完没落回的贴图窗口」（nvn_dirty_lw_*，#2560）的两个通知：prep = 宿主服务取游戏内存视图前（可能接着交给系统调用，内核不进缺页、只回 EFAULT）；
+//   drop = 游戏内存的映射 / 权限被改掉（prot_changed / set_guest_protection）。没登记时都不做事
+void s2a_guest_land_hooks_register(void (*prep)(const void *p, __SIZE_TYPE__ n), void (*drop)(const void *p, __SIZE_TYPE__ n));
+void s2a_guest_read_prep(uint64_t addr, uint64_t size);
 // 累计设成非可读写的宿主页数（双轨：直连模式下本模块不保护任何页，直连局应恒为 0）
 uint64_t s2a_track_protected_pages(void);
 // 诊断查询（只读、任意线程）：addr 所在宿主页的写跟踪状态。没跟踪过回 UINT64_MAX；否则按字节打包——

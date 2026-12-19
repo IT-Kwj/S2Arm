@@ -30,6 +30,7 @@ R-02	graphics/nvn/gfx/nvn/hle_nvn.c	<mach/thread_policy.h>	存量：共用文件
 R-02	graphics/nvn/gfx/nvn/nvn2_codec.c	<CoreVideo/CoreVideo.h>	存量：共用文件直接包含苹果系统头（方案 H3 / H14 / M6）；清零条件：收进平台实现或契约后同笔删本行
 R-02	graphics/nvn/gfx/nvn/nvn2_codec.c	<VideoToolbox/VideoToolbox.h>	存量：共用文件直接包含苹果系统头（方案 H3 / H14 / M6）；清零条件：收进平台实现或契约后同笔删本行
 R-02	graphics/nvn/gfx/nvn/nvn_dirty.c	<mach/mach_time.h>	存量：共用文件直接包含苹果系统头（方案 H3 / H14 / M6）；清零条件：收进平台实现或契约后同笔删本行
+R-02	graphics/nvn/gfx/nvn/nvn_dirty.c	<mach/mach.h>	读陷阱（按读才落回，#2560）的别名映射 vm_remap / vm_deallocate 只有 mach 接口，整段在 #if defined(__APPLE__) 里、安卓 / 鸿蒙不编；清零条件：同上一行，读陷阱收进平台实现后同笔删本行
 R-02	graphics/nvn/gfx/nvn/nvn_frame_rec.inc	<mach/mach.h>	存量：共用文件直接包含苹果系统头（方案 H3 / H14 / M6）；清零条件：收进平台实现或契约后同笔删本行
 R-02	graphics/nvn/gfx/nvn/nvn_mem_account.inc	<Foundation/Foundation.h>	存量：共用文件直接包含苹果系统头（方案 H3 / H14 / M6）；清零条件：收进平台实现或契约后同笔删本行
 R-02	graphics/nvn/gfx/nvn/nvn_mem_account.inc	<Metal/Metal.h>	存量：共用文件直接包含苹果系统头（方案 H3 / H14 / M6）；清零条件：收进平台实现或契约后同笔删本行

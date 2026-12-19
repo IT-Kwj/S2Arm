@@ -666,8 +666,16 @@ namespace S2A.Services
             Ryujinx.HLE.S2AHooks.NroKeep = &Native.NroKeep;
         }
 
-        private static unsafe System.Memory<byte>? GuestViewOf(ulong va, int size) =>
-            GuestMemory.Det ? null : new Ryujinx.Memory.NativeMemoryManager<byte>((byte*)va, size).Memory;
+        internal static unsafe System.Memory<byte>? GuestViewOf(ulong va, int size)
+        {
+            if (GuestMemory.Det)
+            {
+                return null;
+            }
+
+            GuestMemory.ReadPrep(va, (ulong)size);
+            return new Ryujinx.Memory.NativeMemoryManager<byte>((byte*)va, size).Memory;
+        }
 
         public static Dispatcher Boot(IRenderer renderer, IHardwareDeviceDriver audio, string baseDir, HostConfiguration configuration = null,
             Action<Exception> serviceFailure = null)

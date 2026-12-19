@@ -426,7 +426,7 @@ void nvn_snap_fps(snap_fp_cb cb) {
 void s2a_snap_progress(const char *layer) __attribute__((weak));
 #define SNAP_AT(s) do { if (s2a_snap_progress) s2a_snap_progress(s); } while (0)
 static int nvn_snap_save_body(const char *dir);
-int nvn_snap_save(const char *dir) { @autoreleasepool { g_fr_read_lost = 0; g_fr_read_stop = 1; int r = nvn_snap_save_body(dir); g_fr_read_stop = 0; return r; } }   // 同 nvn_snap_restore，存的时候读回贴图建的对象也当场放
+int nvn_snap_save(const char *dir) { @autoreleasepool { lazy_flush_all(); g_fr_read_lost = 0; g_fr_read_stop = 1; int r = nvn_snap_save_body(dir); g_fr_read_stop = 0; return r; } }   // 同 nvn_snap_restore，存的时候读回贴图建的对象也当场放
 static int nvn_snap_save_body(const char *dir) {
     if (!s2a_snap_arena_get) { MLOG("【红】 即时存档：宿主没有命令记录区接口"); return -1; }
     // GL 出图层（外部生产者）：先排空那一层、存它的对象与上下文（gfx/gl egl.m gl_snap_save）；Vulkan 层另做

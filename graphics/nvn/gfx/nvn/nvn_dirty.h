@@ -73,3 +73,23 @@ void nvn_dirty_rw_enable(int (*done)(uint64_t fence));
 int nvn_dirty_rw_arm(const void *addr, size_t len, uint64_t fence);
 void nvn_dirty_rw_land(uint64_t fence);
 void nvn_dirty_rw_stats(uint64_t *out);   // 累计：武装、没武装成、游戏代码真等次数 / 微秒 / 最长、超时、宿主代码只解除、过期缺页重执行
+// GPU 写完不主动落回的贴图窗口（苹果直连，#2560）：读陷阱 + 读时当场落回。说明见 nvn_dirty.c「GPU 写完不主动落回的贴图窗口」
+//   enable：poke = 有人要落回时叫醒落回线程（信号安全）；backend = 当前线程是直连层自己的（提交 / 落回线程，不许等自己）
+enum { NVN_LW_EV_READ = 1, NVN_LW_EV_WRITE = 2, NVN_LW_EV_HOST = 4, NVN_LW_EV_SYS = 8, NVN_LW_EV_SAVE = 16 };   // 谁要的：游戏读 / 写（含宿主写前）/ 宿主代码直接碰 / 宿主服务取视图 / 即时存档（不算有人读）
+enum { NVN_LW_ARM, NVN_LW_SKIP, NVN_LW_READ, NVN_LW_WRITE, NVN_LW_HOST, NVN_LW_SYS, NVN_LW_SELF, NVN_LW_WAIT_US, NVN_LW_WAIT_MAX, NVN_LW_TIMEOUT, NVN_LW_FORGET, NVN_LW_ARMED, NVN_LW_HOST_PC, NVN_LW_LETGO, NVN_LW_LETGO_PC, NVN_LW_ST_N };
+void nvn_dirty_lw_enable(void (*poke)(void), int (*backend)(void));
+int nvn_dirty_lw_arm(const void *addr, size_t len, uint64_t id);
+int nvn_dirty_lw_take(uint64_t *id, int *ev, uintptr_t *lo, uintptr_t *hi);   // [lo, hi)：实际碰到的那几页（整页）
+int nvn_dirty_lw_touched(uint64_t id, uintptr_t *lo, uintptr_t *hi);   // 刚解除（2 秒内）的那段是在哪几页上被碰开的；不知道 = 0
+void nvn_dirty_lw_release(uint64_t id);
+int nvn_dirty_lw_armed(uint64_t id);
+void nvn_dirty_lw_forget(const void *p, size_t n);
+void nvn_dirty_lw_read_prep(const void *p, size_t n);   // 落完才返回，并记住这段正被服务拿着：同一线程再取 16 段之前不在上面设陷阱
+void nvn_dirty_lw_flush(const void *p, size_t n);   // 即时存档读游戏内存前：压着的落完，不算有人读过
+int nvn_dirty_lw_hit(const void *p, size_t n);
+uintptr_t nvn_dirty_lw_end(uintptr_t a);
+const void *nvn_dirty_lw_host(const void *p);
+void nvn_dirty_lw_note(const void *p, size_t n);   // 经别名写过、陷阱要留着：只记「写过」
+int nvn_dirty_lw_win(const void *p, uintptr_t *lo, uintptr_t *hi);
+void nvn_dirty_lw_reap(void);
+void nvn_dirty_lw_stats(uint64_t *out);

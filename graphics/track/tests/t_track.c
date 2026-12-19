@@ -279,6 +279,7 @@ static void t41(void) {
 // ㊱ 写前外挂通知的计数钩子（10-24 双轨）
 static int g_wp_n; static uint64_t g_wp_a[4], g_wp_s[4];
 static void wp_hook(uint64_t a, uint64_t n) { if (g_wp_n < 4) { g_wp_a[g_wp_n] = a; g_wp_s[g_wp_n] = n; } g_wp_n++; }
+static void land_hook(const void *a, size_t n) { wp_hook((uint64_t)(uintptr_t)a, n); }
 static void t36(void) {
     uint8_t *q = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); uint64_t qb = (uint64_t)(uintptr_t)q;
     static uint8_t src[0x20];
@@ -292,6 +293,13 @@ static void t36(void) {
     s2a_track_set_write_prep(NULL); g_wp_n = 0;
     s2a_track_write(qb + 0x10, 0x8); s2a_track_write_quiet(qb + 0x100, 0x20); s2a_track_write_untracked(qb + 0x200, src, 0x20, 0);
     EXPECT("㊱ 登记 NULL 后三个入口都不调", 0, g_wp_n);
+    // 直连层落回窗口的两个通知（#2560）：读前 = 原样转；映射 / 权限被改 = 两个入口各一次；登记 NULL 后都不调
+    s2a_guest_land_hooks_register(land_hook, land_hook); g_wp_n = 0;
+    s2a_guest_read_prep(qb + 0x30, 0x40); s2a_track_prot_changed(qb, 0x4000); s2a_guest_read_prep(qb, 0);
+    EXPECT("㊱ 落回通知：读前一次、权限改一次、长度 0 不调", 2, g_wp_n);
+    EXPECT("㊱ 落回通知 读前原样（起点）", qb + 0x30, g_wp_a[0]); EXPECT("㊱ 落回通知 读前原样（长度）", 0x40, g_wp_s[0]); EXPECT("㊱ 落回通知 权限改原样（长度）", 0x4000, g_wp_s[1]);
+    s2a_guest_land_hooks_register(NULL, NULL); g_wp_n = 0; s2a_guest_read_prep(qb, 0x40); s2a_track_prot_changed(qb, 0x4000);
+    EXPECT("㊱ 落回通知：登记 NULL 后不调", 0, g_wp_n);
     munmap(q, 0x4000);
 }
 // ㊲ 换页事务与排空期互斥（原生层 svc_mem 改表系统调用：先改保护 / 换页、后重算记账；审计 #806 第 5 条续）。期望按协议手写：
