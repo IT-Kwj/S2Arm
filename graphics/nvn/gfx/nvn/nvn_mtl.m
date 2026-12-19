@@ -1465,6 +1465,7 @@ static void pool_reap(uintptr_t olo, uintptr_t ohi) {   // 调用方持 g_mu：�
         int gm_hit = addr_meets(b->lo, b->hi);
         free(b->chunk); g_big[k] = g_big[--g_nbig]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); if (gm_hit) atomic_fetch_add(&g_gmem_pgen, 1); k--; }
 }
+static unsigned nvn_stex_phys_drop(uint64_t lo, uint64_t hi);   // nvn_stex.inc：GPU 写的稀疏贴图为这段内存留存的页还回堆
 static void nvn_be_pool_del_body(const void *own, const void *mem) {
     dispatch_sync(ph_queue(), ^{});   // first-upload hashes still reading guest memory (see NvPkg ph): the game frees the pool's memory once this returns
     g_reg_gen++;
@@ -1485,7 +1486,7 @@ static void nvn_be_pool_del_body(const void *own, const void *mem) {
         g_big[k].dead = g_sub_serial + 2;   // 大池记录随池到期（pool_reap）
     }
     pthread_mutex_unlock(&g_mu);
-    for (int j = 0; j < nd; j++) { tbuf_drop_range(dlo[j], dhi[j]); ptba_drop_range(dlo[j], dhi[j]); }
+    for (int j = 0; j < nd; j++) { tbuf_drop_range(dlo[j], dhi[j]); ptba_drop_range(dlo[j], dhi[j]); nvn_stex_phys_drop(dlo[j], dhi[j]); }
 }
 static void pool_remove_at(int i) {   // 调用方持 g_mu
     // The no-copy buffer goes through deferred release (out of the residency set and unreferenced after submitted commands complete). It used to be removed only from g_keep while the residency set still held a strong reference: after the pool was freed the buffer stayed alive wrapping that guest memory,
@@ -6190,7 +6191,7 @@ static int stex_pkg_new(NvPkg *pk, const tex_t *t) {
 // GPU 写的稀疏贴图（flags SPARSE 的渲染目标：这款的 16384x16384 R8、8192x8192 RG16 / R16 地形贴图，整张 3.1 GB，游戏各只映射 8–26 MB）：放置式，块只在游戏映射了内存处，不上传；
 //   块的页就是 GPU 写的那块内存，同一物理内存的块共用（GPU 上页表指向同一物理页），没映射的块丢写、读 0。属主挂在贴图上（关联对象），贴图走时还页。
 //   本池映射变了就在下一次提交开头跟上。限制：一块物理内存所有块都解除映射后再映射回来从零开始（GPU 上保留原内容），按「丢失」计数，第一次记一行红
-@interface NvGpuStex : NSObject { @public void *s; const void *pool; uint64_t mem, vgen, pid, ser, seen_lost; uint32_t w, h, d, fmt; } @end
+@interface NvGpuStex : NSObject { @public void *s; const void *pool; uint64_t mem, vgen, pid, ser; uint32_t w, h, d, fmt; } @end
 static NvGpuStex *__unsafe_unretained *g_gstex; static int g_ngstex, g_cgstex;
 static pthread_mutex_t g_gstex_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;   // 可重入：属主的 dealloc（贴图最后一次释放）可能发生在同步持锁时
 static char g_gstex_key;
@@ -6207,10 +6208,6 @@ static void gstex_sync(NvGpuStex *o) {   // 提交线程
         nvn_stex_guest g = {&gc, o->mem, stex_mapped, stex_changed, NULL, stex_backing};
         int64_t n = nvn_stex_sync((nvn_stex *)o->s, g_q4, &g, &g_stex_host, 0);
         if (n < 0) RED_ONCE(203, "GPU-written sparse texture sync failed ser=%llu (no tile heap or staging): its tiles stay as they were", (unsigned long long)o->ser);
-        uint64_t lost, fresh; nvn_stex_lost((nvn_stex *)o->s, &lost, &fresh);
-        if (lost > o->seen_lost) { static int once; if (!once++) MLOG("【红】 GPU-written sparse texture ser=%llu %ux%ux%u format %#x: %llu tiles mapped onto memory whose content the host had dropped (it starts as zeros; the GPU keeps it), %llu onto memory no tile held before (first case, frame %llu)",
-            (unsigned long long)o->ser, o->w, o->h, o->d, o->fmt, (unsigned long long)(lost - o->seen_lost), (unsigned long long)fresh, (unsigned long long)atomic_load(&g_cur_frame));
-            o->seen_lost = lost; }
         if (!g_cb) up_flush();
         o->vgen = vg;
     }
@@ -6219,9 +6216,9 @@ static void gstex_sync_all(void) {   // nvn_be_sub_begin：本池映射变过的
     if (!g_ngstex) return;
     pthread_mutex_lock(&g_gstex_mu);
     for (int i = 0; i < g_ngstex; i++) { NvGpuStex *o = g_gstex[i]; if (!o->pool) continue; uint64_t vg, pid; nvn_sparse_pool_gen(o->pool, &vg, &pid); if (vg != o->vgen || pid != o->pid) gstex_sync(o); }
-    { static uint64_t last_sub, last_lost; uint64_t lost, fresh; nvn_stex_lost(NULL, &lost, &fresh);
-      if (g_sub_serial - last_sub >= 3600 && lost != last_lost) { last_sub = g_sub_serial; MLOG("GPU-written sparse textures up to frame %llu: tiles mapped onto memory whose content the host had dropped %llu (+%llu), onto new memory %llu",
-          (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)lost, (unsigned long long)(lost - last_lost), (unsigned long long)fresh); last_lost = lost; } }
+    { static uint64_t last_sub, last_kept; uint64_t kept, fresh; nvn_stex_counts(NULL, &kept, &fresh);
+      if (g_sub_serial - last_sub >= 3600 && kept != last_kept) { last_sub = g_sub_serial; MLOG("GPU-written sparse textures up to frame %llu: tiles mapped back onto memory they had left, content kept %llu (+%llu), onto new memory %llu; pages kept for unmapped memory %llu MB",
+          (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)kept, (unsigned long long)(kept - last_kept), (unsigned long long)fresh, (unsigned long long)(nvn_stex_retained_bytes() >> 20)); last_kept = kept; } }
     pthread_mutex_unlock(&g_gstex_mu);
 }
 static id<MTLTexture> gstex_new(const tex_t *t) {
