@@ -593,15 +593,27 @@ def one_pass(d, needles):
     """大文件里有哪些标记：按 CHUNK 分块、整份只读一遍（块与块重叠最长标记长 - 1，跨块边界的标记照样认得），返回在的那些。
     原先 scan_plain 对 Mapped 逐个 `x in d`，没有命中的文件每个标记各从头扫一遍整份：一款 CRI 中间件游戏 13.6 GB 的 CPK
     七八遍，内存装不下整份时每遍都重新读盘（#3323 鸿蒙手机：「直连抽取 0/4」57 分钟不动；MateBook 32 GB 内存 400 秒）。
+    map_big 出来的映射带 source（文件, 起点）：按块 read 进一块缓冲区扫、扫完即丢，本进程常驻只有一块，与文件大小无关。
+    原先经映射扫，扫过的页全算进本进程常驻且不放：13.6 GB 的 CPK 两个工作进程各 12 GB 常驻、整机换页 19.6 GB（同上 MateBook 实测）；
+    madvise DONTNEED 在 macOS / iOS 上对文件映射不降常驻（实测），所以不经映射
     扫的时候按 MB 报进度（阶段「直连库·大文件扫描」，S2A_PROGRESS 由父进程环境传进工作进程）：长文件不再整段没有进度"""
     n, over = len(d), max(len(x) for x in needles) - 1
     left, found = list(needles), set()
     tk = Ticker('直连库·大文件扫描', max(1, n >> 20)) if n > CHUNK else None
-    for s in range(0, n, CHUNK):
-        e = min(n, s + CHUNK + over)
-        for x in [x for x in left if d.find(x, s, e) >= 0]: found.add(x); left.remove(x)
-        if tk: tk.update(min(n, s + CHUNK) >> 20)
-        if not left: break
+    src = getattr(d, 'source', None)   # map_big 记下的（文件, 起点）：按块 read 进一块缓冲区扫，不经映射
+    f = open(src[0], 'rb') if src else None
+    try:
+        for s in range(0, n, CHUNK):
+            e = min(n, s + CHUNK + over)
+            if f:
+                f.seek(src[1] + s); buf = f.read(e - s)
+                hit = [x for x in left if buf.find(x) >= 0]; del buf
+            else: hit = [x for x in left if d.find(x, s, e) >= 0]
+            for x in hit: found.add(x); left.remove(x)
+            if tk: tk.update(min(n, s + CHUNK) >> 20)
+            if not left: break
+    finally:
+        if f: f.close()
     if tk: tk.update(tk.total)
     return found
 
@@ -631,7 +643,8 @@ def map_big(path):
     原先这里拷进同长的匿名映射：大乱斗特别版 RomFS 那个约 16 GB 的单文件一拷就是 16 GB，15 GB 内存的 Windows 机在「直连抽取 0/114」卡死、整机换页（#1560）。
     Python 3.12 以下没有 __buffer__（PEP 688），不对齐时正则 / struct 拿不到平移后的内容，才退回拷贝"""
     try:
-        with open(path, 'rb') as f: return Mapped(f.fileno(), 0, access=mmap.ACCESS_READ)
+        with open(path, 'rb') as f: m = Mapped(f.fileno(), 0, access=mmap.ACCESS_READ)
+        m.source = (path, 0); return m
     except FileNotFoundError:
         pass
     hit = romfs_list._in_image(path)
@@ -639,8 +652,9 @@ def map_big(path):
         im, rel = hit; start, size = im.span(rel); delta = start % mmap.ALLOCATIONGRANULARITY
         if size and (delta == 0 or sys.version_info >= (3, 12)):
             with open(im.path, 'rb') as g:
-                if delta == 0: return Mapped(g.fileno(), size, offset=start, access=mmap.ACCESS_READ)
-                return MappedSpan(mmap.mmap(g.fileno(), size + delta, offset=start - delta, access=mmap.ACCESS_READ), delta, size)
+                m = Mapped(g.fileno(), size, offset=start, access=mmap.ACCESS_READ) if delta == 0 else \
+                    MappedSpan(mmap.mmap(g.fileno(), size + delta, offset=start - delta, access=mmap.ACCESS_READ), delta, size)
+                m.source = (im.path, start); return m
     n = romfs_list.file_size(path); m = Mapped(-1, n)
     with romfs_list.open_file(path) as f:
         view, at = memoryview(m), 0
