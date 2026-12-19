@@ -427,6 +427,8 @@ uint64_t rp_buf_gpu_write_note_source(uint64_t, uint64_t, uint64_t, uint64_t *, 
 // 弱链接[replay]：nvn_gpu_readback_dirty_put
 // 弱链接[replay]：rp_buf_gpu_write_land_masked
 // 弱链接[replay]：rp_buf_gpu_write_note_ssbo
+// 弱链接[replay]：nvn_gpu_cmd_dispatch_count
+uint64_t nvn_gpu_cmd_dispatch_count(nvn_gpu_cmd c) __attribute__((weak));
 // 弱链接[replay]：nvn_gpu_cmd_pass_cut_why
 #pragma weak nvn_gpu_readback_dirty_take
 #pragma weak nvn_gpu_readback_dirty_put
@@ -744,7 +746,10 @@ int rp_cold_submit_scope(nvn_gpu_cmd cmd, nvn_gpu_cmd *pre) {
     return 1;
 }
 
-void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账清掉
+static int g_split_dispatch, g_dispatch_cut;
+static uint64_t g_dispatch_frame;   // 串行回放共享同一帧的额度，不能按提交或命令列表重置
+void rp_exec_reset(void) {   // 会话收尾：遮挡计数、条件渲染与帧额度的账清掉
+    g_dispatch_cut = 0;
     memset(&g_gap, 0, sizeof g_gap);
     for (int i = 0; i < RP_GT_FRAMES; ++i) atomic_store(&g_rp_gt_frames[i].untagged, 0);
     memset(g_ts_published, 0, sizeof g_ts_published);
@@ -755,6 +760,7 @@ void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账
 
 extern int rp_split_pass_draws;   // 下面 pass_split 一节
 static int g_split_pass_occ;
+static int g_split_seg_thr;        // 同段可跨多个通道，按成功绘制的总笔数计
 static int g_split_pass_thr;       // 开关 nvk_split_pass：开提交时读一次（每笔绘制都要看，见 rp_pass_flags_refresh）
 static int g_split_idle_pass_thr;  // 开关 nvk_split_idle_pass：同上，开提交时读一次（setprop 最迟一个属性缓存周期生效，不用重启）
 void nvn_be_sub_begin(void) {
@@ -773,6 +779,14 @@ void nvn_be_sub_begin(void) {
     if (rp_res_tex_evict) rp_res_tex_evict(g_cmd);   // 本段还没取用任何贴图：先按预算 / 余量放闲置的贴图副本、换替身、换回缺页的（rp_res.c；替身的拷贝录进主段开头，排在本次全部绘制之前；
                                //   同线程开的窗口不挡本线程放句柄，后端等录了它的命令做完才真放）
     g_split_pass_thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws); rp_pass_flags_refresh();
+#if defined(__ANDROID__) && !defined(__OHOS__)
+    g_split_dispatch = nvn_plat_flag("nvk_split_dispatch", 1) == 1;
+    g_split_seg_thr = nvn_plat_flag("nvk_split_seg_draws", 600);
+#else
+    g_split_dispatch = nvn_plat_flag("nvk_split_dispatch", 0) == 1;
+    g_split_seg_thr = nvn_plat_flag("nvk_split_seg_draws", 0);
+#endif
+    if (g_split_seg_thr > 0 && nvn_plat_flag("nvk_split", rp_split_draws) <= 0) g_split_seg_thr = 0;
     g_split_idle_pass_thr = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
     g_split_pass_occ = nvn_plat_flag("nvk_split_pass_occ", 1) == 1;
@@ -797,7 +811,7 @@ static void mid_done(void *user, const nvn_gpu_done *d) {   // 中途交的段�
 }
 // 中途先交一段：这次提交回放到这里为止录下的命令先交给 GPU 去做，回放接着往下录进新的一段。
 // 一整次提交回放完才交的话，CPU 回放时 GPU 闲着、GPU 做的时候游戏线程（多半接着就等这次提交做完）闲着，两头串着干。
-// 只在通道外、换渲染目标之后交；用了遮挡计数的提交不拆（查询池按段建）。回写、事件、同步对象都挂在最后一段上，语义不变。
+// 只在通道外、换渲染目标或计算派发之后交；遮挡槽跨段续计。回写、事件、同步对象都挂在最后一段上，语义不变。
 // 什么时候交：换渲染目标时，自上次交段起画够了 SPLIT_DRAWS 笔。
 // 做法来自安卓模拟器 Vulkan 后端的自动提交（compat/tree/src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs：换帧缓冲时按时间与笔数交）。
 // 它的阈值（10 笔、1 毫秒，以及「快交模式」下通道中间也交）照搬过来在真机上不行：这边交一段要把状态全部重发、另开一段，
@@ -809,12 +823,14 @@ int rp_split_draws = NVK_SPLIT_DRAWS_DEFAULT;   // 每段的笔数（用例改�
 static int split_reserved(const struct rp_rec *R) {
     return g_mid + (g_pre != NULL) >= SUB_STEP - 16;
 }
-static void sub_split(void) {
+static void sub_split(int dispatch) {
     struct rp_rec *const R = rp_rec_cur;
     int thr = nvn_plat_flag("nvk_split", rp_split_draws);
     if (thr <= 0 || !g_cmd || !g_sub || rp_pass_is_open()) return;
     uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
+    if (dispatch && thr < 64) thr = 64;
     const int early = nd - g_split_base < (uint64_t)thr;
+    if (dispatch && early) return;
     if (early) {
         // 未达常规笔数时，只有显式启用空闲早交且显卡空闲才会交段。
         static int idle_thr = -1; if (idle_thr < 0) idle_thr = nvn_plat_flag("nvk_split_idle", NVK_SPLIT_IDLE_DEFAULT);
@@ -826,7 +842,11 @@ static void sub_split(void) {
     }
     if (early && g_sub->idle_cuts >= 8) return;
     if (early) { ++g_sub->idle_cuts; pf_add(RP_PERF_SPLIT_IDLE, 1); }
-    g_split_base = nd;
+    if (dispatch) {
+        const uint64_t frame = rp_frame();
+        if (g_dispatch_cut && g_dispatch_frame == frame) return;
+        g_dispatch_cut = 1; g_dispatch_frame = frame;
+    }
     pf_add(RP_PERF_SEG_CUT_DRAWS, 1);
     seg_cut(g_occ_seg);
 }
@@ -871,7 +891,7 @@ static void sub_split_pass(void) {
     if (g_mid >= SUB_STEP - 4) { pf_add(RP_PERF_SPLIT_PASS_BLK_MID, 1); return; }
 #endif
     if (pass_cut_blocked(g_cmd)) return;
-    g_split_base = nd; pf_add(RP_PERF_SPLIT_PASS, 1);
+    pf_add(RP_PERF_SPLIT_PASS, 1);
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
     g_pass_cuts++;
 #endif
@@ -892,13 +912,18 @@ int rp_split_pass_max = 8;       // 每次提交里通道中途最多切几次�
 static void pass_split(void) {
     struct rp_rec *const R = rp_rec_cur;
     if (!g_cmd || !g_sub || g_pass_cuts >= rp_split_pass_max || (!g_split_pass_occ && (g_occ_used || g_occ_seg))) return;
-    const int thr = g_split_pass_thr;
-    if (thr <= 0 || rp_pass_draws() < thr || !rp_pass_split_ok()) return;
-    if (split_reserved(R) || occ_cannot_resume()) return;
-    if (g_split_pass_occ && pass_cut_blocked(g_cmd)) return;
+    if (g_split_pass_thr <= 0) return;
+    const int draws = rp_pass_draws();
+    if (draws <= 0) return;
+    if (draws < g_split_pass_thr) {
+        if (g_split_seg_thr <= 0 || g_exec_skip_defer || !rp_rec_on_default()) return;
+        uint64_t nd; rp_draw_stats(&nd, NULL);
+        if (nd - g_split_base < (uint64_t)g_split_seg_thr) return;
+    }
+    if (!rp_pass_split_ok() || split_reserved(R) || occ_cannot_resume()) return;
+    if ((g_split_pass_occ || draws < g_split_pass_thr) && pass_cut_blocked(g_cmd)) return;
     rp_pass_end(g_cmd);
     pf_add(RP_PERF_P_CUT_LONG, 1); g_pass_cuts++;
-    { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     pf_add(RP_PERF_SEG_CUT_PASS, 1);
     seg_cut(g_occ_seg);
 }
@@ -936,6 +961,8 @@ static void seg_cut(int next_occ) {
     idle_account(was_idle, t_call);
     pf_add(RP_PERF_SUBS, 1);
     g_occ_base = g_occ_next; g_occ_cur = -1; g_seg_serial++;
+    // 只在确实换段时重置，覆盖首次遮挡复位；仅提交前置段不清主段笔数。
+    rp_draw_stats(&g_split_base, NULL);
     g_occ_seg = next_occ;
     nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; red("中途交段后开新段失败：%s", err.why); }
@@ -1811,7 +1838,7 @@ read_record:;
                 rp_draw_stream = p; count_feed(R, &count_group, NULL, di, p, tm); rp_draw_stream = NULL;
                 break; }
             case OP_MULTI_DRAW: { if (g_rc_skip) break; if (!count_group.n) pass_split(); p_multi_draw m; if (h.size - 8 < sizeof m) { nvn_unimpl("rec", "multi_draw_short", p); break; } memcpy(&m, a, sizeof m); rp_multi_draw(g_cmd, &m, p); break; }
-            case OP_SET_RT: { p_set_rt t; rp_pass_set_rt(g_cmd, set_rt_rec(a, h.size, &t)); sub_split(); break; }
+            case OP_SET_RT: { p_set_rt t; rp_pass_set_rt(g_cmd, set_rt_rec(a, h.size, &t)); sub_split(0); break; }
             case OP_CLEAR_COLOR: if (!g_rc_skip) rp_pass_clear_color(g_cmd, a, p); break;
             case OP_CLEAR_DS: if (!g_rc_skip) rp_pass_clear_ds(g_cmd, a, p); break;
             case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4); rp_pass_barrier((uint32_t)bits); if (g_cmd) nvn_gpu_barrier_note(g_cmd, (uint32_t)bits); break; }
@@ -1846,7 +1873,16 @@ read_record:;
                     for (int i = 0; i < 32; i++) if (rp_S.img[5][i]) o += snprintf(b + o, sizeof b - (size_t)o, " 图像%d(#%llu)", i, (unsigned long long)(rp_S.img[5][i] & 0xFFFFF));
                     for (int i = 0; i < 32; i++) if (rp_S.tex[5][i]) o += snprintf(b + o, sizeof b - (size_t)o, " 贴图%d(#%llu)", i, (unsigned long long)(rp_S.tex[5][i] & 0xFFFFF));
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "dispatch", b); }
+                // 借用快照和变换反馈只在关通道前可判。派发可能在关通道后跳过，须等回写、记账和解钉
+                // 全部完成，再核同一段确已录入派发。计算写集合仍由下一次读或游戏屏障消费。
+                const int can_cut = g_split_dispatch && outer && !count_group.n && !g_exec_skip_defer &&
+                    rp_rec_on_default() && g_cmd && g_sub && nvn_gpu_cmd_dispatch_count && rp_pass_is_open() &&
+                    !occ_cannot_resume() && !pass_cut_blocked(g_cmd);
+                const uint64_t serial = g_seg_serial;
+                const uint64_t before = can_cut ? nvn_gpu_cmd_dispatch_count(g_cmd) : 0;
                 rp_dispatch(g_cmd, dp, p);
+                if (can_cut && g_cmd && serial == g_seg_serial && !rp_pass_is_open() &&
+                    nvn_gpu_cmd_dispatch_count(g_cmd) == before + 1) sub_split(1);
                 break; }
             default:
                 if (!rp_state_op(h.op, a, h.size)) nvn_unimpl("op", rp_op_name(h.op), p);

@@ -728,6 +728,7 @@ static void open_rd_clear(struct nvn_gpu_cmd_s *c);
 enum { NVK_MAX_BINDS_PER_STAGE = 512 };
 
 struct nvn_gpu_cmd_s {
+    uint64_t dispatch_count;   // 仅计本段实际录入的回放派发，不含后端内部计算
     struct late_depth_change *late_depth_changes;
     size_t late_depth_count, late_depth_cap;
     int late_depth_load;
@@ -14390,6 +14391,7 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
         vkCmdDispatch(c->cb, x, y, z);
     }
     g_pd_replay_dispatch = 0;
+    c->dispatch_count++;
     if (rec_ts) {
         vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, TS_DISP_BASE + 2 * ts_idx + 1);
         c->ntsd++;
@@ -17277,6 +17279,10 @@ void nvn_gpu_note_texture_barrier(nvn_gpu_cmd ch) { struct nvn_gpu_cmd_s *c = ch
 //   活动遮挡查询不再阻断：旧段 nvn_gpu_pass_end 自然收掉查询，核心在新段按 LOAD 重开并取新槽，与换目标交段同路。
 void nvn_gpu_barrier_note(nvn_gpu_cmd ch, uint32_t nvn_bits) { (void)ch; (void)nvn_bits; }
 enum { NVK_CUT_NOT_IN_PASS = 1u, NVK_CUT_FB_BORROW = 4u, NVK_CUT_XFB = 8u };
+uint64_t nvn_gpu_cmd_dispatch_count(nvn_gpu_cmd ch);
+uint64_t nvn_gpu_cmd_dispatch_count(nvn_gpu_cmd ch) {
+    return nvn_gpu_cmd_record_ok(ch) ? ch->dispatch_count : 0;
+}
 unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd ch);
 unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd ch) {
     struct nvn_gpu_cmd_s *c = ch;

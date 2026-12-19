@@ -563,6 +563,8 @@ The script names the device explicitly, never clears logcat and touches only
 | --- | --- | --- |
 | `S2A_DEBUG_CAPACITY_AFFINITY` | 三档且最高档只有一核时，主线程和录制线程保留系统允许的核集合 | 显式指定 `split`、`split2`、`top2grp`、`0` 或 `1` |
 | `debug.s2a.adpf_target_win` | 以近 5 秒最短帧周期计算目标 | `0` 按当前帧计算 |
+| `debug.s2a.nvk_split_dispatch` | 计算派发确实录入并关闭图形通道后，在安全边界交段。须达到常规笔数且至少 64 笔，每帧最多一次 | `0` 关闭派发后交段 |
+| `debug.s2a.nvk_split_seg_draws` | 同段累计 600 笔后，在允许续绘的通道内交段，沿用通道切段上限和保留票检查 | `0` 关闭累计笔数切段，保留单通道长遍切段 |
 | `debug.s2a.nvk_split_idle_pass` | `0`，关闭显卡空闲时的通道内提前交段 | `128` 恢复空闲交段 |
 | `debug.s2a.nvk_split_pass_occ` | 允许遮挡计数跨段，仍检查附件反馈和变换捕获 | `0` 排除已用遮挡计数的会话 |
 | `debug.s2a.nvk_dq_pub_batch` | 会话初始化时锁存开关，同一生产者最多合批 32 条小状态命令，绘制、提交和清空前发布 | `0` 逐条发布 |
