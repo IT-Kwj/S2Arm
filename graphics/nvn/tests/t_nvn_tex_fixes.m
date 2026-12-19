@@ -679,6 +679,10 @@ static void test_eager_land(void) {
 //   0 游戏在落回途中（读回已做完、写回之前）往这段写 0xC3：16384 字节全是 0xC3
 //   1 GPU 写完、下一次主动落回之前，游戏往这段写全 0（和记账时的字节一样，按内容核不出被写过）：16384 字节全是 0，没有 0x5A
 //   2 负对照：游戏不写，放掉之后照样落回：16384 字节全是 0x5A（证明放掉的贴图仍会落回，0 / 1 两例走到了落回）
+//   3 12-18 真机局的形状（#3266 一款大型 3D 游戏的局 land range skipped 0x78e9bc4000..0x78e9bc6000，8 KB，从 16 KB 页起点开始，帧 4324）：
+//     64×32 RGBA8（8192 字节）放在页起点，GPU 清成 0x5A，放掉后下一次主动落回之前游戏往这 8 KB 写回与记账时相同的 0（按内容核不出被写过，
+//     只有写跟踪戳能查到）：8192 字节全是 0，没有 0x5A（游戏后写的赢）。写不同字节（如 0xC3）按内容哈希就核得出，撤掉修法②也绿，区分不了，故用 0
+//   撤掉修法②（gpw_cpu_wrote 恒 0）时 0 / 1 / 3 都该红，2 照绿
 static int64_t reuse_off; static int reuse_done;
 static void simulate_reuse(const alias_key *key, uint64_t offset) {
     (void)offset;
@@ -687,8 +691,8 @@ static void simulate_reuse(const alias_key *key, uint64_t offset) {
     reuse_done = 1;
 }
 static void test_land_after_reuse(void) {
-    const int w = 64, h = 64; const size_t size = (size_t)w * h * 4;
-    for (int pass = 0; pass < 3; pass++) {
+    for (int pass = 0; pass < 4; pass++) {
+        const int w = 64, h = pass == 3 ? 32 : 64; const size_t size = (size_t)w * h * 4;
         const size_t off = (21u << 20) + (size_t)pass * 0x40000;
         REQUIRE(off + size <= POOL_SIZE);
         g_eager_off = 0;
@@ -702,6 +706,7 @@ static void test_land_after_reuse(void) {
         nvn_be_set_frame(3000 + 10 * (uint64_t)pass); begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &ta, NULL, &whole, c5, 15); submit_cmd();
         API(nvnTextureFinalize)(&ta);   // 游戏放掉贴图
         if (pass == 1) memset(memory + off, 0, size);   // 复用：写入的新数据恰与原字节相同
+        if (pass == 3) memset(memory + off, 0, size);   // 真机形状：页起点 8 KB，落回前复用写入与原字节相同的 0
         if (pass == 0) { reuse_off = (int64_t)off; reuse_done = 0; g_land_before_piece = simulate_reuse; dispatch_suspend(land_queue()); }
         nvn_be_set_frame(3001 + 10 * (uint64_t)pass); begin_cmd(); submit_cmd();   // 下一帧起头：主动落回
         if (pass == 0) dispatch_resume(land_queue());
@@ -711,7 +716,8 @@ static void test_land_after_reuse(void) {
         for (size_t i = 0; i < size; i++) { n5a += memory[off + i] == 0x5A; nc3 += memory[off + i] == 0xC3; n0 += memory[off + i] == 0; }
         if (pass == 0) CHECK(reuse_done && nc3 == size, "⑭ 落回途中游戏复用写 0xC3：写入 %d 次，0xC3 %zu 个、0x5A %zu 个（期望 1 / %zu / 0）", reuse_done, nc3, n5a, size);
         else if (pass == 1) CHECK(n0 == size, "⑭ 落回前游戏复用写入与原字节相同的 0：0 有 %zu 个、0x5A %zu 个（期望 %zu / 0）", n0, n5a, size);
-        else CHECK(n5a == size, "⑭ 负对照（游戏不写）：放掉后照样落回，0x5A %zu 个（期望 %zu）", n5a, size);
+        else if (pass == 2) CHECK(n5a == size, "⑭ 负对照（游戏不写）：放掉后照样落回，0x5A %zu 个（期望 %zu）", n5a, size);
+        else CHECK(n0 == size, "⑭ 真机形状（页起点 8 KB，帧 4324 那次跳过）落回前复用写入与原字节相同的 0：0 有 %zu 个、0x5A %zu 个（期望 %zu / 0）", n0, n5a, size);
     }
     g_eager_off = 0;
 }
