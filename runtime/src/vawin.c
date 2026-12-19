@@ -2788,6 +2788,48 @@ void s2a_window_probe(const char *when) {
     else LOG("窗口探测 [%s]：未占窗口，窗口内别人的映射 %d 段 %llu MB%s", when, n, (unsigned long long)(covered >> 20), buf);
 }
 
+// 进程实占按类拆（D-MN9Q 12-18：一款足球游戏 iPhone 局进程 7.6 GB 顶到上限被系统结束，要知道哪一块最大；xctrace 挂上去会把 App 弄死，改宿主自己记）。
+//   系统账本（TASK_VM_INFO）：实占 / 实占峰值 / 离上限剩余 / 图形实占（Metal 私有存储、管线、驱动内部都在这里，它们不映射进进程地址空间，走 vm_region 看不到）；
+//   宿主 Metal 另占 = 设备已分配 − 零拷贝缓冲（s2a_gpu_alloc_bytes，nvn_mtl.m；只链本文件的单测取不到记 0），图形实占减它 ≈ 管线 / 驱动内部；
+//   走一遍 vm_region（不进子映射）：每段脏页 + 被压缩的页，按「图形映射（已含在图形里，不另加）」「malloc 各区」「在游戏窗口内的匿名 / 文件」「其他匿名」归类。
+//   其余 = 实占 − 图形 − 各段合计：文件块的脏页不进实占时它是负的（就是这样看出游戏窗口的文件后备算不算实占）
+// 图形内存映射进进程地址空间的那几类标签（共享存储的 Metal 缓冲 / IOSurface / IOKit 映射）：它们的页已算在系统账本的图形实占里，
+//   再按段加一遍就重复（12-18 一款 Switch 2 赛车游戏 iPhone 局「其余」-860 ~ -1083 MB，比游戏窗口文件块 590 MB 还负，就是这里重复了）
+static int mem_split_gfx_tag(unsigned tag) { return tag == VM_MEMORY_IOACCELERATOR || tag == VM_MEMORY_IOSURFACE || tag == VM_MEMORY_IOKIT; }
+static int mem_split_malloc_tag(unsigned tag) { return (tag >= VM_MEMORY_MALLOC && tag <= VM_MEMORY_MALLOC_LARGE_REUSED) || tag == VM_MEMORY_MALLOC_NANO || tag == VM_MEMORY_MALLOC_MEDIUM; }
+void s2a_mem_split(s2a_mem_split_t *r) {
+    memset(r, 0, sizeof *r);
+    task_vm_info_data_t vi; mach_msg_type_number_t vc = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vc) == KERN_SUCCESS) {
+        r->foot = vi.phys_footprint;
+        if (vc >= TASK_VM_INFO_REV4_COUNT) r->peak = (uint64_t)vi.ledger_phys_footprint_peak;
+        if (vc >= TASK_VM_INFO_REV6_COUNT) { r->remain = vi.limit_bytes_remaining; r->gfx = (uint64_t)(vi.ledger_tag_graphics_footprint + vi.ledger_tag_graphics_footprint_compressed); }
+    }
+    uint64_t (*ga)(void) = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "s2a_gpu_alloc_bytes"); if (ga) r->host_metal = ga();
+    const uint64_t pg = vm_kernel_page_size, wb = g_base, we = g_base + g_size;
+    for (vm_address_t a = 0;;) {
+        vm_size_t sz = 0; natural_t depth = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+        uint64_t d = ((uint64_t)info.pages_dirtied + info.pages_swapped_out) * pg;
+        if (d) {
+            int in_win = g_size && a >= wb && a < we;   // malloc 标签先认：窗口尾部的统一尾部分配里也有宿主 malloc 的大块（iPhone 地址约束）
+            if (mem_split_gfx_tag(info.user_tag)) r->gfx_mapped += d;
+            else if (mem_split_malloc_tag(info.user_tag)) r->malloc_b += d;
+            else if (in_win) { if (info.external_pager) r->win_file += d; else r->win_anon += d; }
+            else if (!info.external_pager) r->other_anon += d;
+        }
+        if (a + sz < a) break; a += sz;
+    }
+    r->rest = (int64_t)r->foot - (int64_t)(r->gfx + r->win_anon + r->win_file + r->malloc_b + r->other_anon);
+}
+static void mem_split_log(int t) {
+    s2a_mem_split_t m; s2a_mem_split(&m);
+    LOG("[内存分类] 第 %d 秒：进程实占 %llu MB（峰 %llu，离上限剩 %llu）= 图形 %llu（其中宿主 Metal 另占 %llu、管线 / 驱动内部约 %lld；映射进地址空间的 %llu 不另加）+ 游戏窗口匿名 %llu + 游戏窗口文件 %llu"
+        " + 宿主 malloc %llu + 其他匿名 %llu + 其余 %lld（脏页 + 压缩页；负数 = 文件块不进实占）", t, (unsigned long long)(m.foot >> 20), (unsigned long long)(m.peak >> 20),
+        (unsigned long long)(m.remain >> 20), (unsigned long long)(m.gfx >> 20), (unsigned long long)(m.host_metal >> 20), (long long)(((int64_t)m.gfx - (int64_t)m.host_metal) / 1048576), (unsigned long long)(m.gfx_mapped >> 20),
+        (unsigned long long)(m.win_anon >> 20), (unsigned long long)(m.win_file >> 20), (unsigned long long)(m.malloc_b >> 20), (unsigned long long)(m.other_anon >> 20), (long long)(m.rest / 1048576));
+}
+
 // 地址余量走势（诊断，每 30 秒一行）：低区空洞合计 / 最大块 + 渲染器地址账——看低区是缓涨到顶还是有界
 static void *va_watch(void *a) { s2a_thread_name("s2a-va-watch");
     (void)a; void (*gn)(char *, size_t) = (void (*)(char *, size_t))dlsym(RTLD_DEFAULT, "nxgal_va_note");
@@ -2797,7 +2839,8 @@ static void *va_watch(void *a) { s2a_thread_name("s2a-va-watch");
         uint64_t c1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int hn = g_holes_n; char g[1400] = ""; if (gn) gn(g, sizeof g); uint64_t c2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         LOG("地址余量 第 %d 秒：低区空洞合计 %llu MB、最大一块 %llu MB；%s", t, (unsigned long long)(ht >> 20), (unsigned long long)(hl >> 20), g);
         uint64_t c3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (rr) rr(); uint64_t c4 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // 直连模式：资源行（s2a_res_report_register 登记），跟着地址余量每 30 秒一次
-        LOG("地址余量巡检耗时 第 %d 秒：走映射 %.2f ms（vm_region %d 次）、GAL 地址账 %.2f ms、资源行 %.2f ms", t, (c1 - c0) / 1e6, hn, (c2 - c1) / 1e6, (c4 - c3) / 1e6); }
+        uint64_t c5 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); mem_split_log(t); uint64_t c6 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        LOG("地址余量巡检耗时 第 %d 秒：走映射 %.2f ms（vm_region %d 次）、GAL 地址账 %.2f ms、资源行 %.2f ms、内存分类 %.2f ms", t, (c1 - c0) / 1e6, hn, (c2 - c1) / 1e6, (c4 - c3) / 1e6, (c6 - c5) / 1e6); }
     return NULL;
 }
 void s2a_va_watch_start(void) { static int started; if (started) return; pthread_t th; if (!pthread_create(&th, NULL, va_watch, NULL)) { started = 1; pthread_detach(th); } }
