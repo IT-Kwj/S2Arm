@@ -578,7 +578,8 @@ def convert(dump, out, name=None, base=None, consume=False):
             f.write(nacp)
         if icons:
             clone(icons[0], os.path.join(tmp, 'icon.jpg'))
-        nm, nzh, dver = nacp_title(nacp, 0) or '', nacp_title(nacp, 14) or nacp_title(nacp, 13) or '', nacp[0x3060:0x3070].split(b'\0')[0].decode('ascii', 'replace')
+        first = next((t for t in (nacp_title(nacp, i) for i in range(16)) if t), '')   # 都没有英 / 中文名时退到第一个非空语言（同 nx_unpack Names，#3309）
+        nm, nzh, dver = nacp_title(nacp, 0) or '', nacp_title(nacp, 14) or nacp_title(nacp, 13) or nacp_title(nacp, 0) or first, nacp[0x3060:0x3070].split(b'\0')[0].decode('ascii', 'replace')
         nm = nm or nzh or name or os.path.basename(os.path.normpath(dump))
         ctl_note = '控制分区用原件' + ('（原件固定段全零，补了存档字段）' if filled else '')
     else:   # 没带：合成。README.synth 只标明来源（标题取导出目录名；维护者 11-04：导不出控制分区就用文件夹名，取名函数照读）

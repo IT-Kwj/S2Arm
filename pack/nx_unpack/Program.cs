@@ -410,6 +410,7 @@ static partial class P {
             Exception magic = null; try { ResultFs.PartitionSignatureVerificationFailed.Value.ThrowIfFailure(); } catch (Exception x) { magic = x; }
             throw magic;
         }
+        if (a.Length == 2 && a[0] == "--nacp-names") { var (nm, zh) = Names(File.ReadAllBytes(a[1])); Console.WriteLine($"name\t{nm}\nname_zh\t{zh}"); return 0; }   // 不要密钥：一份 control.nacp → unpack.tsv 的 name / name_zh（同解包路径，单测 tests/nacp_names_test.sh）
         if (a.Length == 2 && a[0] == "--npdm-isa") return NpdmIsaCli(a[1]);   // 不要密钥：只读一份已解出的 main.npdm
         if (a.Length == 3 && a[0] == "--nso-normalize") {   // 不要密钥：一份 NSO 解成段不压缩（ZBIC 才动，别的原样拷），给 Switch 2 导出目录 / NUP 路径（pack/ns2_dump.py）用
             try { File.WriteAllBytes(a[2], NsoZbic.Normalize(File.ReadAllBytes(a[1]), Path.GetFileName(a[1]))); return 0; }
@@ -573,7 +574,7 @@ static partial class P {
             Stage = $"控制数据（内容 {ctrlId[..8]}）";
             var cfs = new Nca(Ks, Where[ctrlId]()).OpenFileSystem(NcaSectionType.Data, LevelOf(ctrlId));
             byte[] nacp = ReadAll(cfs, "/control.nacp"); Directory.CreateDirectory(Path.Combine(D, "ctl")); File.WriteAllBytes(Path.Combine(D, "ctl", "control.nacp"), nacp);
-            name = TitleName(nacp, 0); nameZh = TitleName(nacp, 14) ?? TitleName(nacp, 13) ?? name; name ??= nameZh ?? ""; dver = Encoding.ASCII.GetString(nacp, 0x3060, 0x10).TrimEnd('\0');
+            (name, nameZh) = Names(nacp); dver = Encoding.ASCII.GetString(nacp, 0x3060, 0x10).TrimEnd('\0');
             foreach (string lang in IconLangs) { byte[] ic = ReadAll(cfs, $"/icon_{lang}.dat"); if (ic != null) { File.WriteAllBytes(Path.Combine(D, "icon.jpg"), ic); break; } }
         }
 
@@ -916,6 +917,14 @@ static partial class P {
     // lang：0 美式英语 … 13 繁体中文、14 简体中文；该语言没填返回 null，lang<0 = 第一个非空
     // 语言槽 → lproj 代码（同 pack/display_name.py LPROJ；只列手机 / 启动器界面会用到的，其余语言的标题不进库）
     static readonly (int Slot, string Code)[] TitleLprojs = { (0, "en"), (1, "en-GB"), (2, "ja"), (3, "fr"), (5, "es-419"), (6, "es"), (9, "fr-CA"), (13, "zh-Hant"), (14, "zh-Hans") };
+    // unpack.tsv 的名字：name = 美式英语，name_zh = 简中 → 繁中；都没有时退到「第一个非空语言」（#3309：只填日文槽的款原先两项全空，游戏库显示成程序号）。
+    //   同 Inspect.cs 库登记的兜底；全空才给空串
+    static (string name, string nameZh) Names(byte[] nacp) {
+        string en = TitleName(nacp, 0), first = TitleName(nacp, -1);
+        string zh = TitleName(nacp, 14) ?? TitleName(nacp, 13) ?? en ?? first;
+        return (en ?? zh, zh);
+    }
+
     static string TitleName(byte[] nacp, int lang) {
         byte[] t = nacp; int n = nacp[0] | nacp[1] << 8;
         if (n > 0 && n <= 0x2ffe) try {
