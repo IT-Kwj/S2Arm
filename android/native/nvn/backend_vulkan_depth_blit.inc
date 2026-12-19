@@ -102,7 +102,7 @@ static int depth_blit_pipelines(uint32_t format, unsigned slot) {
         ci.pMultisampleState = &ms; ci.pDepthStencilState = &ds; ci.pColorBlendState = &cb; ci.pDynamicState = &dyn;
         ci.layout = g_dsb.layout; ci.renderPass = g.dynrender ? VK_NULL_HANDLE : g_dsb.p[slot].pass;
         if (g.dynrender) ci.pNext = &dyn_ri;
-        if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, out) != VK_SUCCESS) return 0;
+        if (plc_vk_gfx(g.d, g_plc, 1, &ci, NULL, out) != VK_SUCCESS) return 0;
         plc_created();
     }
     return 1;
@@ -236,7 +236,7 @@ static int depth_resolve_pipeline(uint32_t format, unsigned slot) {
     ci.pMultisampleState = &ms; ci.pDepthStencilState = &ds; ci.pColorBlendState = &cb; ci.pDynamicState = &dyn;
     ci.layout = g_dsb.ms_layout; ci.renderPass = g.dynrender ? VK_NULL_HANDLE : g_dsb.ms[slot].pass;
     if (g.dynrender) ci.pNext = &dyn_ri;
-    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, &g_dsb.ms[slot].pipe) != VK_SUCCESS) return 0;
+    if (plc_vk_gfx(g.d, g_plc, 1, &ci, NULL, &g_dsb.ms[slot].pipe) != VK_SUCCESS) return 0;
     plc_created();
     return 1;
 }

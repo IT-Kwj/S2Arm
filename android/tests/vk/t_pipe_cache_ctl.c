@@ -255,6 +255,9 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pipe_cache")) return g_no_plc ? 0 : dflt;
     if (!strcmp(name, "nvk_pipe_serial")) return g_serial_mode ? 1 : 0;
     if (!strcmp(name, "nvk_pipe_async")) return 1;
+    // 本夹具按「一次前台探测 = 驱动一次 FAIL_ON_COMPILE_REQUIRED」数探测次数；增量缓存模式下一次探测要查基础缓存 + 增量段两份，
+    //   探测语义不变、次数翻倍。增量模式自己的用例在 t_backend_vk C1218，这里钉整份缓存
+    if (!strcmp(name, "nvk_plc_delta")) return 0;
     return dflt;
 }
 void nvn_plat_log(int level, const char *cls, const char *text) {

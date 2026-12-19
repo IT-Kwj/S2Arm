@@ -145,7 +145,7 @@ static VkPipeline dtx_pipe_get(struct nvn_gpu_cmd_s *c, const struct dtx_key *k,
     gp.layout = k->msaa_resolve ? g_dtx.msaa_layout : g_dtx.layout; gp.renderPass = pass;
     if (g.dynrender) gp.pNext = &dyn_ri;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) {
+    if (plc_vk_gfx(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) {
         if (pass) vkDestroyRenderPass(g.d, pass, NULL);
         *why = "vkCreateGraphicsPipelines 失败";
         return VK_NULL_HANDLE;

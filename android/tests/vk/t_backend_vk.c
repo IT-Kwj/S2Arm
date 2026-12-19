@@ -37,6 +37,7 @@
 #include "nvn_vk_pipe_warm.h"
 #include "nvn_vk_pipe_demand.h"
 #include "nvn_diag.h"
+#include "nvn_vk_driver_cache.h"   // nvn_gpu_vk_pipe_cache_status（C1218 等退后台写者收尾）
 
 // 平台件替身：无头表面（lavapipe 没有窗口系统）。交换链、取图、呈现段、信号量与布局都是真的，校验层照查。
 const char *const *nvn_plat_vk_instance_exts(uint32_t *n) {
@@ -71,6 +72,9 @@ static int g_creation_feedback_off;
 #endif
 static int g_plc_test_game_only;   // C89/C907 逐条校验游戏管线达到阈值的时机
 static int g_plc_flag_off;   // C88：1 = 调试开关 nvk_pipe_cache 读成 0（管线缓存关）
+// nvk_plc_delta（驱动管线缓存增量段，产品缺省 1）：本文件缺省读成 0——C88/C89/C907/C908 钉的是整份写盘那条路
+//   （没有 VK_EXT_pipeline_creation_cache_control 的设备仍走它）；增量段由 C1218 单独开 1 验。
+static int g_plc_delta_flag = 0;
 // C207：两套诊断窗口互不清零。用测试钩子仅启用绘制计时，不影响会话的 GPU 时间戳。
 // g_c207_cap = 1 时 nvn_plat_log 把「近 300 帧」读数里的描述符行存下来（g_c207_win），并核每一行「每笔读数」的每笔描述符条数 / 组数（g_c207_nlog、g_c207_badlog）。
 static atomic_int g_c207_cap;   // 完成与录制线程也会调 nvn_plat_log。
@@ -131,6 +135,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if ((!strcmp(name, "nvk_gpu_deswizzle") || !strcmp(name, "nvk_bcdec_prewarm") || !strcmp(name, "nvk_plc_aux")) && g_plc_test_game_only) return 0;
     if (!strcmp(name, "nvk_bcdec_prewarm") && g_bcdec_prewarm_off) return 0;
     if (!strcmp(name, "nvk_pipe_cache") && g_plc_flag_off) return 0;
+    if (!strcmp(name, "nvk_plc_delta")) return g_plc_delta_flag;
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (!strcmp(name, "nvk_pipe_creation_feedback") && g_creation_feedback_off) return 0;
 #endif
@@ -366,7 +371,12 @@ static VkResult plc_real_get(VkDevice device, VkPipelineCache cache, size_t *siz
     }
     return r;
 }
+// C1218：盯着的那段时间里，在指定线程（建管线的测试主线程）上取驱动缓存数据的次数
+static atomic_int g_plc_get_watch;
+static pthread_t g_plc_get_watch_tid;
+static atomic_uint g_plc_get_on_watched;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t *size, void *data) {
+    if (atomic_load(&g_plc_get_watch) && pthread_equal(pthread_self(), g_plc_get_watch_tid)) atomic_fetch_add(&g_plc_get_on_watched, 1);
     size_t extra = g_plc_extra;
     size_t per_pipe = g_plc_per_pipe;
     if (per_pipe)
@@ -10451,6 +10461,7 @@ static void c907_retained_flush(const char *sdir) {
 //  ② 叫一次返回 1、后台写完成 1 次、目录里恰好 1 个正式文件、无残留临时文件，会话仍开着；
 //  ③ 没有新管线再叫：返回 0、不写（不重复写同一份）。
 int nvn_gpu_vk_pipe_cache_kick(void);
+int nvn_gpu_vk_pipe_cache_background(void);
 static void c908_kick(const char *sdir) {
     char tmpl[512];
     const char *tmp = getenv("TMPDIR");
@@ -10754,6 +10765,159 @@ static void cache_bounded_test(const char *sdir) {
 }
 
 #endif
+
+// ---- C1218：驱动管线缓存的增量段（backend_vulkan.c「驱动管线缓存的增量段」一节）----
+// 契约：设备开了 pipeline_creation_cache_control、开关 nvk_plc_delta=1 时，盘上 = 基础文件（文件名同整份写盘）+ 增量段（另一个文件名）；
+//   新管线编进当前段，局中只写当前段，取数据不在建管线的线程上；起局把段合进主缓存；起局有段且没有基础文件时，停局把主缓存写成基础文件、删段；
+//   预热完成标记的缓存身份每次保存都与上一次首尾相接（previous = 上一次的 digest）。
+// lavapipe 的缓存数据恒为 32 字节文件头（见 g_plc_extra 一段），用例补 64 字节填充：任何一份缓存取出来都是 32 + 64 = 96 字节，文件 = 48 + 96 = 144 字节。
+// 期望（手算）：
+//  参照：同设备整份写盘（nvk_plc_delta=0）一局 → 目录里 1 个文件，记下它的名字 = 基础文件名 B；
+//  ① 空目录、delta=1、阈值 3/0/0：主线程建 3 条 → 后台写成 1 次；建管线期间主线程上取数据 0 次；目录里恰好 1 个文件、144 字节、名字 ≠ B；统计 pipe_cache_delta = 1；
+//     close 后文件原样（没有新管线、不合并：起局没有段）；
+//  ② 下一局（缺省阈值、不建管线）：读回 96 字节；不停局、叫退后台入口 nvn_gpu_vk_pipe_cache_background（安卓停局走不到，合并在这里做）→
+//     返回 1；会话仍开着时目录里已恰好 1 个文件、名字 = B、144 字节，pipe_cache_compacted +1；再叫返回 0（没事可做）；close 不改盘；
+//  ③ 再下一局（3/0/0）：读回 96 字节；主线程建 3 条 → 后台写成 1 次、主线程取数据 0 次；目录里 2 个文件：B 原样（大小 / 修改时间 / 内容都不变）+ 1 个 144 字节的段；
+//  ④ 身份首尾相接：①②③ 的每次保存回执里，有 previous 的那些 previous 都等于上一次回执的 digest；②有 2 次（写新基础、删段），③有 1 次，三者 continued = 1；
+//  负对照（后端改一处：plc_delta_on 恒 0，即整份路径）：① 主线程取数据 ≥1 次、文件名 = B → 红。
+//  负对照 2（退后台入口只走 kick、不做合并 = 改前行为）：② 叫退后台返回 0、目录里仍是 1 个段（名字 ≠ B）→ 红。
+#define C1218_MAX 16
+static struct { uint8_t prev[32], dig[32]; int has_prev, cont; } g_c1218_rec[C1218_MAX];
+static atomic_int g_c1218_n;
+__attribute__((weak)) void nvk_shader_driver_cache_saved(uint64_t epoch, uint64_t generation,
+                                                         const uint8_t previous[32], const uint8_t digest[32], int continued) {
+    (void)epoch; (void)generation;
+    int i = atomic_fetch_add(&g_c1218_n, 1);
+    if (i >= C1218_MAX) return;
+    g_c1218_rec[i].has_prev = previous != NULL;
+    if (previous) memcpy(g_c1218_rec[i].prev, previous, 32);
+    memcpy(g_c1218_rec[i].dig, digest, 32);
+    g_c1218_rec[i].cont = continued;
+}
+static void c1218_stat_cb(void *u, const char *name, uint64_t v) {
+    uint64_t *o = (uint64_t *)u;
+    if (!strcmp(name, "pipe_cache_delta")) o[0] = v;
+    else if (!strcmp(name, "pipe_cache_compacted")) o[1] = v;
+}
+static void c1218_stats(uint64_t o[2]) { o[0] = o[1] = UINT64_MAX; nvn_gpu_stats(c1218_stat_cb, o, 0); }
+// 在主线程上建 3 条（盯着主线程上的取数据），等后台写收尾；返回主线程上取数据的次数
+static unsigned c1218_build(const char *sdir, const char *tag) {
+    struct c89_st b = c89_stats();
+    atomic_store(&g_plc_get_on_watched, 0);
+    g_plc_get_watch_tid = pthread_self();
+    atomic_store(&g_plc_get_watch, 1);
+    c88_make_pipes(sdir);
+    atomic_store(&g_plc_get_watch, 0);
+    struct c89_st w = c89_wait_done(&b, 1, 5000);
+    CHECK(w.ok == b.ok + 1 && w.failed == b.failed, "C1218 %s 后台写应成功 1 次 → 成功 +%llu、失败 +%llu", tag,
+          (unsigned long long)(w.ok - b.ok), (unsigned long long)(w.failed - b.failed));
+    return atomic_load(&g_plc_get_on_watched);
+}
+static void c1218_delta(const char *sdir) {
+    char tmpl[512];
+    const char *tmp = getenv("TMPDIR");
+    snprintf(tmpl, sizeof tmpl, "%s/s2a-plc1218.XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
+    char *root = mkdtemp(tmpl);
+    CHECK(root != NULL, "C1218 建不出临时目录");
+    if (!root) return;
+    if (!g_dev.pipeline_creation_cache_control_enabled) { CHECK(0, "C1218 设备应开着 pipeline_creation_cache_control（lavapipe 有）"); rmdir(root); return; }
+    nvn_gpu_err e;
+    g_plc_strip_tail = 1; g_plc_extra = C89_X1;
+    const long want = C89_HDR + 32 + C89_X1;   // 144
+    // 参照：整份写盘的基础文件名
+    char dr[600], da[600]; snprintf(dr, sizeof dr, "%s/ref", root); snprintf(da, sizeof da, "%s/a", root);
+    CHECK(mkdir(dr, 0700) == 0 && mkdir(da, 0700) == 0, "C1218 建不出子目录");
+    g_plc_delta_flag = 0;
+    CHECK(c89_open(dr, -1, -1, -1), "C1218 参照 open");
+    c88_make_pipes(sdir);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C1218 参照 close：%d %s", e.rc.code, e.why);
+    struct c89_dir ref = c89_scan(dr);
+    CHECK(ref.nreg == 1 && c88_name_ok(ref.name), "C1218 参照局应写出 1 个基础文件 → %d 个", ref.nreg);
+    g_plc_delta_flag = 1;
+    atomic_store(&g_c1218_n, 0);
+    uint64_t st0[2], st[2];
+
+    // ①
+    CHECK(c89_open(da, 3, 0, 0), "C1218 ① open");
+    c1218_stats(st0);
+    CHECK(st0[0] == 1, "C1218 ① 统计 pipe_cache_delta 应为 1 → %llu", (unsigned long long)st0[0]);
+    unsigned on_main = c1218_build(sdir, "①");
+    CHECK(on_main == 0, "C1218 ① 建管线期间主线程上取驱动缓存数据应 0 次 → %u 次", on_main);
+    struct c89_dir a1 = c89_scan(da);
+    CHECK(a1.nreg == 1 && a1.nother == 0 && c88_name_ok(a1.name) && a1.size == want && strcmp(a1.name, ref.name) != 0,
+          "C1218 ① 目录里应恰好 1 个增量段：%ld 字节、名字 ≠ 基础文件 %s → %d 个、%ld 字节、名字 %s", want, ref.name, a1.nreg, a1.size, a1.name);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C1218 ① close：%d %s", e.rc.code, e.why);
+    struct c89_dir a1b = c89_scan(da);
+    CHECK(c89_same_file(&a1, &a1b), "C1218 ① close 不应改盘（没有新管线、不合并）");
+    const int n1 = atomic_load(&g_c1218_n);
+
+    // ②
+    CHECK(c89_open(da, -1, -1, -1), "C1218 ② open");
+    struct c89_st r2 = c89_stats();
+    c1218_stats(st0);
+    CHECK(r2.loaded == 32 + C89_X1 && r2.rejected == 0, "C1218 ② 起局应读回 %d 字节、rejected 0 → %llu、%llu", 32 + C89_X1,
+          (unsigned long long)r2.loaded, (unsigned long long)r2.rejected);
+    {
+        const int bg = nvn_gpu_vk_pipe_cache_background();
+        CHECK(bg == 1, "C1218 ② 退后台入口应派写者（合并挂着）→ 返回 %d", bg);
+        struct nvk_driver_cache_status cs = {0};
+        for (int i = 0; i < 2500; i++) {   // 等写者收尾（合并写新基础文件、删段、续身份都做完才清 saving）
+            if (nvn_gpu_vk_pipe_cache_status(&cs, 0) && !cs.saving) break;
+            c89_sleep_ms(2);
+        }
+        CHECK(!cs.saving, "C1218 ② 退后台写者 5 秒内应收尾");
+    }
+    struct c89_dir a2 = c89_scan(da);
+    CHECK(a2.nreg == 1 && a2.nother == 0 && !strcmp(a2.name, ref.name) && a2.size == want,
+          "C1218 ② 退后台合并后（会话仍开着）目录里应只剩基础文件 %s（%ld 字节）→ %d 个、%s、%ld 字节", ref.name, want, a2.nreg, a2.name, a2.size);
+    c1218_stats(st);
+    CHECK(st[1] == st0[1] + 1, "C1218 ② 退后台合并：pipe_cache_compacted 应 +1 → %llu → %llu", (unsigned long long)st0[1], (unsigned long long)st[1]);
+    {
+        const int bg2 = nvn_gpu_vk_pipe_cache_background();
+        CHECK(bg2 == 0, "C1218 ② 合并做完再叫退后台入口应返回 0（没事可做）→ %d", bg2);
+    }
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C1218 ② close：%d %s", e.rc.code, e.why);
+    struct c89_dir a2b = c89_scan(da);
+    CHECK(c89_same_file(&a2, &a2b), "C1218 ② 退后台已合并，close 不应再改盘");
+    const int n2 = atomic_load(&g_c1218_n);
+
+    // ③
+    CHECK(c89_open(da, 3, 0, 0), "C1218 ③ open");
+    struct c89_st r3 = c89_stats();
+    CHECK(r3.loaded == 32 + C89_X1, "C1218 ③ 起局应读回 %d 字节 → %llu", 32 + C89_X1, (unsigned long long)r3.loaded);
+    // ② close 没有再合并：进程累计数到 ③ 起局仍只 +1
+    c1218_stats(st);
+    CHECK(st[1] == st0[1] + 1, "C1218 ② close 不应再合并：pipe_cache_compacted 仍 +1（③ 起局时读）→ %llu → %llu", (unsigned long long)st0[1], (unsigned long long)st[1]);
+    on_main = c1218_build(sdir, "③");
+    CHECK(on_main == 0, "C1218 ③ 建管线期间主线程上取驱动缓存数据应 0 次 → %u 次", on_main);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C1218 ③ close：%d %s", e.rc.code, e.why);
+    int segs = 0, base_same = 0;
+    {
+        DIR *d = opendir(da); struct dirent *de;
+        while (d && (de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            char p[900]; struct stat sb; snprintf(p, sizeof p, "%s/%s", da, de->d_name);
+            if (stat(p, &sb) != 0) continue;
+            if (!strcmp(de->d_name, a2.name))
+                base_same = sb.st_size == a2.size && c89_file_sum(p) == a2.sum && sb.st_mtim.tv_sec == a2.mtim.tv_sec && sb.st_mtim.tv_nsec == a2.mtim.tv_nsec;
+            else if (c88_name_ok(de->d_name) && sb.st_size == want) segs++;
+            else segs += 100;
+        }
+        if (d) closedir(d);
+    }
+    CHECK(base_same && segs == 1, "C1218 ③ 基础文件应原样、另有恰好 1 个 %ld 字节的增量段 → 基础原样=%d、段计数 %d", want, base_same, segs);
+    const int n3 = atomic_load(&g_c1218_n);
+
+    // ④
+    CHECK(n1 == 1 && n2 - n1 == 2 && n3 - n2 == 1, "C1218 ④ 保存回执次数应 ①1 / ②2 / ③1 → %d / %d / %d", n1, n2 - n1, n3 - n2);
+    if (n3 == 4) {
+        int chain = 1;
+        for (int i = 1; i < 4; i++) chain &= g_c1218_rec[i].has_prev && !memcmp(g_c1218_rec[i].prev, g_c1218_rec[i - 1].dig, 32) && g_c1218_rec[i].cont == 1;
+        CHECK(chain, "C1218 ④ ②③ 的回执 previous 应等于上一次的 digest、continued = 1");
+    }
+    g_plc_delta_flag = 0; g_plc_extra = 0; g_plc_strip_tail = 0;
+    c89_rm_tree(dr); c89_rm_tree(da); rmdir(root);
+}
 
 static void c89_midrun_save(const char *sdir) {
     char tmpl[512];
@@ -12998,6 +13162,13 @@ int main(int argc, char **argv) {
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }
+    if (getenv("S2A_TEST_C1218_ONLY") && argc > 1) {   // 只跑 C1218（增量段；负对照用，run.sh 不设这个变量）
+        memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "nvn-backend-vk-test";
+        c1218_delta(argv[1]);
+        printf("nvn_gpu Vulkan 后端 C1218 单跑：%s（%d 处不符）\n", g_fail ? "红" : "绿", g_fail);
+        s2a_vk_device_destroy(&g_dev, 1);
+        return g_fail ? 1 : 0;
+    }
     if (getenv("S2A_TEST_C204_ONLY") && argc > 1) {   // 开发时只跑 C204（描述符组按布局回收；run.sh 不设这个变量）
         memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "nvn-backend-vk-test";
         c204_dset_recycle(argv[1]);
@@ -13578,6 +13749,7 @@ int main(int argc, char **argv) {
     c89_midrun_save(argv[1]);  // 同上；还会起子进程（被 SIGKILL 的那一局）
     c658_suite(argv[1],0);   // Independently opens/closes; absent count capability is a negative control.
     c907_retained_flush(argv[1]);   // 停局保留会话时的管线缓存落盘（#907 合入补）
+    c1218_delta(argv[1]);           // 驱动管线缓存增量段：局中只写小段、取数据不在建管线线程、停局合并
     c908_kick(argv[1]);             // 时间驱动的局中补写（成批新管线之后不等下一条）
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
     c907_retained_tail(argv[1]);
