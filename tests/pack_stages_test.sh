@@ -12,6 +12,9 @@
 #   各阶段自己的 root_begin / root_commit 也按款加锁；串行跑每个阶段都要整棵产物根克隆 + 提交，几十次下来一两分钟。
 #   四组并行后墙钟≈最慢的一组，仍在 60 秒内跑完（本机 10 核实测约 30–40 秒）。
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); T=$(cd "$T" && pwd -P); bad=0; n=0
+# 本机 shell 导出的解包缓存 / 布局（维护方机器的 layout.env 导出 S2A_UNPACK_CACHE 指全机真缓存）不进测试：U() 的「缺省关缓存」只在没设时生效，
+#   继承下来时夹具条目（假程序号 0100AAAA00000000）写进真缓存，之后各次「解包①④」命中旧条目、不调假 nx_unpack，3 项误红。要缓存的用例自己前缀设
+unset S2A_UNPACK_CACHE S2A_LAYOUT_ENV
 ck() { n=$((n + 1)); if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 same_tree() {   # same_tree <a> <b>：忽略顶层 .stage_*（阶段键单独断言）后逐字节比较
   python3 - "$1" "$2" <<'PY'
