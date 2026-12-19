@@ -3,7 +3,7 @@
 # Copyright 2026 S2Arm contributors
 # 门禁：模拟机型档的分片（.github/workflows/android-vk.yml 的 matrix.shard × sim_tiers.sh --list）。不要 Vulkan，任何系统都能跑。期望手写：
 # ① 各片合起来 =（基线 + profiles 里定义的每一档）×（主套件 + standalone/ 下每个独立夹具），一格不少、一格不重；
-#    例外：no_depth_clamp 是「建不了设备」的负对照，只归主套件
+#    例外：no_depth_clamp 只归主套件（夹具里有依赖深度夹取的对照）
 # ② 负对照：名单里去掉一片、重复一片，① 的比对都要红
 # ③ 写错的片名（旧写法 7/8、k 不小于 n）退 64，不当成「全跑」或「不跑」
 # ④ 独立夹具凡自己设了校验层的，最后一次设完之后都引了 profile_env.sh，否则模拟层被盖掉、15 档等于把基线重跑 15 遍（12-13：79 个全漏）；负对照：删掉引用、引在前面都要点名

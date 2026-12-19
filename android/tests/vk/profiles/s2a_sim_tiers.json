@@ -344,8 +344,8 @@
         "VP_S2A_SIM_no_depth_clamp": {
             "version": 1,
             "api-version": "1.1.0",
-            "label": "负对照：无 depthClamp",
-            "description": "藏掉硬门槛 depthClamp。期望：建设备被拒，日志有 required feature missing: depthClamp。",
+            "label": "无 depthClamp",
+            "description": "藏掉 VkPhysicalDeviceFeatures.depthClamp。D-BYB9 / D-7QBR 起它不是必需特性：期望设备照建、契约绿，日志有缺 depthClamp 的具名说明。",
             "contributors": {},
             "history": [
                 {
