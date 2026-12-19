@@ -155,15 +155,81 @@ static uint64_t invoke_allocator(struct allocator_context *ctx, void *fn, const 
     callback_depth--;
     return result;
 }
+// 撤销窗口（切后台，host_side）期间驱动对客体分配器的释放 / 内部内存通知：客机已冻结，撤销线程上不能跑客体代码，
+//   先按发生顺序记下（哪个分配器、哪个块）；客体线程下一次进本层（回前台重建窗口，或驱动在客体线程上回调分配器）
+//   时按原顺序交还客体分配器。终止清场（terminating）之后的照旧隔离到 _exit，不在这里。
+enum { DEFER_FREE, DEFER_INTERNAL_ALLOC, DEFER_INTERNAL_FREE };
+struct deferred_guest_call { struct allocator_context *ctx; int kind; void *memory; size_t size; uint32_t type, scope; };
+static struct deferred_guest_call *deferred_calls;
+static size_t deferred_capacity;
+static _Atomic size_t deferred_count;                  // 待交还的条数（隔离区现存）
+static _Atomic uint64_t deferred_released;             // 已交还客体的条数（累计）
+static pthread_mutex_t deferred_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void defer_guest_call(struct allocator_context *ctx, int kind, void *memory, size_t size, uint32_t type, uint32_t scope) {
+    pthread_mutex_lock(&deferred_mutex);
+    size_t n = atomic_load(&deferred_count);
+    if (n == deferred_capacity) {
+        size_t cap = deferred_capacity ? deferred_capacity * 2 : 64;
+        void *grown = cap <= 1048576 ? realloc(deferred_calls, cap * sizeof *deferred_calls) : NULL;
+        if (!grown) { pthread_mutex_unlock(&deferred_mutex); fatal("Vulkan deferred guest free capacity"); }
+        deferred_calls = grown; deferred_capacity = cap;
+    }
+    deferred_calls[n] = (struct deferred_guest_call){ctx, kind, memory, size, type, scope};
+    atomic_store(&deferred_count, n + 1);
+    pthread_mutex_unlock(&deferred_mutex);
+}
+// 只在客体线程、非 host_side、非终止时调用。先整份摘下再逐条回调客体：回调里驱动若再释放也不会撞上本锁。
+static void release_deferred_guest_calls(void) {
+    if (!atomic_load_explicit(&deferred_count, memory_order_acquire) || host_side || atomic_load(&terminating)) return;
+    pthread_mutex_lock(&deferred_mutex);
+    struct deferred_guest_call *list = deferred_calls; size_t n = atomic_load(&deferred_count);
+    deferred_calls = NULL; deferred_capacity = 0; atomic_store(&deferred_count, 0);
+    pthread_mutex_unlock(&deferred_mutex);
+    for (size_t j = 0; j < n; j++) {
+        struct deferred_guest_call *d = &list[j];
+        if (d->kind == DEFER_FREE) {
+            const uint64_t args[5] = {(uint64_t)(uintptr_t)d->memory, 0, 0, 0, 0};
+            (void)invoke_allocator(d->ctx, (void *)d->ctx->original.pfnFree, args);
+        } else {
+            const uint64_t args[5] = {d->size, d->type, d->scope, 0, 0};
+            (void)invoke_allocator(d->ctx, (void *)(d->kind == DEFER_INTERNAL_ALLOC ? d->ctx->original.pfnInternalAllocation
+                                                                                    : d->ctx->original.pfnInternalFree), args);
+        }
+    }
+    free(list);
+    atomic_fetch_add(&deferred_released, n);
+    if (n) fprintf(stderr, "[vk-direct] 客体线程上交还撤销期间延后的客体分配器调用 %zu 条（累计 %llu，隔离区现存 0）\n",
+                   n, (unsigned long long)atomic_load(&deferred_released));
+}
+// 撤销线程上驱动释放客体分配过的块：核对出处（未知来源照旧致命），摘掉记录、记进延期清单
+static void defer_guest_free(struct allocator_context *ctx, void *memory) {
+    if (!memory) return;
+    if (!allocation_find(memory, NULL, 1)) {
+        fprintf(stderr, "[vk-direct] 撤销窗口：未知来源释放 %p\n", memory);
+        fatal("Vulkan host-side free has unknown provenance");
+    }
+    atomic_fetch_add(&quarantined_frees, 1);
+    defer_guest_call(ctx, DEFER_FREE, memory, 0, 0, 0);
+}
+static int host_side_only(void) { return host_side && !atomic_load(&terminating); }
 static void *VKAPI_CALL allocate(void *data, size_t size, size_t alignment, VkSystemAllocationScope scope) {
     if(atomic_load(&terminating)||host_side)return terminal_allocate(size,alignment);
+    release_deferred_guest_calls();
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {size, alignment, (uint32_t)scope, 0, 0};
     void *p=(void *)(uintptr_t)invoke_allocator(ctx, (void *)ctx->original.pfnAllocation, args);
     allocation_remember(p,size,0);return p;
 }
 static void *VKAPI_CALL reallocate(void *data, void *old, size_t size, size_t alignment, VkSystemAllocationScope scope) {
+    if(host_side_only()&&old&&!allocation_is_local(old)){
+        struct vk_allocation rec;
+        if(!allocation_find(old,&rec,0))fatal("Vulkan host-side realloc has unknown provenance");
+        if(!size){defer_guest_free(data,old);return NULL;}
+        void *next=terminal_allocate(size,alignment);if(!next)return NULL;
+        memcpy(next,old,rec.size<size?rec.size:size);defer_guest_free(data,old);return next;
+    }
     if(atomic_load(&terminating)||host_side||allocation_is_local(old))return terminal_reallocate(old,size,alignment);
+    release_deferred_guest_calls();
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {(uint64_t)(uintptr_t)old, size, alignment, (uint32_t)scope, 0};
     void *p=(void *)(uintptr_t)invoke_allocator(ctx, (void *)ctx->original.pfnReallocation, args);
@@ -171,20 +237,26 @@ static void *VKAPI_CALL reallocate(void *data, void *old, size_t size, size_t al
 }
 static void VKAPI_CALL free_allocation(void *data, void *memory) {
     // 宿主侧分配的块（host_side 时的本地分配）回到客体线程释放时也只能本地 free，不能交给客体分配器
+    if(host_side_only()&&memory&&!allocation_is_local(memory)){defer_guest_free(data,memory);return;}
     if(atomic_load(&terminating)||host_side||allocation_is_local(memory)){terminal_free(memory);return;}
+    release_deferred_guest_calls();
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {(uint64_t)(uintptr_t)memory, 0, 0, 0, 0};
     (void)invoke_allocator(ctx, (void *)ctx->original.pfnFree, args);
     if(memory)allocation_find(memory,NULL,1);
 }
 static void VKAPI_CALL internal_allocation(void *data, size_t size, VkInternalAllocationType type, VkSystemAllocationScope scope) {
+    if(host_side_only()){defer_guest_call(data,DEFER_INTERNAL_ALLOC,NULL,size,(uint32_t)type,(uint32_t)scope);return;}
     if(atomic_load(&terminating)||host_side){atomic_fetch_add(&quarantined_notifications,1);return;}
+    release_deferred_guest_calls();
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {size, (uint32_t)type, (uint32_t)scope, 0, 0};
     (void)invoke_allocator(ctx, (void *)ctx->original.pfnInternalAllocation, args);
 }
 static void VKAPI_CALL internal_free(void *data, size_t size, VkInternalAllocationType type, VkSystemAllocationScope scope) {
+    if(host_side_only()){defer_guest_call(data,DEFER_INTERNAL_FREE,NULL,size,(uint32_t)type,(uint32_t)scope);return;}
     if(atomic_load(&terminating)||host_side){atomic_fetch_add(&quarantined_notifications,1);return;}
+    release_deferred_guest_calls();
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {size, (uint32_t)type, (uint32_t)scope, 0, 0};
     (void)invoke_allocator(ctx, (void *)ctx->original.pfnInternalFree, args);
@@ -549,8 +621,8 @@ const char *s2a_android_vk_window_revoked(void) {
     host_side=0;
     pthread_mutex_unlock(&lock);
     atomic_fetch_add(&window_revokes,1);
-    fprintf(stderr,"[vk-direct] 窗口撤销：拆了宿主交换链 %u 条、归还窗口，耗时 %.1f ms（客体交换链保留，回前台重建）\n",
-        chains,(double)(wsi_now_ns()-start)/1e6);
+    fprintf(stderr,"[vk-direct] 窗口撤销：拆了宿主交换链 %u 条、归还窗口，耗时 %.1f ms（客体交换链保留，回前台重建）；隔离区现存 %zu 条待回前台交还客体\n",
+        chains,(double)(wsi_now_ns()-start)/1e6,atomic_load(&deferred_count));
     return NULL;
 }
 // 客体线程上（acquire / 建链）调用，不持 wsi_mutex。有新窗口代、前台、尺寸有效就建宿主 surface 并重建各条撤销过的交换链。
@@ -589,6 +661,7 @@ static int vi_reattach(void) {
     pthread_mutex_unlock(&wsi_mutex);
     pthread_mutex_unlock(&lock);
     if(rebuilt)atomic_fetch_add(&window_reattaches,1);
+    release_deferred_guest_calls();   // 客体线程、已放 lock / wsi_mutex：交还撤销期间延后的客体分配器调用
     return ok;
 }
 // 客体问 surface 能力 / 格式 / 呈现模式：换成当前宿主 surface 问；窗口撤销期间回上一次问到的结果（客体此时已冻结，少见）。
