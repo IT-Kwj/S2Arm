@@ -193,6 +193,10 @@
     <string name="ingame_settings">Settings</string>
     <string name="touch_menu_edit_positions">Edit button positions</string>
     <string name="touch_menu_restore_default">Restore default layout</string>
+    <string name="touch_global_following">This game: uses the default layout for all games</string>
+    <string name="touch_global_own">This game: its own layout</string>
+    <string name="touch_global_make">Make default for all games</string>
+    <string name="touch_global_not_saved">The default layout wasn\'t saved</string>
     <string name="touch_menu_show_pad">Show on-screen controller</string>
     <string name="touch_menu_hide_pad">Hide on-screen controller</string>
     <string name="touch_passthrough_on">Touch passthrough: on (tap to turn off)</string>

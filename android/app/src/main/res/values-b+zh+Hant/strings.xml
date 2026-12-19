@@ -171,6 +171,10 @@
     <string name="warm_first">\u0020+ 首遇 %d</string>
     <string name="touch_menu_edit_positions">編輯按鍵位置</string>
     <string name="touch_menu_restore_default">回復預設配置</string>
+    <string name="touch_global_following">本款：跟著全部遊戲的預設佈局</string>
+    <string name="touch_global_own">本款：單獨的佈局</string>
+    <string name="touch_global_make">設為全部遊戲的預設</string>
+    <string name="touch_global_not_saved">預設佈局沒存上</string>
     <string name="touch_menu_show_pad">顯示虛擬按鍵</string>
     <string name="touch_menu_hide_pad">隱藏虛擬按鍵</string>
     <string name="touch_passthrough_on">觸控直通：開（點一下關閉）</string>

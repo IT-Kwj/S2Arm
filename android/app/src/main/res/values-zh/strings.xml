@@ -119,6 +119,10 @@
     <string name="ingame_settings">设置</string>
     <string name="touch_menu_edit_positions">编辑按键位置</string>
     <string name="touch_menu_restore_default">恢复默认布局</string>
+    <string name="touch_global_following">本款：跟着全部游戏的默认布局</string>
+    <string name="touch_global_own">本款：单独的布局</string>
+    <string name="touch_global_make">设为全部游戏的默认</string>
+    <string name="touch_global_not_saved">默认布局没存上</string>
     <string name="touch_menu_show_pad">显示虚拟手柄</string>
     <string name="touch_menu_hide_pad">隐藏虚拟手柄</string>
     <string name="touch_passthrough_on">触屏直通：开（点按关闭）</string>
