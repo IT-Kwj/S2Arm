@@ -60,7 +60,7 @@ done
 [ "$failed" = 0 ] || exit "$failed"
 
 # 负控只改构建输出内的源副本。必须走到行为断言，段错误和超时都不算。
-for mutant in writeback omit-uncertain lib-only; do
+for mutant in writeback omit-uncertain lib-only no-retired; do
     copy="$out/$mutant"
     mkdir -p "$copy"
     cp "$backend/backend_vulkan.c" "$backend/backend_vulkan_device_lost.inc" "$copy/"
@@ -81,6 +81,10 @@ elif mutant == "omit-uncertain":
     source = root / "backend_vulkan_device_lost.inc"
     old = "    if (submitting && submitting != trigger) loss_capture(&snap, submitting, LOSS_SUBMIT_UNCERTAIN);"
     new = "    (void)submitting;"
+elif mutant == "no-retired":   # 改前口径：只列在途段，前一段出错、后一段报时点不到前一段
+    source = root / "backend_vulkan_device_lost.inc"
+    old = "    if (!c || !c->loss_nprograms) return;\n    struct loss_recent"
+    new = "    if (c || !c) return;\n    struct loss_recent"
 else:   # 改前口径：只记出包预编库程序，整局现编时报告点不出名
     source = root / "backend_vulkan_device_lost.inc"
     old = "    if (p == c->loss_last_pipe || c->loss_programs_truncated) return;"
@@ -93,6 +97,7 @@ PYM
     case "$mutant" in
         writeback) mode=fence; assertion='FAIL: DEVICE_LOST must not change the GS verdict, writebacks=1' ;;
         omit-uncertain) mode=concurrent; assertion='FAIL: concurrent candidates expected first/site/observed/inflight/uncertain=1/1/1/0/1, got 1/0/1/0/0' ;;
+        no-retired) mode=fence; assertion='FAIL: expected the retired segment 1 program named once and retired_segments=1, got 0/0' ;;
         lib-only) mode=fence; assertion='FAIL: expected one recorded library VS, one live FS, one live CS, no non-candidates and correct module digests, got 1/1/0/0/0' ;;
     esac
     log="$out/$mutant.log"
@@ -106,4 +111,4 @@ PYM
     fi
     echo '【负对照开始】'; printf '负对照·预期：device-lost %s 红在「%s」\n' "$mutant" "${assertion#FAIL: }"; echo '【负对照结束】'
 done
-echo 'RESULT: PASS（device-lost：8 个正向场景，3 个行为负控）'
+echo 'RESULT: PASS（device-lost：8 个正向场景，4 个行为负控）'

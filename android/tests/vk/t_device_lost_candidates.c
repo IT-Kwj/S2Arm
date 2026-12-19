@@ -23,7 +23,7 @@ static VkFence fault_fence;
 static int allow_wait, report_seen;
 static atomic_int arm_submit, arm_fence;
 static atomic_int returned_loss, gs_writebacks, loss_reports, correct_site, observed, pending, uncertain;
-static atomic_int graphics_lib, graphics_live, compute_live, non_candidates, bad_digest, recorded_tail, truncation;
+static atomic_int graphics_lib, graphics_live, compute_live, retired_prev, retired_header, non_candidates, bad_digest, recorded_tail, truncation;
 static atomic_int callbacks[4];
 static atomic_int fault_queries, fault_addresses, fault_vendor_codes;
 static char compute_digest[65], vertex_digest[65];
@@ -129,13 +129,17 @@ void nvn_plat_log(int level, const char *cat, const char *line) {
         if (strstr(line, site) && strstr(line, scope) && strstr(line, "VK_EXT_device_fault="))
             atomic_fetch_add(&correct_site, 1);
         if (strstr(line, "truncated_segments=1 truncated_rows=0")) atomic_fetch_add(&truncation, 1);
+        if (strstr(line, "retired_segments=1 ")) atomic_fetch_add(&retired_header, 1);
         pthread_mutex_lock(&fault_mu);
         report_seen = 1;
         pthread_cond_broadcast(&fault_cv);
         pthread_mutex_unlock(&fault_mu);
     }
     if (strstr(line, "device-lost candidate")) {
-        if (strstr(line, "key=1111111111111111") ||
+        // 段 1 已正常退役：前一段在 GPU 上出错、到后一次提交才报丢设备时，报告要点到它（角色 retired、段号 1）
+        if (strstr(line, "role=retired signal=1 program=0 stage=cs key=1111111111111111 origin=lib "))
+            atomic_fetch_add(&retired_prev, 1);
+        else if (strstr(line, "key=1111111111111111") ||
             strstr(line, "key=6666666666666666") || strstr(line, "key=7777777777777777"))
             atomic_fetch_add(&non_candidates, 1);
         if (strstr(line, "stage=vs key=4444444444444444 origin=lib ")) atomic_fetch_add(&graphics_lib, 1);
@@ -321,6 +325,9 @@ int main(int argc, char **argv) {
     if (graphics_lib != 1 || graphics_live != 1 || compute_live != 1 || non_candidates != 0 || bad_digest != 0) {
         printf("FAIL: expected one recorded library VS, one live FS, one live CS, no non-candidates and correct module digests, got %d/%d/%d/%d/%d\n",
                graphics_lib, graphics_live, compute_live, non_candidates, bad_digest); failures++;
+    }
+    if (retired_prev != 1 || retired_header != 1) {
+        printf("FAIL: expected the retired segment 1 program named once and retired_segments=1, got %d/%d\n", retired_prev, retired_header); failures++;
     }
     if (recorded_tail != 0 || truncation != (mode == TRUNCATE)) {
         printf("FAIL: expected no overflow row and truncation=%d, got %d/%d\n", mode == TRUNCATE, recorded_tail, truncation); failures++;
