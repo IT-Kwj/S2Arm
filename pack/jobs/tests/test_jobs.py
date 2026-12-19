@@ -464,6 +464,19 @@ class JobsTests(unittest.TestCase):
             build.ensure_extract(self.c, game, [base, dlc], {}, logs)
             self.assertEqual([y for y in self.c.job["diagnostics"] if y["code"] == "aoc_missing"], [])
 
+    def test_aoc_missing_note_names_what_is_missing(self):
+        # DLC-NODATA：完成页黄字逐份说清缺什么（维护者 12-18：哪份 DLC、缺票据还是缺哪代主密钥；出包照常完成、不拦）。期望手写：
+        #   -2 带 why → 原话；-1 带 why → 原话 + 「游戏里当没装」；旧版清单没有 why 列 → 按文件数补默认说法；有数据的行不提；超过 5 份写余数
+        import build
+        head = "idx\ttitle_id\tversion\tfiles\tbytes\twhy"
+        rows = [head, "1\ta1\t0\t3\t30\t", "2\ta2\t0\t-2\t0\t缺票据：rights id 01 的标题密钥", "3\ta3\t0\t-1\t0\t数据内容不在给的文件里", "4\ta4\t0\t-2\t0"]
+        self.assertEqual(build.aoc_missing_note(rows),
+                         "追加内容 3 份没解出数据，包里不含（a2：缺票据：rights id 01 的标题密钥；a3：数据内容不在给的文件里，游戏里当没装；a4：数据在原件里、解不开）")
+        self.assertEqual(build.aoc_missing_note(["idx\ttid\tver\tfiles\tbytes", "1\tb1\t0\t-1\t0"]), "追加内容 1 份没解出数据，包里不含（b1：选的文件里没有它的数据，游戏里当没装）")
+        many = [head] + ["%d\tc%d\t0\t-1\t0\tx" % (i, i) for i in range(6)]
+        self.assertTrue(build.aoc_missing_note(many).endswith("c4：x，游戏里当没装；另 1 份）"))
+        self.assertEqual(build.aoc_missing_note([head, "1\ta1\t0\t3\t30\t"]), "")
+
     def test_seed_from_sibling_clones_current_root_and_names_commit(self):
         # 11-02：本平台还没现行根、别的平台有 → 克隆它的现行根起步（不从解包目录重新播种），复用行带被复用根的提交号；没有兄弟根 → False；
         #   克隆失败（盘满 / 权限等）→ 黄字 sibling_clone_failed、False（调用方从解包目录播种）；exFAT 上 clonedir 走普通拷贝应成功

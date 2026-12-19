@@ -1515,7 +1515,12 @@ class Stages:
 
     @staticmethod
     def _aoc_merge_parts(output, parts):
-        rows, header = {}, 'idx\ttitle_id\tversion\tfiles\tbytes'
+        rows, header = {}, 'idx\ttitle_id\tversion\tfiles\tbytes\twhy'
+
+        def rank(line):   # 同 pack/stages/aoc.sh aoc_merge_parts：解出数据 > 数据在、解不开（-2）> 没有数据（DLC-NODATA）
+            files = (line.split('\t') + [''] * 4)[3].strip()
+            return 2 if files.isdecimal() else 1 if files == '-2' else 0
+
         (output / 'aoc').mkdir(exist_ok=True)
         with (output / 'aoc.log').open('a', encoding='utf-8', newline='\n') as log:
             for part in parts:
@@ -1525,7 +1530,7 @@ class Stages:
                     header = lines[0]
                 for line in lines[1:]:
                     index = line.split('\t', 1)[0]
-                    if not line.strip() or index in rows:
+                    if not line.strip() or (index in rows and rank(line) <= rank(rows[index])):
                         continue
                     if not index.isdecimal():
                         raise StageError('追加内容序号非法')
