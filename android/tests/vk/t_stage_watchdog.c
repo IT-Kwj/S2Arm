@@ -13,7 +13,8 @@
 
 enum blocked_call { IDLE, SUBMIT, RECORD, COMPILE, STAGES };
 static const char *const stage_name[] = {"idle", "submit", "record", "compile"};
-static int monitoring;
+static int monitoring, hitch;
+int nvn_vk_dbg_dq_hitch_on(void);
 static _Atomic int background;
 static _Atomic int armed, held, reached[STAGES], reports[STAGES], unexpected;
 static PFN_vkCmdFillBuffer real_fill;
@@ -35,6 +36,7 @@ static void hold_once(int stage) {
 
 int nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_stage_watchdog")) return monitoring;
+    if (!strcmp(name, "nvk_hitch_log")) return hitch;
     if (!strcmp(name, "nvk_dq")) return 1;
     return fixture_flag(name, fallback);
 }
@@ -83,12 +85,14 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&hold_fill), PFN_vkCmdFil
 
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
-    monitoring = !strcmp(argv[1], "--on");
+    monitoring = !strcmp(argv[1], "--on") || !strcmp(argv[1], "--both");
+    hitch = !strcmp(argv[1], "--hitch") || !strcmp(argv[1], "--both");
     char why[256] = {0};
     if (s2a_vk_device_create(&g_dev, why, sizeof why)) return 2;
     printf("device: %s\n", g_dev.properties.deviceName);
     g_desc = (nvn_gpu_open_desc){.host_device=&g_dev,.app_label="stage-watchdog"};
     if (!open_backend()) return 2;
+    CHECK(nvn_vk_dbg_dq_hitch_on() == hitch, "watchdog and hitch flags independent on open");
     atomic_store(&armed, COMPILE);
     nvn_gpu_layout layout = {0};
     nvn_gpu_shader shader = NULL;
@@ -121,6 +125,7 @@ int main(int argc, char **argv) {
     nvn_gpu_buf_release(buf, NULL, NULL);
     if (shader) nvn_gpu_shader_release(shader);
     CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(nvn_vk_dbg_dq_hitch_on() == hitch, "watchdog close preserves hitch");
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy");
     return g_fail ? 1 : 0;
 }

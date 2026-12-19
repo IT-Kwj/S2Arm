@@ -85,14 +85,15 @@ static _Atomic long g_sub_tid;   // 最近一次提交所在线程（上屏处�
 long rp_sub_tid(void) { return atomic_load_explicit(&g_sub_tid, memory_order_relaxed); }
 static uint64_t g_pf[RP_PERF_N];
 enum { PF_DIAG = 1, PF_HITCH = 2, PF_REPLAY = 4, PF_TOTAL = PF_DIAG | PF_REPLAY };
-static _Atomic unsigned g_pf_mode;
+// 模式在提交 / 上屏边界更新，不与逐笔写的计数器同缓存行。
+_Alignas(64) _Atomic unsigned rp_perf_mode;
 
 // 属性只在提交 / 上屏边界读，热路径读一个已发布的掩码。帧回放单独持有采集许可。
 static void pf_set_mode(unsigned mask, unsigned bits) {
-    unsigned prev = atomic_load_explicit(&g_pf_mode, memory_order_relaxed);
+    unsigned prev = atomic_load_explicit(&rp_perf_mode, memory_order_relaxed);
     for (;;) {
         const unsigned next = (prev & ~mask) | bits;
-        if (prev == next || atomic_compare_exchange_weak_explicit(&g_pf_mode, &prev, next, memory_order_relaxed, memory_order_relaxed)) return;
+        if (prev == next || atomic_compare_exchange_weak_explicit(&rp_perf_mode, &prev, next, memory_order_relaxed, memory_order_relaxed)) return;
     }
 }
 int rp_perf_refresh(void) {
@@ -142,7 +143,7 @@ static inline void pf_write(int i, uint64_t v) {
     else __atomic_fetch_add(&g_pf[i], v, __ATOMIC_RELAXED);
 }
 static void pf_add(int i, uint64_t v) {
-    if (atomic_load_explicit(&g_pf_mode, memory_order_relaxed) & PF_TOTAL) pf_write(i, v);
+    if (atomic_load_explicit(&rp_perf_mode, memory_order_relaxed) & PF_TOTAL) pf_write(i, v);
 }
 
 // ---------- 逐帧分项账（长帧归因，开关 nvk_hitch_log） ----------
@@ -151,8 +152,8 @@ static void pf_add(int i, uint64_t v) {
 // 只投影「每笔绘制的每一步已经各记一次」的那几项，不在 OP_CALL 递归 / 通道 / 收尾这些嵌套层再做汇总——
 // 子步骤的时间已经记在各自的项里，再汇总一次就是重复统计（与 W1 帧级回放耗时同一条规矩）。
 // 上屏与写方共用 nvk_hitch_log 的已发布状态，单独开启时只记帧级分项。
-static uint64_t g_fr_perf[RP_FR_N];
-int rp_fr_perf_on(void) { return (atomic_load_explicit(&g_pf_mode, memory_order_relaxed) & PF_HITCH) != 0; }
+_Alignas(64) static uint64_t g_fr_perf[RP_FR_N];
+int rp_fr_perf_on(void) { return (atomic_load_explicit(&rp_perf_mode, memory_order_relaxed) & PF_HITCH) != 0; }
 void rp_fr_perf_take(uint64_t out[RP_FR_N]) {
     for (int i = 0; i < RP_FR_N; i++) out[i] = __atomic_exchange_n(&g_fr_perf[i], 0, __ATOMIC_RELAXED);
 }
@@ -195,8 +196,16 @@ static void fr_perf_project(int i, uint64_t v) {
 // 弱链接[replay]：s2a_trace_count
 void nvn_vk_frame_log_fence_wait(uint64_t wait_ns) __attribute__((weak));
 static void fl_fence(uint64_t ns) { if (nvn_vk_frame_log_fence_wait) nvn_vk_frame_log_fence_wait(ns); }
+#ifdef S2A_REPLAY_LINKED
+void rp_perf_add_enabled(int i, uint64_t v, unsigned mode) {
+#ifdef S2A_TEST_REPLAY_PERF
+    void rp_test_perf_entry(void);
+    rp_test_perf_entry();
+#endif
+#else
 void rp_perf_add(int i, uint64_t v) {
-    const unsigned mode = atomic_load_explicit(&g_pf_mode, memory_order_relaxed);
+    const unsigned mode = atomic_load_explicit(&rp_perf_mode, memory_order_relaxed);
+#endif
     if (mode & PF_TOTAL) pf_write(i, v);
     if (mode & PF_HITCH) fr_perf_project(i, v);
 }

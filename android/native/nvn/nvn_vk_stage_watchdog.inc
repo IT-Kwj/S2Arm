@@ -7,18 +7,17 @@ enum nvk_stage { WD_SUBMIT = 1, WD_RECORD, WD_COMPILE, WD_END_RECORD };
 #ifndef S2A_STAGE_STALL_MS
 #define S2A_STAGE_STALL_MS 5000
 #endif
-enum { WD_SLOTS = 32, WD_KIND_MASK = 7 };
+enum { WD_SLOTS = 32, WD_KIND_MASK = 7, DQ_OBS_WATCH = 2u };
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "watchdog markers must be lock-free");
 typedef _Atomic unsigned long long *stage_mark;
 static _Atomic unsigned long long wd_slots[WD_SLOTS];
-static _Atomic unsigned wd_enabled, wd_overflow, wd_visibility = 1;
+static _Atomic unsigned wd_overflow, wd_visibility = 1;
 static int wd_pipe[2];
 static pthread_t wd_observer;
 
 // The low bits describe a currently occupied slot. The upper bits change on each
 // acquisition, even when the same worker makes two consecutive identical calls.
-static inline stage_mark stage_enter(enum nvk_stage kind) {
-    if (!atomic_load_explicit(&wd_enabled, memory_order_relaxed)) return NULL;
+static __attribute__((noinline)) stage_mark stage_enter_active(enum nvk_stage kind) {
     for (int i = 0; i < WD_SLOTS; ++i) {
         unsigned long long old = atomic_load_explicit(&wd_slots[i], memory_order_relaxed);
         if (!(old & WD_KIND_MASK) && atomic_compare_exchange_strong_explicit(
@@ -27,6 +26,9 @@ static inline stage_mark stage_enter(enum nvk_stage kind) {
     }
     atomic_fetch_add_explicit(&wd_overflow, 1, memory_order_relaxed);
     return NULL;
+}
+static inline stage_mark stage_enter(enum nvk_stage kind) {
+    return __builtin_expect(dq_observers() & DQ_OBS_WATCH, 0) ? stage_enter_active(kind) : NULL;
 }
 static inline void stage_leave(stage_mark mark) {
     if (mark) atomic_fetch_and_explicit(mark, ~(unsigned long long)WD_KIND_MASK, memory_order_relaxed);
@@ -86,7 +88,7 @@ static void stage_watch_open(void) {
         if (fcntl(wd_pipe[0], F_SETFD, FD_CLOEXEC) != -1 && fcntl(wd_pipe[1], F_SETFD, FD_CLOEXEC) != -1 &&
             pthread_create(&wd_observer, NULL, stage_observe, NULL) == 0) {
             atomic_store(&wd_overflow, 0);
-            atomic_store(&wd_enabled, 1);
+            atomic_fetch_or(&g_dq_observers, DQ_OBS_WATCH);
             return;
         }
         close(wd_pipe[0]);
@@ -95,7 +97,7 @@ static void stage_watch_open(void) {
     nvn_plat_log(NVN_PLAT_LOG_RED, "stage-watchdog", "阶段观察线程启动失败");
 }
 static void stage_watch_close(void) {
-    if (!atomic_exchange(&wd_enabled, 0)) return;
+    if (!(atomic_fetch_and(&g_dq_observers, ~DQ_OBS_WATCH) & DQ_OBS_WATCH)) return;
     close(wd_pipe[1]);
     pthread_join(wd_observer, NULL);
     close(wd_pipe[0]);
@@ -132,7 +134,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL stage_graphics(VkDevice d, VkPipelineCache
 #define vkCreateComputePipelines stage_compute
 #endif
 #else
+enum { DQ_OBS_WATCH = 0u };
 typedef int stage_mark;
+#define stage_enter_active(kind) 0
 #define stage_enter(kind) 0
 #define stage_leave(mark) ((void)(mark))
 #define stage_watch_open() ((void)0)

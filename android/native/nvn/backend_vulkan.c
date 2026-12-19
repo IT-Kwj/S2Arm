@@ -5687,7 +5687,7 @@ static struct nvn_gpu_buf_s *new_staging(struct nvn_gpu_cmd_s *c, uint64_t reque
             result = buf_create_impl(requested, NVN_GPU_MEM_SHARED, NULL, cached_on, NVK_MA_STAGING, &b, &e);
         if (!nvn_gpu_ok(result)) return NULL;
         __atomic_add_fetch(&g_stg_wr[4], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_stg_wr[5], b->bytes, __ATOMIC_RELAXED);   // 新建的暂存块（表里没取到）
-        if (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0)) {
+        if (__builtin_expect(dq_hitch_on(), 0)) {
             atomic_fetch_add_explicit(&g_stg_fr_miss_n, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&g_stg_fr_new_bytes, b->bytes, memory_order_relaxed);
         }

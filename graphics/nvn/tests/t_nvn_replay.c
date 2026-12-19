@@ -167,6 +167,10 @@ static int g_perf_diag_flag = 1, g_perf_hitch_flag;
 #ifdef S2A_TEST_REPLAY_PERF
 static unsigned g_same_env_reads;
 static _Atomic unsigned g_perf_writes;
+#ifdef S2A_REPLAY_LINKED
+static _Atomic unsigned g_perf_entries;
+void rp_test_perf_entry(void) { atomic_fetch_add_explicit(&g_perf_entries, 1, memory_order_relaxed); }
+#endif
 static int g_perf_bind_flag = -1, g_perf_drv_flag = -1;
 void rp_test_same_env_read(void) { g_same_env_reads++; }
 void rp_test_perf_write(void) { atomic_fetch_add_explicit(&g_perf_writes, 1, memory_order_relaxed); }
@@ -16247,7 +16251,14 @@ static void t_perf_gate(void) {
         rp_perf_take(pf);
         rp_fr_perf_take(fr);
         atomic_store_explicit(&g_perf_writes, 0, memory_order_relaxed);
+#ifdef S2A_REPLAY_LINKED
+        atomic_store_explicit(&g_perf_entries, 0, memory_order_relaxed);
+#endif
         rp_perf_add(RP_PERF_D_DRAW, 7);
+#ifdef S2A_REPLAY_LINKED
+        // 关闭诊断时，连跨翻译单元的累计入口也不应进入。
+        CHECK(atomic_load_explicit(&g_perf_entries, memory_order_relaxed) == (cases[i].diag || cases[i].hitch));
+#endif
         rp_perf_take(pf);
         rp_fr_perf_take(fr);
         const unsigned writes = atomic_load_explicit(&g_perf_writes, memory_order_relaxed);

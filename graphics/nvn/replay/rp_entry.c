@@ -94,7 +94,10 @@ typedef struct {
 static _Thread_local pool_tls g_pool_tls;
 static pool_tls g_pool_own;   // nvk_hot_cheap：回放主线程用的这一份，不经 TLS（见 rp_exec.c rp_hot_own）
 int rp_hot_own(void);
-static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : &g_pool_tls; }
+// 直接用 ?: 选地址时，Clang/arm64 会先无条件解析 TLS 再用 csel 选主线程备忘。
+// 把取 TLS 留在非主线程分支里，不让它进入条件选择的两个操作数。
+static __attribute__((noinline)) pool_tls *pool_tls_local(void) { return &g_pool_tls; }
+static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : pool_tls_local(); }
 static int g_pool_memo_on = -1;   // nvn_plat_flag("nvk_pool_memo", 1)：缺省开；每 4096 次查找重读一次（release 包里直接是缺省）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
 uint64_t rp_pool_l2_hits(void) { return pool_tls_cur()->l2_hits; }   // 直接映射命中的累计（用例 / 读数）

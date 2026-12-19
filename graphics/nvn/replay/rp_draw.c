@@ -69,6 +69,14 @@ static uint64_t afbc_generation(void) {
 // 「贴图类型不符」诊断的位置（rp_res.c）：只编回放核一部分、不链 rp_res.c 的宿主单测里地址为空，调用前判
 // 弱链接[replay]：rp_decl_where
 #pragma weak rp_decl_where
+#ifndef S2A_REPLAY_LINKED
+// 单独链接绘制模块时，资源接口可能由宿主替身提供，只有原来的逐次入口。
+#define rp_view_track_begin_ctx() (rp_view_track_begin(), (struct rp_res_tls *)NULL)
+#define rp_view_track_end_ctx(ctx, out) rp_view_track_end(out)
+#define rp_decl_where_ctx(ctx, ...) do { if (rp_decl_where) rp_decl_where(__VA_ARGS__); } while (0)
+#define rp_view_by_id_decl_ctx(ctx, ...) rp_view_by_id_decl(__VA_ARGS__)
+#define rp_samp_or_default_ctx(ctx, ...) rp_samp_or_default(__VA_ARGS__)
+#endif
 #include "nvn_unimpl.h"
 #include "nvn_hmap.h"
 #include "nvn_plat.h"
@@ -470,10 +478,12 @@ static const struct rp_prog *lib_fallback_compute(const struct rp_prog *p, int *
 }
 // 采样贴图取视图。出库版（还没回退过）带核对：声明目标与此刻绑的贴图桥接不了时返回 NULL、*unbridged = 1（不绑零贴图），
 //   调用方换现编版重绑；其余同 rp_view_by_id_decl / rp_view_by_ubo_handle_decl。
-static nvn_gpu_view sampled_view(const struct rp_prog *p, int lib_retry, int *unbridged, int ubo, int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out) {
+static nvn_gpu_view sampled_view(struct rp_res_tls *ctx, const struct rp_prog *p, int lib_retry, int *unbridged, int ubo, int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out) {
     const int probe = p->lib_sourced && !lib_retry && dtt;
     if (probe) rp_decl_probe_begin();
-    nvn_gpu_view v = ubo ? rp_view_by_ubo_handle_decl(id, dtt, dcls, c, t_out) : rp_view_by_id_decl(id, dtt, dcls, elem, c, t_out);
+    nvn_gpu_view v = ubo ? rp_view_by_ubo_handle_decl(id, dtt, dcls, c, t_out) :
+        ctx ? rp_view_by_id_decl_ctx(ctx, id, dtt, dcls, elem, c, t_out) :
+              rp_view_by_id_decl(id, dtt, dcls, elem, c, t_out);
     *unbridged = probe ? rp_decl_probe_end() : 0;
     return v;
 }
@@ -3748,7 +3758,7 @@ afbc_draw_rebind:;
     // 普通槽在使用前赋值，数组和池不读单项表。先清临时槽，途中失败时未到达的槽不能沿用旧视图。
     FOR_DRAW_BITS(plan->temporary) tv[DRAW_STAGE][DRAW_INDEX] = NULL;
     g_sm.tex_ok = 0; const uint64_t up0 = g_sm_mode == 2 ? rp_res_thread_uploads() : 0;
-    rp_view_track_begin();
+    struct rp_res_tls *const res_ctx = rp_view_track_begin_ctx();
     FOR_DRAW_BITS(plan->texture) {
         const int st = DRAW_STAGE;
         const uint32_t i = DRAW_INDEX;
@@ -3786,7 +3796,7 @@ afbc_draw_rebind:;
                     const char *bad = usrc_ids_at(st, u, 8u * k, &tid, &sid);
                     if (bad) { skip(bad, rec); goto draw_done; }
                     int unb = 0;
-                    g_av[st][ab + k] = sampled_view(g_prog, lib_retry, &unb, 1, tid, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, NULL);
+                    g_av[st][ab + k] = sampled_view(res_ctx, g_prog, lib_retry, &unb, 1, tid, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, NULL);
                     if (unb) {
                         const struct rp_prog *np = lib_fallback_graphics(g_prog, &lib_retry, prim, rt, prebind);
                         if (np) { g_prog = np; rp_pso_dirty = 1; goto draw_replace; }
@@ -3794,7 +3804,7 @@ afbc_draw_rebind:;
                         g_av[st][ab + k] = rp_view_by_ubo_handle_decl(tid, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], c, NULL);
                     }
                     const int const_samp = u->samp_pool;
-                    g_as[st][ab + k] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);
+                    g_as[st][ab + k] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default_ctx(res_ctx, sid, tid);
                     if (!g_as[st][ab + k] && const_samp) { skip("const_sampler_unresolved", rec); goto draw_done; }
                 }
                 continue;
@@ -3803,7 +3813,7 @@ afbc_draw_rebind:;
             int tid = 0, sid = 0; const char *bad = usrc_ids(st, u, &tid, &sid);
             if (bad) { skip(bad, rec); goto draw_done; }
             int unb = 0;
-            tv[st][i] = sampled_view(g_prog, lib_retry, &unb, 1, tid, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, NULL);
+            tv[st][i] = sampled_view(res_ctx, g_prog, lib_retry, &unb, 1, tid, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, NULL);
             if (unb) {
                 const struct rp_prog *np = lib_fallback_graphics(g_prog, &lib_retry, prim, rt, prebind);
                 if (np) { g_prog = np; rp_pso_dirty = 1; goto draw_replace; }
@@ -3813,7 +3823,7 @@ afbc_draw_rebind:;
             // 立即数采样器池下标（#1594 片 3）：号没登记 = Ryujinx 的空采样器，绑默认采样器、整笔照画（片 6，不拿别的已登记采样器顶替）；
             //   登记了但后端建不出的仍具名跳过。samp_pool = 0（离线库登记号）口径不变
             const int const_samp = u->samp_pool;
-            ts[st][i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);
+            ts[st][i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default_ctx(res_ctx, sid, tid);
             if (!ts[st][i] && const_samp) { skip("const_sampler_unresolved", rec); goto draw_done; }
             if (g_log_left && tn < sizeof tl - 40) tn += (size_t)snprintf(tl + tn, sizeof tl - tn, " u%d.%u+%#x=#%d/s%d", st, (unsigned)e->src_reg, (unsigned)e->src_off, tid, sid);
             continue;
@@ -3848,13 +3858,13 @@ afbc_draw_rebind:;
                 int slot = (int)(e->src_reg + k) - RP_HANDLE_TABLE_FIRST_SLOT;
                 uint64_t hk = slot >= 0 && slot < 32 ? rp_S.tex[st][slot] : 0;
                 int unb = 0;
-                g_av[st][ab + k] = sampled_view(g_prog, lib_retry, &unb, 0, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 1, c, NULL);
+                g_av[st][ab + k] = sampled_view(res_ctx, g_prog, lib_retry, &unb, 0, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 1, c, NULL);
                 if (unb) {
                     const struct rp_prog *np = lib_fallback_graphics(g_prog, &lib_retry, prim, rt, prebind);
                     if (np) { g_prog = np; rp_pso_dirty = 1; goto draw_replace; }
-                    g_av[st][ab + k] = rp_view_by_id_decl(hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 1, c, NULL);
+                    g_av[st][ab + k] = rp_view_by_id_decl_ctx(res_ctx, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 1, c, NULL);
                 }
-                g_as[st][ab + k] = rp_samp_or_default(hk ? (int)(hk >> 20) : rp_S.samp_base, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base);
+                g_as[st][ab + k] = rp_samp_or_default_ctx(res_ctx, hk ? (int)(hk >> 20) : rp_S.samp_base, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base);
                 if (hk && !g_as[st][ab + k]) { skip("sampler_slot_unresolved", rec); goto draw_done; }
             }
             // 已知声明的空元素直接取同类型零贴图；未知声明沿用首个有效视图。采样器仍共用首个有效项。
@@ -3874,16 +3884,16 @@ afbc_draw_rebind:;
         if (slot) slot->serial = 0;
         uint64_t h = graphics_tex_handle(st, e->src_reg);
         tex_t tsnap, *tt = g_log_left ? &tsnap : NULL;   // 登记快照只给逐笔日志用：日志关时不拷
-        if (rp_decl_where) rp_decl_where(st, e->src_reg, rp_S.skey[st]);   // 诊断：「贴图类型不符」行带上阶段 / 槽 / 着色器键
+        rp_decl_where_ctx(res_ctx, st, e->src_reg, rp_S.skey[st]);   // 诊断：「贴图类型不符」行带上阶段 / 槽 / 着色器键
         { int unb = 0;
-          tv[st][i] = sampled_view(g_prog, lib_retry, &unb, 0, h ? (int)(h & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, tt);
+          tv[st][i] = sampled_view(res_ctx, g_prog, lib_retry, &unb, 0, h ? (int)(h & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, tt);
           if (unb) {
               const struct rp_prog *np = lib_fallback_graphics(g_prog, &lib_retry, prim, rt, prebind);
               if (np) { g_prog = np; rp_pso_dirty = 1; goto draw_replace; }
               if (unb == RP_DECL_NUMERIC_MISMATCH) { skip("sampled_numeric_fallback_failed", rec); goto draw_done; }
-              tv[st][i] = rp_view_by_id_decl(h ? (int)(h & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, tt);
+              tv[st][i] = rp_view_by_id_decl_ctx(res_ctx, h ? (int)(h & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, tt);
           } }
-        if (rp_decl_where) rp_decl_where(-1, -1, NULL);
+        rp_decl_where_ctx(res_ctx, -1, -1, NULL);
         if (tt && tn < sizeof tl - 56) {
             int id = h ? (int)(h & 0xFFFFF) : rp_S.tex_base;
             if (tt->serial) {
@@ -3910,16 +3920,16 @@ afbc_draw_rebind:;
         } else if (e->src_reg2 != UINT16_MAX) {
             if (!rp_S.samp_bound[st][e->src_reg2]) { skip("separate_sampler_unbound", rec); goto draw_done; }
             uint64_t sh = rp_S.samp[st][e->src_reg2];
-            ts[st][i] = rp_samp_or_default((int)(sh >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
+            ts[st][i] = rp_samp_or_default_ctx(res_ctx, (int)(sh >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
             if (!ts[st][i]) { skip("separate_sampler_unresolved", rec); goto draw_done; }
-        } else ts[st][i] = rp_samp_or_default(h ? (int)(h >> 20) : rp_S.samp_base, h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
+        } else ts[st][i] = rp_samp_or_default_ctx(res_ctx, h ? (int)(h >> 20) : rp_S.samp_base, h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
         if (slot && !prebind_stamp.blocked && h && tv[st][i] && ts[st][i]) {
             *slot = (struct rp_sample_slot){.view = tv[st][i], .sampler = ts[st][i],
                 .tex_id = (int)(h & 0xFFFFF), .samp_id = (int)(h >> 20)};
             pending[npending++] = slot;
         }
     }
-    { struct rp_view_track t; const int tr = rp_view_track_end(&t);
+    { struct rp_view_track t; const int tr = rp_view_track_end_ctx(res_ctx, &t);
       if (stx == 1 && g_sm_mode == 2 && rp_res_thread_uploads() != up0) {
           uint64_t rp_res_thread_upload_last(int *how); uint64_t rp_res_thread_upload_prevser(void); void rp_res_thread_upload_late(int *all_proven, uint64_t *min_prev_clean, uint64_t *min_ev);
           int how = 0, all_proven = 0; const uint64_t ser = rp_res_thread_upload_last(&how);
@@ -4800,7 +4810,7 @@ static const char *compute_views(nvn_gpu_cmd c, const struct rp_prog **pgp, int 
                     const char *bad = usrc_ids_at(st, u, 8u * k, &tid, &sid);
                     if (bad) return bad;
                     int unb = 0;
-                    g_av[0][ab + k] = sampled_view(pg, *lib_retry, &unb, 1, tid, pg->dtt[0][i], pg->dcls[0][i], 0, c, NULL);
+                    g_av[0][ab + k] = sampled_view(NULL, pg, *lib_retry, &unb, 1, tid, pg->dtt[0][i], pg->dcls[0][i], 0, c, NULL);
                     if (unb) {
                         const struct rp_prog *np = lib_fallback_compute(pg, lib_retry);
                         if (np) { *pgp = np; return k_cs_rebind; }
@@ -4831,7 +4841,7 @@ static const char *compute_views(nvn_gpu_cmd c, const struct rp_prog **pgp, int 
                 int slot = (int)(e->src_reg + k) - RP_HANDLE_TABLE_FIRST_SLOT;
                 uint64_t hk = slot >= 0 && slot < 32 ? rp_S.tex[st][slot] : 0;
                 int unb = 0;
-                g_av[0][ab + k] = sampled_view(pg, *lib_retry, &unb, 0, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, pg->dtt[0][i], pg->dcls[0][i], 1, c, NULL);
+                g_av[0][ab + k] = sampled_view(NULL, pg, *lib_retry, &unb, 0, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, pg->dtt[0][i], pg->dcls[0][i], 1, c, NULL);
                 if (unb) {
                     const struct rp_prog *np = lib_fallback_compute(pg, lib_retry);
                     if (np) { *pgp = np; return k_cs_rebind; }
@@ -4850,7 +4860,7 @@ static const char *compute_views(nvn_gpu_cmd c, const struct rp_prog **pgp, int 
         uint64_t h = e->src_reg >= 32 && e->src_reg < 40 ? rp_S.img[st][e->src_reg - 32] : rp_S.tex[st][e->src_reg];
         if (rp_decl_where) rp_decl_where(st, e->src_reg, rp_S.skey[st]);   // 诊断：「贴图类型不符」行带上阶段 / 槽 / 着色器键（同图形阶段）
         { int unb = 0;
-          tv[i] = sampled_view(pg, *lib_retry, &unb, 0, h ? (int)(h & 0xFFFFF) : rp_S.tex_base, pg->dtt[0][i], pg->dcls[0][i], 0, c, NULL);
+          tv[i] = sampled_view(NULL, pg, *lib_retry, &unb, 0, h ? (int)(h & 0xFFFFF) : rp_S.tex_base, pg->dtt[0][i], pg->dcls[0][i], 0, c, NULL);
           if (unb) {
               const struct rp_prog *np = lib_fallback_compute(pg, lib_retry);
               if (np) { *pgp = np; return k_cs_rebind; }

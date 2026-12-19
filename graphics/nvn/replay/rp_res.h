@@ -74,6 +74,14 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
 // 诊断：接下来在本线程取的贴图属于哪个阶段（NVN 阶段序：0 顶点、1 片元、2 几何、3 细分控制、4 细分求值、5 计算）的哪个贴图槽、该阶段着色器键（rp_S.skey）。
 //   只用于日志：「贴图类型不符」行带上它，才能对到是哪段着色器声明了别的维度。stage < 0 = 清掉（之后的行写「位置不明」）。不改任何取贴图的结果
 void rp_decl_where(int stage, int slot, const uint8_t key[8]);
+// 仅在本线程本次绘制的取样窗口内传递。窗口外的单次调用仍用原入口。
+struct rp_res_tls;
+struct rp_view_track;
+struct rp_res_tls *rp_view_track_begin_ctx(void);
+int rp_view_track_end_ctx(struct rp_res_tls *tl, struct rp_view_track *out);
+void rp_decl_where_ctx(struct rp_res_tls *tl, int stage, int slot, const uint8_t key[8]);
+nvn_gpu_view rp_view_by_id_decl_ctx(struct rp_res_tls *tl, int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out);
+nvn_gpu_samp rp_samp_or_default_ctx(struct rp_res_tls *tl, int sid, int tid);
 // 句柄在游戏常量缓冲里（NVN_RB_TEXU）：号没登记（越过池容量 / 负号 / 池里没登记）按 Ryujinx 的 null 贴图绑声明类型的零贴图，不跳整笔；
 // 其余同 rp_view_by_id_decl（elem = 0）。信息计数 rp_ubo_zero_count（换局清零）。
 nvn_gpu_view rp_view_by_ubo_handle_decl(int id, uint8_t dtt, uint8_t dcls, nvn_gpu_cmd c, tex_t *t_out);

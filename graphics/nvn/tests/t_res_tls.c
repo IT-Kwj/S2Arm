@@ -28,7 +28,14 @@ int nvn_gpu_tex_view_format_upgrade(nvn_gpu_tex t, uint32_t format, int attachme
 static void *replace_storage(void *arg) {
     struct worker_state *w = arg;
     test_res_tls_snapshot(VIEW_ID, NVN_TEXTURE_TARGET_2D + 1, w->initial);
+#ifdef S2A_REPLAY_LINKED
+    struct rp_res_tls *ctx = rp_view_track_begin_ctx();
+    rp_decl_where_ctx(ctx, 1, 19, NULL);
+    struct rp_view_track track;
+    (void)rp_view_track_end_ctx(ctx, &track);
+#else
     rp_decl_where(1, 19, NULL);
+#endif
     test_res_tls_snapshot(VIEW_ID, NVN_TEXTURE_TARGET_2D + 1, w->own);
     for (int i = 0; i < REPLACEMENTS; i++)
         w->upgrades += rp_tex_ensure_storage(&w->tex[i], &g_fake_cmd);
@@ -58,7 +65,15 @@ static void t_res_tls(void) {
     rp_view_pin_begin();
     nvn_gpu_view first = rp_view_by_id_decl(VIEW_ID, dtt, 0, 0, &g_fake_cmd, NULL);
     expect_state("registered-view", first && rp_view_by_id_decl(VIEW_ID, dtt, 0, 0, &g_fake_cmd, NULL) == first);
+#ifdef S2A_REPLAY_LINKED
+    struct rp_res_tls *ctx = rp_view_track_begin_ctx();
+    rp_decl_where_ctx(ctx, 4, 71, NULL);
+    expect_state("ctx-view", rp_view_by_id_decl_ctx(ctx, VIEW_ID, dtt, 0, 0, &g_fake_cmd, NULL) == first);
+    struct rp_view_track track;
+    (void)rp_view_track_end_ctx(ctx, &track);
+#else
     rp_decl_where(4, 71, NULL);
+#endif
     test_res_tls_snapshot(VIEW_ID, dtt, before);
     expect_state("registered-slot", before[0] == -1 && before[4] == -1);
     expect_state("local-pin-location", before[1] == 4 && before[2] == 71 && before[3] == 1);
