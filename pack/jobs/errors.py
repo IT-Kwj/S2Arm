@@ -148,6 +148,7 @@ RECOVERY = {
     "save_carry_skipped": "旧进度还在原来那个 App 里，一个字节没动：先别删它。",   # install.carry_saves / saves_elsewhere（黄字）
     "save_carry_failed": "手机连稳（数据线插好、解锁）后，对这款再导出到这台手机一次，会重新复制。",   # install.carry_saves / saves_elsewhere（黄字）
     "signing_server_unreachable": "这台电脑连不上 Impactor 签名要用的登录辅助服务器（mac-ani.jkcoxson.com，Impactor 内置、改不了），已自动重试过一次。检查这台电脑的网络：浏览器能打开这个地址就再点一次「推到 iPhone」；打不开就换个 DNS（如 223.5.5.5 或 1.1.1.1）或开 / 关代理后再装。手机、已装的 App 和存档都不受影响。",   # #3fc02b：plumesign 取 anisette（mac-ani.jkcoxson.com，Impactor v2.7.3 omnisette 写死）时 DNS / 连接失败（impactor.explain）
+    "signing_server_down": "Impactor 签名要用的第三方登录辅助服务器现在出故障了：S2Arm 刚探过，这台电脑能连上苹果的服务器，那台服务器却回错误或不回应。不是你的网络或设置的问题，换网络、换 DNS、开关代理都没用。等它恢复后再点一次「推到 iPhone」。手机、已装的 App 和存档都没动。",   # D-BA48：签名辅助服务器回 5xx / 不是 JSON / 不回应而苹果可达（impactor.refine_server 探过），不叫玩家查网络
     "apple_session_expired": "Apple ID 登录已过期，请重新登录后再装：在导出页点「打开 Impactor」→「设置」，选中你的 Apple ID 点「移除账号」，再点「添加账号」用同一个 Apple ID 重新登录（邮箱、密码、手机上的验证码，输入前切到英文输入法），然后回来点这台的「重试」。密码只在 Impactor 里输，S2Arm 不经手。",   # Windows plumesign 恢复保存的会话时 Apple 1100（impactor.explain）；Mac 同类原文归 xcode_account_missing（去 Xcode 重新登录）
     "apple_team_not_chosen": "你的 Apple ID 在多个团队里，签名时没能定下用哪一个，所以没签。重新登录没有用。先把 S2Arm 更新到最新版再试；最新版仍这样，点「故障报修」发给我们，或者换一个只在一个团队里的 Apple ID。手机、已装的 App 和存档都没动。",   # plumesign 多团队（D-QH77）
     "apple_no_team": "苹果那边没有给这个 Apple ID 建签名团队，签不了。重新登录没有用。在浏览器打开 developer.apple.com/account，用这个 Apple ID 登录一次，同意开发者协议（免费，不用付费加入），再点「重试」；还不行就换一个 Apple ID，或点「故障报修」发给我们。手机、已装的 App 和存档都没动。",   # plumesign 账号没有团队

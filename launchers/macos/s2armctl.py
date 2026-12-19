@@ -257,6 +257,7 @@ AI_NEXT = {
     'bundle_id_switched': ('auto', '（警告）原包名被别的签名占用，已自动换新包名装好；告诉玩家手机上可能有两个 S2Arm，旧的不需要可删（先导出存档）'),
     'team_changed': ('human', '这个 Apple ID 进不去手机上原来那个 S2Arm 的团队，继续会多装一个 S2Arm、旧存档留在原来那个里；问玩家要不要继续（带 acceptTeamChange 重发），或换回当初的 Apple ID'),
     'signing_server_unreachable': ('human', '这台电脑连不上 Impactor 签名要用的服务器 mac-ani.jkcoxson.com（DNS / 连接失败，已自动重试一次）：请玩家检查网络、换 DNS 或开关代理（AI 不改玩家网络设置），然后 s2armctl install <游戏号>'),
+    'signing_server_down': ('human', '签名用的第三方 anisette 服务器故障（S2Arm 探过：回错误 / 不回应，苹果可达），不是玩家网络：告诉玩家等它恢复后再推，不要让玩家换网络 / DNS'),
     'apple_session_expired': ('human', 'Apple ID 登录过期（Apple 1100）：请玩家在 Impactor「设置」里移除账号、再添加账号重新登录（要输密码，AI 不代做），然后 s2armctl install <游戏号>'),
     'apple_team_not_chosen': ('human', 'Apple ID 在多个团队里、没定下用哪个：和登录过期无关，重新登录没用；请玩家更新到最新版 S2Arm，Windows 上在 Impactor「设置」里给账号选一次团队，仍这样交错误摘要'),
     'apple_no_team': ('human', '这个 Apple ID 在苹果那边没有签名团队：重新登录没用；请玩家在 developer.apple.com/account 用它登录一次、同意开发者协议（免费）再装，或换一个 Apple ID'),

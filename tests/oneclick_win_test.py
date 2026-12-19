@@ -948,11 +948,23 @@ class InstallWin(unittest.TestCase):
 
     def test_signing_server_unreachable_twice_reports_code(self):
         # 期望（手写）：两次都连不上 → 以 signing_server_unreachable 失败（不再是 device_install_failed），不推包
+        #   失败后探一次（impactor.anisette_probe，不真连网）：两头都连不上 = 这台电脑的网络，仍报 signing_server_unreachable
         body = "print(%r)\nsys.exit(1)\n" % self.ANISETTE_DNS
-        with patch.object(install_win, 'RETRY_WAIT', 0):
+        with patch.object(install_win, 'RETRY_WAIT', 0), patch.object(install_win.impactor, 'anisette_probe', return_value='network'):
             e, got, _ = self.run_fake(body)
         self.assertIsInstance(e, install_win.Fail); self.assertEqual(e.err, 'signing_server_unreachable'); self.assertNotIn('push', got)
         self.assertIn('os error 11001', str(e))
+
+    def test_signing_server_down_reports_down(self):
+        # D-BA48（12-19 mac-ani.jkcoxson.com 回 502）：两次都失败、探出来服务器坏了（苹果能连上）→ 期望（手写）报 signing_server_down、不推包；
+        #   探的是报错原文里那台服务器的 client_info
+        body = "print(%r)\nsys.exit(1)\n" % self.ANISETTE_DNS
+        seen = []
+        with patch.object(install_win, 'RETRY_WAIT', 0), \
+             patch.object(install_win.impactor, 'anisette_probe', side_effect=lambda t: seen.append(t) or 'down'):
+            e, got, _ = self.run_fake(body)
+        self.assertIsInstance(e, install_win.Fail); self.assertEqual(e.err, 'signing_server_down'); self.assertNotIn('push', got)
+        self.assertEqual(len(seen), 1); self.assertIn('mac-ani.jkcoxson.com/v3/client_info', seen[0])
 
     def test_signing_server_unreachable_then_panic_keeps_code(self):
         # 诊断#3fc02b D-5A5K（Windows 0.4.0）：第一次 Anisette 连不上，重试那次 plumesign 直接 panic、输出里认不出原因。
@@ -961,7 +973,7 @@ class InstallWin(unittest.TestCase):
                 "if not os.path.exists(mark):\n    open(mark, 'w').close(); print(%r); sys.exit(1)\n"
                 "print(\"thread 'main' (6788) panicked at 3rdparty/omnisette/src/remote_anisette_v3.rs:521:21:\\nexplicit panic\\n"
                 "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\"); sys.exit(101)\n") % self.ANISETTE_DNS
-        with patch.object(install_win, 'RETRY_WAIT', 0):
+        with patch.object(install_win, 'RETRY_WAIT', 0), patch.object(install_win.impactor, 'anisette_probe', return_value='network'):
             e, got, log = self.run_fake(body)
         self.assertIsInstance(e, install_win.Fail); self.assertEqual(e.err, 'signing_server_unreachable'); self.assertNotIn('push', got)
         self.assertNotIn('RUST_BACKTRACE', str(e)); self.assertIn('os error 11001', str(e))
