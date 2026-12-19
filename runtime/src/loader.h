@@ -34,6 +34,9 @@ struct s2a_loader_source {
 void load_modules_from_source(const struct s2a_loader_source *source, const char **names, int n);
 // OpenGL 客体判定（guest_gl.c）：返回 1 = 本包是 OpenGL 款；why 给日志原因。
 int s2a_loader_source_guest_gl(const struct s2a_loader_source *source, const char *const *names, int n, char *why, size_t why_n);
+// Vulkan 客体判定（guest_gl.c，#3328）：返回 1 = Vulkan 款，*skip_mask = 要跳过的 subsdkN 驱动模块位图。
+int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const char *const *names, int n,
+                               unsigned *skip_mask, char *why, size_t why_n);
 
 #ifdef __cplusplus
 }

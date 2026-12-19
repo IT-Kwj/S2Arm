@@ -664,6 +664,22 @@ int s2a_android_vk_select(int direct) {
     return result;
 }
 
+// 包里没有 direct-vulkan.txt 时 runtime 现算的驱动模块位图（direct_session.h）；只在描述文件 ENOENT 时顶替
+static int derived_valid;
+static unsigned derived_mask;
+static char derived_why[256];
+int s2a_android_vk_guest_derived(unsigned skip_mask, const char *why) {
+    pthread_mutex_lock(&choice_lock);
+    int result = frozen ? EALREADY : 0;
+    if (!result) {
+        derived_valid = 1;
+        derived_mask = skip_mask;
+        snprintf(derived_why, sizeof derived_why, "%s", why ? why : "");
+    }
+    pthread_mutex_unlock(&choice_lock);
+    return result;
+}
+
 int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *game_dir, const char *state_dir) {
     pthread_mutex_lock(&choice_lock);
     if (frozen) { pthread_mutex_unlock(&choice_lock); return EALREADY; }
@@ -671,13 +687,15 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
     int choice = requested;
     pthread_mutex_unlock(&choice_lock);
     if (choice == S2A_VK_CHOICE_GENERIC) return 0;
+    // 包里没有描述文件、runtime 按模块符号表认出 Vulkan 款：与有描述同等对待（旧包换新 App 自愈，#3328）
+    int from_modules = derived_valid && game_dir && s2a_vk_descriptor_read(game_dir, NULL) == ENOENT;
     // AUTO（缺省，#3283）：只看包——没有有效 direct-vulkan.txt（NVN / GL 款）→ 通用，打一行写明读到的文件；有 → 直连。
     //   判成直连之后的失败（attempt 写不了、libvulkan 打不开、桥接配置失败）同手动直连：返回错误，runtime 报红停在报红页。
     //   不回通用：通用路径画不了 Vulkan 款（游戏的 vk* 落到它自带的驱动，全黑），回通用只是把报红换成黑屏。
     //   每条 AUTO 路径只打一行 "[vk-direct] AUTO → …"：通用在判的那一刻打，直连在提交后打，失败打「直连准备失败」。
     int automatic = choice == S2A_VK_CHOICE_AUTO;
     char why[512] = "";
-    if (automatic && !s2a_vk_auto_resolve(game_dir, state_dir, why, sizeof why)) {
+    if (automatic && !s2a_vk_auto_resolve(game_dir, state_dir, why, sizeof why) && !from_modules) {
         fprintf(stderr, "[vk-direct] AUTO → 通用：%s\n", why);
         return 0;
     }
@@ -688,8 +706,12 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
     // 已关闭的情况下把客体跑成黑屏。解析只有一份（direct_choice.c），与 s2a_vk_lib_ready 同一结论。
     // NVN 直连走 direct/selection.c 的 graphics.v1.json 合同，不经过这里。
     unsigned mask = 0;
-    int result = s2a_vk_descriptor_read(game_dir, &mask);
+    int result = from_modules ? 0 : s2a_vk_descriptor_read(game_dir, &mask);
     if (result) return result;
+    if (from_modules) {
+        mask = derived_mask;
+        snprintf(why, sizeof why, "包里没有 direct-vulkan.txt（旧包），按模块符号表认出 Vulkan 款：%s", derived_why);
+    }
     if (snprintf(fail_path, sizeof fail_path, "%s/vulkan-direct.fail", state_dir) >= (int)sizeof fail_path) return ENAMETOOLONG;
     if (snprintf(attempt_dir, sizeof attempt_dir, "%s", state_dir) >= (int)sizeof attempt_dir) return ENAMETOOLONG;
     // attempt 标记在碰 Vulkan 之前写：之后崩溃或被杀都留下它（记录上局没正常结束，不影响下次选择）
@@ -719,7 +741,7 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
     skipped = mask;
     session_choice = choice;
     atomic_store_explicit(&mode, 1, memory_order_release);
-    if (automatic) fprintf(stderr, "[vk-direct] AUTO → Vulkan直连：%s\n", why);
+    if (automatic || from_modules) fprintf(stderr, "[vk-direct] %s → Vulkan直连：%s\n", automatic ? "AUTO" : "手动", why);
     fprintf(stderr, "[vk-direct] 冷启动模式已冻结：Vulkan直连，通用GPU线程不启动\n");
     return 0;
 }
@@ -800,6 +822,7 @@ int s2a_android_vk_select(int direct) {
     return direct == S2A_VK_CHOICE_DIRECT ? ENOTSUP : direct == S2A_VK_CHOICE_GENERIC || direct == S2A_VK_CHOICE_AUTO ? 0 : EINVAL;
 }
 int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *game, const char *dir) { (void)api; (void)game; (void)dir; return 0; }
+int s2a_android_vk_guest_derived(unsigned skip_mask, const char *why) { (void)skip_mask; (void)why; return 0; }
 int s2a_android_vk_skip_module(const char *name) { (void)name; return 0; }
 int s2a_android_vk_set_layer_query(int64_t (*query)(void)) { (void)query; return ENOTSUP; }
 int s2a_android_vk_nvn_guest(void) { return 0; }   // 没有 NVN 前端接管时不可能有 NVN 客体直连
