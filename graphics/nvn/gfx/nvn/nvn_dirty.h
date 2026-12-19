@@ -76,7 +76,9 @@ void nvn_dirty_rw_stats(uint64_t *out);   // 累计：武装、没武装成、�
 // GPU 写完不主动落回的贴图窗口（苹果直连，#2560）：读陷阱 + 读时当场落回。说明见 nvn_dirty.c「GPU 写完不主动落回的贴图窗口」
 //   enable：poke = 有人要落回时叫醒落回线程（信号安全）；backend = 当前线程是直连层自己的（提交 / 落回线程，不许等自己）
 enum { NVN_LW_EV_READ = 1, NVN_LW_EV_WRITE = 2, NVN_LW_EV_HOST = 4, NVN_LW_EV_SYS = 8, NVN_LW_EV_SAVE = 16 };   // 谁要的：游戏读 / 写（含宿主写前）/ 宿主代码直接碰 / 宿主服务取视图 / 即时存档（不算有人读）
-enum { NVN_LW_ARM, NVN_LW_SKIP, NVN_LW_READ, NVN_LW_WRITE, NVN_LW_HOST, NVN_LW_SYS, NVN_LW_SELF, NVN_LW_WAIT_US, NVN_LW_WAIT_MAX, NVN_LW_TIMEOUT, NVN_LW_FORGET, NVN_LW_ARMED, NVN_LW_HOST_PC, NVN_LW_LETGO, NVN_LW_LETGO_PC, NVN_LW_WO_ARM, NVN_LW_WO_WAIT, NVN_LW_ST_N };
+enum { NVN_LW_ARM, NVN_LW_SKIP, NVN_LW_READ, NVN_LW_WRITE, NVN_LW_HOST, NVN_LW_SYS, NVN_LW_SELF, NVN_LW_WAIT_US, NVN_LW_WAIT_MAX, NVN_LW_TIMEOUT, NVN_LW_FORGET, NVN_LW_ARMED, NVN_LW_HOST_PC, NVN_LW_LETGO, NVN_LW_LETGO_PC, NVN_LW_WO_ARM, NVN_LW_WO_WAIT, NVN_LW_WO_ARMED, NVN_LW_ST_N };   // NVN_LW_ARMED：读 + 写陷阱合计在册；NVN_LW_WO_ARMED：其中写陷阱
+// 读 / 写陷阱各自的同时武装上限，各占陷阱槽的一半、互不挤占：读陷阱占满时写陷阱照样挂得上（#2560 GPW-PAGE 真机局：读陷阱常驻 92 个、按合计判上限的写陷阱一个都没挂上）
+enum { NVN_LW_RD_CAP = 96, NVN_LW_WO_CAP = 96 };
 enum { NVN_LW_WO_HN = 20 };   // 写陷阱等待时长直方图：第 b 桶 = 等了 [2^b, 2^(b+1)) 微秒（0 桶含 < 2）
 void nvn_dirty_lw_enable(void (*poke)(void), int (*backend)(void));
 int nvn_dirty_lw_arm(const void *addr, size_t len, uint64_t id);

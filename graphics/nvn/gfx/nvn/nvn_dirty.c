@@ -263,7 +263,7 @@ static _Atomic int g_mp_fail_logged;
 // 单测钩子（默认 NULL）：记录实际 mprotect 区间，或注入失败。生产路径不设钩子，零开销。
 int (*nvn_dirty_mp_hook)(void *addr, size_t len, int prot);
 enum mp_cause { MP_FAULT, MP_PROACTIVE, MP_REARM, MP_READWAIT };
-static _Atomic int g_lw_live;   // 武装着的「GPU 写完没落回」读陷阱个数（见下面 nvn_dirty_lw_*）
+static _Atomic int g_lw_live, g_lw_wo_live;   // 武装着的「GPU 写完没落回」陷阱个数（读 + 写），g_lw_wo_live：其中写陷阱（见下面 nvn_dirty_lw_*）
 static int lw_next(uintptr_t a, uintptr_t e, uintptr_t *lo, uintptr_t *hi);
 static int mp1(uintptr_t a, size_t len, int prot, enum mp_cause cause);
 // 写跟踪照常给页加 / 解写保护时，落回读陷阱盖着的页必须留在不可访问：这里跳过它们（调用方照样推进页状态，陷阱解除时按那时的页状态恢复保护）。
@@ -582,7 +582,7 @@ static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
 //   只在已武装的页上暂时不成立：槽表记着这些页，缺页先查槽表，再走原路径。只武装恰好落在一个现存范围里、且没停跟踪的页。
 // 别的线程按原协议加 / 解保护会顺带解除陷阱（少等一次，不出错）；解除时按认领到的状态把页恢复成读写或只读。
 // 武装过的页登记进 g_rw_seen：另一线程刚解除、本线程的缺页已在路上时，靠它认出来并重执行，不当成崩溃。
-enum { RW_N = 96, RW_SEEN = 4096, RW_WAIT_US = 100000 };
+enum { RW_N = NVN_LW_RD_CAP + NVN_LW_WO_CAP + 32, RW_SEEN = 4096, RW_WAIT_US = 100000 };
 typedef struct { _Atomic int st; uintptr_t lo, hi; range_t *r; uint64_t fence;   // st：0 空 1 占位 2 武装 3 解除中 4 已解除、别名映射待放（只有 lw）
     int lw, wo; _Atomic int req, ev; uint8_t *alias; uint64_t off; _Atomic uintptr_t tlo, thi; } rw_t;   // lw = 1：落回读陷阱（nvn_dirty_lw_*）；req：0 没人要 1 要落回 2 已有人在落；ev：谁要的（NVN_LW_EV_*）；alias：同物理页的可读写映射；off：解除时刻
 static rw_t g_rw[RW_N];
@@ -593,7 +593,7 @@ static _Atomic uintptr_t g_rw_seen[RW_SEEN];
 static int (*g_rw_done)(uint64_t fence);   // 这次提交做完且已落地（完成序号落在它之后）；信号里调：只读原子量
 static _Atomic uint64_t g_rw_st[NVN_DIRTY_RW_ST_N];
 static _Atomic int g_rw_to_red;
-static void rw_reset(void) { for (int i = 0; i < RW_N; i++) { atomic_store(&g_rw[i].st, 0); g_rw[i].lw = 0; } atomic_store(&g_lw_live, 0); atomic_store(&g_rw_live, 0); atomic_store(&g_rw_to_red, 0);
+static void rw_reset(void) { for (int i = 0; i < RW_N; i++) { atomic_store(&g_rw[i].st, 0); g_rw[i].lw = 0; } atomic_store(&g_lw_live, 0); atomic_store(&g_lw_wo_live, 0); atomic_store(&g_rw_live, 0); atomic_store(&g_rw_to_red, 0);
     for (int i = 0; i < RW_SEEN; i++) atomic_store(&g_rw_seen[i], 0); }
 void nvn_dirty_rw_enable(int (*done)(uint64_t fence)) { g_rw_done = done; atomic_store(&g_rw_on, done != NULL); }
 void nvn_dirty_rw_stats(uint64_t *out) { for (int i = 0; i < NVN_DIRTY_RW_ST_N; i++) out[i] = atomic_load(&g_rw_st[i]); }
@@ -637,7 +637,7 @@ static int rw_protect(range_t *r, uintptr_t lo, uintptr_t hi, int arm) {
 static void rw_off(rw_t *q) {   // 3 -> 空。lw 的别名映射别的线程可能正读着：只记时刻，过后由 nvn_dirty_lw_reap 放
     atomic_fetch_sub(&g_rw_live, 1);
     if (!q->lw) { atomic_store(&q->st, 0); return; }
-    atomic_fetch_sub(&g_lw_live, 1); q->off = dirty_tick(); atomic_fetch_add(&g_lw_epoch, 1); atomic_store(&q->st, 4);
+    atomic_fetch_sub(&g_lw_live, 1); if (q->wo) atomic_fetch_sub(&g_lw_wo_live, 1); q->off = dirty_tick(); atomic_fetch_add(&g_lw_epoch, 1); atomic_store(&q->st, 4);
 }
 static int rw_disarm(rw_t *q) {   // 2 -> 3 的人解除；信号里也调
     int two = 2;
@@ -695,7 +695,7 @@ enum { LW_HOST_CAP_US = 100000 };
 static _Atomic uint64_t g_lw_st[NVN_LW_ST_N], g_lw_host_pc, g_lw_letgo_pc, g_lw_wo_h[NVN_LW_WO_HN]; static _Atomic int g_lw_red;
 void nvn_dirty_lw_wo_hist(uint64_t *out) { for (int i = 0; i < NVN_LW_WO_HN; i++) out[i] = atomic_load(&g_lw_wo_h[i]); }
 void nvn_dirty_lw_enable(void (*poke)(void), int (*backend)(void)) { g_lw_backend = backend; g_lw_poke = poke; atomic_store(&g_rw_on, g_rw_done != NULL || poke != NULL); }
-void nvn_dirty_lw_stats(uint64_t *out) { for (int i = 0; i < NVN_LW_ST_N; i++) out[i] = atomic_load(&g_lw_st[i]); out[NVN_LW_ARMED] = (uint64_t)atomic_load(&g_lw_live); out[NVN_LW_HOST_PC] = atomic_load(&g_lw_host_pc); out[NVN_LW_LETGO_PC] = atomic_load(&g_lw_letgo_pc); }
+void nvn_dirty_lw_stats(uint64_t *out) { for (int i = 0; i < NVN_LW_ST_N; i++) out[i] = atomic_load(&g_lw_st[i]); out[NVN_LW_ARMED] = (uint64_t)atomic_load(&g_lw_live); out[NVN_LW_WO_ARMED] = (uint64_t)atomic_load(&g_lw_wo_live); out[NVN_LW_HOST_PC] = atomic_load(&g_lw_host_pc); out[NVN_LW_LETGO_PC] = atomic_load(&g_lw_letgo_pc); }
 static int lw_next(uintptr_t a, uintptr_t e, uintptr_t *lo, uintptr_t *hi) {   // [a, e) 里地址最低的那段武装着的落回陷阱（截到范围内）
     uintptr_t bl = e, bh = e; int ok = 0;
     for (int i = 0, hw = atomic_load(&g_rw_hw); i < hw; i++) { rw_t *q = &g_rw[i];
@@ -825,6 +825,10 @@ static int lw_arm_x(const void *addr, size_t len, uint64_t id, int wo) {
     int old[64], no = 0;
     for (int i = 0, hw = atomic_load(&g_rw_hw); i < hw && !bad; i++) { rw_t *q = &g_rw[i]; if (atomic_load(&q->st) != 2 || q->lo >= hi || q->hi <= lo) continue;
         if (!q->lw || q->lo < lo || q->hi > hi || no == 64 || (wo && !q->wo)) bad = 1; else old[no++] = i; }   // 写陷阱不并读陷阱（会把读放开）
+    if (!bad) {   // 各按自己那一半槽判上限（并掉的同类旧陷阱让出位置）：读陷阱再多也挤不掉写陷阱，反之亦然
+        int same = 0; for (int i = 0; i < no; i++) same += g_rw[old[i]].wo == wo;
+        const int wl = atomic_load(&g_lw_wo_live), have = wo ? wl : atomic_load(&g_lw_live) - wl;
+        if (have - same >= (wo ? NVN_LW_WO_CAP : NVN_LW_RD_CAP)) bad = 1; }
     for (uintptr_t p = lo; p < hi && !bad; ) {   // 没被旧陷阱盖着的部分核保护
         uintptr_t l, h; if (!lw_next(p, hi, &l, &h)) l = h = hi;
         if (l > p && !lw_prot_ok(r, p, l)) bad = 1;
@@ -836,7 +840,7 @@ static int lw_arm_x(const void *addr, size_t len, uint64_t id, int wo) {
     if (!q) { if (al) vm_deallocate(mach_task_self(), al, hi - lo); atomic_fetch_add(&g_lw_st[NVN_LW_SKIP], 1); return 0; }
     q->lo = lo; q->hi = hi; q->r = r; q->fence = id; q->lw = 1; q->wo = wo; q->alias = (uint8_t *)al; atomic_store(&q->req, 0); atomic_store(&q->ev, 0); atomic_store(&q->tlo, UINTPTR_MAX); atomic_store(&q->thi, 0);
     for (uintptr_t p = lo; p < hi; p += g_pg) rw_seen_add(p);
-    atomic_fetch_add(&g_rw_live, 1); atomic_fetch_add(&g_lw_live, 1);
+    atomic_fetch_add(&g_rw_live, 1); atomic_fetch_add(&g_lw_live, 1); if (wo) atomic_fetch_add(&g_lw_wo_live, 1);
     atomic_store(&q->st, 2); atomic_fetch_add(&g_lw_epoch, 1);   // 先公布再改保护：缺页的人总能查到槽
     const int ok = rw_protect(r, (lo - r->base) >> g_shift, (hi - 1 - r->base) >> g_shift, wo ? 2 : 1);
     for (int i = 0; i < no; i++) { rw_t *o = &g_rw[old[i]]; int two = 2;   // 旧陷阱并掉：页已经归新槽管，不恢复保护。有人正等它的，转到新槽上要
