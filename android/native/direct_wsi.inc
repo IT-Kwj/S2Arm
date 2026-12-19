@@ -11,7 +11,9 @@ static pthread_cond_t wsi_changed = PTHREAD_COND_INITIALIZER;
 struct vi_slot { VkImage image; VkDeviceMemory memory; VkCommandBuffer command; VkFence copied; int acquired; uint32_t host_index; };
 struct vi_host_image { VkImage image; VkSemaphore ready; VkFence presented; int pending; };
 struct vi_chain {
-    int live, poisoned; VkDevice device; VkSwapchainKHR native; VkSurfaceKHR surface;
+    // detached：窗口已撤销，宿主交换链拆了（native=0、host_count=0）；客体的逻辑图（slots）照旧在，回前台在客体线程重建。
+    int live, poisoned, detached; VkDevice device; VkSwapchainKHR native; VkSurfaceKHR surface;
+    VkSwapchainCreateInfoKHR ci;   // 客体建链参数（去掉指针字段），重建宿主交换链用
     VkExtent2D extent, host_extent; VkRect2D destination; VkFormat format;
     VkCommandPool pool; unsigned next, host_count, last_copy; int copy_pending;
     const VkAllocationCallbacks *allocator;
@@ -93,12 +95,16 @@ static VkResult vi_retire(struct vi_chain *c,uint64_t deadline,enum vi_wait_mode
     }
     return r;
 }
+static void vi_destroy_host_images(struct vi_chain *c,struct vi_host_image *images,unsigned n) {
+    for (unsigned j=0;j<n;j++) {
+        if(images[j].ready) WAPI(vkDestroySemaphore)(c->device,images[j].ready,c->allocator);
+        if(images[j].presented) WAPI(vkDestroyFence)(c->device,images[j].presented,c->allocator);
+        images[j]=(struct vi_host_image){0};
+    }
+}
 static void vi_dispose(struct vi_chain *c) {
     const VkAllocationCallbacks *a=c->allocator; VkDevice d=c->device;
-    for (unsigned j=0;j<c->host_count;j++) {
-        if(c->images[j].ready) WAPI(vkDestroySemaphore)(d,c->images[j].ready,a);
-        if(c->images[j].presented) WAPI(vkDestroyFence)(d,c->images[j].presented,a);
-    }
+    vi_destroy_host_images(c,c->images,c->host_count);
     if(c->pool) WAPI(vkDestroyCommandPool)(d,c->pool,a);
     for (unsigned j=0;j<S2A_VI_IMAGES;j++) {
         if(c->slots[j].copied) WAPI(vkDestroyFence)(d,c->slots[j].copied,a);
@@ -108,6 +114,41 @@ static void vi_dispose(struct vi_chain *c) {
     if(c->native) WAPI(vkDestroySwapchainKHR)(d,c->native,a);
     memset(c,0,sizeof *c); pthread_cond_broadcast(&wsi_changed);
 }
+// 宿主交换链：建在当前宿主 surface 上，客体的逻辑图拷进去上屏。客体建链时建一次；窗口撤销后拆掉，回前台按 c->ci 重建。
+static VkResult vi_attach_native(struct vi_chain *c,VkSurfaceKHR host,VkSwapchainKHR old_native) {
+    VkDevice d=c->device; const VkAllocationCallbacks *a=c->allocator;
+    VkSurfaceCapabilitiesKHR caps;
+    VkResult r=WAPI(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(wsi_physical,host,&caps); if(r!=VK_SUCCESS)return r;
+    if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_DST_BIT))return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if(!(caps.supportedTransforms&VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR))return VK_ERROR_FEATURE_NOT_PRESENT;
+    c->host_extent=caps.currentExtent.width==UINT32_MAX?c->extent:caps.currentExtent;
+    if(!s2a_vi_fit(c->extent,c->host_extent,&c->destination))return VK_ERROR_INITIALIZATION_FAILED;
+    VkSwapchainCreateInfoKHR native=c->ci;
+    native.surface=host;native.minImageCount=caps.minImageCount; native.imageExtent=c->host_extent;
+    // The compositor applies display rotation. Copying an unrotated logical
+    // image into a pre-rotated native buffer would rotate the picture twice.
+    native.preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;native.oldSwapchain=old_native;
+    native.imageUsage=VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    native.compositeAlpha=(caps.supportedCompositeAlpha&VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)?VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR:VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    r=WAPI(vkCreateSwapchainKHR)(d,&native,a,&c->native);if(r!=VK_SUCCESS){c->native=VK_NULL_HANDLE;return r;}
+    uint32_t n=0;r=WAPI(vkGetSwapchainImagesKHR)(d,c->native,&n,NULL);
+    if(r==VK_SUCCESS && (!n||n>WSI_HOST_IMAGES))r=VK_ERROR_TOO_MANY_OBJECTS;
+    VkImage images[WSI_HOST_IMAGES];if(r==VK_SUCCESS)r=WAPI(vkGetSwapchainImagesKHR)(d,c->native,&n,images);
+    VkSemaphoreCreateInfo si={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkFenceCreateInfo fi={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if(r==VK_SUCCESS)c->host_count=n;
+    for(unsigned j=0;r==VK_SUCCESS && j<n;j++){
+        c->images[j]=(struct vi_host_image){.image=images[j]};
+        r=WAPI(vkCreateSemaphore)(d,&si,a,&c->images[j].ready);
+        if(r==VK_SUCCESS)r=WAPI(vkCreateFence)(d,&fi,a,&c->images[j].presented);
+    }
+    if(r!=VK_SUCCESS){
+        vi_destroy_host_images(c,c->images,c->host_count);c->host_count=0;
+        WAPI(vkDestroySwapchainKHR)(d,c->native,a);c->native=VK_NULL_HANDLE;return r;
+    }
+    c->detached=0;
+    return VK_SUCCESS;
+}
 static VkResult vi_create(VkDevice d,const VkSwapchainCreateInfoKHR *info,const VkAllocationCallbacks *allocator,VkSwapchainKHR *out) {
     if (!info || !out || info->sType!=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR) return VK_ERROR_INITIALIZATION_FAILED;
     if (!maintenance_device || info->pNext || info->flags || info->minImageCount!=S2A_VI_IMAGES ||
@@ -115,10 +156,8 @@ static VkResult vi_create(VkDevice d,const VkSwapchainCreateInfoKHR *info,const 
         info->preTransform!=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) return VK_ERROR_FEATURE_NOT_PRESENT;
     if(info->imageFormat!=VK_FORMAT_R8G8B8A8_UNORM && info->imageFormat!=VK_FORMAT_B8G8R8A8_UNORM &&
         info->imageFormat!=VK_FORMAT_R8G8B8A8_SRGB && info->imageFormat!=VK_FORMAT_B8G8R8A8_SRGB) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if(info->surface!=GUEST_SURFACE)return VK_ERROR_SURFACE_LOST_KHR;
     const VkAllocationCallbacks *a; VkResult r=adapt_allocator(allocator,&a); if(r!=VK_SUCCESS)return r;
-    VkSurfaceCapabilitiesKHR caps;
-    r=WAPI(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(wsi_physical,info->surface,&caps); if(r!=VK_SUCCESS)return r;
-    if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_DST_BIT))return VK_ERROR_FORMAT_NOT_SUPPORTED;
     VkFormatProperties fp; WAPI(vkGetPhysicalDeviceFormatProperties)(wsi_physical,info->imageFormat,&fp);
     if((fp.optimalTilingFeatures&(VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))!=
         (VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -128,34 +167,17 @@ static VkResult vi_create(VkDevice d,const VkSwapchainCreateInfoKHR *info,const 
     struct vi_chain *c=NULL;for(unsigned j=0;j<4;j++)if(!vi_chains[j].live){c=&vi_chains[j];break;}
     if(!c){pthread_mutex_unlock(&wsi_mutex);return VK_ERROR_TOO_MANY_OBJECTS;}
     memset(c,0,sizeof *c);c->live=1;c->device=d;c->allocator=a;c->surface=info->surface;c->format=info->imageFormat;c->extent=info->imageExtent;
-    c->host_extent=caps.currentExtent.width==UINT32_MAX?info->imageExtent:caps.currentExtent;
-    if(!s2a_vi_fit(c->extent,c->host_extent,&c->destination)){r=VK_ERROR_INITIALIZATION_FAILED;goto failed;}
-    VkSwapchainCreateInfoKHR native=*info;
-    native.minImageCount=caps.minImageCount; native.imageExtent=c->host_extent;
-    if(!(caps.supportedTransforms&VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)){r=VK_ERROR_FEATURE_NOT_PRESENT;goto failed;}
-    // The compositor applies display rotation. Copying an unrotated logical
-    // image into a pre-rotated native buffer would rotate the picture twice.
-    native.preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;native.oldSwapchain=old?old->native:VK_NULL_HANDLE;
-    native.imageUsage=VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    native.compositeAlpha=(caps.supportedCompositeAlpha&VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)?VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR:VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-    r=WAPI(vkCreateSwapchainKHR)(d,&native,a,&c->native);if(r!=VK_SUCCESS)goto failed;
-    uint32_t n=0;r=WAPI(vkGetSwapchainImagesKHR)(d,c->native,&n,NULL);if(r!=VK_SUCCESS)goto failed;
-    if(!n||n>WSI_HOST_IMAGES){r=VK_ERROR_TOO_MANY_OBJECTS;goto failed;}
-    VkImage images[WSI_HOST_IMAGES];r=WAPI(vkGetSwapchainImagesKHR)(d,c->native,&n,images);if(r!=VK_SUCCESS)goto failed;
-    c->host_count=n;
-    VkSemaphoreCreateInfo si={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    VkFenceCreateInfo fi={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    for(unsigned j=0;j<n;j++){
-        c->images[j].image=images[j];
-        r=WAPI(vkCreateSemaphore)(d,&si,a,&c->images[j].ready);if(r!=VK_SUCCESS)goto failed;
-        r=WAPI(vkCreateFence)(d,&fi,a,&c->images[j].presented);if(r!=VK_SUCCESS)goto failed;
-    }
+    c->ci=*info;c->ci.pNext=NULL;c->ci.queueFamilyIndexCount=0;c->ci.pQueueFamilyIndices=NULL;c->ci.oldSwapchain=VK_NULL_HANDLE;
+    // 窗口撤销期间建链（客体冻结前一刻 / 刚解冻还没重建）：先只建逻辑图，宿主交换链等 acquire 时重建
+    if(surface)r=vi_attach_native(c,surface,old && !old->detached?old->native:VK_NULL_HANDLE);
+    else{c->detached=1;r=VK_SUCCESS;}
+    if(r!=VK_SUCCESS)goto failed;
     VkCommandPoolCreateInfo pi={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,.queueFamilyIndex=wsi_family};
     r=WAPI(vkCreateCommandPool)(d,&pi,a,&c->pool);if(r!=VK_SUCCESS)goto failed;
     VkCommandBufferAllocateInfo cai={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=c->pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=S2A_VI_IMAGES};
     VkCommandBuffer commands[S2A_VI_IMAGES];r=WAPI(vkAllocateCommandBuffers)(d,&cai,commands);if(r!=VK_SUCCESS)goto failed;
     VkPhysicalDeviceMemoryProperties memory;WAPI(vkGetPhysicalDeviceMemoryProperties)(wsi_physical,&memory);
-    fi.flags=VK_FENCE_CREATE_SIGNALED_BIT;
+    VkFenceCreateInfo fi={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,.flags=VK_FENCE_CREATE_SIGNALED_BIT};
     for(unsigned j=0;j<S2A_VI_IMAGES;j++){
         struct vi_slot *s=&c->slots[j];s->command=commands[j];
         VkImageCreateInfo ii={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,.format=c->format,
@@ -171,8 +193,9 @@ static VkResult vi_create(VkDevice d,const VkSwapchainCreateInfoKHR *info,const 
         r=WAPI(vkCreateFence)(d,&fi,a,&s->copied);if(r!=VK_SUCCESS)goto failed;
     }
     *out=(VkSwapchainKHR)(uintptr_t)c;
-    fprintf(stderr,"[vk-direct] VI交换链：客体3图 %ux%u；Android %u图 %ux%u；等比区域 %d,%d %ux%u，present fence启用\n",
-        c->extent.width,c->extent.height,n,c->host_extent.width,c->host_extent.height,c->destination.offset.x,c->destination.offset.y,c->destination.extent.width,c->destination.extent.height);
+    fprintf(stderr,"[vk-direct] VI交换链：客体3图 %ux%u；Android %u图 %ux%u；等比区域 %d,%d %ux%u，present fence启用%s\n",
+        c->extent.width,c->extent.height,c->host_count,c->host_extent.width,c->host_extent.height,c->destination.offset.x,c->destination.offset.y,
+        c->destination.extent.width,c->destination.extent.height,c->detached?"（窗口已撤销：宿主交换链回前台再建）":"");
     pthread_mutex_unlock(&wsi_mutex);return VK_SUCCESS;
 failed:
     vi_dispose(c);pthread_mutex_unlock(&wsi_mutex);return r;
@@ -188,6 +211,10 @@ static VkResult vi_images(VkDevice d,VkSwapchainKHR chain,uint32_t *count,VkImag
 }
 // 每次最多持 WSI 锁 100 ms 再放回，按客体给的超时继续等：客体用无限超时停在 acquire 里时，
 // 收尾线程仍能拿到锁完成排空；客体语义不变（只有它自己的超时到期才收到 VK_TIMEOUT）。
+static int vi_reattach(void);   // direct_vk.c：回前台后在客体线程上重建宿主 surface 与交换链
+static VkResult vi_detach_native(struct vi_chain *c,uint64_t deadline);
+#define WSI_REATTACH_POLL_NS 5000000ull
+#define WINDOW_REBUILD_NS 500000000ull
 static VkResult vi_acquire(VkDevice d,VkSwapchainKHR chain,uint64_t timeout,VkSemaphore sem,VkFence fence,uint32_t *index){
     if(!index || (!sem&&!fence))return VK_ERROR_INITIALIZATION_FAILED;
     const uint64_t deadline=wsi_deadline(timeout);
@@ -196,8 +223,26 @@ static VkResult vi_acquire(VkDevice d,VkSwapchainKHR chain,uint64_t timeout,VkSe
         note_call_stage("acquire: 等 WSI 锁");
         pthread_mutex_lock(&wsi_mutex);
         struct vi_chain *c=vi_find(chain);
+        int detached=c && c->detached;
+        pthread_mutex_unlock(&wsi_mutex);
+        // 窗口撤销后（切后台）：有新窗口就在本线程重建宿主交换链；还没有就按客体的超时等，不报错（Switch 上切后台游戏只是停住）
+        if(detached){
+            note_call_stage("acquire: 等窗口回来重建交换链");
+            if(!vi_reattach()){
+                if(VK_GUEST_STOPPED())return VK_ERROR_INITIALIZATION_FAILED;
+                if(!timeout)return VK_NOT_READY;
+                uint64_t remaining=wsi_remaining(deadline);
+                if(!remaining)return VK_TIMEOUT;
+                struct timespec delay={0,(long)(remaining<WSI_REATTACH_POLL_NS?remaining:WSI_REATTACH_POLL_NS)};
+                nanosleep(&delay,NULL);
+                continue;
+            }
+        }
+        pthread_mutex_lock(&wsi_mutex);
+        c=vi_find(chain);
         if(!c||c->device!=d||c->poisoned){pthread_mutex_unlock(&wsi_mutex);return VK_ERROR_INITIALIZATION_FAILED;}
         if(VK_GUEST_STOPPED()){pthread_mutex_unlock(&wsi_mutex);return VK_ERROR_INITIALIZATION_FAILED;}
+        if(c->detached){pthread_mutex_unlock(&wsi_mutex);continue;}   // 重建后又被撤销：回到上面等
         unsigned v=c->next%S2A_VI_IMAGES;struct vi_slot *s=&c->slots[v];
         // One outstanding acquire is the advertised minimum guarantee (3-3+1).
         int busy=0;for(unsigned j=0;j<S2A_VI_IMAGES;j++)if(c->slots[j].acquired){busy=1;break;}
@@ -224,12 +269,33 @@ static VkResult vi_acquire(VkDevice d,VkSwapchainKHR chain,uint64_t timeout,VkSe
                 // timeout or forget it if stop races with present retirement.
                 s->acquired=1;s->host_index=h;*index=v;c->next++;
             }else if(r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR){c->poisoned=1;r=VK_ERROR_INITIALIZATION_FAILED;}
+            else if(r==VK_ERROR_OUT_OF_DATE_KHR){
+                // 窗口尺寸 / 方向变了：本线程拆了宿主交换链，回到循环开头按新窗口重建，客体照常拿到图
+                note_call_stage("acquire: 宿主交换链过期，拆了重建");
+                r=vi_detach_native(c,wsi_deadline(WINDOW_REBUILD_NS));
+                if(r==VK_SUCCESS)r=VK_TIMEOUT;   // 当作这一步没拿到，继续循环
+            }
             pthread_mutex_unlock(&wsi_mutex);
         }
         if(r!=VK_TIMEOUT)return r;
         if(timeout==0)return VK_NOT_READY;
         if(!wsi_remaining(deadline))return VK_TIMEOUT;
     }
+}
+static _Atomic unsigned vi_dropped_frames;
+// 持 wsi_mutex 进入，返回前放锁。q 是客体自己传进来的队列（由客体保证外部同步），只提交一个只等待不干活的 submit。
+static VkResult vi_present_dropped(VkQueue q,const VkPresentInfoKHR *info,struct vi_chain *c,struct vi_slot *s){
+    VkPipelineStageFlags stages[32];for(unsigned j=0;j<info->waitSemaphoreCount;j++)stages[j]=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkResult r=WAPI(vkResetFences)(c->device,1,&s->copied);
+    VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.waitSemaphoreCount=info->waitSemaphoreCount,.pWaitSemaphores=info->pWaitSemaphores,.pWaitDstStageMask=stages};
+    if(r==VK_SUCCESS)r=WAPI(vkQueueSubmit)(q,1,&submit,s->copied);
+    if(r==VK_SUCCESS){s->acquired=0;c->last_copy=(unsigned)(s-c->slots);c->copy_pending=1;pthread_cond_broadcast(&wsi_changed);}
+    else c->poisoned=1;
+    if(info->pResults)info->pResults[0]=r;
+    pthread_mutex_unlock(&wsi_mutex);
+    if(r==VK_SUCCESS && atomic_fetch_add(&vi_dropped_frames,1)<4)
+        fprintf(stderr,"[vk-direct] 窗口已撤销：这一帧没有宿主图可上屏，丢帧（已消化客体等待信号量）\n");
+    return r;
 }
 static VkResult vi_present(VkQueue q,const VkPresentInfoKHR *info){
     if(!info||info->pNext||info->swapchainCount!=1||!info->pSwapchains||!info->pImageIndices||info->waitSemaphoreCount>32)return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -238,7 +304,11 @@ static VkResult vi_present(VkQueue q,const VkPresentInfoKHR *info){
     for(;;){
         pthread_mutex_lock(&wsi_mutex);c=vi_find(info->pSwapchains[0]);uint32_t v=info->pImageIndices[0];
         if(!c||v>=S2A_VI_IMAGES||!c->slots[v].acquired||c->poisoned){pthread_mutex_unlock(&wsi_mutex);return VK_ERROR_INITIALIZATION_FAILED;}
-        s=&c->slots[v];h=&c->images[s->host_index];
+        s=&c->slots[v];
+        // 这张逻辑图 acquire 时对应的宿主图已随窗口撤销拆掉（或交换链此刻没有宿主图）：这一帧没有地方上屏。
+        //   照样消化客体的等待信号量（不然它下一帧再被 signal 就是对已 signal 的二值信号量重复 signal），丢帧、回成功。
+        if(c->detached||s->host_index>=c->host_count)return vi_present_dropped(q,info,c,s);
+        h=&c->images[s->host_index];
         // Acquire owns this image and its signal even if the previous present
         // fence is not yet retired. Wait only before reusing that image's
         // ready semaphore/present fence, not before returning acquire success.
@@ -305,6 +375,23 @@ static VkResult vi_destroy(VkDevice d,VkSwapchainKHR chain,const VkAllocationCal
     r=vi_retire(c,wsi_deadline(30000000000ull),VI_WAIT_LIVE);
     if(r==VK_SUCCESS)vi_dispose(c);
     pthread_mutex_unlock(&wsi_mutex);return r;
+}
+// 窗口撤销（surfaceDestroyed 的 UI 线程，或 acquire 遇到 OUT_OF_DATE 的客体线程；持 wsi_mutex）：等这条链已交的拷贝与上屏完成，
+//   拆宿主交换链与宿主图的信号量 / fence。逻辑图与客体句柄不动。UI 线程上 host_side=1，驱动的分配回调走本地分配。
+static VkResult vi_detach_native(struct vi_chain *c,uint64_t deadline){
+    if(c->detached)return VK_SUCCESS;
+    VkResult r=VK_SUCCESS;
+    for(unsigned j=0;j<S2A_VI_IMAGES && r==VK_SUCCESS;j++)
+        if(c->slots[j].copied)r=vi_wait_copied(c,c->slots[j].copied,deadline,VI_WAIT_TERMINAL);
+    for(unsigned j=0;j<c->host_count && r==VK_SUCCESS;j++)
+        if(c->images[j].pending)r=vi_poll_present(c,j,deadline,VI_WAIT_TERMINAL);
+    if(r!=VK_SUCCESS)return r;
+    if(c->native)WAPI(vkDestroySwapchainKHR)(c->device,c->native,c->allocator);
+    vi_destroy_host_images(c,c->images,c->host_count);
+    for(unsigned j=0;j<S2A_VI_IMAGES;j++)if(c->slots[j].acquired)c->slots[j].host_index=UINT32_MAX;
+    c->host_count=0;c->native=VK_NULL_HANDLE;c->detached=1;c->copy_pending=0;
+    pthread_cond_broadcast(&wsi_changed);
+    return VK_SUCCESS;
 }
 static int vi_live(void){for(unsigned j=0;j<4;j++)if(vi_chains[j].live)return 1;return 0;}
 #undef WAPI

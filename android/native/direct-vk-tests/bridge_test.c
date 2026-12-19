@@ -264,7 +264,8 @@ int main(int argc, char **argv) {
     CHECK(GET(vkCreateViSurfaceNN)(i, &vi, NULL, &s) == VK_ERROR_SURFACE_LOST_KHR);
     CHECK(s2a_wsi_revoke(lease, 0) == 0); offer();
     create_error = VK_SUCCESS;
-    CHECK(GET(vkCreateViSurfaceNN)(i, &vi, NULL, &s) == VK_SUCCESS && s == SURFACE);
+    // 客体拿到桥接层的稳定句柄，不是驱动的 surface（切后台时宿主 surface 换代，客体句柄不变）
+    CHECK(GET(vkCreateViSurfaceNN)(i, &vi, NULL, &s) == VK_SUCCESS && s && s != SURFACE);
     VkSurfaceKHR extra = VK_NULL_HANDLE;
     CHECK(GET(vkCreateViSurfaceNN)(i, &vi, NULL, &extra) == VK_ERROR_TOO_MANY_OBJECTS && !extra);
     CHECK(s2a_wsi_revoke(lease, 0) == ETIMEDOUT);
