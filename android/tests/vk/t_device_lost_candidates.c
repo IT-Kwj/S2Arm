@@ -23,7 +23,7 @@ static VkFence fault_fence;
 static int allow_wait, report_seen;
 static atomic_int arm_submit, arm_fence;
 static atomic_int returned_loss, gs_writebacks, loss_reports, correct_site, observed, pending, uncertain;
-static atomic_int graphics_lib, non_candidates, bad_digest, recorded_tail, truncation;
+static atomic_int graphics_lib, graphics_live, compute_live, non_candidates, bad_digest, recorded_tail, truncation;
 static atomic_int callbacks[4];
 static atomic_int fault_queries, fault_addresses, fault_vendor_codes;
 static char compute_digest[65], vertex_digest[65];
@@ -135,10 +135,17 @@ void nvn_plat_log(int level, const char *cat, const char *line) {
         pthread_mutex_unlock(&fault_mu);
     }
     if (strstr(line, "device-lost candidate")) {
-        if (strstr(line, "key=1111111111111111") || strstr(line, "key=5555555555555555") ||
+        if (strstr(line, "key=1111111111111111") ||
             strstr(line, "key=6666666666666666") || strstr(line, "key=7777777777777777"))
             atomic_fetch_add(&non_candidates, 1);
-        if (strstr(line, "stage=vs key=4444444444444444")) atomic_fetch_add(&graphics_lib, 1);
+        if (strstr(line, "stage=vs key=4444444444444444 origin=lib ")) atomic_fetch_add(&graphics_lib, 1);
+        // 现编片元（装载时 precompiled=0）也是嫌疑：键取装载键，没有库件摘要（12-19：整局现编时报告要能点名）
+        if (strstr(line, "stage=fs key=5555555555555555 origin=live spirv_sha256=-") ||
+            strstr(line, "stage=cs key=a5a5a5a5a5a5a5a5 origin=live spirv_sha256=-")) {
+            atomic_fetch_add(strstr(line, "stage=fs") ? &graphics_live : &compute_live, 1);
+            s2a_test_logf("[%s] %s\n", cat ? cat : "", line);
+            return;
+        }
         if (strstr(line, "key=2222222222222222")) {
             if (strstr(line, "role=observed signal=2 ")) atomic_fetch_add(&observed, 1);
             if (strstr(line, "role=inflight signal=2 ")) atomic_fetch_add(&pending, 1);
@@ -183,14 +190,15 @@ static nvn_gpu_shader load(const char *path, nvn_gpu_stage stage, unsigned key, 
     return shader;
 }
 
-static nvn_gpu_pipe compute_pipe(const char *path, unsigned key) {
-    nvn_gpu_shader sh = load(path, NVN_GPU_SH_CS, key, 1, compute_digest);
+static nvn_gpu_pipe compute_pipe_from(const char *path, unsigned key, int precompiled) {
+    nvn_gpu_shader sh = load(path, NVN_GPU_SH_CS, key, precompiled, precompiled ? compute_digest : NULL);
     nvn_gpu_stage_desc recipe = {.sh = sh};
     nvn_gpu_pipe pipe;
     GPU(nvn_gpu_cpipe_get(&recipe, NVN_GPU_PIPE_SYNC, &pipe, &err));
     nvn_gpu_shader_release(sh);
     return pipe;
 }
+static nvn_gpu_pipe compute_pipe(const char *path, unsigned key) { return compute_pipe_from(path, key, 1); }
 
 static void dispatch(nvn_gpu_cmd cmd, nvn_gpu_pipe pipe) {
     nvn_gpu_set_pipe(cmd, pipe);
@@ -251,6 +259,7 @@ int main(int argc, char **argv) {
     const nvn_gpu_pipe graphics = graphics_pipe(argv[2], argv[3]);
     const nvn_gpu_pipe bound_only = compute_pipe(argv[1], 0x66);
     const nvn_gpu_pipe discarded = compute_pipe(argv[1], 0x77);
+    const nvn_gpu_pipe live = compute_pipe_from(argv[1], 0xa5, 0);   // 全现编的计算程序：没有任何库阶段，也要记
     nvn_gpu_cmd abort_cmd;
     GPU(nvn_gpu_cmd_begin(NULL, &abort_cmd, &err));
     dispatch(abort_cmd, discarded);
@@ -271,6 +280,7 @@ int main(int argc, char **argv) {
         dispatch(cmd, pipes[i]);
         if (i == 1) {
             draw(cmd, view, graphics);
+            dispatch(cmd, live);
             nvn_gpu_set_pipe(cmd, bound_only);
             nvn_gpu_dispatch(cmd, bound_only, 0, 1, 1, NULL, 0);
             if (mode == TRUNCATE)
@@ -308,9 +318,9 @@ int main(int argc, char **argv) {
         printf("FAIL: %s candidates expected first/site/observed/inflight/uncertain=1/1/%d/%d/%d, got %d/%d/%d/%d/%d\n",
                argv[4], !submit, submit || !queue, queue, loss_reports, correct_site, observed, pending, uncertain); failures++;
     }
-    if (graphics_lib != 1 || non_candidates != 0 || bad_digest != 0) {
-        printf("FAIL: expected one recorded library VS, no non-candidates and correct module digests, got %d/%d/%d\n",
-               graphics_lib, non_candidates, bad_digest); failures++;
+    if (graphics_lib != 1 || graphics_live != 1 || compute_live != 1 || non_candidates != 0 || bad_digest != 0) {
+        printf("FAIL: expected one recorded library VS, one live FS, one live CS, no non-candidates and correct module digests, got %d/%d/%d/%d/%d\n",
+               graphics_lib, graphics_live, compute_live, non_candidates, bad_digest); failures++;
     }
     if (recorded_tail != 0 || truncation != (mode == TRUNCATE)) {
         printf("FAIL: expected no overflow row and truncation=%d, got %d/%d\n", mode == TRUNCATE, recorded_tail, truncation); failures++;
