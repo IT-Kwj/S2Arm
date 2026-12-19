@@ -1,6 +1,6 @@
 #!/bin/bash
 # 门禁路由：services/ compat/ graphics/metal/cs graphics/loop graphics/widen graphics/metal/gal_abi.h graphics/metal/tools/abi_hash.py tests/visual/galrec platform/apple/cs/
-# 测试数据：「01006F8002326000登记 + fs 读 RomFS」「系统数据按号」读 S2A_TEST_GAME（含 romfs/）/ S2A_TEST_SYSTEMDATA（含 0100000000000802/），门禁每台都配；设了却缺数据 = 红，不设（本地开发）记未覆盖
+# 测试数据：「01006F8002326000登记 + fs 读 RomFS」「系统数据按号」读 S2A_TEST_GAME（含 romfs/）/ S2A_TEST_SYSTEMDATA（含 0100000000000802/），门禁每台都配；设了却缺数据 = 红，不设（本地开发）记未测、汇总行报「未测 N 项」、退 75（环境未就绪，不报绿）
 # 门禁钩子（测试出包线 tools/gate.sh 自动跑）：服务层单测（含零分配硬判据：高频命令每请求 / 声音线程每轮 / 空闲底噪 0 B）。
 # 退出码 0 = 绿；最后一行是汇总（期望 → 真结果）。
 cd "$(dirname "$0")/.." || exit 2
