@@ -260,7 +260,7 @@ check_main() {
             [ "$rc" -eq 0 ] || red no_fmt_filter_blend "run.sh rc=$rc"
             has "$log" "sim fmt caps: RGBA16 filter=0 R32F blend=0" || red no_fmt_filter_blend "后端没如实报 RGBA16 不能过滤 / R32F 不能混合（核心据此退最近点 / 关混合）" ;;
         no_depth_clamp)
-            [ "$rc" -eq 0 ] || red no_depth_clamp "run.sh rc=$rc，缺 depthClamp 仍应建得了设备、契约绿"
+            [ "$rc" -eq 0 ] || red no_depth_clamp "run.sh rc=${rc}，缺 depthClamp 仍应建得了设备、契约绿"
             has "$log" "vk depthClamp: 设备不支持深度夹取，要夹深度的绘制按不夹照画" || red no_depth_clamp "没看到设备对缺 depthClamp 的具名说明（D-BYB9 / D-7QBR）" ;;
         *) echo "未知档：${tier}（可用：${all[*]}）" >&2; exit 64 ;;
     esac
