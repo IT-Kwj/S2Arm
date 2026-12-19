@@ -352,7 +352,18 @@ printf 'printf "【负对照开始】\\n"; echo neg; printf "【负对照结束�
 printf '# 负对照：变异后必须红\necho mutant\n' > $N/tests/neg_new_test.sh
 printf '# negative control\necho x\n' > $N/tests/neg_old_test.sh
 printf 'tests/neg_old_test.sh\t存量\ntests/neg_marked_test.sh\t存量（已加标记）\n' > $N/tools/negctl_unmarked.tsv
+# 12-19：只认会执行的文字（main 3d42dfde9 上 buf-pre.sh 只在注释里写了「负对照」被判红）。期望手写：
+#   shell 整行注释 / 行尾注释里提到 → 不报；Python 注释 + 模块 / 函数文档串里提到 → 不报；
+#   代码里真打出来（shell echo、Python print 的字符串）→ 照报；字符串里带 # 的（echo "# mutant"）不当注释剥 → 照报
+printf '#!/bin/bash\n# 负对照：改前这里红（手工核过）\necho ok   # negative control 见上\n' > $N/tests/neg_cmt_sh_test.sh
+printf '#!/usr/bin/env python3\n"""负对照：改前红。"""\n# mutant 说明\ndef f():\n    """negative control 的说明"""\n    return 1\nprint(f())\n' > $N/tests/neg_cmt_py_test.py
+printf '#!/usr/bin/env python3\nprint("负对照：旧码应红")\n' > $N/tests/neg_code_py_test.py
+printf '#!/bin/bash\necho "# mutant run"\n' > $N/tests/neg_hash_str_test.sh
 o=$(fixture_lint "$N/tools/test_wired_lint.py" "$N" 2>&1)
+ck "⑮ shell 只在注释里提到 → 不报" '! grep -q "tests/neg_cmt_sh_test.sh 做了负对照" <<< "$o"'
+ck "⑮ Python 只在注释 / 文档串里提到 → 不报" '! grep -q "tests/neg_cmt_py_test.py 做了负对照" <<< "$o"'
+ck "⑮ Python 代码里打出来 → 照报" 'grep -q "tests/neg_code_py_test.py 做了负对照但反证输出没包进" <<< "$o"'
+ck "⑮ 字符串里带 # 的不当注释剥 → 照报" 'grep -q "tests/neg_hash_str_test.sh 做了负对照但反证输出没包进" <<< "$o"' 
 ck "⑮ 新单测做负对照没标记 → 报红点名" 'grep -q "tests/neg_new_test.sh 做了负对照但反证输出没包进" <<< "$o"'
 ck "⑮ 有标记的不报" '! grep -q "tests/neg_marked_test.sh 做了负对照" <<< "$o"'
 ck "⑮ 存量表里的不报" '! grep -q "tests/neg_old_test.sh 做了负对照" <<< "$o"'

@@ -633,6 +633,22 @@ def verdict(okl, okp):
 #   只有真失败（负对照没红在预期处 / 正控红）才打【红】，且打在段外。夹具二进制自己 CHECK 打的 FAIL / RED 行不逐个改，靠段标记剔除
 #   （android/tests/vk/run.sh neg_relabel 把段内这类行改写成同一前缀）。守望签名、门禁红摘要都不读段内行
 NEGCTL = re.compile(r'负对照|negative control|mutant', re.I)
+# 12-19：只认会执行的文字，注释 / Python 文档串里提到的不算（android/tests/vk/standalone/buf-pre.sh 只在注释里写了「负对照」、
+#   真负对照在外层 buf_pre_mutation_test.py 且已包标记，main 上「单测接线」误红）。注释 / 文档串不产生输出，按设计红出的行只可能来自代码；
+#   近 150 个命中里 63 个只在注释 / 文档串里提（多为说明「改前红」的手工核对或对照用例），不是测试运行时打的反证
+def negctl_code(path, txt):
+    if path.endswith('.py'):
+        import io, tokenize
+        try:
+            toks = list(tokenize.generate_tokens(io.StringIO(txt).readline))
+            docs = {n.body[0].lineno for n in ast.walk(ast.parse(txt))
+                    if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.body
+                    and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant) and isinstance(n.body[0].value.value, str)}
+        except (SyntaxError, tokenize.TokenError, ValueError):
+            return txt   # 解析不了就按全文判（宁可多报，不漏）
+        return ' '.join(tk.string for tk in toks if tk.type != tokenize.COMMENT and not (tk.type == tokenize.STRING and tk.start[0] in docs))
+    # shell：整行注释去掉；行尾注释只在 # 前是空白、# 后没有引号时去掉（不伤字符串里的 #，宁可多留）
+    return '\n'.join(re.sub(r'(^|\s)#[^\'"]*$', '', l) for l in txt.splitlines() if not l.lstrip().startswith('#'))
 negctl_base = {l.split('\t', 1)[0] for l in open(os.path.join(root, 'tools/negctl_unmarked.tsv'), encoding='utf-8') if l.strip() and not l.startswith('#')} \
     if os.path.exists(os.path.join(root, 'tools/negctl_unmarked.tsv')) else set()
 negctl_bad, negctl_stale, negctl_unmarked = [], [], []
@@ -640,7 +656,7 @@ NEGCTL_FILE = re.compile(r'(^|/)(t_[^/]+|[^/]+_test)\.(sh|py)$')   # 所有单�
 for t in sorted(set(t for t in tests if t.endswith(('.sh', '.py'))) | {p for p in files if NEGCTL_FILE.search(p) and p not in PAYLOAD}):
     try: txt = open(os.path.join(root, t), encoding='utf-8', errors='replace').read()
     except OSError: continue
-    if NEGCTL.search(txt) and '【负对照开始】' not in txt:
+    if NEGCTL.search(negctl_code(t, txt)) and '【负对照开始】' not in txt:
         negctl_unmarked.append(t)
         if t not in negctl_base: negctl_bad.append(f'{t} 做了负对照但反证输出没包进「【负对照开始】」「【负对照结束】」（门禁红步摘要靠它剔除按设计红出的行）')
 negctl_stale = [f'tools/negctl_unmarked.tsv 里的 {t} 已加标记 / 已不在，可以删掉这一行' for t in sorted(negctl_base - set(negctl_unmarked))]
