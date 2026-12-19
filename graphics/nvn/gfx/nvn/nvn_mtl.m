@@ -3210,12 +3210,12 @@ static evs_t g_evs[EVS_MAX]; static int g_nevs, g_evs_over;   // 已录、还没
 static uint64_t g_evw_next, g_evw_released, g_evw_waits, g_evw_forced;
 static id<MTLSharedEvent> g_evw_ev;
 #define EVA_MAX 256
-static struct { volatile uint32_t *val; uint8_t gpu, cpu; } g_eva[EVA_MAX]; static int g_neva;   // 见过的事件地址：录过 GPU 侧信号 / CPU 写过
+static struct { volatile uint32_t *val; uint8_t gpu, cpu; uint32_t ncpu, cval; } g_eva[EVA_MAX]; static int g_neva;   // 见过的事件地址：录过 GPU 侧信号 / CPU 写过
 static uint64_t g_evw_xq, g_evw_xq_skip;   // 录到排在等待之后的 GPU 侧信号而放行的次数 / 只由 GPU 侧写的事件不等的次数
 static int eva_at(volatile uint32_t *val) {   // 调用方持 g_evw_mu；表满返回 -1
     for (int i = 0; i < g_neva; i++) if (g_eva[i].val == val) return i;
     if (g_neva == EVA_MAX) return -1;
-    g_eva[g_neva].val = val; g_eva[g_neva].gpu = g_eva[g_neva].cpu = 0; return g_neva++;
+    g_eva[g_neva].val = val; g_eva[g_neva].gpu = g_eva[g_neva].cpu = 0; g_eva[g_neva].ncpu = g_eva[g_neva].cval = 0; return g_neva++;
 }
 static int ev_cond(uint32_t cur, uint32_t mode, uint32_t v) { return mode == 1 ? (int32_t)(cur - v) >= 0 : cur == v; }   // NVN_EVENT_WAIT_MODE_EQUAL 0 / GEQUAL_WRAP 1
 static void evw_release_locked(uint64_t upto) {   // 放行票号 ≤ upto 的等待（调用方持 g_evw_mu）
@@ -3236,7 +3236,7 @@ void nvn_be_event_gpu_recorded(volatile uint32_t *val) {
     pthread_mutex_lock(&g_evw_mu); int a = eva_at(val); if (a >= 0) g_eva[a].gpu = 1; pthread_mutex_unlock(&g_evw_mu);
 }
 void nvn_be_event_written(volatile uint32_t *val) {
-    pthread_mutex_lock(&g_evw_mu); int a = val ? eva_at(val) : -1; if (a >= 0) g_eva[a].cpu = 1;
+    pthread_mutex_lock(&g_evw_mu); int a = val ? eva_at(val) : -1; if (a >= 0) { g_eva[a].cpu = 1; g_eva[a].ncpu++; g_eva[a].cval = *val; }
     if (g_nevw) evw_check_locked(); pthread_mutex_unlock(&g_evw_mu);
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
@@ -3281,8 +3281,15 @@ static int ev_wait(volatile uint32_t *val, uint32_t mode, uint32_t v, const uint
     queue_wait_event((__bridge void *)g_evw_ev, ticket);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)g_evw_timeout_ms * 1000000), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
         pthread_mutex_lock(&g_evw_mu);
-        if (g_evw_released < ticket) { g_evw_forced++; static int n; if (n++ < 4) MLOG("【红】 GPU event wait ticket %llu (event %p, mode %u, value %u, now %u): not satisfied after %d ms; released so the GPU does not hang",
-                                                                                     (unsigned long long)ticket, val, mode, v, *val, g_evw_timeout_ms);
+        // 超时行带上这个事件见过谁写（12-18 马车世界 D-V4D3 / D-MN9Q：同一事件等的值 1–4、当前 0，超时放行后 iPhone 卡死在第 203 帧）：
+        //   GPU 侧信号录过且 CPU 没写过的事件走停队列（ev_wait ④ / nvn_xqueue.inc），这里就不该出现；CPU 写过（nvnEventSignal，含清零）的才在 GPU 上等票号。
+        //   CPU 写次数 / 最后一次 CPU 写后的值一并打，分清「游戏 CPU 清零后各队列加」还是别的；在途 GPU 写溢出（g_evs_over）也打，它同样让 ④ 不生效
+        if (g_evw_released < ticket) { g_evw_forced++; static int n; int a = eva_at(val);
+            if (n++ < 4) MLOG("【红】 GPU event wait ticket %llu (event %p, mode %u, value %u, now %u): not satisfied after %d ms; released so the GPU does not hang"
+                              " (event seen: GPU-side signal recorded %d, CPU writes %u, value after the last CPU write %u; pending GPU writes overflowed %d)",
+                              (unsigned long long)ticket, val, mode, v, *val, g_evw_timeout_ms,
+                              a >= 0 ? g_eva[a].gpu : -1, a >= 0 ? g_eva[a].ncpu : 0u, a >= 0 ? g_eva[a].cval : 0u, g_evs_over);
+            else if (!(g_evw_forced & (g_evw_forced - 1))) MLOG("【红】 GPU event waits released by the %d ms timeout: %llu so far (event %p this time)", g_evw_timeout_ms, (unsigned long long)g_evw_forced, val);
             evw_release_locked(ticket); evw_check_locked(); }
         pthread_mutex_unlock(&g_evw_mu);
     });
