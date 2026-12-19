@@ -83,6 +83,7 @@ grep -q "FAIL: 绘制路径正有 1 条在建：让路" "$tmp/yield_neg.log" || 
 echo "负对照·预期：PASS: 不让路 → 「绘制路径正有 1 条在建：让路」红"
 NVK_TEST_LIBPACK_GFX=pass "$tmp/t"
 NVK_TEST_LIBPACK_GFX=stop "$tmp/t"
+NVK_TEST_LIBPACK_GFX=nopool "$tmp/t"          # 配方没交进并行预热池：不建、不收尾，计划照常释放
 NVK_TEST_ALIAS_FIRST=bg "$tmp/t"              # Step 2D10-A：变体程序先于管线（0 丢单、0 5 秒空等）
 NVK_TEST_ALIAS_FIRST=legacy "$tmp/t"          # Step 2D10-A：nvk_warm_alias_first=0 回退验证失败与溢出如实上报
 NVK_TEST_GPL_WARM=1 "$tmp/t"                  # GPL 并行预热：非阻塞启动 + seal 时序 + stop 回收
@@ -170,6 +171,11 @@ edits = {
         'const uint64_t pipe_failed = qs.failed; (void)pipe_sched_failed;',
     ),
 }
+# 配方交池后不登记要停池：停局时计划在池还在建时就释放（替身 nvk_gfx_warm_end 断言池已停）
+edits['pool-not-stopped'] = (
+    'gpl_warm_active = 1;   // 停局时 nvk_gpl_warm_stop 先收齐各路，计划才释放',
+    '(void)0;',
+)
 edits['recipes-first'] = (
     'int gfx_count = 0, gfx_at = -1;',
     'int gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL), gfx_at = 0;',
@@ -178,14 +184,16 @@ for name, (before, after) in edits.items():
     assert s.count(before) == 1, name
     (out / f'{name}.c').write_text(s.replace(before, after, 1))
 PY
-for mutant in alias-after-pipe hide-sched-pipe-failed recipes-first; do
+for mutant in alias-after-pipe hide-sched-pipe-failed recipes-first pool-not-stopped; do
     "$cc_bin" "${CFLAGS[@]}" -o "$tmp/$mutant" "$android/tests/nvn_warm_test.c" "$tmp/$mutant.c"
     case "$mutant" in
         alias-after-pipe) af_mode=bg; assert_name=g_alias_order_violation ;;
         hide-sched-pipe-failed) af_mode=legacy; assert_name='失败 12' ;;
         recipes-first) af_mode=; assert_name='recipes run after last session' ;;
+        pool-not-stopped) af_mode=; assert_name='g_pool_live' ;;
     esac
     mode=(NVK_TEST_ALIAS_FIRST="$af_mode"); [ -n "$af_mode" ] || mode=(NVK_TEST_LIBPACK_GFX=run)
+    [ "$mutant" = pool-not-stopped ] && mode=(NVK_TEST_LIBPACK_GFX=stop)
     if env "${mode[@]}" "$tmp/$mutant" >"$tmp/$mutant.out" 2>&1; then
         echo '【负对照结束】'; cat "$tmp/$mutant.out"; echo "【红】负对照没有变红：$mutant 后用例仍然通过"; exit 1
     fi

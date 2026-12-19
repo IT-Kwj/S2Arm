@@ -393,6 +393,9 @@ static int canon_install_keys(const struct nvk_gfx_warm_plan *p) {
 // 这一次建哪一份：装表的计划先取栈顶还没建的（*hinted = 1）；栈空取种子表首用序的下一份没建的（*hinted = 2）；
 //   都取完才用调用方给的序号（键序），那份已提前建过就往后找第一份没建的。
 //   每次调用都取一份没建过的：调用次数 = 份数时每份恰好建一次（完成判据「试过 = 份数」不变）。不是装表的计划（同进程第二个计划）照旧按给的序号
+// 规范预热在并行预热池里多路建（nvk_gpl_warm.inc 的工作线程）：取下一份的游标（order_at / seq）和提前建计数只在这把锁下动，
+//   两路不会取到同一份（状态 0 → 1 也在锁里）；建本身（canon_compile）不持锁
+static pthread_mutex_t canon_pick_mu = PTHREAD_MUTEX_INITIALIZER;
 static size_t canon_pick(struct nvk_gfx_warm_plan *p, size_t index, int *hinted) {
     *hinted = 0;
     if (!p->keys_owner) return index;
@@ -637,16 +640,21 @@ void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *p, size_t index) {
     if (!p || index >= p->count) return;
     if (shader_enter()) { atomic_fetch_add(&p->results[CANON_STOPPED], 1); return; }
     int hinted;
+    pthread_mutex_lock(&canon_pick_mu);
     index = canon_pick(p, index, &hinted);
+    pthread_mutex_unlock(&canon_pick_mu);
     const enum canon_result result = canon_compile(p, &p->pairs[index]);
     if (p->keys_owner) atomic_store_explicit(&g_canon_state[index], 2, memory_order_relaxed);
     const size_t built = atomic_fetch_add_explicit(&g_canon_next, 1, memory_order_relaxed) + 1;
     if (hinted) {
+        pthread_mutex_lock(&canon_pick_mu);
         const size_t h = hinted == 1 ? ++p->hinted : ++p->ordered;
+        const size_t nh = p->hinted, no = p->ordered;
+        pthread_mutex_unlock(&canon_pick_mu);
         if (!(h & (h - 1)) || !(h % 64))
         {
             char b[160];
-            snprintf(b, sizeof b, "规范预热提前建：按程序创建 %zu 份、按种子表首用序 %zu 份（共建 %zu 份，其余按键序）", p->hinted, p->ordered, built);
+            snprintf(b, sizeof b, "规范预热提前建：按程序创建 %zu 份、按种子表首用序 %zu 份（共建 %zu 份，其余按键序）", nh, no, built);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", b);
         }
     }

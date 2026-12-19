@@ -198,9 +198,36 @@ void nvk_gfx_warm_persist(struct nvk_gfx_warm_plan *plan) {
     assert(plan == &g_gfx_plan && atomic_load(&g_gfx_finished) == 1);
     atomic_fetch_add(&g_gfx_persisted, 1);
 }
+// 并行预热池替身（nvk_gpl_warm_canon / _poll / _stop）：一条线程按序号建，停局在两份之间看。合同：计划要等池停了（线程收齐）才释放
+static atomic_int g_pool_live, g_pool_done, g_pool_exited, g_pool_fail;
+static pthread_t g_pool_th;
+static size_t g_pool_count;
+static void *pool_main(void *unused) {
+    (void)unused;
+    for (size_t i = 0; i < g_pool_count && !g_gfx_plan.stopping(g_gfx_plan.user); i++) {
+        nvk_gfx_warm_build(&g_gfx_plan, i);
+        atomic_fetch_add(&g_pool_done, 1);
+    }
+    atomic_store(&g_pool_exited, 1);
+    return NULL;
+}
+int nvk_gpl_warm_canon(struct nvk_gfx_warm_plan *plan, size_t count, int (*stopping)(void *), void *user) {
+    assert(plan == &g_gfx_plan && count == 2 && stopping && !user && !atomic_load(&g_pool_live));
+    if (atomic_load(&g_pool_fail)) return 0;
+    g_pool_count = count;
+    atomic_store(&g_pool_live, 1);
+    assert(!pthread_create(&g_pool_th, NULL, pool_main, NULL));
+    return 1;
+}
+int nvk_gpl_warm_canon_poll(size_t *done) {
+    if (!atomic_load(&g_pool_live)) return -1;
+    *done = (size_t)atomic_load(&g_pool_done);
+    return atomic_load(&g_pool_exited);
+}
 void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
     if (!plan) return;
     assert(plan == &g_gfx_plan);
+    assert(!atomic_load(&g_pool_live));   // 池还在建就释放计划 = 释放后使用
     atomic_fetch_add(&g_gfx_ended, 1);
 }
 
@@ -226,6 +253,10 @@ void nvk_gpl_warm_persist(void) {
 }
 void nvk_gpl_warm_stop(void) {
     atomic_fetch_add(&g_gpl_warm_stopped, 1);
+    if (atomic_load(&g_pool_live)) {
+        pthread_join(g_pool_th, NULL);
+        atomic_store(&g_pool_live, 0);
+    }
 }
 int nvk_prog_warm_load(void) {
     if (g_gfx_test) assert(atomic_load(&g_gfx_begun) == 0);
@@ -584,10 +615,22 @@ static void t_progress_race(void) {
     printf("t_progress_race ok（两个读线程共读 %ld 次，done %ld / total %ld）\n", reads, w.done, w.total);
 }
 
+// stop：0 = 建完收尾；1 = 建第一份时停局；2 = 池没起来（配方不建、不收尾，计划照常释放）
 static void t_libpack_gfx(int stop) {
     g_gfx_test = 1;
-    g_gfx_stop = stop;
+    g_gfx_stop = stop == 1;
+    atomic_store(&g_pool_fail, stop == 2);
     nvk_warm_start();
+    if (stop == 2) {
+        s2a_warm_state w;
+        assert(wait_done(10, 3000, &w));
+        usleep(50000);
+        assert(nvk_warm_stop() == 0);
+        assert(!atomic_load(&g_gfx_begun) && !atomic_load(&g_gfx_finished) && !atomic_load(&g_gfx_persisted));
+        assert(atomic_load(&g_gfx_ended) == 1);
+        printf("LibPack graphics background: pool unavailable -> built=0 finished=0 released=1\n");
+        return;
+    }
     if (stop) {
         int64_t deadline = now_ms() + 3000;
         while (!atomic_load(&g_gfx_begun) && now_ms() < deadline) usleep(1000);
@@ -595,6 +638,9 @@ static void t_libpack_gfx(int stop) {
     } else {
         s2a_warm_state w;
         assert(wait_done(12, 3000, &w) && w.total == 12);
+        // 进度先到 12，收尾（finished + 落盘）在预热线程看到池里各路都退了之后：等到它，再停局
+        int64_t deadline = now_ms() + 3000;
+        while (!atomic_load(&g_gfx_persisted) && now_ms() < deadline) usleep(1000);
     }
     assert(nvk_warm_stop() == 0);
     assert(atomic_load(&g_gfx_built) == (stop ? 1 : 2));
@@ -749,7 +795,7 @@ int main(void) {
     const char *af = getenv("NVK_TEST_ALIAS_FIRST");
     if (af) { t_alias_first(af); return 0; }
     const char *gfx = getenv("NVK_TEST_LIBPACK_GFX");
-    if (gfx) { t_libpack_gfx(!strcmp(gfx, "stop")); return 0; }
+    if (gfx) { t_libpack_gfx(!strcmp(gfx, "stop") ? 1 : !strcmp(gfx, "nopool") ? 2 : 0); return 0; }
     const char *burst = getenv("NVK_TEST_BURST");
     if (burst && !strncmp(burst, "plc", 3)) { t_plc(burst); printf("nvk warm scheduler test: ok（驱动缓存 %s）\n", burst); return 0; }
     if (burst) { t_burst(burst); printf("nvk warm scheduler test: ok（成批落盘 %s）\n", burst); return 0; }
