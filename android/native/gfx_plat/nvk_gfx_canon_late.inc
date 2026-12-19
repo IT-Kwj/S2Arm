@@ -182,7 +182,7 @@ static void canon_late_build(struct nvk_gfx_warm_plan *p, const struct canon_pai
         if (canon_stopping(p))
             ++l->stopped;
         else {
-            nvn_gpu_rc r = nvn_gpu_vk_gfx_warm_pipeline(&d, 0, NULL);
+            nvn_gpu_rc r = canon_vk_pipeline(&d, 0);
             if (r.code == NVN_GPU_E_STOPPED || canon_stopping(p))
                 ++l->stopped;
             else if (nvn_gpu_ok(r))
