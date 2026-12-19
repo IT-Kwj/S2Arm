@@ -74,5 +74,7 @@ DOTNET_DbgMiniDumpName="$CR/main.%p" timeout "$LIM" "$DOTNET" bin/Release/net10.
 ( for _ in $(seq 1 $((LIM - 10))); do kill -0 $TP 2> /dev/null || exit 0; sleep 1; done
   DP=$(pgrep -P $TP | head -1); [ -n "$DP" ] && /usr/bin/sample "$DP" 5 -file "$HANG" > /dev/null 2>&1 ) & WD=$!
 wait $TP && rc=0 || rc=$?; wait $WD 2> /dev/null || true
+# 退 75 = 不符 0 但有段缺测试数据没跑（汇总行「未测 N 项（缺测试数据：…）」）：环境未就绪，不是红也不是绿
+if [ $rc = 75 ]; then echo "服务层单测：有段缺测试数据未测，环境未就绪（退出 75）；门禁机设 S2A_TEST_GAME / S2A_TEST_SYSTEMDATA"; exit 75; fi
 if [ $rc != 0 ]; then echo "服务层单测退出码 ${rc}，标准错误 ${ERR}（末 20 行）："; tail -20 "$ERR" | sed 's/^/    | /'; crash_stack main "$rc"
   [ -s "$HANG" ] && echo "卡死现场（到点前抓的线程栈）：${HANG}"; exit $rc; fi

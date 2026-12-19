@@ -356,9 +356,10 @@ namespace S2A.Services.Tests
                 bad += ok ? 0 : 1;
             }
 
-            Console.WriteLine($"共 {_rows.Count} 项，不符 {bad} 项；报红 {Red.Total} 次（预期内的报红用例计入）");
-            // Ryujinx 的服务线程是前台线程，Main 返回不会退进程
-            Environment.Exit(bad == 0 ? 0 : 1);
+            string untested = _uncovered.Count == 0 ? "未测 0 项" : $"未测 {_uncovered.Count} 项（缺测试数据：{string.Join("、", _uncovered)}）";
+            Console.WriteLine($"共 {_rows.Count} 项，不符 {bad} 项，{untested}；报红 {Red.Total} 次（预期内的报红用例计入）");
+            // Ryujinx 的服务线程是前台线程，Main 返回不会退进程。有未测段又没不符：退 75（环境未就绪），不当绿
+            Environment.Exit(bad != 0 ? 1 : _uncovered.Count != 0 ? 75 : 0);
             return 0;
         }
 
@@ -426,7 +427,14 @@ namespace S2A.Services.Tests
         }
 
         // 不随仓库分发的玩家数据（游戏 romfs、系统数据）：缺了打「未覆盖」一行、不计不符；判据不符仍走 Check
-        internal static void CheckUncovered(string name, string why) => _rows.Add((name, "未覆盖", why, true));
+        //   汇总行另报「未测 N 项（缺 …）」，有未测且无不符时退 75（环境未就绪）：不报绿。门禁机设了数据变量，缺数据在调用处走 Check 判红
+        internal static void CheckUncovered(string name, string why)
+        {
+            _rows.Add((name, "未覆盖", why, true));
+            _uncovered.Add(name);
+        }
+
+        private static readonly List<string> _uncovered = new();
 
         private static string Fmt(object o) => o switch
         {
