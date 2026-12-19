@@ -25,6 +25,7 @@ typedef struct {
 } xq_t;
 static xq_t g_xq[XQ_MAX]; static int g_nxq;
 static void *g_xq_cur;   // queue being replayed by nvn_be_submit (NULL: callers that do not park)
+static volatile uint32_t *g_xq_pw_val; static uint32_t g_xq_pw_mode, g_xq_pw_v;   // xq_run force: the GPU wait the next piece begins with (xq_piece)
 static const uint8_t *g_xq_uc[XQ_UNWIND_MAX]; static int g_xq_nuc, g_xq_ucover;   // continuation collected while unwinding, innermost first (g_xq_unwind / g_xq_pval: the wait that parked, with ev_wait)
 static uint64_t g_xq_pieces, g_xq_check_ns, g_xq_piece_ns;   // replayed pieces beyond one per submission; time in the cycle check / in pieces after the first (stats line)
 static uint64_t g_xq_subs, g_xq_parks, g_xq_resumes, g_xq_busy, g_xq_cycles, g_xq_forced, g_xq_owed_n, g_xq_deps;
@@ -155,6 +156,7 @@ static int xq_piece(void *q, const uint64_t *h, int n, const void *state) {
     nvn_hle_queue_enter(q);
     g_xq_tgt = xq2_route(q); g_xq2_curq = q; uint64_t xq2_p0 = g_stat_pass; uint32_t xq2_d0 = g_gp_disp;   // XQ2 (nvn_mtl.m)
     nvn_be_sub_begin(); xq2_piece_begin(q); nvn_hle_piece_begun(); xq_state_deactivate(); if (state) xq_state_load(state);
+    if (g_xq_pw_val) { volatile uint32_t *pv = g_xq_pw_val; g_xq_pw_val = NULL; evw_gpu_wait(pv, g_xq_pw_mode, g_xq_pw_v); }   // xq_run force：放行的部分在 GPU 上先等那个 CPU 写的事件
     nvn_be_sub_index(h, n);
     g_xq_cur = q; g_xq_unwind = 0; g_xq_nuc = 0; g_xq_ucover = 0;
     int i = 0;
@@ -186,6 +188,9 @@ static int xq_ready(const xq_t *e) {
 // Replay a queue's parked work (it may park again); force = released without its wait being met
 static void xq_run(xq_t *e, int force) {
     void *q = e->q; uint64_t *c = e->cont; int nc = e->ncont; void *st = e->state;
+    // 强制放行（CPU 要这条队列的工作 / 看门狗）而等的是 CPU 写过的事件：GPU 上照旧等它（同停队列之前的 ev_wait ②，1 秒保险），只是不再挡 CPU 侧回放；
+    //   只由 GPU 侧信号写的事件仍立即放行（写它的信号排在后面，GPU 上等就是互锁）
+    if (force && nc && e->parked == 1 && !xq_ready(e) && evw_cpu_written(e->val)) { g_xq_pw_val = e->val; g_xq_pw_mode = e->mode; g_xq_pw_v = e->v; }
     e->cont = NULL; e->ncont = e->ccap = 0; e->state = NULL; e->parked = 0; e->nsig = e->sigall = 0;
     if (force) { g_xq_forced++; } else g_xq_resumes++;
     if (nc) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); g_xq_pieces++; xq_piece(q, c, nc, st); g_xq_piece_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; }
@@ -218,6 +223,11 @@ void nvn_be_submit(void *q, const uint64_t *h, int n) {
 }
 // QueueFinish / present on q: its parked work goes now
 void nvn_be_xq_flush(void *q, const char *why) { xq_t *e = xq_find(q); if (e && (e->ncont || e->parked)) xq_force(e, why); }
+// nvnEventSignal (hle ev_signal): any thread asks first without the submit lock; a park registered after this read is checked by its own submission's xq_drain_ready,
+//   which reads the event under g_evw_mu after this write
+int nvn_be_xq_any(void) { pthread_mutex_lock(&g_xq_mu); int n = g_nxq; pthread_mutex_unlock(&g_xq_mu); return n; }
+// After the CPU wrote an event (caller holds the submit lock): parked queues it satisfies are replayed now, not at the next submission (ev_wait parks on CPU-written events too)
+void nvn_be_xq_resume_ready(void) { if (g_nxq) xq_drain_ready(); }
 // QueueFenceSync on q: 1 = q has parked work, the fence is owed (published when that work is replayed)
 int nvn_be_xq_fence(void *q, void *sv) {
     sync_t *s = sv; xq_t *e = xq_find(q); if (!e || !(e->ncont || e->parked)) return 0;

@@ -2071,7 +2071,11 @@ NVN(nvnEventFinalize, void, NVNevent *e) { ((ev_t *)e)->magic = 0; }
 NVN(nvnEventGetMemoryPool, const NVNmemoryPool *, const NVNevent *e) { return (const NVNmemoryPool *)((const ev_t *)e)->pool; }
 NVN(nvnEventGetMemoryOffset, int64_t, const NVNevent *e) { return ((const ev_t *)e)->off; }
 NVN(nvnEventGetValue, uint32_t, const NVNevent *e) { return *((const ev_t *)e)->val; }
-static void ev_signal(const ev_t *e, int mode, uint32_t v) { if (mode == NVN_EVENT_SIGNAL_MODE_ADD) *e->val += v; else *e->val = v; nvn_be_event_written(e->val); }   // 写后复查在等这个值的 GPU 等待（nvn_mtl.m ev_wait；安卓 nvn_be_android.c）
+static void ev_signal(const ev_t *e, int mode, uint32_t v) {   // 写后复查在等这个值的 GPU 等待（nvn_mtl.m ev_wait；安卓 nvn_be_android.c）
+    if (mode == NVN_EVENT_SIGNAL_MODE_ADD) *e->val += v; else *e->val = v;
+    nvn_be_event_written(e->val);
+    if (nvn_be_xq_any()) { xq_lock(); nvn_be_xq_resume_ready(); xq_unlock(); }   // 停在这个事件上的 NVN 队列（nvn_xqueue.inc）现在满足了：接着回放，不等下一次提交
+}
 NVN(nvnEventSignal, void, NVNevent *e, NVNeventSignalMode m, uint32_t v) { ev_signal((const ev_t *)e, m, v); }
 
 // ---------- Queue ----------

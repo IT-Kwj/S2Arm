@@ -3265,27 +3265,21 @@ static uint32_t ev_now(volatile uint32_t *val) { pthread_mutex_lock(&g_evw_mu); 
 static int xq_may_park(const uint8_t *p, volatile uint32_t *val, uint32_t mode, uint32_t v);   // nvn_xqueue.inc
 static volatile uint32_t *g_xq_pval; static uint32_t g_xq_pmode, g_xq_pv; static int g_xq_unwind;
 // next = the operation after the wait. Returns 1 when the wait parks the queue being replayed (nvn_xqueue.inc): the caller stops replaying and unwinds
-static int ev_wait(volatile uint32_t *val, uint32_t mode, uint32_t v, const uint8_t *next) {   // 回放 OP_SIGNAL_EVENT + NVN_EV_WAIT
-    if (!val) return 0;
+// 在 GPU 上等票号（ev_wait ②；停住的队列被强制放行时的退路，xq_run）：登记票号、队列在宿主共享事件上等、1 秒保险放行。调用方不持 g_evw_mu
+static void evw_gpu_wait(volatile uint32_t *val, uint32_t mode, uint32_t v) {
     pthread_mutex_lock(&g_evw_mu);
-    uint32_t cur = ev_now_locked(val);
+    if (ev_cond(ev_now_locked(val), mode, v)) { pthread_mutex_unlock(&g_evw_mu); return; }   // 判定之后、登记之前 CPU 已写到：不登记（登记了没人再复查，只能等超时）
     uint64_t ticket = 0, sub_fence = g_fence + 1;   // g_fence 只由提交线程写，这里就在提交线程上
-    int a = eva_at(val);
-    if (!g_evs_over && !ev_cond(cur, mode, v) && a >= 0 && g_eva[a].gpu && !g_eva[a].cpu) {   // ④ 只由 GPU 侧信号写的事件：写它的信号还在后面的提交里，不在 GPU 上等
-        if (xq_may_park(next, val, mode, v)) { g_xq_pval = val; g_xq_pmode = mode; g_xq_pv = v; g_xq_unwind = 1; pthread_mutex_unlock(&g_evw_mu); return 1; }   // 停住这条队列，等那笔信号回放后再接着回放（nvn_xqueue.inc）
-        g_evw_xq_skip++; static int n; if (!n++) MLOG("GPU event waits: event %p is written only by GPU-side signals recorded after its waits (another queue); these waits do not stall the queue", val);
-    } else if (!g_evs_over && !ev_cond(cur, mode, v)) {
-        if (!g_evw_ev) g_evw_ev = [g_dev newSharedEvent];
-        if (g_nevw < EVW_MAX) { ticket = ++g_evw_next; g_evw[g_nevw++] = (evw_t){val, mode, v, ticket, sub_fence}; g_evw_waits++; }
-        else { static int n; if (!n++) MLOG("【红】 GPU event waits: more than %d pending at once; this one does not wait", EVW_MAX); }
-    }
+    if (!g_evw_ev) g_evw_ev = [g_dev newSharedEvent];
+    if (g_nevw < EVW_MAX) { ticket = ++g_evw_next; g_evw[g_nevw++] = (evw_t){val, mode, v, ticket, sub_fence}; g_evw_waits++; }
+    else { static int n; if (!n++) MLOG("【红】 GPU event waits: more than %d pending at once; this one does not wait", EVW_MAX); }
     pthread_mutex_unlock(&g_evw_mu);
-    if (!ticket) return 0;
+    if (!ticket) return;
     queue_wait_event((__bridge void *)g_evw_ev, ticket);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)g_evw_timeout_ms * 1000000), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
         pthread_mutex_lock(&g_evw_mu);
         // 超时行带上这个事件见过谁写（12-18 马车世界 D-V4D3 / D-MN9Q：同一事件等的值 1–4、当前 0，超时放行后 iPhone 卡死在第 203 帧）：
-        //   GPU 侧信号录过且 CPU 没写过的事件走停队列（ev_wait ④ / nvn_xqueue.inc），这里就不该出现；CPU 写过（nvnEventSignal，含清零）的才在 GPU 上等票号。
+        //   队列提交里的等待先停队列（ev_wait / nvn_xqueue.inc），只有停不了、或停住后被强制放行（xq_run 退路）的 CPU 写过的事件才在 GPU 上等票号。
         //   CPU 写次数 / 最后一次 CPU 写后的值一并打，分清「游戏 CPU 清零后各队列加」还是别的；在途 GPU 写溢出（g_evs_over）也打，它同样让 ④ 不生效
         if (g_evw_released < ticket) { g_evw_forced++; static int n; int a = eva_at(val);
             if (n++ < 4) MLOG("【红】 GPU event wait ticket %llu (event %p, mode %u, value %u, now %u): not satisfied after %d ms; released so the GPU does not hang"
@@ -3298,6 +3292,26 @@ static int ev_wait(volatile uint32_t *val, uint32_t mode, uint32_t v, const uint
             evw_release_locked(ticket); evw_check_locked(); }
         pthread_mutex_unlock(&g_evw_mu);
     });
+}
+static int evw_cpu_written(volatile uint32_t *val) { pthread_mutex_lock(&g_evw_mu); int a = eva_at(val), r = a >= 0 && g_eva[a].cpu; pthread_mutex_unlock(&g_evw_mu); return r; }
+// next = the operation after the wait. Returns 1 when the wait parks the queue being replayed (nvn_xqueue.inc): the caller stops replaying and unwinds
+//   没满足的等待先停住这条 NVN 队列（CPU 侧，nvn_xqueue.inc），唯一的 Metal 队列不停：别的 NVN 队列之后的提交照常跑、它们的栅栏照常完成。
+//   CPU 写的事件也这样（12-18 马车世界 D-MN9Q / D-V4D3）：游戏看到别的队列的栅栏完成才写这个事件；原先在 GPU 上等票号，那笔栅栏排在等待后面，
+//   CPU 等栅栏、GPU 等 CPU，互等到 1 秒保险放行（Mac 每次卡 1 秒，iPhone 第 203 帧起不再出帧）。CPU 写后 hle ev_signal 当场接着回放（nvn_be_xq_resume_ready）。
+//   停不了（不是队列提交 / 前瞻跨过等待 / 会成环）时照旧：只由 GPU 侧信号写的不等（④），其余在 GPU 上等票号（②）
+static int ev_wait(volatile uint32_t *val, uint32_t mode, uint32_t v, const uint8_t *next) {   // 回放 OP_SIGNAL_EVENT + NVN_EV_WAIT
+    if (!val) return 0;
+    pthread_mutex_lock(&g_evw_mu);
+    uint32_t cur = ev_now_locked(val);
+    int a = eva_at(val), gpu_wait = 0;
+    if (!g_evs_over && !ev_cond(cur, mode, v)) {
+        if (xq_may_park(next, val, mode, v)) { g_xq_pval = val; g_xq_pmode = mode; g_xq_pv = v; g_xq_unwind = 1; pthread_mutex_unlock(&g_evw_mu); return 1; }   // 停住这条队列，满足后再接着回放（nvn_xqueue.inc）
+        if (a >= 0 && g_eva[a].gpu && !g_eva[a].cpu) {   // ④ 只由 GPU 侧信号写的事件：写它的信号还在后面的提交里，不在 GPU 上等
+            g_evw_xq_skip++; static int n; if (!n++) MLOG("GPU event waits: event %p is written only by GPU-side signals recorded after its waits (another queue); these waits do not stall the queue", val);
+        } else gpu_wait = 1;
+    }
+    pthread_mutex_unlock(&g_evw_mu);
+    if (gpu_wait) evw_gpu_wait(val, mode, v);
     return 0;
 }
 static void ts_clk(void);
