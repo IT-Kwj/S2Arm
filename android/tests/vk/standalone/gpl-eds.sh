@@ -75,7 +75,7 @@ SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 
 diagnostic='Validation (Error|Warning)|VUID-|SYNC-HAZARD-'
-for mode in --driver-default --gpl-eds-on --gpl-eds-off --no-gpl; do
+for mode in --driver-default --gpl-eds-on --gpl-eds-off --no-gpl --no-depth-clamp; do
     log="$out/run${mode}.log"
     timeout 120 "$out/test" "$out/shaders" "$mode" > "$log" 2>&1 || { cat "$log"; exit 1; }
     if grep -qE "$diagnostic" "$log"; then

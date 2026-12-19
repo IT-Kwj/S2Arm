@@ -92,6 +92,7 @@ struct s2a_vk_device {
     PFN_vkCmdEndRenderingKHR cmd_end_rendering;
     // GPL EDS (EDS1/2/3 + rasterizationSamples + DS 6 态)：仅 Turnip 且 GPL 快速链接可用时默认开启（debug.s2a.nvk_gpl_eds=0 可关）。
     int gpl_eds_enabled;
+    int depth_clamp_enabled;   // 核心特性 depthClamp 已启用（不是必需项：没有时要夹深度的绘制按不夹照画，后端 rs.depthClampEnable 只在这里为真时开）
     int gpl_eds_clip_neg1; // 1 = 同时启用了 extendedDynamicState3DepthClipNegativeOneToOne（需 depth_clip_control_enabled）
     PFN_vkCmdSetCullModeEXT cmd_set_cull_mode;
     PFN_vkCmdSetFrontFaceEXT cmd_set_front_face;

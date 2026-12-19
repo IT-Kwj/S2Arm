@@ -1,7 +1,7 @@
 {
  "api": {"kind":"vulkan","version":"1.1.0"},
  "completeness": "partial",
- "factsDigest": "sha256-decc36ce8d88031d276bc872202ee1f7c75d69bc9ed50aa425252e796d4b7f39",
+ "factsDigest": "sha256-d9e17f7147ff0e018a8e2d5af223db269d4317068090b7e5f2a68886d1d0ba45",
  "identity": {
   "deviceId": "0x00000000",
   "deviceName": "minimal Vulkan 1.1 shape",
@@ -44,7 +44,7 @@
    "alphaToOne": 0,
    "depthBiasClamp": 0,
    "depthBounds": 0,
-   "depthClamp": 1,
+   "depthClamp": 0,
    "drawIndirectFirstInstance": 0,
    "dualSrcBlend": 0,
    "fillModeNonSolid": 0,
