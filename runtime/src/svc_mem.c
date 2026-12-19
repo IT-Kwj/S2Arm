@@ -474,6 +474,9 @@ static int npdm_read(const char *path, uint32_t *as_type, uint64_t *sysres, uint
     if (n < sizeof meta || memcmp(meta, "META", 4)) { fclose(f); return -1; }
     uint32_t sr, aci; memcpy(&sr, meta + 0x14, 4); memcpy(main_stack, meta + 0x1C, 4); memcpy(&aci, meta + 0x70, 4);
     *as_type = (meta[0x0C] >> 1) & 7; *sysres = sr;
+    // +0x0C 位 6 = EnableAliasRegionExtraSize（switchbrew NPDM；Ryujinx ProcessCreationFlags 1 << 13）：39 位款别名区多给 2^39 / 8（layout.c，#3099）。
+    //   每次读都设（窗口按本款要多大、布局两处都先读 NPDM 再算），不是 39 位的清零
+    s2a_layout_alias_extra_set(*as_type == 3 && (meta[0x0C] & 0x40) ? (1ull << 39) / 8 : 0);
     if (apply) { g_npdm_prio = meta[0x0E]; g_npdm_core = meta[0x0F]; }   // NPDM 头：+0x0E 主线程优先级、+0x0F 缺省核（Ryujinx Npdm.MainThreadPriority / DefaultCpuId）
     // ACI0：+0x10 程序号，+0x30 / +0x34 内核能力（相对 ACI0）。能力字低位连续 1 的个数定类型，3 个 = ThreadInfo：
     // 位 4–9 最高优先级数、10–15 最低优先级数、16–23 最小核、24–31 最大核
@@ -2736,7 +2739,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             if (!g_user_exception_context) g_user_exception_context = (uint64_t)s2a_tlr_alloc();
             v = g_user_exception_context; break; }
         case I_FreeThreadCount: { int n = 608 - s2a_thread_alive_count(); v = n > 0 ? (uint64_t)n : 0; break; }   // Ryujinx：应用线程上限 608（ProcessLoaderHelper）− 已占，同 thread.c LIM_THREADS
-        case I_AliasExtraSize: v = 0; break;
+        case I_AliasExtraSize: v = s2a_layout_alias_extra(); break;   // 别名区里加长的那段（已含在 I_AliasSize 里，同 Ryujinx）
         // Switch 2 远端区（Pokopia nnosInitialize 起局就问 29，回错就 Break）：SDK 拿 [29, 29+30) 建 RemoteRegionManager、31 / 32 报用量；唯一用户是
         //   GPU 驱动起局（nv::InitializeGraphics → nn::gs BootWithRemoteMemory）。宿主不给远端区：全回 0（同 the reference port hle_svc.c，MIT）
         case I_RemoteAddr: case I_RemoteSize: case I_RemoteUsage: case I_RemoteUsagePeak: v = 0; break;
