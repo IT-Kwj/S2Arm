@@ -104,9 +104,10 @@ final class GameLibrary {
 
     /** 装好 / 登记好：日志（与电脑回报口）照旧记英文技术行（工具按它认），界面只给玩家一句（同 iOS「已安装完成，祝您玩得愉快」）。 */
     private void reportInstalled(String logText, GameInstall.Result r) {
-        tell(logText);
+        // 旧号收尾在报「装好」之前做完：共享存储的旧号文件收掉、每款设置迁到新号（#3306）
         if (r.retiredTitleId != null) GameInstall.removeMediaFiles(mediaGames(), r.retiredTitleId);
         if (r.migratedFromTitleId != null) GameIdentityPrefs.migrate(context, r.migratedFromTitleId, r.titleId);
+        tell(logText);
         listener.onStatus(context.getString(r.alreadyActive ? R.string.library_already_installed
             : r.inPlaceRoot != null && !r.artifactRefreshed ? R.string.library_registered_in_place
             : r.artifactRefreshed ? R.string.library_updated : R.string.library_installed, r.info.name));
