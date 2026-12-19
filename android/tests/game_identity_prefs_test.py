@@ -132,7 +132,7 @@ class GameIdentityPrefsTest(unittest.TestCase):
             ('            if (p.getString(to, null) == null) { p.edit().putString(to, v).remove(from).apply(); moved++; }',
              '            { p.edit().putString(to, v).remove(from).apply(); moved++; }', 'new id value is not overwritten'),       # 覆盖新号
             ('p.edit().putString(to, v).remove(from).apply();', 'p.edit().putString(to, v).apply();', 'old key removed: cpatch'),   # 旧号不删
-            ('            try { Files.move(oldRumble.toPath(), newRumble.toPath()); moved++; }', '            try { moved++; }',
+            ('            try { Files.move(oldRumble.toPath(), newRumble.toPath()); moved++; }', '            try { Files.size(oldRumble.toPath()); moved++; }',
              'rumble level moved'),                                                                                                # 震动不迁
             ('CommunityPatchSettings.FPS, ', '', 'all five settings moved'),                                                       # 漏一个文件
         ]:
