@@ -29,6 +29,15 @@ struct rp_tess_layout {
     nvn_gpu_layout_ent ent[RP_PROG_ENT_MAX];
     uint8_t dtt[RP_PROG_ENT_MAX], dcls[RP_PROG_ENT_MAX], difmt[RP_PROG_ENT_MAX];
 };
+// 每阶段两字，words 的第 w 位标出非空字。按低位到高位遍历即原布局顺序。
+struct rp_draw_slots {
+    uint64_t bits[RP_PROG_STAGES * 2];
+    unsigned words;
+};
+struct rp_draw_plan {
+    struct rp_draw_slots sb, ub, indirect, texture, temporary;
+    uint8_t has_img_write, complex_texture;
+};
 struct rp_prog {
     nvn_gpu_shader sh[RP_PROG_STAGES];                        // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值
     nvn_gpu_layout_ent ent[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];  // 与交给后端装载的布局同一份：核心按 src_kind / src_reg 逐项绑定
@@ -37,10 +46,10 @@ struct rp_prog {
     uint8_t difmt[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];           // 存储图像声明的 SPIR-V Image Format（0 = Unknown；计算阶段与图形阶段的 imageBuffer 填，见 nvk_shader.c sampled_decl）
     uint8_t sampler_unused[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];   // 已从 SPIR-V 证明该组合描述符不读取采样器
     struct rp_tess_layout *tess;   // 仅有 TCS/TES 的程序持有两阶段的绑定表
-    // rs_norm / rs_si 按内联阶段数开（同 ent / dtt）：只有片元阶段（1）会写、会读；按 5 阶段开每份程序白多 512 字节
-    uint8_t rs_norm[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];         // 内部分辨率（rp_rscale.h）：这一项读缩放的贴图读得对的证明。1 = 只按归一化坐标采样（没有取纹素、尺寸查询）；
+    // 取图倍率证明只供片元阶段读写，按片元布局下标存一份。
+    uint8_t rs_norm[RP_PROG_ENT_MAX];         // 内部分辨率（rp_rscale.h）：这一项读缩放的贴图读得对的证明。1 = 只按归一化坐标采样（没有取纹素、尺寸查询）；
                                                               //   2 = 取纹素 / 查尺寸都经过 Ryujinx 的倍率辅助函数，倍率槽见 rs_si。只在内部分辨率开着时给片元阶段填；0 = 没证明，被它读就退回原尺寸
-    uint8_t rs_si[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];           // rs_norm == 2 时：支持缓冲 render_scale / render_scale_y 的下标（1..72），回放按所绑贴图的存储比例写
+    uint8_t rs_si[RP_PROG_ENT_MAX];           // rs_norm == 2 时：支持缓冲 render_scale / render_scale_y 的下标（1..72），回放按所绑贴图的存储比例写
     uint32_t nent[RP_PROG_STAGES];
     uint32_t support_bytes;                                   // NVN_RB_SUPPORT 那一项的缓冲长度
     uint32_t attr_mask;                                       // 顶点着色器实际读的属性位
@@ -71,8 +80,9 @@ struct rp_prog {
     uint8_t warm_identity[32];
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
+    struct rp_draw_plan draw;
     uint64_t read_mask[RP_PROG_STAGES][2];                    // 位 i = 布局项 i 参与「计算写之后逐项找读」的扫描：有读访问位或常量缓冲项
-    uint8_t read_mask_ready;                                  // 1 = 位图与存储访问事实已按最终布局算好
+    uint8_t read_mask_ready;                                  // 1 = 绘制分组、读位图与存储访问事实已按最终布局算好
     uint16_t sbo_ssbo_mask[RP_PROG_STAGES], sbo_ssbo_prew[RP_PROG_STAGES];
     uint8_t sbo_ssbo_stages, sbo_wany, shader_writes;
     uint8_t sbo_ordered;                                      // 每阶段的有效 SSBO 槽严格升序，可按位图保留登记顺序
