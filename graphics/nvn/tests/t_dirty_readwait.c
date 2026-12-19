@@ -32,6 +32,11 @@ struct module; struct module *module_of(const void *p) { (void)p; return g_guest
 
 static volatile int g_done;
 static _Atomic int removing, checked, removed;
+void nvn_dirty_reset_session(void);
+extern int (*nvn_dirty_mp_hook)(void *addr, size_t len, int prot);
+// 换底插队：done_stub 在销池的等待里（表锁已放）就地换底，造「等待期间同址代号变了」的交错，不靠时序碰运气
+static uint64_t g_swap_fence; static size_t g_swap_n; static int g_in_swap;
+static void *g_a_for_swap(void);
 static void *remove_pool(void *mem) {
     atomic_store(&removing, 1);
     nvn_dirty_remove_range(mem);
@@ -40,6 +45,10 @@ static void *remove_pool(void *mem) {
 }
 static int done_stub(uint64_t f) {
     if (f == 105 && atomic_load(&removing)) atomic_store(&checked, 1);
+    if (g_swap_fence && f == g_swap_fence) {
+        if (!g_in_swap) { g_in_swap = 1; nvn_dirty_replace_range(g_a_for_swap(), g_swap_n); g_in_swap = 0; g_swap_fence = 0; }
+        return 1;
+    }
     return __atomic_load_n(&g_done, __ATOMIC_ACQUIRE); }
 
 static volatile int g_is_write;
@@ -52,8 +61,19 @@ static uint64_t now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC
 
 // 同一个文件映射两次：a 交给写跟踪（会被 PROT_NONE），b 当「GPU 写」的通道（写 b 不碰 a 的页保护，物理页是同一份）
 static uint8_t *g_a, *g_b;
+static void *g_a_for_swap(void) { return g_a; }
 static uint8_t *g_big_a = MAP_FAILED, *g_big_b = MAP_FAILED;   // ⑦ 的 5000 页范围与它的别名
 static int g_maps, g_reuse;
+static uintptr_t g_fail_pg;   // 改保护失败注入：只拒这一页变可写
+static int fail_hook(void *a, size_t len, int prot) { (void)len; if ((uintptr_t)a == g_fail_pg && (prot & PROT_WRITE)) { errno = ENOMEM; return 1; } return 0; }
+static _Atomic int g_scoped_done;
+static void *remove_in_scope(void *p) {   // 完成线程 / 持回放锁的作用域里销池：不能空转
+    nvn_dirty_rw_nowait(1);
+    nvn_dirty_remove_range(p);
+    nvn_dirty_rw_nowait(-1);
+    atomic_store(&g_scoped_done, 1);
+    return NULL;
+}
 void *dm_dirty_alias_map(void *p, size_t n) {
     ++g_maps;
     nvn_dirty_rw_land(0);   // 回调重取表锁，若仍持锁会被外层超时截住
@@ -281,6 +301,61 @@ int main(void) {
     nvn_dirty_rw_land(111);
     nvn_dirty_remove_range(g_a);
     CK(g_unmaps == 3, "已落地别名在移除时回收");
+    // 收局时还有借用者：退役别名的旧栅栏要归零，否则新会话栅栏从小数重来，旧别名和背板引用一直不放
+    nvn_dirty_add_range(g_a, n);
+    g_done = 0;
+    { const int maps0 = g_maps; CK(nvn_dirty_rw_arm(g_a + 3 * pg, 1, 300) && g_maps == maps0 + 1, "收局前武装（新池建别名，建了 %d 次）", g_maps - maps0); }
+    nvn_dirty_rw_nowait(1);
+    nvn_dirty_reset_session();
+    CK(g_unmaps == 3, "收局时别名借用期间不可释放");
+    nvn_dirty_rw_nowait(-1);
+    CK(g_unmaps == 4, "收局后最后一个借用者退出即释放旧会话别名（实得释放 %d 次，期望 4）", g_unmaps);
+    munmap(g_a, n); munmap(g_b, n);
+    // 新映射接着测（收局留下的 PROT_NONE 随旧映射一起没了）
+    CK(map_twice(n), "重建映射");
+    nvn_dirty_add_range(g_a, n);
+    // 刚解除的页：写缺页在路上要重执行；过了窗口的真写故障（页被别处改成只读）要交还，不能永远重执行
+    g_done = 0;
+    CK(nvn_dirty_rw_arm(g_a + 3 * pg, 1, 400), "武装页 3");
+    nvn_dirty_rw_land(400);
+    mprotect(g_a + 3 * pg, pg, PROT_READ);
+    CK(g_hook(g_a + 3 * pg, 1, NULL), "刚解除的页写缺页重执行");
+    { struct timespec ts = {0, 150 * 1000000}; nanosleep(&ts, NULL); }
+    CK(!g_hook(g_a + 3 * pg, 1, NULL), "过了窗口的真写故障交还故障处理器（不无限重执行）");
+    mprotect(g_a + 3 * pg, pg, PROT_READ | PROT_WRITE);
+    // 解除时改保护失败：缺页不能重执行（会无限缺页），交还故障处理器
+    g_done = 0;
+    CK(nvn_dirty_rw_arm(g_a + 4 * pg, 1, 410), "武装页 4");
+    g_done = 1;
+    g_fail_pg = (uintptr_t)g_a + 4 * pg; nvn_dirty_mp_hook = fail_hook;
+    CK(!g_hook(g_a + 4 * pg, 0, NULL), "解除失败交还故障处理器");
+    nvn_dirty_mp_hook = NULL; g_fail_pg = 0;
+    nvn_dirty_rw_land(410);
+    { int fd[2]; if (pipe(fd)) return 1;
+      CK(write(fd[1], g_a + 4 * pg, 1) == 1, "注入撤掉后 land 照常解除");
+      close(fd[0]); close(fd[1]); }
+    // 作用域内销池：等不了回写落地，报红强拆后返回（改前空转）
+    g_done = 0;
+    CK(nvn_dirty_rw_arm(g_a + 5 * pg, 1, 420), "武装页 5");
+    { pthread_t th; if (pthread_create(&th, NULL, remove_in_scope, g_a)) return 1;
+      for (int i = 0; i < 2000 && !atomic_load(&g_scoped_done); i++) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); }
+      CK(atomic_load(&g_scoped_done), "作用域内销池在 2 秒内返回");
+      if (!atomic_load(&g_scoped_done)) { printf("✗ t_dirty_readwait：%d 处不符（作用域内销池空转，就此退出）\n", fails); fflush(stdout); _exit(1); }
+      pthread_join(th, NULL);
+      CK(!nvn_dirty_tracked(g_a, n), "作用域内销池已摘掉跟踪");
+      int fd[2]; if (pipe(fd)) return 1;
+      CK(write(fd[1], g_a + 5 * pg, 1) == 1, "强拆后页可读");
+      close(fd[0]); close(fd[1]); }
+    nvn_dirty_rw_land(420);
+    // 销池等待期间同址换底（代号变）：醒来要按池对象重找再删，不能静默跳过
+    nvn_dirty_add_range(g_a, n);
+    g_done = 0;
+    CK(nvn_dirty_rw_arm(g_a + 6 * pg, 1, 500), "武装页 6");
+    g_swap_n = n; g_swap_fence = 500;
+    nvn_dirty_remove_range(g_a);
+    CK(!g_swap_fence, "换底确实插在销池等待里");
+    CK(!nvn_dirty_tracked(g_a, n), "等待期间换底后销池仍摘掉跟踪");
+    nvn_dirty_rw_land(500);
     // ⑦ #3348：一局武装过的不同页超过 4096 之后，宿主线程读到「刚被别人解除」的页（缺页已在路上、查槽表时槽已空）仍要重执行，不能崩。
     //   模拟：新开一段 5000 页的跟踪范围（同一文件映射两次，第二份当别名），逐页武装再落地解除；每次解除后立刻按「缺页已在路上」
     //   直接调缺页处理（宿主代码），期望每次都返回 1。期望值按规则手写：5000 次全是 1。
