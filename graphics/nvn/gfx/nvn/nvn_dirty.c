@@ -760,11 +760,6 @@ static void lw_hold_add(uintptr_t a, uintptr_t e) {
         if (!h || pthread_setspecific(g_lw_hold_key, h)) { if (!atomic_exchange(&g_lw_hold_full, 1)) LOG("【红】 落回读时等：取游戏内存的服务线程超过 %d 条，登记不下，从此不设读陷阱（贴图照旧主动落回）", LW_HOLD_T); return; } }
     unsigned k = h->at++ % LW_HOLD_N; atomic_store(&h->v[k].hi, 0); atomic_store(&h->v[k].lo, a); atomic_store(&h->v[k].hi, e);
 }
-static int lw_held(uintptr_t a, uintptr_t e) {
-    if (atomic_load(&g_lw_hold_full)) return 1;
-    for (int i = 0, hw = atomic_load(&g_lw_hold_hw); i < hw; i++) for (int k = 0; k < LW_HOLD_N; k++) { uintptr_t h = atomic_load(&g_lw_hold[i].v[k].hi); if (h > a && atomic_load(&g_lw_hold[i].v[k].lo) < e) return 1; }
-    return 0;
-}
 void nvn_dirty_lw_read_prep(const void *p, size_t n) {   // 宿主服务取游戏内存视图前（之后可能把地址交给系统调用）：等到落完为止，不放行旧内容
     if (!n || !g_lw_poke || (g_lw_backend && g_lw_backend())) return;
     lw_hold_add((uintptr_t)p, (uintptr_t)p + n);
@@ -793,6 +788,12 @@ void nvn_dirty_lw_forget(const void *p, size_t n) {   // 游戏 / 系统层改�
         rw_off(q); atomic_fetch_add(&g_lw_st[NVN_LW_FORGET], 1); }
 }
 #if defined(__APPLE__)
+// 有没有服务线程正拿着 [a, e) 的视图：只有设读陷阱（下面的 nvn_dirty_lw_arm，苹果专有）要问；安卓 / 鸿蒙没有读陷阱，放外面是未用函数、-Werror 编不过
+static int lw_held(uintptr_t a, uintptr_t e) {
+    if (atomic_load(&g_lw_hold_full)) return 1;
+    for (int i = 0, hw = atomic_load(&g_lw_hold_hw); i < hw; i++) for (int k = 0; k < LW_HOLD_N; k++) { uintptr_t h = atomic_load(&g_lw_hold[i].v[k].hi); if (h > a && atomic_load(&g_lw_hold[i].v[k].lo) < e) return 1; }
+    return 0;
+}
 static void lw_alias_free(rw_t *q) { if (q->alias) vm_deallocate(mach_task_self(), (vm_address_t)q->alias, q->hi - q->lo); q->alias = NULL; }
 static int lw_prot_ok(const range_t *r, uintptr_t lo, uintptr_t hi) {   // 现在每页的实际保护正好是写跟踪以为的那样（游戏自己改过权限的不武装：解除时会还错）
     for (vm_address_t cur = lo; cur < hi; ) {
