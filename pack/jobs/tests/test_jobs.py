@@ -2146,6 +2146,25 @@ class JobsTests(unittest.TestCase):
             self.assertEqual(seen, [stale])
             self.assertFalse(stale.exists())
 
+    def test_launch_stamps_start_time_and_version_into_game_log(self):
+        # 12-18 D-V4D3：旧局日志随新报修上传、分不出新旧。期望手写：宿主起来时本局日志第一行已是
+        #   「[s2a] 本局开始 <本机时刻 带时区> · S2Arm <版本> · 程序号 <大写>」，宿主输出接在后面（c.run 追加写）
+        game = self.game(); self.catalogue([game]); self.c.r["gameId"] = game["id"]
+        self.fake_host(game["id"])
+        seen = []
+        def run(command, log, env, **kwargs):
+            seen.append(Path(log).read_text(encoding="utf-8"))
+            with Path(log).open("a", encoding="utf-8") as f:
+                f.write("宿主输出\n")
+        with patch.object(build, "runtime_manifest", return_value={"gameId": game["id"], "memoryRequirementsVersion": 2}), \
+             patch.object(build, "display_version", return_value="v9.8.7"), \
+             patch.object(build.time, "time", return_value=1797650367.0), \
+             patch.object(self.c, "run", side_effect=run):
+            build.launch(self.c)
+        want = "[s2a] 本局开始 %s · S2Arm v9.8.7 · 程序号 %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(1797650367.0)), game["id"].upper())
+        self.assertEqual(seen, [want])
+        self.assertEqual((self.c.logs / (self.c.task + "-game.log")).read_text(encoding="utf-8"), want + "宿主输出\n")
+
     def test_launch_forgets_host_registrations_after_normal_exit_and_crash(self):
         # #1126：每局结束（正常退出、游戏崩溃都算）注销系统应用登记里的 S2ArmGame，启动台不再出灰色图标
         import host_update

@@ -18,7 +18,7 @@ import uuid
 import community
 import host_update
 import layout
-from core import Cancelled, Failure, atomic, clone, contained, digest, read, resolve_path, tree_hash, make_dirs
+from core import Cancelled, Failure, atomic, clone, contained, digest, display_version, read, resolve_path, tree_hash, make_dirs
 from library import effective_input, input_identity, require_game, selected_packages, source_path, stage_sources, validate_input
 import milestones as ms
 import toolchain
@@ -438,6 +438,11 @@ def launch(c):
             c.begin("游戏运行中", key="game_running")
             log = c.logs / (c.task + "-game.log")
             started, wall = time.monotonic(), time.time()
+            # 局头一行：开始时刻（带时区）+ 版本 + 程序号（12-18 D-V4D3：诊断包按「这款最近 5 局」收，12-04 的旧崩溃又随 12-18 的报修上传，
+            #   Mac 宿主日志没有时间戳也没有版本行，分诊当成 0.8.3 的新崩溃。取件（定位卡 / 分诊）按这行判新旧：比包里最近一局早一天以上的算旧局）
+            with log.open("a", encoding="utf-8") as head:
+                head.write("[s2a] 本局开始 %s · S2Arm %s · 程序号 %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(wall)),  # 非玩家句
+                                                                    display_version(c.engine) or "?", game["id"].upper()))
             try:
                 import onerom   # 一款一份资源（0.6.0）：游戏跑过加载期后在后台把 Mac 运行版本合并到 iPhone 那份 game.img（玩家不等，退出就停、下次接着）
                 onerom.during(c, game["id"], lambda: c.run([executable, runtime], log, env, cwd=c.library / "temp" / game["id"], on_line=addr_short_watch(c)))
