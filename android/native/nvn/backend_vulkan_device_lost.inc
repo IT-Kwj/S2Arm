@@ -25,21 +25,54 @@ static void loss_note_program(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe
     c->loss_programs[c->loss_nprograms++] = p;
 }
 
-enum loss_role { LOSS_OBSERVED, LOSS_INFLIGHT, LOSS_SUBMIT_UNCERTAIN };
-enum { LOSS_SNAPSHOT_STAGES = 64 };
+enum loss_role { LOSS_OBSERVED, LOSS_INFLIGHT, LOSS_SUBMIT_UNCERTAIN, LOSS_RETIRED };
+enum { LOSS_SNAPSHOT_STAGES = 64 + LOSS_RECENT_SEGMENTS * LOSS_RECENT_ROWS };
 
 struct loss_candidate {
-    uint64_t signal;
-    unsigned program, stage;
+    struct loss_row r;
     enum loss_role role;
-    uint8_t key[8], digest[32], lib;
 };
 
 struct loss_snapshot {
     struct loss_candidate items[LOSS_SNAPSHOT_STAGES];
-    unsigned nitems, accepted, uncertain, wsi, program_segments, truncated_segments;
+    unsigned nitems, accepted, uncertain, wsi, program_segments, truncated_segments, retired_segments;
     int truncated_log;
 };
+
+// 一段录下的程序 → 逐阶段的行（键 + 摘要抄件）。放满 cap 行置 *full 并停
+static unsigned loss_rows(const struct nvn_gpu_cmd_s *c, uint64_t signal, struct loss_row *out, unsigned cap, int *full) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < c->loss_nprograms; i++) {
+        const struct nvn_gpu_pipe_s *p = c->loss_programs[i];
+        for (unsigned st = 0; st <= NVN_GPU_SH_CS; st++) {
+            const struct nvn_gpu_shader_s *sh = st == NVN_GPU_SH_CS ? p->cshader : p->key.st[st].sh;
+            if (!sh) continue;
+            if (n == cap) {
+                *full = 1;
+                return n;
+            }
+            struct loss_row *row = &out[n++];
+            row->signal = signal;
+            row->program = (uint8_t)i;
+            row->stage = (uint8_t)st;
+            row->lib = !!(p->lib_stages & (1u << st));   // 库件键 = 库阶段键；现编键 = 装载时调用方给的阶段键，摘要只在库件上算
+            memcpy(row->key, row->lib ? sh->stage_key : sh->src_key, sizeof row->key);
+            memcpy(row->digest, sh->spirv_digest, sizeof row->digest);
+        }
+    }
+    return n;
+}
+
+static void loss_put(struct loss_snapshot *dst, const struct loss_row *rows, unsigned n, enum loss_role role) {
+    for (unsigned i = 0; i < n; i++) {
+        if (dst->nitems == LOSS_SNAPSHOT_STAGES) {
+            dst->truncated_log = 1;
+            return;
+        }
+        dst->items[dst->nitems].r = rows[i];
+        dst->items[dst->nitems++].role = role;
+    }
+}
 
 static void loss_capture(struct loss_snapshot *dst, const struct vk_segment *s, enum loss_role role) {
     if (role == LOSS_SUBMIT_UNCERTAIN) dst->uncertain++;
@@ -49,25 +82,20 @@ static void loss_capture(struct loss_snapshot *dst, const struct vk_segment *s, 
     if (!c || !c->loss_nprograms) return;
     dst->program_segments++;
     dst->truncated_segments += c->loss_programs_truncated;
-    for (unsigned i = 0; i < c->loss_nprograms; i++) {
-        const struct nvn_gpu_pipe_s *p = c->loss_programs[i];
-        for (unsigned st = 0; st <= NVN_GPU_SH_CS; st++) {
-            const struct nvn_gpu_shader_s *sh = st == NVN_GPU_SH_CS ? p->cshader : p->key.st[st].sh;
-            if (!sh) continue;
-            if (dst->nitems == LOSS_SNAPSHOT_STAGES) {
-                dst->truncated_log = 1;
-                return;
-            }
-            struct loss_candidate *row = &dst->items[dst->nitems++];
-            row->signal = s->signal;
-            row->program = i;
-            row->stage = st;
-            row->role = role;
-            row->lib = !!(p->lib_stages & (1u << st));   // 库件键 = 库阶段键；现编键 = 装载时调用方给的阶段键，摘要只在库件上算
-            memcpy(row->key, row->lib ? sh->stage_key : sh->src_key, sizeof row->key);
-            memcpy(row->digest, sh->spirv_digest, sizeof row->digest);
-        }
-    }
+    struct loss_row rows[LOSS_PROGRAMS_PER_SEGMENT * (NVN_GPU_SH_CS + 1)];
+    int full = 0;
+    unsigned n = loss_rows(c, s->signal, rows, sizeof rows / sizeof rows[0], &full);
+    loss_put(dst, rows, n, role);
+}
+
+// 段正常退役（持 g_mu）：带程序的段留一份抄件进环。前一段在 GPU 上出错、到后一次提交才报丢设备时，报告靠它点到前一段
+static void loss_retire_locked(struct nvn_gpu_vk *vk, const struct vk_segment *s) {
+    const struct nvn_gpu_cmd_s *c = s->cmd;
+    if (!c || !c->loss_nprograms) return;
+    struct loss_recent *r = &vk->loss_recent[vk->loss_recent_next++ % LOSS_RECENT_SEGMENTS];
+    int full = 0;
+    r->n = (uint8_t)loss_rows(c, s->signal, r->rows, LOSS_RECENT_ROWS, &full);
+    r->truncated = (uint8_t)(full || c->loss_programs_truncated);
 }
 
 // Bound driver output on the failure path. VK_INCOMPLETE still returns the
@@ -125,7 +153,7 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
         return;
     }
     vk->loss_reported = 1;
-    snap.nitems = snap.accepted = snap.uncertain = snap.wsi = snap.program_segments = snap.truncated_segments = 0;
+    snap.nitems = snap.accepted = snap.uncertain = snap.wsi = snap.program_segments = snap.truncated_segments = snap.retired_segments = 0;
     snap.truncated_log = 0;
     loss_capture(&snap, trigger, role);
     const struct vk_segment *submitting = atomic_load(&vk->submitting);
@@ -134,25 +162,32 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
         loss_capture(&snap, vk->active_segment, LOSS_INFLIGHT);
     for (const struct vk_segment *s = vk->qhead; s; s = s->next)
         if (s->submitted) loss_capture(&snap, s, LOSS_INFLIGHT);
+    for (unsigned k = 1; k <= LOSS_RECENT_SEGMENTS; k++) {   // 最近退役的几段，新的在前
+        const struct loss_recent *r = &vk->loss_recent[(vk->loss_recent_next - k) % LOSS_RECENT_SEGMENTS];
+        if (k > vk->loss_recent_next || !r->n) continue;
+        snap.retired_segments++;
+        snap.truncated_segments += r->truncated;
+        loss_put(&snap, r->rows, r->n, LOSS_RETIRED);
+    }
     pthread_mutex_unlock(&g_mu);
 
     const int ext = vk->dev->device_fault_ext_state;
     const char *fault = vk->dev->get_device_fault_info ? "enabled" : ext > 0 ? "advertised" : ext == 0 ? "absent" : "unknown";
     char line[360];
     snprintf(line, sizeof line,
-             "device-lost first site=%s signal=%llu wsi_seq=%llu VK_EXT_device_fault=%s accepted_unretired=%u submit_uncertain=%u wsi=%u program_segments=%u truncated_segments=%u truncated_rows=%d stage_rows=%u",
+             "device-lost first site=%s signal=%llu wsi_seq=%llu VK_EXT_device_fault=%s accepted_unretired=%u submit_uncertain=%u wsi=%u program_segments=%u retired_segments=%u truncated_segments=%u truncated_rows=%d stage_rows=%u",
              role == LOSS_OBSERVED ? "wait-fence" : "queue-submit", (unsigned long long)trigger->signal,
              (unsigned long long)trigger->wsi_seq, fault, snap.accepted, snap.uncertain, snap.wsi, snap.program_segments,
-             snap.truncated_segments, snap.truncated_log, snap.nitems);
+             snap.retired_segments, snap.truncated_segments, snap.truncated_log, snap.nitems);
     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
 
     loss_driver_info(vk->dev);
 
-    static const char *const roles[] = {"observed", "inflight", "submit-uncertain"};
+    static const char *const roles[] = {"observed", "inflight", "submit-uncertain", "retired"};
     static const char *const stages[] = {"vs", "fs", "gs", "tcs", "tes", "cs"};
     static const char hex[] = "0123456789abcdef";
     for (unsigned i = 0; i < snap.nitems; i++) {
-        const struct loss_candidate *row = &snap.items[i];
+        const struct loss_row *row = &snap.items[i].r;
         char key[17], digest[65] = "-";
         for (unsigned b = 0; b < sizeof row->key; b++) {
             key[2 * b] = hex[row->key[b] >> 4];
@@ -162,7 +197,7 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
         if (row->lib) s2a_sha256_hex(row->digest, digest);
         snprintf(line, sizeof line,
                  "device-lost candidate role=%s signal=%llu program=%u stage=%s key=%s origin=%s spirv_sha256=%s",
-                 roles[row->role], (unsigned long long)row->signal, row->program, stages[row->stage], key,
+                 roles[snap.items[i].role], (unsigned long long)row->signal, row->program, stages[row->stage], key,
                  row->lib ? "lib" : "live", digest);
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
     }

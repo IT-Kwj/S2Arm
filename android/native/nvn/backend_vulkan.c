@@ -628,6 +628,11 @@ struct feedback_copy {
 };
 
 enum { LOSS_PROGRAMS_PER_SEGMENT = 16 };
+// 丢设备嫌疑：最近退役（栅栏已完成）几段的程序抄件（backend_vulkan_device_lost.inc）。Adreno 上一段出错常到下一次提交才报丢设备，
+//   只列在途段会点错人；段退役后管线可能被销毁，所以存键和摘要的抄件，不存指针。
+enum { LOSS_RECENT_SEGMENTS = 3, LOSS_RECENT_ROWS = 48 };
+struct loss_row { uint64_t signal; uint8_t key[8], digest[32]; uint8_t program, stage, lib; };
+struct loss_recent { struct loss_row rows[LOSS_RECENT_ROWS]; uint8_t n, truncated; };
 enum { DIAG_LAND_BUCKETS = 6 };
 
 // 反馈快照对象（struct feedback_copy）跨段复用：原来每张快照 calloc/free 一次，9400 上 0.61 ms 的
@@ -1067,6 +1072,8 @@ struct nvn_gpu_vk {
     struct vk_segment *active_segment;   // g_mu：已出队，worker 尚未处理完 Vulkan 等待
     _Atomic(struct vk_segment *) submitting;  // 正在向 Vulkan 提交的客体段。入队（g_mu）时清除
     int loss_reported;                   // g_mu：每个会话首份故障快照
+    struct loss_recent loss_recent[LOSS_RECENT_SEGMENTS];   // g_mu：最近退役、带程序的段（环，loss_recent_next 指下一格）
+    unsigned loss_recent_next;
     struct nvn_gpu_buf_s *rhead, *rtail;
     struct nvn_gpu_cmd_s *live;
     struct nvn_gpu_buf_s *bufs;
@@ -3772,9 +3779,10 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             why = r == VK_ERROR_DEVICE_LOST ? "设备丢失" : "等待栅栏失败";
         } else {
             if (adpf && s->internal) adpf_complete_ns = now_ns();
-            // 栅栏完成后立即移出嫌疑范围。回调和时间戳读数可以稍后完成。
+            // 栅栏完成后立即移出在途嫌疑范围（留一份程序抄件进「最近退役」环）。回调和时间戳读数可以稍后完成。
             pthread_mutex_lock(&g_mu);
             vk->active_segment = NULL;
+            loss_retire_locked(vk, s);
             int terminal = vk->failed && s->signal >= vk->failed;
             pthread_mutex_unlock(&g_mu);
             bc_time_finish(s->cmd, 1);
