@@ -35,6 +35,9 @@
 static uint64_t g_alias_extra, g_alias_extra_used;
 void s2a_layout_alias_extra_set(uint64_t v) { g_alias_extra = v; }
 uint64_t s2a_layout_alias_extra(void) { return g_alias_extra_used; }
+// 平台自排布局（安卓 / 鸿蒙 layout_android.inc）：读 NPDM 要的加长，算完记下本局实际加上的（GetInfo 28 报它）
+uint64_t s2a_layout_alias_extra_want(void) { return g_alias_extra; }
+void s2a_layout_alias_extra_used_set(uint64_t v) { g_alias_extra_used = v; }
 static void vamm_alias(s2a_layout *o, uint64_t t) {   // t：1 GiB 对齐的 TLS/IO 起点
     o->tlsio_base = t;                 o->tlsio_size = 2 * MB - 0x4000;
     o->alias_base = t + 2 * MB - 0x4000; o->alias_size = VAMM_ALIAS + 0x8000 - 2 * MB + g_alias_extra;
