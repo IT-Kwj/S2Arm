@@ -962,6 +962,22 @@ static void test_land_on_read(void) {
     g_gap_p = memory + o7 + 77; g_lazy_gap = gap_read; clear_rgba8(&u2, 64, 32, 0x52, 5632); tick(5633); g_lazy_gap = NULL;
     CHECK(k1 && g_gap_got == 0x51 && game_rd(memory + o7 + 8192 + 5) == 0x52, "⑪k 合并窗口的当口来读：先前压着 %d（期望 1）、读到 %#x（期望 0x51）、另一张之后读 %#x（期望 0x52）", k1, g_gap_got, memory[o7 + 8192 + 5]);
     API(nvnTextureFinalize)(&u1); API(nvnTextureFinalize)(&u2); API(nvnTextureBuilderSetSize2D)(&b, 64, 64);
+    // ⑪l 游戏在 GPU 写之后、陷阱武装之前写了一个字节，之后才有人读：读到时落回的那一路（2）照样过「游戏写后不盖」核对（gpw_land_ok），
+    //   与主动落回（DM_NVN_LAND_LAZY=0，main 现行）同一场景结果逐字节相同；游戏写的字节 7 = 9 不被盖
+    static uint8_t lz8[16384], eg8[16384]; uint64_t ln8[2] = {0, 0};
+    for (int arm = 0; arm < 2; arm++) {
+        const size_t o8 = (14u << 20) + (size_t)arm * 0x40000; memset(memory + o8, 0, 16384); NVNtexture a8 = {0};
+        g_lazy_off = arm;   // 臂 0 按读落回，臂 1 关掉它（= main 现行主动落回）
+        API(nvnTextureBuilderSetSize2D)(&b, 64, 64); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o8); REQUIRE(API(nvnTextureInitialize)(&a8, &b));
+        clear_rgba8(&a8, 64, 64, 0x5A, 5640 + 10 * (uint64_t)arm);
+        { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, memory + o8 + 7)); pthread_join(t, NULL); }
+        n0 = land_total(); tick(5641 + 10 * (uint64_t)arm); (void)game_rd(memory + o8 + 8000); ln8[arm] = land_total() - n0;
+        memcpy(arm ? eg8 : lz8, memory + o8, 16384);
+        API(nvnTextureFinalize)(&a8);
+    }
+    g_lazy_off = 0;
+    CHECK(lz8[7] == 9 && eg8[7] == 9 && !memcmp(lz8, eg8, 16384), "⑪l 游戏写后再读：按读落回字节 7 = %u、主动落回 %u（期望都 9），两路逐字节相同 %d（期望 1）；0x5A 按读 %zu / 主动 %zu，落回 %llu / %llu",
+          lz8[7], eg8[7], !memcmp(lz8, eg8, 16384), count_of(lz8, 16384, 0x5A), count_of(eg8, 16384, 0x5A), (unsigned long long)ln8[0], (unsigned long long)ln8[1]);
     // ⑪h 即时存档：压着的先落进内存（存到的是 GPU 内容），但不算有人读过——之后再写照旧不落
     const size_t o5 = o3 + 0x80000; API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o5); memset(memory + o5, 0, 16384);
     NVNtexture a5 = {0}; REQUIRE(API(nvnTextureInitialize)(&a5, &b)); clear_rgba8(&a5, 64, 64, 0x5A, 5650); tick(5651); t_lw_back = 0;
