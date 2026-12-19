@@ -4,9 +4,10 @@
 // 期望值手写：
 //   ① 撤销在别的线程（UI 线程）上做：s2a_android_vk_window_revoked 回 NULL，s2a_wsi_revoke 回 0、远小于 1 秒的期限；
 //      回来时这个窗口上已经没有活着的宿主交换链与宿主 surface，窗口引用全部还清（0）；这期间客体分配器一次都没被调用（客机冻结），
-//      驱动在撤销线程上释放的客体块进隔离（quarantined_frees +1）。
+//      驱动在撤销线程上释放的客体块进隔离（quarantined_frees +1、隔离区现存 1）。
 //   ② 撤销前 acquire、撤销后才 present 的那一帧：丢帧、回 VK_SUCCESS，只提交一个等客体信号量的空 submit，宿主不 present。
 //   ③ 回前台（新窗口代）：客体下一次 acquire 在新窗口上重建宿主 surface 与交换链，present 落到新窗口的交换链上。
+//   ③' 回前台重建后，撤销时进隔离的那一块在客体线程上交还客体分配器恰好 1 次，隔离区现存回到 0（不随来回次数累积）。
 //   ④ 来回 3 次都成立；客体的 surface / 交换链句柄始终不变。
 //   ⑤ 收尾：客体销毁交换链与 surface 后，宿主交换链 0 条、宿主 surface 0 个。
 // 负对照（run_wsi_detach.py）：把 s2a_android_vk_window_revoked 换成什么都不做（改前的行为：只有客体销毁 surface 才还窗口），
@@ -163,7 +164,13 @@ static _Thread_local int on_ui_thread;
 static unsigned guest_calls_on_ui;
 static void *guest_alloc(void *u, size_t size, size_t align, VkSystemAllocationScope s) { (void)u; (void)s; void *p = NULL; return posix_memalign(&p, align < 8 ? 8 : align, size) ? NULL : p; }
 static void *guest_realloc(void *u, void *o, size_t size, size_t align, VkSystemAllocationScope s) { (void)u; (void)align; (void)s; return realloc(o, size); }
-static void guest_free(void *u, void *p) { (void)u; free(p); }
+static void *guest_freed[64]; static unsigned nguest_freed, guest_frees_on_ui;
+static void guest_free(void *u, void *p) {
+    (void)u; if (on_ui_thread) guest_frees_on_ui++;
+    if (nguest_freed < 64) guest_freed[nguest_freed++] = p;
+    free(p);
+}
+static unsigned guest_freed_count(void *p) { unsigned n = 0; for (unsigned j = 0; j < nguest_freed; j++) n += guest_freed[j] == p; return n; }
 static uint64_t guest_call(void *fn, const uint64_t a[6]) {
     if (on_ui_thread) guest_calls_on_ui++;
     if (fn == (void *)guest_alloc) return (uint64_t)(uintptr_t)guest_alloc((void *)(uintptr_t)a[0], a[1], a[2], (VkSystemAllocationScope)a[3]);
@@ -236,6 +243,10 @@ int main(void) {
         uint32_t held = guest_acquire(chain);
         uint64_t quarantined0 = atomic_load(&quarantined_frees);
         unsigned guest_ui0 = guest_calls_on_ui;
+        void *old_block = NULL;   // 撤销要拆的那条宿主交换链的客体块
+        for (unsigned j = 0; j < nchains; j++) if (chains[j].live && chains[j].surface->window == &windows[old]) old_block = chains[j].block;
+        CHECK(old_block != NULL, "第 %d 轮：窗口 %d 上应有一条带客体块的宿主交换链（夹具前提）", round, old);
+        const unsigned old_freed0 = guest_freed_count(old_block);
         home();
         // ①
         CHECK(revoke_why == NULL, "第 %d 轮：撤销回了原因 %s", round, revoke_why);
@@ -245,6 +256,9 @@ int main(void) {
         CHECK(guest_calls_on_ui == guest_ui0, "第 %d 轮：撤销线程上调用了客体分配器 %u 次（客机已冻结，应 0 次）", round, guest_calls_on_ui - guest_ui0);
         CHECK(atomic_load(&quarantined_frees) == quarantined0 + 1, "第 %d 轮：撤销线程上释放的客体块应进隔离 1 个 → %llu", round,
               (unsigned long long)(atomic_load(&quarantined_frees) - quarantined0));
+        CHECK(atomic_load(&deferred_count) == 1 && guest_freed_count(old_block) == old_freed0,
+              "第 %d 轮：撤销后隔离区现存应 1 条、客体块还没交还 → 现存 %zu、已交还 %u 次", round,
+              atomic_load(&deferred_count), guest_freed_count(old_block) - old_freed0);
         windows[old].dead = 1;   // surfaceDestroyed 返回后系统销毁窗口：再碰就是 touch() 里的红
         // ②
         unsigned empty0 = empty_submits, presents0 = presents_on[old];
@@ -256,6 +270,11 @@ int main(void) {
         CHECK(guest_present(chain, guest_acquire(chain)) == VK_SUCCESS, "第 %d 轮：回前台 present", round);
         CHECK(presents_on[fresh] == before + 1 && live_chains_on(&windows[fresh]) == 1,
               "第 %d 轮：回前台应在窗口 %d 上重建一条宿主交换链并上屏 → 上屏 %u、交换链 %d", round, fresh, presents_on[fresh] - before, live_chains_on(&windows[fresh]));
+        // ③'
+        CHECK(atomic_load(&deferred_count) == 0, "第 %d 轮：回前台后隔离区现存应回到 0 → %zu", round, atomic_load(&deferred_count));
+        CHECK(guest_freed_count(old_block) == old_freed0 + 1 && guest_frees_on_ui == 0,
+              "第 %d 轮：撤销时隔离的客体块应在客体线程上交还客体分配器 1 次 → %u 次（撤销线程上 %u 次）", round,
+              guest_freed_count(old_block) - old_freed0, guest_frees_on_ui);
         // 客体问能力：拿到的是新窗口的结果（客体句柄换成当前宿主 surface）
         VkSurfaceCapabilitiesKHR c;
         CHECK(surface_capabilities(wsi_physical, gs, &c) == VK_SUCCESS && c.minImageCount == S2A_VI_IMAGES, "第 %d 轮：客体问能力", round);
@@ -266,6 +285,9 @@ int main(void) {
     destroy_surface_admitted(instance, gs, NULL);
     CHECK(live_chains() == 0 && live_surfaces() == 0, "收尾：宿主交换链 %d 条、surface %d 个（期望 0 / 0）", live_chains(), live_surfaces());
     CHECK(windows[4].refs == 1, "收尾：窗口 4 只剩租约自己的引用 → %d", windows[4].refs);
-    puts("PASS 切后台拆宿主交换链并归还窗口、回前台重建，来回 3 次；客体句柄不变、撤销线程不调客体分配器");
+    CHECK(atomic_load(&deferred_count) == 0 && atomic_load(&deferred_released) == 3,
+          "收尾：隔离区现存 %zu（期望 0）、累计交还 %llu 条（期望 3：每轮一块）", atomic_load(&deferred_count),
+          (unsigned long long)atomic_load(&deferred_released));
+    puts("PASS 切后台拆宿主交换链并归还窗口、回前台重建，来回 3 次；客体句柄不变、撤销线程不调客体分配器、隔离的客体块回前台交还（现存回 0）");
     return 0;
 }
