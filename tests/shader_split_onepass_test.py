@@ -35,6 +35,9 @@ with tempfile.TemporaryDirectory(prefix="s2a-ss1p-") as d:
     want = [x in bytes(data) for x in asks]
     ck("① Mapped 的 in 同 bytes（含 pad 前缀，故整份也看）", [x in (bytes(pad) + bytes(data)) for x in asks], [x in m for x in asks])
     ck("① MappedSpan 的 in 同 bytes", want, [x in span for x in asks])
+    mb = ss.map_big(str(f))
+    ck("① map_big（带 source、按块 read）的 in 同 bytes（标记跨块边界、在末尾）", [x in (bytes(pad) + bytes(data)) for x in asks], [x in mb for x in asks])
+    mb.close()
     calls = []
     class Counting(ss.Mapped):
         def find(self, sub, *a):
@@ -53,5 +56,21 @@ with tempfile.TemporaryDirectory(prefix="s2a-ss1p-") as d:
     ck("③ 有「直连库·大文件扫描」进度行", True, len(lines) > 0)
     ck("③ 最后一行 已完成 = 总数", True, bool(lines) and lines[-1][2] == lines[-1][3])
     m.close(); c.close(); bare.close()
+
+    # ④ 常驻有上限、与文件大小无关（#3323：13.6 GB CPK 两个工作进程各 12 GB 常驻、换页 19.6 GB）：
+    #   256 MB 文件、块 8 MB，map_big 映射还开着时扫完一遍，本进程常驻涨幅 < 4 块（经映射扫时涨 ≈ 整份 256 MB）
+    def rss():
+        try: return int(Path('/proc/self/statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE')
+        except OSError: return int(__import__('subprocess').run(['ps', '-o', 'rss=', '-p', str(os.getpid())], capture_output=True, text=True).stdout) * 1024
+    if True:
+        ss.CHUNK = 8 << 20; big = Path(d) / "huge.bin"; blk = b"\x5a" * (1 << 20)
+        with big.open("wb") as w:
+            for _ in range(256): w.write(blk)
+        hm = ss.map_big(str(big))
+        ck("④ map_big 记下源文件", (str(big), 0), getattr(hm, 'source', None))
+        r0 = rss(); got = ss.one_pass(hm, ss._needles()); grow = rss() - r0
+        ck("④ 扫完 256 MB 常驻涨幅 < 4 块（32 MB）", True, grow < 4 * ss.CHUNK)
+        print(f"   常驻涨幅 {grow >> 20} MB")
+        hm.close()
 print("shader_split_onepass：" + ("全过" if not bad else f"{bad} 项不通"))
 sys.exit(1 if bad else 0)
