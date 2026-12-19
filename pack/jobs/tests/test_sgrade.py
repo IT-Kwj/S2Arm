@@ -90,6 +90,37 @@ class SGradeTests(unittest.TestCase):
                                "0100C": ("mac", 1, False, True, True), "0100D": ("none", 0, True, False, False)})
         self.assertEqual((r["found"], r["upgradable"], r["noPatch"], r["missing"]), (3, 1, 1, 1), "丙出包时取消过 S 级优化，不算可升级")
 
+    def test_scan_mac_bf_pending_uses_mac_due(self):
+        # Mac 运行版本 bfGen 已是本代，但 libGen 过旧或存在旧版 shaderMiss 时：upgrade_mac 会重编直连库，
+        # scan 的 bfPending.mac 必须与 sgrade_bf.mac_due 一致报 True（否则前端「S 级优化升级」把行置灰为已完成）
+        import host_update, patches, rewrite_refresh, sgrade_bf
+        self.games = [("0100A", "甲"), ("0100B", "乙"), ("0100C", "丙")]
+        self.c.engine = self.t
+        self.c.library = self.t
+        (self.t / "engine.json").write_text(json.dumps({"version": "0.8.3"}))
+        manifests = {
+            "0100A": {"bfGen": sgrade_bf.BF_GEN},   # libGen 缺失（旧代数）→ 应标待补
+            "0100B": {"bfGen": sgrade_bf.BF_GEN, "libGen": host_update.LIB_GEN, "builtBy": {"version": "0.6.0"}},   # 旧版 + shaderMiss → 应标待补
+            "0100C": {"bfGen": sgrade_bf.BF_GEN, "libGen": host_update.LIB_GEN, "builtBy": {"version": "0.8.3"}},   # 全最新 → False
+        }
+        for gid, mf in manifests.items():
+            rt = self.t / "lib" / gid / "image/mac"
+            nso(rt / "exefs", "1111111111111111")
+            (rt / "shaders/direct").mkdir(parents=True)
+            (rt / "shaders/direct/keys.tsv").write_text("k\n")
+            (rt / "manifest.json").write_text(json.dumps(mf))
+        (self.t / "temp/0100B").mkdir(parents=True)
+        (self.t / "temp/0100B/shader_fallback.json").write_text(json.dumps({"count": 3}))
+        with patch.object(sgrade, "local_patches", return_value={"widescreen": 0, "fps": 0, "gfx": 0, "cheat": 0}), \
+             patch.object(rewrite_refresh, "original_exefs", return_value=None), \
+             patch.object(patches, "display_version", return_value="1.0.0"), \
+             patch.object(patches, "own_widen", return_value=False), \
+             patch.object(layout, "devices", return_value=[]):
+            r = sgrade.scan(self.c)
+        got = {x["id"]: x["bfPending"]["mac"] for x in r["games"]}
+        self.assertEqual(got, {"0100A": True, "0100B": True, "0100C": False}, "bfPending.mac 必须与 sgrade_bf.mac_due 一致")
+        self.assertEqual(r["upgradable"], 2, "libGen 过旧与旧版 shaderMiss 两款都应计入可升级")
+
     def _manual_fixture(self, gid="0100A"):
         self.games = [("0100A", "甲"), ("0100B", "乙")]
         for g in ("0100A", "0100B"):
