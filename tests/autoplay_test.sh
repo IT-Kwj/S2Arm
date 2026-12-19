@@ -102,6 +102,12 @@ SCN=ok      run padbad  FAKE_MAP=$MAP_OK S2A_AP_PADREC=/nonexistent/pad.tsv@100 
 printf '90\t0x2\t0\t0\t0\t0\t0\n100\t0x1\t0\t0\t0\t0\t0\n250\t0\t0\t0\t0\t0\t0\n400\t0x2\t0\t0\t0\t0\t0\n99999\t0x2\t0\t0\t0\t0\t0\n' > $T/padlong.tsv
 SCN=ok      run padext   FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/padlong.tsv@100 S2A_RUN_S=20 S2A_RUN_EXTEND_MAX=300 S2A_AP_END_LEFT_S=2 S2A_AP_VIS_LEFT_S=2 &
 SCN=ok      run padshort FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/padlong.tsv@100 S2A_RUN_S=20 S2A_AP_END_LEFT_S=2 S2A_AP_VIS_LEFT_S=2 &
+# ㊿f 固定输入局（S2A_AP_FIXED=1，dev_run FIXED_S 自动带；12-18 #2560 交替局放完录像转了导航）：开机录像第 10 帧按 A、第 15 帧松开，末行 99999 全松开（不算长度）。
+#   假宿主标题 A → 菜单；假驾驶员在场、问了会答 A 进局。期望：放完停在菜单（state = MENU）、驾驶员 0 问、不打 MARK、局时用完才收局（小结写 ap_end.png）；
+#   同一份录像不带开关 = 原设计「放完再走常规导航」：驾驶员答 A 进局、打 MARK。两局局时都给 60 秒（够导航进局），停在菜单才是开关的作用、不是局时不够
+printf '10\t0x1\t0\t0\t0\t0\t0\n15\t0\t0\t0\t0\t0\t0\n99999\t0\t0\t0\t0\t0\t0\n' > $T/padboot.tsv
+SCN=ok      run padfix   FAKE_MAP=$MAP_OK S2A_AP_PADREC_BOOT=$T/padboot.tsv S2A_AP_FIXED=1 S2A_RUN_S=60 &
+SCN=ok      run padnav   FAKE_MAP=$MAP_OK S2A_AP_PADREC_BOOT=$T/padboot.tsv S2A_RUN_S=60 &
 # ㉗ 远程信箱（iOS 真机局：Mac 侧 tools/vision_bridge.sh 经 devicectl 答）：本机没有脚本也没有密钥；假桥只答本会话的请求、写 done；
 #   开局前放一份上一局残留（v01.done 旧会话 + v01.json 答 B），自动玩家要清掉、不认
 mkdir -p $T/remote/vision; echo old-1 > $T/remote/vision/v01.done; echo '{"keys": ["B"], "playable": false, "why": "残留"}' > $T/remote/vision/v01.json
@@ -336,6 +342,8 @@ ck "㉟ 局内段回放 padrec：自第 100 帧起 5 行（录像 52 帧长）�
 pr=$(L padrel | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([0-9]*\) 帧$/\1 \2/p'); pb=$(L padbad | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([0-9]*\) 帧$/\1 \2/p')
 ck "㊿c 局时按录像长度定：末行不改状态不算长度（300 帧长、3 行）；要 22 秒 > 局时 20 秒，有顺延上限就顺延并放完，没有就当场报红给要设的局秒数" \
   'L padext | grep -q "自第 100 帧起 3 行（录像 300 帧长）" && L padext | grep -q "手柄录像放完要 22 秒，局时只剩 .* 秒：局时顺延" && L padext | grep -q "手柄回放放完" && L padshort | grep -q "【红】自动玩家：手柄录像放完要 22 秒.*起局把局时设到 ≥"'
+ck "㊿f 固定输入局：录像放完停在菜单（state $(cat $T/padfix/state 2> /dev/null)）、驾驶员 $(J padfix vision_asks) 问、MARK $(J padfix marked)、局时用完收局；不带开关同录像转导航进局（MARK $(J padnav marked)）" \
+  'L padfix | grep -q "手柄回放放完" && L padfix | grep -q "固定输入局，录像放完原地不动到局时用完" && [ "$(cat $T/padfix/state)" = MENU ] && [ "$(J padfix vision_asks)" = 0 ] && [ "$(J padfix marked)" = False ] && J padfix why | grep -q "录像放完、原地不动到局时用完" && [ -s $T/padfix/ap_end.png ] && [ "$(J padnav marked)" = True ]'
 ck "㊱ 相对路径 padrec/pad.tsv 按输出目录解析：放完、A 连按 ≥ 35 帧（实为 ${pr:-无}）" \
   'L padrel | grep -q "回放手柄 $T/padrel/padrec/pad.tsv 自第 100 帧起 5 行" && L padrel | grep -q "手柄回放放完" && [ "${pr#* }" -ge 35 ]'
 # ㊲ 局内有键帧数判 ≤ 5：菜单里进局那一下 A 的尾巴会落进局内头几帧；随机动作局几乎每帧都按着键（几十到上百帧）
