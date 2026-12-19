@@ -308,6 +308,7 @@ static void gpu_err_bg_walk(NSError *e, int depth, unsigned *hit, unsigned *othe
 }
 static int gpu_err_background(NSError *err) { unsigned hit = 0, other = 0; gpu_err_bg_walk(err, 0, &hit, &other); return hit && !other; }
 static void res_drop_all(void);
+uint64_t mtl_gpu_waits_release(const char *why);   // 放掉 GPU 上等宿主事件的命令缓冲（定义在 queue_wait_event 旁）
 // 安全停：唯一置位处。why = 第一条错误原文
 void mtl_gpu_halt(const char *why) {
     if (atomic_exchange(&g_gpu_halt, 1)) return;
@@ -315,6 +316,7 @@ void mtl_gpu_halt(const char *why) {
          (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)g_fence, (unsigned long long)atomic_load(&g_gpu_commits));
     // GPU 内存用满停下的：此后不再提交，驻留集里钉着的（iOS 上是全机共用的 wired 内存）当场整个放掉，手机缓过来、能退回主屏，不等进程退出
     if (why && strstr(why, "OutOfMemory")) res_drop_all();
+    mtl_gpu_waits_release("GPU 挂死安全停");   // 此后不再提交，排着等宿主事件的命令缓冲没人放了（D-MN9Q）
     if (g_gpu_halt_notify) g_gpu_halt_notify(why);
 }
 // 所有命令缓冲报错的入口（where = 哪条队列 / 哪类提交，seq = 栅栏号或批号，0 = 没有）。返回 1 = 已在安全停（调用方别再刷红行）
@@ -3760,6 +3762,19 @@ static void queue_wait_event(void *ev, uint64_t v) {   // the wait itself; the r
     if (g_m3) { id<MTLCommandBuffer> cb = m3_cb(); [cb encodeWaitForEvent:e value:v]; [cb commit]; }
     else if (g_q4b) rec_qwait(e, v, g_xq_tgt);   // XQ2: in record order with the commits, on the piece's queue (put on the queue directly it went ahead of commits still being recorded that the other queue's work waits for: both queues stood until the 1 s release)
     else [g_q4 waitForEvent:e value:v];
+}
+// GPU 安全停 / 收局时放掉 GPU 上还在等宿主事件的命令缓冲（12-18 马车世界 D-MN9Q：进程停下后退出一直卡在「Still waiting on exit context」，
+//   整台手机上再拉起本 App 都被它挡住）：ev_wait 的票号等待只靠 CPU 的 1 秒定时放行，安全停之后不再提交、收局之后没人放，排着的命令缓冲就永远等着。
+//   一次放到已发出的最大票号（之后的定时放行见已放行，跳过）；队列上最后一次等别的事件（queue_wait_event）没到的也放到它要的值。返回放掉的票号数
+uint64_t mtl_gpu_waits_release(const char *why) {
+    pthread_mutex_lock(&g_evw_mu);
+    uint64_t n = g_evw_next > g_evw_released ? g_evw_next - g_evw_released : 0;
+    if (n && g_evw_ev) evw_release_locked(g_evw_next);
+    pthread_mutex_unlock(&g_evw_mu);
+    os_unfair_lock_lock(&g_qw_mu); id<MTLSharedEvent> e = g_qw_ev; uint64_t v = g_qw_v; os_unfair_lock_unlock(&g_qw_mu);
+    int qw = e && e.signaledValue < v; if (qw) e.signaledValue = v;
+    if (n || qw) MLOG("GPU 等待点（%s）：放掉宿主事件上还在等的票号 %llu 个%s", why ? why : "-", (unsigned long long)n, qw ? "，队列等待放到它要的值" : "");
+    return n;
 }
 void nvn_be_queue_wait_event(void *ev, uint64_t v) {
     if (!ev) return;

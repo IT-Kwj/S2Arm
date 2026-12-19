@@ -5,6 +5,7 @@ static struct timespec session_deadline(void) {
     struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 10; return t;
 }
 int nvn_be_request_stop(void) {
+    mtl_gpu_waits_release("收局");   // 收局后没人再放 GPU 上等宿主事件的命令缓冲（D-MN9Q：退出卡住、整台手机被挡）
     os_unfair_lock_lock(&g_shpre_mu);
     atomic_store(&g_shpre_stopping, 1);
     os_unfair_lock_unlock(&g_shpre_mu);

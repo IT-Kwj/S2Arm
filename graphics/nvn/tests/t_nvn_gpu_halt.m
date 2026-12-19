@@ -20,6 +20,7 @@
 //      流程走真实截图入口（grab_present + nvn_snap_grab）：截图命令缓冲报内存用满 → nvn_snap_grab 回 -1、不写文件、不安全停、不通知宿主；下一张截图照常取到、写出文件
 //   ⑥ 负对照：截图命令缓冲报挂死 → 照旧安全停、通知宿主
 //   ⑦ 快照读回显卡内容读不成（这里用安全停造出「命令缓冲没交」）：snap_dump_tex 记一次 g_fr_read_lost（nvn_snap_save_body 据此判这份快照没存成，不拿缺贴图的新快照盖旧的）；负对照：正常读回不记、存下 1 张
+//   ⑩ 安全停时放掉 GPU 上等宿主事件（ev_wait 票号）的命令缓冲：停前确实等着（负对照），停后 2 秒内完成、事件值到已发最大票号（12-18 D-MN9Q）
 //   ⑨ 挂死在飞清单（12-18 D-6NRB，qf_keys_write，诊断包按它带着色器）：照 D-6NRB 0009 局提交 38 的在飞名单造 4 组——顶点/片元对 6ca3…/d120…、计算 a0dc…、
 //      同一顶点配另一片元 6ca3…/2f25…、计算 f989…。期望（手写）：首行注释，随后计算在前 a0dc… f989…，再按出现序 6ca3… d120… 2f25…（6ca3… 只一行），共 5 行键；
 //      没设兜底目录（DM_MSL_FALLBACK 空）→ 不写
@@ -193,7 +194,19 @@ int main(void) {
         [ok waitUntilCompleted];
         VERIFY(atomic_load(&g_gpu_commits) == c0 + 1, "负对照：安全停前放行计数 +1（%llu → %llu）", (unsigned long long)c0, (unsigned long long)atomic_load(&g_gpu_commits));
         VERIFY(mtl_gpu_cb_error(victim, "main replay", 6703) == 0 && mtl_gpu_cb_error(ignored, "segment", 6716) == 0 && !mtl_gpu_halted() && !g_notified, "InnocentVictim / SubmissionsIgnored 不触发全停");
+        // ⑩ 安全停放掉 GPU 上等宿主事件的命令缓冲（12-18 D-MN9Q：进程停下后退出卡住、整台手机被挡）：造一条真在 GPU 上等 g_evw_ev 到票号 5 的
+        //   命令缓冲（已放行到 2，票号 3–5 还在等）。期望（手写）：停之前 300 ms 内它不完成（负对照：确实在等）；安全停之后 2 秒内完成、事件值 = 5、待放表清空
+        if (!g_evw_ev) g_evw_ev = [g_dev newSharedEvent];
+        pthread_mutex_lock(&g_evw_mu); g_evw_ev.signaledValue = 2; g_evw_released = 2; g_evw_next = 5; g_nevw = 0;
+        static volatile uint32_t evv; for (uint64_t k = 3; k <= 5; k++) g_evw[g_nevw++] = (evw_t){&evv, 1, (uint32_t)k, k};
+        pthread_mutex_unlock(&g_evw_mu);
+        id<MTLCommandBuffer> wcb = [g_q commandBuffer]; [wcb encodeWaitForEvent:g_evw_ev value:5]; [wcb commit];
+        usleep(300000);
+        VERIFY(wcb.status != MTLCommandBufferStatusCompleted, "⑩ 负对照：安全停前等票号 5 的命令缓冲 300 ms 没完成（状态 %ld）", (long)wcb.status);
         VERIFY(mtl_gpu_cb_error(hang, "main replay", 6701) == 1 && mtl_gpu_halted(), "Hang → 安全停置位");
+        for (int i = 0; i < 200 && wcb.status != MTLCommandBufferStatusCompleted; i++) usleep(10000);
+        VERIFY(wcb.status == MTLCommandBufferStatusCompleted && g_evw_ev.signaledValue == 5 && g_evw_released == 5 && g_nevw == 0,
+               "⑩ 安全停放掉 GPU 等待：命令缓冲完成（状态 %ld）、事件值 %llu（期望 5）、待放 %d（期望 0）", (long)wcb.status, (unsigned long long)g_evw_ev.signaledValue, g_nevw);
         VERIFY(g_notified == 1 && strstr(g_note, "6701") && strstr(g_note, "kIOGPUCommandBufferCallbackErrorHang") && strstr(g_note, "main replay"), "宿主侧通知一次，带提交序号、队列与第一条错误原文");
         VERIFY(mtl_gpu_cb_error(hang, "main replay", 6709) == 1 && g_notified == 1, "再来 Hang 不重复通知");
 
