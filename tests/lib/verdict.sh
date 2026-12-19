@@ -11,3 +11,11 @@ need_verdict() {
     echo "【红】退出 0 但输出里没有收尾行（要匹配：${want}）——用例没跑到或提前退出"
     return 1
 }
+# 向量快路径对拍（AdvSimd 与标量逐位比）只在 ARM64 上有可比的东西：x86 上快路径不启用，对拍程序打「off」就退出 0、不打收尾行
+#   （12-18 ARM 门禁台暂时摘出、这几步落到 x86 台，need_verdict 判红；12-15 之前 x86 上是空跑的绿）。共用判断，别各写各的：
+#   s2a_is_arm64：本机是 ARM64 回 0。只在 ARM64 跑对拍，其余照跑，最后 s2a_arm64_unready <步名> <没跑的那部分> 报环境未就绪退出 75——不冒充绿
+s2a_is_arm64() { case "$(uname -m)" in arm64|aarch64) return 0;; esac; return 1; }
+s2a_arm64_unready() {
+    echo "$1：$2 要 ARM64（AdvSimd），本机 $(uname -m) 没有可比的路径、没跑——环境未就绪"
+    exit 75
+}
