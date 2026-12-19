@@ -4,6 +4,7 @@
 # 门禁间接：android/tests/vk/run.sh 默认档执行 standalone/*.sh，定向用 --replay-bindless-refresh。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+. "$repo/android/tests/vk/fixture_cc.sh"
 out="$repo/build/vk-replay-bindless-refresh"
 mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
@@ -22,9 +23,10 @@ for f in android/tests/vk/t_replay_bindless_refresh.c graphics/nvn/replay/rp_sta
          graphics/nvn/gfx/nvn/nvn_fmt_expand.c graphics/nvn/gfx/tex/nvn_deswizzle.c; do
     src+=("$repo/$f")
 done
+src+=("$repo/android/tests/vk/rp_stubs.c")   # 回放层共用替身（弱定义），见文件头
 compile() {
     local res=$1 binary=$2
-    "${CC:-cc}" -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    fixture_cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" "$res" \
         -Wl,--gc-sections -Wl,--wrap=nvn_gpu_pool_create -Wl,--wrap=nvn_gpu_pool_update -lvulkan -lpthread -lm -o "$binary"
 }

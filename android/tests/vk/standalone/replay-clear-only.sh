@@ -4,6 +4,7 @@
 # run.sh --replay-clear-only：用真实回放挂起、Vk 通道及读回核对纯清除裁减。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+. "$repo/android/tests/vk/fixture_cc.sh"
 out="$repo/build/vk-replay-clear-only"
 mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
@@ -23,7 +24,8 @@ for f in graphics/nvn/replay/rp_res.c graphics/nvn/replay/rp_pass.c graphics/nvn
          runtime/src/s2a_sha256.c graphics/nvn/gfx/nvn/nvn_tex.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c graphics/nvn/gfx/tex/nvn_deswizzle.c; do
     src+=("$repo/$f")
 done
-cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+src+=("$repo/android/tests/vk/rp_stubs.c")   # 回放层共用替身（弱定义），见文件头
+fixture_cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
     -Wl,--gc-sections -Wl,--wrap=nvn_gpu_pass_begin -Wl,--wrap=nvn_gpu_clear_view -Wl,--wrap=nvn_gpu_clear_kept_view \
     -Wl,--wrap=nvn_gpu_clear_kept_batch -Wl,--wrap=nvn_gpu_format_caps -lvulkan -lpthread -lm -o "$out/test"

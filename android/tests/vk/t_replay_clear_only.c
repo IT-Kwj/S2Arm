@@ -30,16 +30,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_clear_only_attachments")) return enabled < 0 ? dflt : enabled;
     return backend_fixture_flag(name, dflt);
 }
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
-uint64_t rp_frame(void) { return 0; }
-void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
-uint64_t rp_seg_serial(void) { return 1; }
-uint64_t rp_sub_serial(void) { return 1; }
-int rp_occl_want(void) { return 0; }
 void rp_occl_pass_opened(int declared) { CHECK(!declared, "unexpected occlusion"); }
-void rp_occl_pass_closed(void) {}
-void rp_occl_pause(nvn_gpu_cmd c) { (void)c; }
-int rp_buf_gpu_pending(uint64_t addr, uint64_t size) { (void)addr; (void)size; return 0; }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
     *last_sub = rp_sub_serial();
     return active;

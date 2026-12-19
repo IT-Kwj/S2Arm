@@ -34,22 +34,10 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (upload_recovery && !strcmp(name, "nvk_tex_byte_equal")) return 1;
     return backend_fixture_flag(name, dflt);
 }
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return segment; }
 uint64_t rp_seg_serial(void) { return segment; }
 uint64_t rp_sub_serial(void) { return segment; }
-int rp_buf_gpu_pending(uint64_t addr, uint64_t size) { (void)addr; (void)size; return 0; }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *sub) { *sub = segment; return active; }
-// 整池纹素缓冲表（rp_res.c pool_tbuf_view / pool_tbuf_dummy）要的缓冲解析不链 rp_buf.c：本夹具只建图像 / 采样器表，调到就是夹具假设破了
-int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off) {
-    (void)c; (void)addr; (void)len; (void)buf; (void)off;
-    CHECK(0, "replay-bindless-refresh builds no texel buffer pool table: rp_buf_resolve must not be reached");
-    return 0;
-}
-nvn_gpu_buf rp_buf_for_null_storage(void) {
-    CHECK(0, "replay-bindless-refresh builds no texel buffer pool table: rp_buf_for_null_storage must not be reached");
-    return NULL;
-}
 
 nvn_gpu_rc __real_nvn_gpu_pool_create(const nvn_gpu_pool_desc *, nvn_gpu_pool_table *, nvn_gpu_err *);
 nvn_gpu_rc __wrap_nvn_gpu_pool_create(const nvn_gpu_pool_desc *desc, nvn_gpu_pool_table *out, nvn_gpu_err *err) {

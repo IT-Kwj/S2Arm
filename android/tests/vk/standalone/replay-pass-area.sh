@@ -5,6 +5,7 @@
 # run.sh --replay-pass-area：真实回放、Vk 开遍参数、整面像素与逐守卫撤回。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+. "$repo/android/tests/vk/fixture_cc.sh"
 out="$repo/build/vk-replay-pass-area"
 mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
@@ -25,9 +26,10 @@ for f in graphics/nvn/replay/rp_clear_tex.c graphics/nvn/replay/rp_draw_tex.c \
          graphics/nvn/gfx/nvn/nvn_tex.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c graphics/nvn/gfx/tex/nvn_deswizzle.c; do
     src+=("$repo/$f")
 done
+src+=("$repo/android/tests/vk/rp_stubs.c")   # 回放层共用替身（弱定义），见文件头
 compile() {
     local rp=$1 vk=$2 binary=$3
-    cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    fixture_cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" "$rp" "$vk" \
         -Wl,--gc-sections -Wl,--wrap=vkGetDeviceProcAddr -Wl,--wrap=vkGetRenderAreaGranularity \
         -Wl,--wrap=nvn_gpu_pass_begin -Wl,--wrap=nvn_gpu_clear_kept_view \
