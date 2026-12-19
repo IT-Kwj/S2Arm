@@ -9,6 +9,10 @@
 #include <string.h>
 #include <unistd.h>
 
+// 测试桩：生产里 s2a_wg_window 的强定义在 thread.c（本单测不链 thread.c）。
+// energy.c:150 以 if (s2a_wg_window) 守卫调用；补空桩让隔离单测链接通过，不改 energy.c（生产目标文件逐字节不变）。
+void s2a_wg_window(double pshare, double gpu, double sec) { (void)pshare; (void)gpu; (void)sec; }
+
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
