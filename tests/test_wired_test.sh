@@ -1,5 +1,5 @@
 #!/bin/bash
-# 门禁覆盖：*.sh *.py Makefile *.mk
+# 门禁覆盖：*.sh *.py Makefile *.mk *tests/*.c *tests/*.m *tests/*.mm *tests/*.cc *tests/*.cpp *CMakeLists.txt *.cmake
 # 单测接线扫描（tools/test_wired_lint.py，全仓一遍约 25 秒）：bash tests/test_wired_test.sh
 # 期望：① 本仓库全部接线或在白名单 → 退出 0；② 本仓库换成空白名单（同一次扫描出的第二份结论）→ 退出 1 且点名仍需私有数据 / 参数的三支手动单测；
 #   ③ 临时仓库：门禁调到的、经已接线脚本再调的、Python import 的、Makefile 配方里调的都算接上；只在注释里提到的、谁都没调的报出；
@@ -357,6 +357,28 @@ ck "⑮ 新单测做负对照没标记 → 报红点名" 'grep -q "tests/neg_new
 ck "⑮ 有标记的不报" '! grep -q "tests/neg_marked_test.sh 做了负对照" <<< "$o"'
 ck "⑮ 存量表里的不报" '! grep -q "tests/neg_old_test.sh 做了负对照" <<< "$o"'
 ck "⑮ 存量表里已加标记的只提示可删" 'grep -q "negctl_unmarked.tsv 里的 tests/neg_marked_test.sh 已加标记" <<< "$o"'
+
+# ⑯ C / ObjC 单测源（12-18）：tests 目录下的 .c 要有门禁走得到的构建引用它。期望手写：Makefile 配方里按 Makefile 目录相对路径写的、wildcard 通配到的、
+#   被已接上的源 #include 的、文件头「门禁手动」的 → 不报；谁都没编的、只在门禁走不到的 Makefile 里写的、只被别的目录的 *_test.c 通配「碰到」的 → 报红点名；
+#   fixtures/ 下的数据不算单测源
+C=$T/csrc; mkdir -p "$C/tools" "$C/graphics/m/tests/fixtures" "$C/graphics/n/tests"; cp "$H/tools/test_wired_lint.py" "$H/tools/gate_decl.py" "$H/tools/gate_route.py" "$C/tools/"
+printf 'make -s -C graphics/m check\nls *_test.c\n' > $C/graphics/gate.sh
+printf 'check:\n\tcc -o t_lit tests/t_lit.c\n\tfor f in $(wildcard tests/t_w*.c); do cc $$f; done\n' > $C/graphics/m/Makefile
+printf 'all:\n\tcc tests/t_unreach.c\n' > $C/graphics/n/Makefile
+printf '#include "t_inc.c"\nint main(void){return 0;}\n' > $C/graphics/m/tests/t_lit.c
+for f in t_wa.c t_inc.c t_orphan.c u_test.c fixtures/data.c; do printf 'int x;\n' > $C/graphics/m/tests/$f; done
+printf '// 门禁手动：要真机\nint x;\n' > $C/graphics/m/tests/t_man.c
+printf 'int x;\n' > $C/graphics/n/tests/t_unreach.c
+o=$(fixture_lint "$C/tools/test_wired_lint.py" "$C" 2>&1); r=$?
+ck "⑯ 临时仓库有新没接上的 C 源 → 退出 1（rc=${r}）" '[ $r = 1 ]'
+for t in t_lit.c t_wa.c t_inc.c t_man.c fixtures/data.c; do ck "⑯ graphics/m/tests/$t 不报没接上" '! grep -Fq "graphics/m/tests/$t 是 tests 目录下的 C" <<< "$o"'; done
+for t in graphics/m/tests/t_orphan.c graphics/n/tests/t_unreach.c graphics/m/tests/u_test.c; do ck "⑯ $t 报没接上" 'grep -Fq "$t 是 tests 目录下的 C" <<< "$o"'; done
+ck "⑯ 汇总行：扫 7 支、编到 3、声明 1、没接上 3" 'grep -Fq "扫 7 支，门禁走得到的构建编到 3、文件头声明 1、没接上 3" <<< "$o"'
+echo "【负对照开始】改前的扫描器（不看 C 源）跑同一个临时仓库：看不见没接上的 C 源"
+git -C "$H" show origin/main:tools/test_wired_lint.py > "$C/tools/test_wired_lint.py" 2> /dev/null && {
+  o=$(fixture_lint "$C/tools/test_wired_lint.py" "$C" 2>&1)
+  ck "⑯ 负对照：改前的扫描器不报 t_orphan.c（说明新规则才拦得住）" '! grep -Fq "t_orphan.c" <<< "$o"'; } || echo "（取不到 origin/main 的旧扫描器，跳过负对照）"
+echo "【负对照结束】"
 
 [ $bad = 0 ] && echo "test_wired 单测全过" || { echo "$o" | head -20; echo "test_wired 单测有不通"; }
 exit $bad

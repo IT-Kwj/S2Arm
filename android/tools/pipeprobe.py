@@ -271,6 +271,7 @@ def build_probe(out, ndk_arg):
 
 def cmd_build(a):
     build_probe(a.out, a.ndk)
+    print('已编本机分类助手', build_host(os.path.dirname(os.path.abspath(a.out))))   # reflect / run 分类用的本机 pipeprobe_host 一并编（门禁 android/test.sh 只编不跑，两份源都不烂）
 
 
 # ---------------------------------------------------------------- 真机
@@ -423,7 +424,7 @@ def main():
     f.add_argument('segdir')
     f.add_argument('outdir')
     f.set_defaults(fn=cmd_reflect)
-    b = sub.add_parser('build', help='NDK 编真机探针')
+    b = sub.add_parser('build', help='NDK 编真机探针，并编本机分类助手 pipeprobe_host')
     b.add_argument('--out', default=str(PROBE_DIR / 'build/pipeprobe'))
     b.add_argument('--ndk')
     b.set_defaults(fn=cmd_build)
