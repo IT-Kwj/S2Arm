@@ -3499,8 +3499,10 @@ static void thr_counts_lv(thsc_lv lv[2]) {
 static int render_qos_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_RENDER_QOS"); v = !(e && !strcmp(e, "0")); } return v; }
 static _Atomic uint32_t g_sub_qos_seen;   // the submit thread's QoS as last checked (summary line)
 #endif
+__attribute__((weak)) void s2a_wg_member_tick(const char *who);   // runtime/src/thread.c 帧间隔工作组：提交线程按需进 / 退组
 static void render_thread_qos(void) {
 #if !defined(__ANDROID__) && !defined(__OHOS__)
+    if (s2a_wg_member_tick) s2a_wg_member_tick("提交线程");
     static __thread uint32_t n;
     if (n++ & 255) return;
     qos_class_t q = QOS_CLASS_UNSPECIFIED; int rp = 0; pthread_get_qos_class_np(pthread_self(), &q, &rp);

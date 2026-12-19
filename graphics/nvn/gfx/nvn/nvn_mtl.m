@@ -384,6 +384,10 @@ static _Atomic int g_up_pending;
 
 static pthread_mutex_t g_res_mu = PTHREAD_MUTEX_INITIALIZER;   // Dedicated lock for the residency set: res_add is called on paths that hold g_mu (arena_new), so it cannot share g_mu
 #include "../../../../runtime/include/s2a_qos.h"   // 全进程线程调度档一张表（11-06 Switch2 线 71）
+// 弱链接[nvntest]：s2a_wg_member_tick（帧间隔工作组成员进 / 退组，runtime/src/thread.c；NVN 单测与工具不链原生层，链接行按这行放行未定义）
+// 弱链接[nvntest]：s2a_wg_member_leave（同上，退出的成员线程离组）
+__attribute__((weak)) void s2a_wg_member_tick(const char *who);   // runtime/src/thread.c 帧间隔工作组：本线程按需进 / 退组（安卓 / 鸿蒙 / 单测没有，弱引用为空）
+__attribute__((weak)) void s2a_wg_member_leave(void);   // 退出的成员线程退出前离组
 #include "../../../../runtime/include/s2a_docs.h"  // 文档根唯一取法（S2A_DOCS，否则 $HOME/Documents）
 #include "nvn_rec.h"   // deferred encoding (DM_NVN_ENC_THREAD)
 #include "nvn_warm.h"   // the prewarm's progress for the host's loading page (s2a_warm_progress)
@@ -27201,6 +27205,7 @@ __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
 @implementation NvMetalDisplayLinkDelegate
 - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
     (void)link;
+    if (s2a_wg_member_tick) s2a_wg_member_tick("nvn-present-link");
     uint64_t arrival = now_ns();
     pthread_mutex_lock(&g_pq_mu);
     int active = dm_focus_now() == 1;
@@ -27359,6 +27364,7 @@ static void *link_main(void *arg) {   // Display link thread: started when switc
     pthread_mutex_lock(&g_pq_mu); g_link_rl = CFRunLoopGetCurrent(); g_link = link; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     if (!atomic_load(&g_link_stop)) CFRunLoopRun();
     [link invalidate];
+    if (s2a_wg_member_leave) s2a_wg_member_leave();   // 本线程要退出了：带着工作组退出会被系统库中止进程
     pthread_mutex_lock(&g_pq_mu);
     g_link = nil; g_link_rl = NULL; g_link_owns_layer = 0;
     pthread_mutex_unlock(&g_pq_mu);
@@ -27463,6 +27469,7 @@ static void *present_main(void *arg) {
         uint64_t ticket = ++g_pq_read; g_classic_busy = 1;
         pthread_mutex_unlock(&g_pq_mu);
         int submitted;
+        if (s2a_wg_member_tick) s2a_wg_member_tick("nvn-present");
         ext_wait(it.ev_val);
         uint64_t lv0[2][4], lv1[2][4]; thr_lv_take(lv0);
         @autoreleasepool { submitted = present_now(&it.t, it.period, it.frame, ticket, it.crop, nil, 0); }
