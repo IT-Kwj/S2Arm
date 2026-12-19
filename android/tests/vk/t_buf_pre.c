@@ -226,13 +226,13 @@ static void tick(void) {
     nanosleep(&delay, NULL);
 }
 
-// 等后台线程的事件：到了立即返回，缺省最多等 30 秒。原先固定 200 × 10 毫秒 = 2 秒，门禁机四槽并跑时
+// 等后台线程的事件：到了立即返回，最多等 10 秒（buf-pre.sh 每个进程的防挂死时限 300 秒要盖得住全文件 11 处顺序等待，负对照才能红在断言上而不是被整进程掐掉）。原先固定 200 × 10 毫秒 = 2 秒，门禁机四槽并跑时
 // 后台写清单会超过 2 秒，断言红在这里而不是负对照预期的那一条（12-19 main 5bfe35815 先红后绿）。
 // 正常路径不变慢；只有靠「等不到」判红的负对照会多等。
 static int wait_for(const _Atomic unsigned *value, unsigned count) {
     struct timespec now, end;
     clock_gettime(CLOCK_MONOTONIC, &end);
-    end.tv_sec += 30;
+    end.tv_sec += 10;
     for (;;) {
         if (atomic_load(value) >= count) return 1;
         clock_gettime(CLOCK_MONOTONIC, &now);
