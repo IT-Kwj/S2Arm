@@ -277,6 +277,12 @@ native-test-rp_state:
 	@echo '✓ t_rp_state：长期回放状态跨线程延续（换线程接手续提交仍见前一线程的绑定与计数）'
 TEST_TARGETS += native-test-rp_state
 
+# 默认档校验顶点属性与页界，并验证两处错误变异能命中各自的断言。
+.PHONY: native-test-replay_ranges
+native-test-replay_ranges:
+	python3 graphics/nvn/tests/replay_ranges_test.py
+TEST_TARGETS += native-test-replay_ranges
+
 # native-test-gw_cover：写回覆盖游标与整表扫描逐查询等价（rp_gw_cover.h）。单独一个目标：runtime/gate.sh 按 graphics/nvn/tests/t_*.c 认构建目标
 .PHONY: native-test-gw_cover
 native-test-gw_cover:

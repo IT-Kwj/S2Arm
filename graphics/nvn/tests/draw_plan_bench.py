@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
+# 门禁手动：ABBA 计时需要显式指定对照提交并在空闲宿主上运行。用 python3 graphics/nvn/tests/draw_plan_bench.py <base> --rounds 11
 """Compare the working replay core with a local revision using paired ABBA runs."""
 import argparse
 import math

@@ -92,7 +92,7 @@ static void verify(void) {
     printf("repeat formats=%u (want 0), warm page-size reads=%u/3 (want 0)\n", redundant, reads);
     CHECK(redundant == 0);
     CHECK(reads == 0);
-    printf("replay ranges: %d checks, %d failures\n", g_checks, g_fail);
+    printf("%s t_replay_ranges: %d checks, %d failures\n", g_fail ? "✗" : "✓", g_checks, g_fail);
 }
 #else
 static uint64_t thread_ns(void) {
