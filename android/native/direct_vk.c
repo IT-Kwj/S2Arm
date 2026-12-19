@@ -19,8 +19,15 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static VkInstance instance;
 static VkDevice device;
 static int vi_enabled;
+// surface：当前窗口代上的宿主 VkSurfaceKHR（窗口撤销后为空）。客体只拿到 guest_surface 这个稳定句柄：
+//   Android 切后台会销毁窗口，Switch 游戏不会因此销毁自己的 surface / 交换链，
+//   宿主 surface 与交换链由本层在 surfaceDestroyed 里拆、回前台后重建（direct_wsi.inc「窗口撤销与重建」）。
 static VkSurfaceKHR surface;
-static const struct s2a_wsi_api *surface_api;
+static char guest_surface_tag;
+#define GUEST_SURFACE ((VkSurfaceKHR)(uintptr_t)&guest_surface_tag)
+static int guest_surface_live;
+static const struct s2a_wsi_api *surface_api;   // 持有当前窗口代时非空
+static const struct s2a_wsi_api *window_api;    // 客体 surface 活着期间一直非空：重建时从这里取新窗口
 static struct s2a_wsi_state surface_state;
 static _Atomic uint64_t presents;
 // 成功上屏一帧：浮层计数（s2a_android_vk_presents）与上屏帧率行在这一处一起记；两处上屏（桥接 vkQueuePresentKHR、VI 的 vi_present）只调它
@@ -129,6 +136,9 @@ static pthread_mutex_t allocator_lock = PTHREAD_MUTEX_INITIALIZER;
 // including its virtual-core restore. A frame frozen by a terminal stop gate is
 // always inside this window; terminal_drain refuses to destroy while it is open.
 static _Thread_local unsigned callback_depth;
+// 非客体线程（surfaceDestroyed 的 UI 线程）替客体拆宿主交换链时置 1：此时客体已冻结，
+// 驱动的分配回调不能跑客体代码，改走与终止清场同一套本地分配 / 隔离释放（direct_allocator.inc）。
+static _Thread_local int host_side;
 static _Atomic int callback_in_guest;
 static uint64_t invoke_allocator(struct allocator_context *ctx, void *fn, const uint64_t values[5]) {
     uint64_t args[6] = {(uint64_t)(uintptr_t)ctx->original.pUserData,
@@ -146,34 +156,35 @@ static uint64_t invoke_allocator(struct allocator_context *ctx, void *fn, const 
     return result;
 }
 static void *VKAPI_CALL allocate(void *data, size_t size, size_t alignment, VkSystemAllocationScope scope) {
-    if(atomic_load(&terminating))return terminal_allocate(size,alignment);
+    if(atomic_load(&terminating)||host_side)return terminal_allocate(size,alignment);
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {size, alignment, (uint32_t)scope, 0, 0};
     void *p=(void *)(uintptr_t)invoke_allocator(ctx, (void *)ctx->original.pfnAllocation, args);
     allocation_remember(p,size,0);return p;
 }
 static void *VKAPI_CALL reallocate(void *data, void *old, size_t size, size_t alignment, VkSystemAllocationScope scope) {
-    if(atomic_load(&terminating))return terminal_reallocate(old,size,alignment);
+    if(atomic_load(&terminating)||host_side||allocation_is_local(old))return terminal_reallocate(old,size,alignment);
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {(uint64_t)(uintptr_t)old, size, alignment, (uint32_t)scope, 0};
     void *p=(void *)(uintptr_t)invoke_allocator(ctx, (void *)ctx->original.pfnReallocation, args);
     if(p||!size){if(old)allocation_find(old,NULL,1);allocation_remember(p,size,0);}return p;
 }
 static void VKAPI_CALL free_allocation(void *data, void *memory) {
-    if(atomic_load(&terminating)){terminal_free(memory);return;}
+    // 宿主侧分配的块（host_side 时的本地分配）回到客体线程释放时也只能本地 free，不能交给客体分配器
+    if(atomic_load(&terminating)||host_side||allocation_is_local(memory)){terminal_free(memory);return;}
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {(uint64_t)(uintptr_t)memory, 0, 0, 0, 0};
     (void)invoke_allocator(ctx, (void *)ctx->original.pfnFree, args);
     if(memory)allocation_find(memory,NULL,1);
 }
 static void VKAPI_CALL internal_allocation(void *data, size_t size, VkInternalAllocationType type, VkSystemAllocationScope scope) {
-    if(atomic_load(&terminating)){atomic_fetch_add(&quarantined_notifications,1);return;}
+    if(atomic_load(&terminating)||host_side){atomic_fetch_add(&quarantined_notifications,1);return;}
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {size, (uint32_t)type, (uint32_t)scope, 0, 0};
     (void)invoke_allocator(ctx, (void *)ctx->original.pfnInternalAllocation, args);
 }
 static void VKAPI_CALL internal_free(void *data, size_t size, VkInternalAllocationType type, VkSystemAllocationScope scope) {
-    if(atomic_load(&terminating)){atomic_fetch_add(&quarantined_notifications,1);return;}
+    if(atomic_load(&terminating)||host_side){atomic_fetch_add(&quarantined_notifications,1);return;}
     struct allocator_context *ctx = data;
     const uint64_t args[5] = {size, (uint32_t)type, (uint32_t)scope, 0, 0};
     (void)invoke_allocator(ctx, (void *)ctx->original.pfnInternalFree, args);
@@ -207,7 +218,7 @@ static VkResult adapt_allocator(const VkAllocationCallbacks *source, const VkAll
 uint64_t s2a_android_vk_presents(void) { return atomic_load(&presents); }
 int s2a_android_vk_stop(void) {
     pthread_mutex_lock(&lock);
-    int result = terminal_error ? terminal_error : instance || device || surface ? EBUSY : 0;
+    int result = terminal_error ? terminal_error : instance || device || surface || guest_surface_live ? EBUSY : 0;
     pthread_mutex_unlock(&lock);
     return result;
 }
@@ -391,7 +402,7 @@ static void destroy_instance_admitted(VkInstance i, const VkAllocationCallbacks 
     const VkAllocationCallbacks *adapted;
     if (adapt_allocator(allocator, &adapted) != VK_SUCCESS) fatal("vkDestroyInstance guest allocator");
     pthread_mutex_lock(&lock);
-    if (i != instance || device || surface) { pthread_mutex_unlock(&lock); fatal("vkDestroyInstance ownership/live device/surface"); }
+    if (i != instance || device || guest_surface_live) { pthread_mutex_unlock(&lock); fatal("vkDestroyInstance ownership/live device/surface"); }
     ((PFN_vkDestroyInstance)raw("vkDestroyInstance"))(i, adapted);
     instance = VK_NULL_HANDLE;
     vi_enabled = 0;
@@ -455,7 +466,7 @@ static VkResult create_vi_surface_admitted(VkInstance i,
         return error("vkCreateViSurfaceNN unregistered vi window", VK_ERROR_SURFACE_LOST_KHR);
     pthread_mutex_lock(&lock);
     if (i != instance || !i || !vi_enabled) { pthread_mutex_unlock(&lock); return error("VK_NN_vi_surface not enabled", VK_ERROR_EXTENSION_NOT_PRESENT); }
-    if (surface) { pthread_mutex_unlock(&lock); return error("multiple vi surfaces", VK_ERROR_TOO_MANY_OBJECTS); }
+    if (guest_surface_live) { pthread_mutex_unlock(&lock); return error("multiple vi surfaces", VK_ERROR_TOO_MANY_OBJECTS); }
     struct s2a_wsi_state state = {0};
     int taken = api->take(api->lease, &state);
     if (taken || !state.window) { pthread_mutex_unlock(&lock); return error("vi window unavailable", VK_ERROR_SURFACE_LOST_KHR); }
@@ -468,9 +479,12 @@ static VkResult create_vi_surface_admitted(VkInstance i,
     PFN_vkCreateAndroidSurfaceKHR create = (PFN_vkCreateAndroidSurfaceKHR)host.instance_proc(i, "vkCreateAndroidSurfaceKHR");
     if (!create) { release_surface_window(); pthread_mutex_unlock(&lock); return error("Android WSI unavailable", VK_ERROR_EXTENSION_NOT_PRESENT); }
     VkAndroidSurfaceCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, .window = state.window};
-    VkResult result = create(i, &ci, adapted, out);
-    if (result == VK_SUCCESS) {surface = *out;surface_allocator=adapted;}
-    else release_surface_window();
+    VkSurfaceKHR host_surface = VK_NULL_HANDLE;
+    VkResult result = create(i, &ci, adapted, &host_surface);
+    if (result == VK_SUCCESS) {
+        surface = host_surface; surface_allocator = adapted; window_api = api; guest_surface_live = 1;
+        *out = GUEST_SURFACE;   // 客体拿稳定句柄；宿主 surface 跟着窗口代走（撤销拆、回前台重建）
+    } else release_surface_window();
     pthread_mutex_unlock(&lock);
     return result < 0 ? error("vkCreateAndroidSurfaceKHR", result) : result;
 }
@@ -480,13 +494,129 @@ static void destroy_surface_admitted(VkInstance i, VkSurfaceKHR s, const VkAlloc
     const VkAllocationCallbacks *adapted;
     if (adapt_allocator(allocator, &adapted) != VK_SUCCESS) fatal("vkDestroySurfaceKHR guest allocator");
     pthread_mutex_lock(&lock);
-    if (i != instance || s != surface || vi_live()) { pthread_mutex_unlock(&lock); fatal("vkDestroySurfaceKHR ownership/live swapchain"); }
+    if (i != instance || s != GUEST_SURFACE || !guest_surface_live || vi_live()) { pthread_mutex_unlock(&lock); fatal("vkDestroySurfaceKHR ownership/live swapchain"); }
     PFN_vkDestroySurfaceKHR destroy = (PFN_vkDestroySurfaceKHR)host.instance_proc(i, "vkDestroySurfaceKHR");
     if (!destroy) { pthread_mutex_unlock(&lock); fatal("vkDestroySurfaceKHR missing driver entry"); }
-    destroy(i, s, adapted);
-    surface = VK_NULL_HANDLE;
-    release_surface_window(); // Acknowledge revoke only after driver surface destruction.
+    if (surface) {
+        destroy(i, surface, surface_allocator);
+        surface = VK_NULL_HANDLE;
+        release_surface_window(); // Acknowledge revoke only after driver surface destruction.
+    }
+    guest_surface_live = 0; window_api = NULL; (void)adapted;
     pthread_mutex_unlock(&lock);
+}
+
+// ---- 窗口撤销与重建（切后台 / 回前台）----
+// Android 切后台销毁窗口：surfaceDestroyed 返回后不许再有线程用它。Switch 游戏不会因此销毁自己的 surface / 交换链，
+//   而且此时客机已冻结。所以由本层在 UI 线程上：等各链已交的拷贝与上屏完成（持 wsi_mutex，客体的 acquire / present
+//   每步最多持锁 100 ms，不会把这里卡住）、拆宿主交换链与宿主 surface、归还窗口租约。客体的 surface / 交换链句柄与
+//   逻辑图全程不变。这些析构在非客体线程上做：host_side=1 让驱动的分配回调走本地分配，客体分配过的块进隔离不回调客体。
+// 返回 NULL = 已归还（或本层没拿着窗口）；否则是没能归还的原因（租约保留，由 window.cpp 的超时路径带着它结束进程）。
+#define WINDOW_REVOKE_NS 500000000ull
+static _Atomic unsigned window_revokes, window_reattaches;
+const char *s2a_android_vk_window_revoked(void) {
+    static char why[160];
+    const uint64_t start=wsi_now_ns();
+    pthread_mutex_lock(&lock);
+    if(!surface_api){pthread_mutex_unlock(&lock);return NULL;}
+    PFN_vkDestroySurfaceKHR destroy=(PFN_vkDestroySurfaceKHR)host.instance_proc(instance,"vkDestroySurfaceKHR");
+    if(!destroy){
+        pthread_mutex_unlock(&lock);
+        snprintf(why,sizeof why,"vk-direct: 驱动没有 vkDestroySurfaceKHR，宿主 surface 拆不掉，窗口租约保留");
+        return why;
+    }
+    host_side=1;
+    pthread_mutex_lock(&wsi_mutex);
+    const uint64_t deadline=wsi_deadline(WINDOW_REVOKE_NS);
+    unsigned chains=0;VkResult r=VK_SUCCESS;
+    for(unsigned j=0;j<4 && r==VK_SUCCESS;j++)if(vi_chains[j].live && !vi_chains[j].detached){
+        r=vi_detach_native(&vi_chains[j],deadline);
+        if(r==VK_SUCCESS)chains++;
+    }
+    // 在 wsi_mutex 内摘掉宿主 surface：vi_create 持 wsi_mutex 读 surface，不会再把新链挂到这个将死的窗口上
+    VkSurfaceKHR dying=VK_NULL_HANDLE;
+    if(r==VK_SUCCESS){dying=surface;surface=VK_NULL_HANDLE;}
+    pthread_mutex_unlock(&wsi_mutex);
+    if(r!=VK_SUCCESS){
+        host_side=0;pthread_mutex_unlock(&lock);
+        snprintf(why,sizeof why,"vk-direct: 撤销窗口时交换链的拷贝 / 上屏 %.0f ms 内没完成（VkResult %d），窗口租约保留",
+            (double)WINDOW_REVOKE_NS/1e6,(int)r);
+        fprintf(stderr,"[vk-direct] 【红】%s\n",why);
+        return why;
+    }
+    destroy(instance,dying,surface_allocator);
+    release_surface_window();   // 宿主 surface 已销毁才归还（与 destroy_surface_admitted 同一顺序）
+    host_side=0;
+    pthread_mutex_unlock(&lock);
+    atomic_fetch_add(&window_revokes,1);
+    fprintf(stderr,"[vk-direct] 窗口撤销：拆了宿主交换链 %u 条、归还窗口，耗时 %.1f ms（客体交换链保留，回前台重建）\n",
+        chains,(double)(wsi_now_ns()-start)/1e6);
+    return NULL;
+}
+// 客体线程上（acquire / 建链）调用，不持 wsi_mutex。有新窗口代、前台、尺寸有效就建宿主 surface 并重建各条撤销过的交换链。
+// 返回 1 = 现在有宿主 surface 且没有撤销着的链。
+static int vi_reattach(void) {
+    pthread_mutex_lock(&lock);
+    if(!guest_surface_live||!window_api||!instance){pthread_mutex_unlock(&lock);return 0;}
+    if(!surface){
+        struct s2a_wsi_state state={0};
+        if(window_api->take(window_api->lease,&state)||!state.window){pthread_mutex_unlock(&lock);return 0;}
+        surface_api=window_api;surface_state=state;
+        if(!state.foreground||state.stopping||state.width<=0||state.height<=0){release_surface_window();pthread_mutex_unlock(&lock);return 0;}
+        PFN_vkCreateAndroidSurfaceKHR create=(PFN_vkCreateAndroidSurfaceKHR)host.instance_proc(instance,"vkCreateAndroidSurfaceKHR");
+        VkAndroidSurfaceCreateInfoKHR ci={.sType=VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,.window=state.window};
+        VkResult r=create?create(instance,&ci,surface_allocator,&surface):VK_ERROR_EXTENSION_NOT_PRESENT;
+        if(r!=VK_SUCCESS){
+            surface=VK_NULL_HANDLE;release_surface_window();pthread_mutex_unlock(&lock);
+            fprintf(stderr,"[vk-direct] 【红】窗口重建：vkCreateAndroidSurfaceKHR=%d\n",(int)r);
+            return 0;
+        }
+    }
+    pthread_mutex_lock(&wsi_mutex);
+    int ok=1;unsigned rebuilt=0;
+    for(unsigned j=0;j<4;j++){
+        struct vi_chain *c=&vi_chains[j];
+        if(!c->live||!c->detached)continue;
+        VkResult r=vi_attach_native(c,surface,VK_NULL_HANDLE);
+        if(r==VK_SUCCESS){
+            rebuilt++;
+            fprintf(stderr,"[vk-direct] 窗口重建：交换链 %u 宿主 %u 图 %ux%u，等比区域 %d,%d %ux%u\n",j,c->host_count,
+                c->host_extent.width,c->host_extent.height,c->destination.offset.x,c->destination.offset.y,
+                c->destination.extent.width,c->destination.extent.height);
+        }else{ok=0;fprintf(stderr,"[vk-direct] 【红】窗口重建：交换链 %u 重建失败 VkResult %d\n",j,(int)r);}
+    }
+    if(rebuilt)pthread_cond_broadcast(&wsi_changed);
+    pthread_mutex_unlock(&wsi_mutex);
+    pthread_mutex_unlock(&lock);
+    if(rebuilt)atomic_fetch_add(&window_reattaches,1);
+    return ok;
+}
+// 客体问 surface 能力 / 格式 / 呈现模式：换成当前宿主 surface 问；窗口撤销期间回上一次问到的结果（客体此时已冻结，少见）。
+static VkSurfaceCapabilitiesKHR cached_caps; static int cached_caps_valid;
+static VkSurfaceFormatKHR cached_formats[64]; static uint32_t cached_format_count; static int cached_formats_valid;
+static VkPresentModeKHR cached_modes[16]; static uint32_t cached_mode_count; static int cached_modes_valid;
+static VkSurfaceKHR host_surface_for(VkSurfaceKHR s) {
+    pthread_mutex_lock(&lock);VkSurfaceKHR h=s==GUEST_SURFACE?surface:s;pthread_mutex_unlock(&lock);return h;
+}
+static VkResult copy_cached(const void *src,uint32_t n,size_t size,uint32_t *count,void *out){
+    if(!out){*count=n;return VK_SUCCESS;}
+    uint32_t w=*count<n?*count:n;memcpy(out,src,(size_t)w*size);*count=w;return w<n?VK_INCOMPLETE:VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL surface_formats(VkPhysicalDevice p,VkSurfaceKHR s,uint32_t *count,VkSurfaceFormatKHR *out){
+    if(!count)return VK_ERROR_INITIALIZATION_FAILED;
+    VkSurfaceKHR h=host_surface_for(s);
+    if(!h)return cached_formats_valid?copy_cached(cached_formats,cached_format_count,sizeof *cached_formats,count,out):VK_ERROR_SURFACE_LOST_KHR;
+    VkResult r=((PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)raw("vkGetPhysicalDeviceSurfaceFormatsKHR"))(p,h,count,out);
+    if(r==VK_SUCCESS && out && *count<=64){memcpy(cached_formats,out,*count*sizeof *out);cached_format_count=*count;cached_formats_valid=1;}
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL surface_present_modes(VkPhysicalDevice p,VkSurfaceKHR s,uint32_t *count,VkPresentModeKHR *out){
+    if(!count)return VK_ERROR_INITIALIZATION_FAILED;
+    VkSurfaceKHR h=host_surface_for(s);
+    if(!h)return cached_modes_valid?copy_cached(cached_modes,cached_mode_count,sizeof *cached_modes,count,out):VK_ERROR_SURFACE_LOST_KHR;
+    VkResult r=((PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)raw("vkGetPhysicalDeviceSurfacePresentModesKHR"))(p,h,count,out);
+    if(r==VK_SUCCESS && out && *count<=16){memcpy(cached_modes,out,*count*sizeof *out);cached_mode_count=*count;cached_modes_valid=1;}
+    return r;
 }
 
 // Instance / surface / device lifetime calls hold `lock` across the driver and
@@ -613,7 +743,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL acquire_next_image(VkDevice d, VkSwapchain
     return bridge_vkAcquireNextImageKHR(d,chain,timeout,semaphore,fence,index);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL surface_capabilities(VkPhysicalDevice p, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *out) {
-    VkResult r = ((PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)raw("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))(p, s, out);
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    VkSurfaceKHR h = host_surface_for(s);
+    if (!h) { if (!cached_caps_valid) return VK_ERROR_SURFACE_LOST_KHR; *out = cached_caps; return VK_SUCCESS; }
+    VkResult r = ((PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)raw("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))(p, h, out);
     if (r == VK_SUCCESS) fprintf(stderr, "[vk-direct] surface caps: min=%u max=%u extent=%ux%u minExtent=%ux%u maxExtent=%ux%u\n",
         out->minImageCount, out->maxImageCount, out->currentExtent.width, out->currentExtent.height,
         out->minImageExtent.width, out->minImageExtent.height, out->maxImageExtent.width, out->maxImageExtent.height);
@@ -621,10 +754,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL surface_capabilities(VkPhysicalDevice p, V
         if(!maintenance_device)return error("VI requires swapchain maintenance1",VK_ERROR_FEATURE_NOT_PRESENT);
         VkSurfaceCapabilitiesKHR native=*out;r=s2a_vi_capabilities(&native,out);
     }
+    if(r==VK_SUCCESS){cached_caps=*out;cached_caps_valid=1;}
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL surface_support(VkPhysicalDevice p,uint32_t family,VkSurfaceKHR s,VkBool32 *supported){
-    VkResult r=((PFN_vkGetPhysicalDeviceSurfaceSupportKHR)raw("vkGetPhysicalDeviceSurfaceSupportKHR"))(p,family,s,supported);
+    if(!supported)return VK_ERROR_INITIALIZATION_FAILED;
+    VkSurfaceKHR h=host_surface_for(s);
+    VkResult r=VK_SUCCESS;
+    if(h)r=((PFN_vkGetPhysicalDeviceSurfaceSupportKHR)raw("vkGetPhysicalDeviceSurfaceSupportKHR"))(p,family,h,supported);
+    else *supported=VK_TRUE;   // 窗口撤销期间：按队列族能力答（下面只认图形队列族）
     if(r!=VK_SUCCESS||!vi_enabled||!*supported)return r;
     uint32_t n=0;((PFN_vkGetPhysicalDeviceQueueFamilyProperties)raw("vkGetPhysicalDeviceQueueFamilyProperties"))(p,&n,NULL);
     if(n>64||family>=n)return error("VI queue family unavailable",VK_ERROR_INITIALIZATION_FAILED);
@@ -792,6 +930,8 @@ static PFN_vkVoidFunction replacement(const char *name) {
     if (!strcmp(name, "vkAcquireNextImageKHR")) return (PFN_vkVoidFunction)acquire_next_image;
     if (!strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return (PFN_vkVoidFunction)surface_capabilities;
     if (!strcmp(name, "vkGetPhysicalDeviceSurfaceSupportKHR")) return (PFN_vkVoidFunction)surface_support;
+    if (!strcmp(name, "vkGetPhysicalDeviceSurfaceFormatsKHR")) return (PFN_vkVoidFunction)surface_formats;
+    if (!strcmp(name, "vkGetPhysicalDeviceSurfacePresentModesKHR")) return (PFN_vkVoidFunction)surface_present_modes;
     if (!strcmp(name, "vkQueueSubmit")) return (PFN_vkVoidFunction)queue_submit;
     if (!strcmp(name, "vkGetSwapchainImagesKHR")) return (PFN_vkVoidFunction)get_swapchain_images;
     if (!strcmp(name, "vkDestroySwapchainKHR")) return (PFN_vkVoidFunction)destroy_swapchain;
@@ -968,6 +1108,7 @@ int s2a_android_vk_terminal_drain(void){
         if(!destroy){terminal_error=ENOSYS;pthread_mutex_unlock(&lock);return ENOSYS;}
         destroy(instance,surface,surface_allocator);surface=VK_NULL_HANDLE;release_surface_window();
     }
+    guest_surface_live=0;window_api=NULL;
     fprintf(stderr,"[vk-direct] 终止清场：销毁 instance\n");
     if(instance){((PFN_vkDestroyInstance)raw("vkDestroyInstance"))(instance,instance_allocator);instance=VK_NULL_HANDLE;}
     if(terminal_scratch_left()){terminal_error=EBUSY;pthread_mutex_unlock(&lock);return EBUSY;}
