@@ -767,3 +767,4 @@
 20261218-1547-tbuf-pool-array.patch
 20261218-1407-tbuf-pool-nonuniform-cap.patch
 20261218-2232-save-meta-orphan-sweep.patch
+20261218-1417-shader-u64-atomic.patch

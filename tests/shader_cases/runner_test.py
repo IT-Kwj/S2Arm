@@ -42,6 +42,10 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(encode('MOV32I R3 42'),0x0100000002a7f003)
         self.assertEqual(encode('LDG32 R2 R0 0'),0xeed4200000070002)
         self.assertEqual(encode('STG32 R2 R0 4'),0xeedc200000470002)
+        # InstRed: Rb 7:0, Ra 15:8, PT 18:16, size 22:20 (U64 = 2, S64 = 5), op 25:23 (ADD = 0, XOR = 7), imm20 47:28, .E bit 48
+        self.assertEqual(encode('RED.E.ADD.U64 R0 16 R4'),0xebf9000100270004)
+        self.assertEqual(encode('RED.E.XOR.U64 R0 48 R4'),0xebf9000303a70004)
+        self.assertEqual(encode('RED.E.ADD.S64 R0 24 R6'),0xebf9000180570006)
     def test_iadd_carry_encoding(self):
         # InstIaddR: .PO is AvgMode 3, .CC is bit 47, and .X is bit 43.
         self.assertEqual(encode('IADD.PO.CC R8 R2 R3'), 0x5c13800000370208)

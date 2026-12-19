@@ -35542,3 +35542,4 @@ key	347ff452181a2fa7	faec71492b1e922d
 key	347ff452181a2fa7	fb1e19b7fde5d6fe
 step	347ff452181a2fa7	5e8e9caeb8130582	1	整池纹素缓冲回退（#2662）：追不到槽的纹理缓冲句柄在直连图形阶段声明浮点类、不查伪句柄格式；取槽 / 句柄时跳过整池回退的伪句柄（SNORM 换算不再拿伪句柄查格式）。苹果侧 1 款 21029 键新旧各翻一遍，变化 0 键。
 step	5e8e9caeb8130582	cf1f01a4c7e19054	2	整池纹素缓冲回退补能力声明：非一致索引的纹素缓冲数组改声明 UniformTexelBufferArrayNonUniformIndexing（只动 SPIR-V 生成，安卓端产物里带整池纹素缓冲的键会变）。苹果侧 2 款 13624 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫
+step	cf1f01a4c7e19054	264867feb1e4cf12	1	Maxwell / Ampere 64 位原子 RED / ATOM / ATOMG / ATOMS 的 U64/S64 归约：Add 两字带进位、And / Or / Xor 两字分别做（#2750，#3300 接手）；Min / Max / Exch 仍保留原日志。苹果侧 1 款 8881 键新旧各翻一遍，变了 0 键
