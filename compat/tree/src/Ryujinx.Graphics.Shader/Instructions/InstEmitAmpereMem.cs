@@ -396,8 +396,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             AmpereOp x = new(context.CurrOp);
             (Operand lo, Operand hi) = AGlobalAddress(context, x, 90, 64, 0);
+            AtomOp op = (AtomOp)x.Bits(87, 90);
+            AtomSize size = (AtomSize)x.Bits(73, 76);
 
-            EmitAtomicOp(context, StorageKind.GlobalMemory, (AtomOp)x.Bits(87, 90), (AtomSize)x.Bits(73, 76), lo, hi, Register(x.Rb, RegisterType.Gpr));
+            if (Is64BitAtomic(size))
+            {
+                EmitAtomicOp64(context, StorageKind.GlobalMemory, op, size, lo, hi, AGpr(x.Rb), AGpr(x.Rb + 1));
+                return;
+            }
+
+            EmitAtomicOp(context, StorageKind.GlobalMemory, op, size, lo, hi, Register(x.Rb, RegisterType.Gpr));
         }
 
         // S2Arm 11-04: ATOMG.CAS Rd, [Ra + offset], Rb, Rc (0x3a9; Zelda: Ocarina of Time's compute shaders, 6 of 41,470): compare-and-swap on global memory, the compare value in Rb (32..40),
@@ -425,8 +433,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             AmpereOp x = new(context.CurrOp);
             (Operand lo, Operand hi) = AGlobalAddress(context, x, 70, 64, 0);
+            AtomOp op = (AtomOp)x.Bits(87, 91);
+            AtomSize size = (AtomSize)x.Bits(73, 76);
 
-            Operand res = EmitAtomicOp(context, StorageKind.GlobalMemory, (AtomOp)x.Bits(87, 91), (AtomSize)x.Bits(73, 76), lo, hi, Register(x.Rb, RegisterType.Gpr));
+            if (Is64BitAtomic(size))
+            {
+                (Operand resLow, Operand resHigh) = EmitAtomicOp64(context, StorageKind.GlobalMemory, op, size, lo, hi, AGpr(x.Rb), AGpr(x.Rb + 1));
+                ASetPair(context, x.Rd, resLow, resHigh);
+                return;
+            }
+
+            Operand res = EmitAtomicOp(context, StorageKind.GlobalMemory, op, size, lo, hi, Register(x.Rb, RegisterType.Gpr));
 
             ASet(context, x, res);
         }
@@ -518,15 +535,33 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand offset = context.ShiftRightU32(context.IAdd(ALocalAddress(context, x, 64), Const((int)x.SignedField(40, 64))), Const(2));
             Operand id = Const(context.ResourceManager.SharedMemoryId);
+            AtomSize size = (AtomSize)x.Bits(73, 76);
 
             if (one)
             {
-                EmitAtomicOp(context, StorageKind.SharedMemory, AtomOp.Add, (AtomSize)x.Bits(73, 76), id, offset, Const(1));
+                if (Is64BitAtomic(size))
+                {
+                    EmitAtomicOp64(context, StorageKind.SharedMemory, AtomOp.Add, size, id, offset, Const(1), Const(0));
+                }
+                else
+                {
+                    EmitAtomicOp(context, StorageKind.SharedMemory, AtomOp.Add, size, id, offset, Const(1));
+                }
+
+                return;
+            }
+
+            AtomOp op = (AtomOp)x.Bits(87, 91);
+
+            if (Is64BitAtomic(size))
+            {
+                (Operand resLow, Operand resHigh) = EmitAtomicOp64(context, StorageKind.SharedMemory, op, size, id, offset, AGpr(x.Rb), AGpr(x.Rb + 1));
+                ASetPair(context, x.Rd, resLow, resHigh);
                 return;
             }
 
             Operand value = x.Rb >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(x.Rb, RegisterType.Gpr);
-            Operand res = EmitAtomicOp(context, StorageKind.SharedMemory, (AtomOp)x.Bits(87, 91), (AtomSize)x.Bits(73, 76), id, offset, value);
+            Operand res = EmitAtomicOp(context, StorageKind.SharedMemory, op, size, id, offset, value);
 
             ASet(context, x, res);
         }

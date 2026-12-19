@@ -17,6 +17,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             (Operand addrLow, Operand addrHigh) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, sOffset);
 
+            if (Is64BitAtomic(op.Size))
+            {
+                (Operand low, Operand high) = GetGprPair(op.SrcB);
+                (Operand resLow, Operand resHigh) = EmitAtomicOp64(context, StorageKind.GlobalMemory, op.Op, op.Size, addrLow, addrHigh, low, high);
+                SetGprPair(context, op.Dest, resLow, resHigh);
+                return;
+            }
+
             Operand value = GetSrcReg(context, op.SrcB);
 
             Operand res = EmitAtomicOp(context, StorageKind.GlobalMemory, op.Op, op.Size, addrLow, addrHigh, value);
@@ -69,8 +77,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             offset = context.IAdd(offset, Const(sOffset));
 
-            Operand value = GetSrcReg(context, op.SrcB);
-
             AtomSize size = op.AtomsSize switch
             {
                 AtomsSize.S32 => AtomSize.S32,
@@ -80,6 +86,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             };
 
             Operand id = Const(context.ResourceManager.SharedMemoryId);
+
+            if (Is64BitAtomic(size))
+            {
+                (Operand low, Operand high) = GetGprPair(op.SrcB);
+                (Operand resLow, Operand resHigh) = EmitAtomicOp64(context, StorageKind.SharedMemory, op.AtomOp, size, id, offset, low, high);
+                SetGprPair(context, op.Dest, resLow, resHigh);
+                return;
+            }
+
+            Operand value = GetSrcReg(context, op.SrcB);
             Operand res = EmitAtomicOp(context, StorageKind.SharedMemory, op.AtomOp, size, id, offset, value);
 
             context.Copy(GetDest(op.Dest), res);
@@ -165,6 +181,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             (Operand addrLow, Operand addrHigh) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, op.Imm20);
 
+            if (Is64BitAtomic(op.RedSize))
+            {
+                (Operand low, Operand high) = GetGprPair(op.SrcB);
+                EmitAtomicOp64(context, StorageKind.GlobalMemory, (AtomOp)op.RedOp, op.RedSize, addrLow, addrHigh, low, high);
+                return;
+            }
+
             EmitAtomicOp(context, StorageKind.GlobalMemory, (AtomOp)op.RedOp, op.RedSize, addrLow, addrHigh, GetDest(op.SrcB));
         }
 
@@ -227,6 +250,117 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 return value;
             }
+        }
+
+        private static bool Is64BitAtomic(AtomSize type)
+        {
+            return type is AtomSize.U64 or AtomSize.S64;
+        }
+
+        private static (Operand Low, Operand High) GetGprPair(int reg)
+        {
+            Operand low = reg >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(reg, RegisterType.Gpr);
+            int highIndex = reg | 1;
+            Operand high = highIndex >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(highIndex, RegisterType.Gpr);
+
+            return (low, high);
+        }
+
+        private static void SetGprPair(EmitterContext context, int rd, Operand low, Operand high)
+        {
+            if (rd < RegisterConsts.RegisterZeroIndex)
+            {
+                context.Copy(Register(rd, RegisterType.Gpr), low);
+            }
+
+            int highIndex = rd | 1;
+
+            if (highIndex < RegisterConsts.RegisterZeroIndex)
+            {
+                context.Copy(Register(highIndex, RegisterType.Gpr), high);
+            }
+        }
+
+        // 32 位 IR 的 64 位原子拆成两个 32 位原子：全局内存的第二字是地址 + 4（带进位），共享内存是字下标 + 1。
+        private static (Operand Low, Operand High) GetSecondWordAddress(
+            EmitterContext context,
+            StorageKind storageKind,
+            Operand e0,
+            Operand e1)
+        {
+            if (storageKind == StorageKind.GlobalMemory)
+            {
+                Operand low = context.IAdd(e0, Const(4));
+                Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(low, e0), Const(1), Const(0));
+                Operand high = context.IAdd(e1, carry);
+
+                return (low, high);
+            }
+
+            return (e0, context.IAdd(e1, Const(1)));
+        }
+
+        // S2Arm（#2750）：Maxwell RED / ATOM / ATOMS 与 Ampere RED / ATOMG / ATOMS 的 64 位归约。
+        //   32 位 IR 没有 64 位原子：Add 的低字加完把进位加到高字，并发加的进位之和等于 64 位和的进位，最终 64 位结果准确；
+        //   And / Or / Xor 两字独立，最终结果同样准确。ATOM 返回的本线程旧值在无并发时准确，并发时高低字不保证来自同一时刻。
+        //   Min / Max / Exch 不能拆成两个 32 位原子还保持 64 位语义，保留原有日志。
+        private static (Operand Low, Operand High) EmitAtomicOp64(
+            EmitterContext context,
+            StorageKind storageKind,
+            AtomOp op,
+            AtomSize type,
+            Operand e0,
+            Operand e1,
+            Operand valueLow,
+            Operand valueHigh)
+        {
+            switch (op)
+            {
+                case AtomOp.Add:
+                    {
+                        Operand oldLow = context.AtomicAdd(storageKind, e0, e1, valueLow);
+                        Operand newLow = context.IAdd(oldLow, valueLow);
+                        Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(newLow, oldLow), Const(1), Const(0));
+                        (Operand highLow, Operand highHigh) = GetSecondWordAddress(context, storageKind, e0, e1);
+                        Operand oldHigh = context.AtomicAdd(storageKind, highLow, highHigh, context.IAdd(valueHigh, carry));
+
+                        return (oldLow, oldHigh);
+                    }
+                case AtomOp.And:
+                    {
+                        Operand oldLow = context.AtomicAnd(storageKind, e0, e1, valueLow);
+                        (Operand highLow, Operand highHigh) = GetSecondWordAddress(context, storageKind, e0, e1);
+                        Operand oldHigh = context.AtomicAnd(storageKind, highLow, highHigh, valueHigh);
+
+                        return (oldLow, oldHigh);
+                    }
+                case AtomOp.Or:
+                    {
+                        Operand oldLow = context.AtomicOr(storageKind, e0, e1, valueLow);
+                        (Operand highLow, Operand highHigh) = GetSecondWordAddress(context, storageKind, e0, e1);
+                        Operand oldHigh = context.AtomicOr(storageKind, highLow, highHigh, valueHigh);
+
+                        return (oldLow, oldHigh);
+                    }
+                case AtomOp.Xor:
+                    {
+                        Operand oldLow = context.AtomicXor(storageKind, e0, e1, valueLow);
+                        (Operand highLow, Operand highHigh) = GetSecondWordAddress(context, storageKind, e0, e1);
+                        Operand oldHigh = context.AtomicXor(storageKind, highLow, highHigh, valueHigh);
+
+                        return (oldLow, oldHigh);
+                    }
+                case AtomOp.Min:
+                case AtomOp.Max:
+                case AtomOp.Exch:
+                    context.TranslatorContext.GpuAccessor.Log($"Invalid reduction type: {type}.");
+                    break;
+                default:
+                    context.TranslatorContext.GpuAccessor.Log($"Invalid atomic operation: {op}.");
+                    break;
+            }
+
+            return (Const(0), Const(0));
         }
 
         private static Operand EmitAtomicOp(
