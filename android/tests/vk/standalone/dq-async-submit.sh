@@ -71,6 +71,16 @@ for mode in fault fault-lost; do
     fi
     grep '^dq-async-submit ' "$log"
 done
+# 慢 begin 档：注入的失败先于后面几段 begin 到达（机器忙时的真实时序，12-19 main 0dbdfb6e5 门禁红过一次），
+#   begin 回 E_FAILED、后面的段不交；必须真走到这条路（交了的段 < 4），回调数按实际交了的段算
+for mode in fault fault-lost; do
+    log="$out/${mode}-dq1-slowbegin.log"
+    S2A_TEST_DQ_ASYNC_SLOW_BEGIN=1 timeout 60 "$out/test" "$mode" 1 > "$log" 2>&1 || { cat "$log"; exit 1; }
+    if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi
+    c=$(sed -n 's/.*committed=\([0-9]*\)（慢 begin 档）.*/\1/p' "$log")
+    [ -n "$c" ] && [ "$c" -lt 4 ] || { cat "$log"; echo "【红】慢 begin 档没走到 begin 先失败（committed=${c:-无}，期望 < 4）"; exit 1; }
+    grep '^dq-async-submit ' "$log"
+done
 
 # 并发 g_mu <-> vk_dq_drain() AB-BA 死锁压测（15 秒严格限时）
 log="$out/abba-dq1.log"
