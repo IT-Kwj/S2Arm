@@ -985,6 +985,23 @@ static void test_land_on_read(void) {
     size_t got5 = count_of(memory + o5, 16384, 0x5A); n0 = land_total(); clear_rgba8(&a5, 64, 64, 0x44, 5660); tick(5661); tick(5700);
     CHECK(got5 == 16384 && nvn_dirty_lw_hit(memory + o5, 16384) && land_total() == n0, "⑪h 存档前落好 0x5A %zu 个（期望 16384）、之后再写又压住、落回 +%llu（期望 0）", got5, (unsigned long long)(land_total() - n0));
     API(nvnTextureFinalize)(&a5);
+    // ⑪m 读过的贴图（按轮主动落回）两轮之间游戏写一个字节（GPW-PAGE）：Switch 上 GPU 写在前、游戏写在后——字节 7 是游戏的 9，同页其余 16383 字节是 GPU 第二次写的 0x67。
+    //   原先这页记成「CPU 写过」、以后都不落，其余字节一直停在上一轮落的 0x66。读不拦：两轮之间游戏读到的仍是上一轮落好的 0x66、不触发落回。
+    //   撤掉修法（不挂写陷阱）：其余字节停在 0x66，本条红
+    { const size_t o9 = 15u << 20; memset(memory + o9, 0, 16384); NVNtexture a9 = {0}; API(nvnTextureBuilderSetSize2D)(&b, 64, 64); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o9); REQUIRE(API(nvnTextureInitialize)(&a9, &b));
+      clear_rgba8(&a9, 64, 64, 0x5A, 5800); tick(5801); uint8_t r0 = game_rd(memory + o9 + 100);   // 第一次读：按读落回，之后算读过
+      clear_rgba8(&a9, 64, 64, 0x66, 5810); tick(5811); size_t c66 = count_of(memory + o9, 16384, 0x66);   // 读过的：这帧主动落
+      uint64_t lv[NVN_LW_ST_N]; nvn_dirty_lw_stats(lv); const uint64_t ww0 = lv[NVN_LW_WO_WAIT];
+      clear_rgba8(&a9, 64, 64, 0x67, 5812); tick(5813); int wo = nvn_dirty_lw_hit(memory + o9, 16384);   // 冷却期：不落，挂写陷阱
+      n0 = land_total(); uint8_t r1 = game_rd(memory + o9 + 200); uint64_t rl = land_total() - n0;
+      { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, memory + o9 + 7)); pthread_join(t, NULL); }
+      nvn_be_land_drain(); size_t c67 = count_of(memory + o9, 16384, 0x67); nvn_dirty_lw_stats(lv);
+      CHECK(r0 == 0x5A && c66 == 16384 && wo && r1 == 0x66 && rl == 0 && memory[o9 + 7] == 9 && c67 == 16383 && lv[NVN_LW_WO_WAIT] == ww0 + 1,
+            "⑪m 读过的贴图两轮之间写 1 字节：先读 %#x / 主动落 0x66 %zu（期望 0x5a / 16384）；挂写陷阱 %d、两轮间读 %#x 落 %llu（期望 1 / 0x66 / 0）；写后字节 7 = %u、0x67 %zu 个（期望 9 / 16383）、写陷阱等 %llu 次（期望 1）",
+            r0, c66, wo, r1, (unsigned long long)rl, memory[o9 + 7], c67, (unsigned long long)(lv[NVN_LW_WO_WAIT] - ww0));
+      tick(5850); clear_rgba8(&a9, 64, 64, 0x68, 5851); tick(5852); tick(5900);   // 之后照常：下一轮主动落、写陷阱内容落好后摘掉
+      CHECK(count_of(memory + o9, 16384, 0x68) == 16384 && !nvn_dirty_lw_hit(memory + o9, 16384), "⑪m 之后照常主动落：0x68 %zu 个（期望 16384）、写陷阱已摘 %d（期望 1）", count_of(memory + o9, 16384, 0x68), !nvn_dirty_lw_hit(memory + o9, 16384));
+      API(nvnTextureFinalize)(&a9); }
     // ⑪g 负对照：关掉（DM_NVN_LAND_EAGER=0）时没有陷阱、也不落，直接读到旧的 0 —— 证明上面读到的内容确实来自这条路
     g_eager_off = 1; const size_t o4 = o3 + 0x40000; API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o4); memset(memory + o4, 0, 16384);
     NVNtexture a4 = {0}; REQUIRE(API(nvnTextureInitialize)(&a4, &b)); clear_rgba8(&a4, 64, 64, 0x5A, 5750); tick(5751);

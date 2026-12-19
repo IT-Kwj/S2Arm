@@ -108,6 +108,17 @@ int main(void) {
       int fd[2]; CK(!pipe(fd), "⑨ 管道"); errno = 0; CK(write(fd[1], g_m + 41 * pg, 1) < 0 && errno == EFAULT, "⑨ 段内仍不可访问"); CK(nvn_dirty_lw_arm(g_m + 40 * pg, 4 * pg, 91) == 0, "⑨ 含不可访问页：拒绝武装"); mprotect(g_m + 41 * pg, pg, PROT_READ | PROT_WRITE); close(fd[0]); close(fd[1]); }
     // ⑩ 游戏写（只写 1 字节）：先落完，其余字节是 GPU 的内容
     { arm(0, 100, 50 * pg, pg, 0x5A); CK(nvn_dirty_lw_arm(g_m + 50 * pg, pg, 100) == 1, "⑩ 武装"); g_m[50 * pg + 1] = 7; CK(g_m[50 * pg] == 0x5A && g_m[50 * pg + 1] == 7 && g_last_ev == NVN_LW_EV_WRITE, "⑩ 写一个字节：旁边 %#x（期望 0x5a）", g_m[50 * pg]); }
+    // ⑫ 写陷阱（GPW-PAGE）：读不拦、照读游戏内存现有字节、不落；写 1 字节先落完整段再放行——其余字节是 GPU 的内容，写的那个字节是游戏的
+    { arm(0, 120, 54 * pg, 2 * pg, 0x6B); CK(nvn_dirty_lw_arm_wo(g_m + 54 * pg, 2 * pg, 120) == 1, "⑫ 武装写陷阱"); int s0 = g_served; uint64_t w0 = st(NVN_LW_WO_WAIT);
+      volatile uint8_t v = g_m[54 * pg + 3]; ms(40); CK(v == 0x11 && g_served == s0 && nvn_dirty_lw_armed(120), "⑫ 读不拦：读到 %#x（期望 0x11）、落 %d 次（期望 0）、仍武装", v, g_served - s0);
+      g_m[55 * pg + 7] = 9;
+      CK(g_m[55 * pg + 7] == 9 && g_m[55 * pg] == 0x6B && g_m[54 * pg] == 0x6B && g_m[55 * pg + 8] == 0x6B, "⑫ 写一个字节：该字节 %#x（期望 9）、同页旁边 %#x 与另一页 %#x（期望 0x6b）", g_m[55 * pg + 7], g_m[55 * pg], g_m[54 * pg]);
+      CK(g_served == s0 + 1 && g_last_ev == NVN_LW_EV_WRITE && !nvn_dirty_lw_armed(120), "⑫ 落 1 次、来由 = 写（得 %d 次、%d）、已解除", g_served - s0, g_last_ev);
+      uint64_t h[NVN_LW_WO_HN], hs = 0; nvn_dirty_lw_wo_hist(h); for (int i = 0; i < NVN_LW_WO_HN; i++) hs += h[i];
+      CK(st(NVN_LW_WO_WAIT) == w0 + 1 && hs == 1 && h[14] == 1, "⑫ 写陷阱等待记 1 次、落在 [16384, 32768) 微秒桶（落回线程睡 20 毫秒）：次数 %llu、桶和 %llu、第 14 桶 %llu",
+         (unsigned long long)(st(NVN_LW_WO_WAIT) - w0), (unsigned long long)hs, (unsigned long long)h[14]);
+      CK(nvn_dirty_lw_arm(g_m + 54 * pg, pg, 121) == 1 && nvn_dirty_lw_arm_wo(g_m + 54 * pg, 2 * pg, 122) == 0 && nvn_dirty_lw_armed(121), "⑫ 写陷阱不并掉里面的读陷阱（会把读放开）");
+      nvn_dirty_lw_release(121); }
     // ⑪ 别名映射解除 2 秒后放掉、槽可再用；池注销时陷阱解除
     { ms(2100); nvn_dirty_lw_reap(); CK(nvn_dirty_lw_arm(g_m + 52 * pg, pg, 110) == 1 && st(NVN_LW_ARMED) == 1, "⑪ 再武装，在册 %llu（期望 1）", (unsigned long long)st(NVN_LW_ARMED)); nvn_dirty_remove_range(g_m); CK(g_m[52 * pg] == 0x11 && !nvn_dirty_lw_armed(110), "⑪ 池注销：陷阱解除"); }
     g_stop = 1; pthread_join(th, NULL);

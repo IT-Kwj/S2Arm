@@ -584,7 +584,7 @@ static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
 // 武装过的页登记进 g_rw_seen：另一线程刚解除、本线程的缺页已在路上时，靠它认出来并重执行，不当成崩溃。
 enum { RW_N = 96, RW_SEEN = 4096, RW_WAIT_US = 100000 };
 typedef struct { _Atomic int st; uintptr_t lo, hi; range_t *r; uint64_t fence;   // st：0 空 1 占位 2 武装 3 解除中 4 已解除、别名映射待放（只有 lw）
-    int lw; _Atomic int req, ev; uint8_t *alias; uint64_t off; _Atomic uintptr_t tlo, thi; } rw_t;   // lw = 1：落回读陷阱（nvn_dirty_lw_*）；req：0 没人要 1 要落回 2 已有人在落；ev：谁要的（NVN_LW_EV_*）；alias：同物理页的可读写映射；off：解除时刻
+    int lw, wo; _Atomic int req, ev; uint8_t *alias; uint64_t off; _Atomic uintptr_t tlo, thi; } rw_t;   // lw = 1：落回读陷阱（nvn_dirty_lw_*）；req：0 没人要 1 要落回 2 已有人在落；ev：谁要的（NVN_LW_EV_*）；alias：同物理页的可读写映射；off：解除时刻
 static rw_t g_rw[RW_N];
 static _Atomic int g_rw_on, g_rw_live, g_rw_hw;   // g_rw_hw：用过的最高槽号 + 1（扫描只到这里）
 static _Atomic uint64_t g_lw_epoch;   // 武装 / 解除一次加一：读方的别名缓存按它作废
@@ -612,7 +612,7 @@ static int rw_seen_has(uintptr_t pg) {
     }
     return 0;
 }
-// 把第 lo..hi 页按协议认领后改保护：arm = 1 设 PROT_NONE，0 按认领到的状态恢复。连续同状态的页一次 mprotect，再把状态还回去
+// 把第 lo..hi 页按协议认领后改保护：arm = 1 设 PROT_NONE，2 设只读（写陷阱），0 按认领到的状态恢复。连续同状态的页一次 mprotect，再把状态还回去
 static int rw_protect(range_t *r, uintptr_t lo, uintptr_t hi, int arm) {
     for (uintptr_t k = lo; k <= hi; ) {
         uint8_t st = atomic_load(&r->state[k]);
@@ -627,7 +627,7 @@ static int rw_protect(range_t *r, uintptr_t lo, uintptr_t hi, int arm) {
             if (!atomic_compare_exchange_strong(&r->state[e + 1], &s2, want == PG_NONE ? PG_BUSY_WRITABLE : PG_BUSY)) break;
             e++;
         }
-        const int rc = mp(r->base + (k << g_shift), (e - k + 1) << g_shift, arm ? PROT_NONE : want == PG_NONE ? PROT_READ | PROT_WRITE : PROT_READ, arm ? MP_READWAIT : MP_REARM);
+        const int rc = mp(r->base + (k << g_shift), (e - k + 1) << g_shift, arm == 2 ? PROT_READ : arm ? PROT_NONE : want == PG_NONE ? PROT_READ | PROT_WRITE : PROT_READ, arm ? MP_READWAIT : MP_REARM);
         for (uintptr_t j = k; j <= e; j++) atomic_store(&r->state[j], want);
         if (rc != 0) return 0;
         k = e + 1;
@@ -692,7 +692,8 @@ void nvn_dirty_rw_land(uint64_t fence) {   // 这次提交的回写落地前调�
 //   · 直连层自己查内容（逐页哈希、过期账）：不放开，从同物理页的另一份映射读（nvn_dirty_lw_host）。
 // 抓不到的：GPU 以外的设备直接读物理页（没有这种设备）；同一段物理页被游戏映射到别的地址再读（重映射前 nvn_dirty_lw_forget / 写前通知会先解除，重映射之后新写的不在这条保护里——有别名的范围 cnt != 1 时本来就不武装）。
 enum { LW_HOST_CAP_US = 100000 };
-static _Atomic uint64_t g_lw_st[NVN_LW_ST_N], g_lw_host_pc, g_lw_letgo_pc; static _Atomic int g_lw_red;
+static _Atomic uint64_t g_lw_st[NVN_LW_ST_N], g_lw_host_pc, g_lw_letgo_pc, g_lw_wo_h[NVN_LW_WO_HN]; static _Atomic int g_lw_red;
+void nvn_dirty_lw_wo_hist(uint64_t *out) { for (int i = 0; i < NVN_LW_WO_HN; i++) out[i] = atomic_load(&g_lw_wo_h[i]); }
 void nvn_dirty_lw_enable(void (*poke)(void), int (*backend)(void)) { g_lw_backend = backend; g_lw_poke = poke; atomic_store(&g_rw_on, g_rw_done != NULL || poke != NULL); }
 void nvn_dirty_lw_stats(uint64_t *out) { for (int i = 0; i < NVN_LW_ST_N; i++) out[i] = atomic_load(&g_lw_st[i]); out[NVN_LW_ARMED] = (uint64_t)atomic_load(&g_lw_live); out[NVN_LW_HOST_PC] = atomic_load(&g_lw_host_pc); out[NVN_LW_LETGO_PC] = atomic_load(&g_lw_letgo_pc); }
 static int lw_next(uintptr_t a, uintptr_t e, uintptr_t *lo, uintptr_t *hi) {   // [a, e) 里地址最低的那段武装着的落回陷阱（截到范围内）
@@ -735,6 +736,7 @@ static int lw_wait(rw_t *q, uint64_t id, int ev, uint64_t cap_us, uintptr_t a, u
         if (cap_us && us > cap_us) { ok = 0; atomic_store(&g_lw_letgo_pc, atomic_load(&g_lw_host_pc)); atomic_fetch_add(&g_lw_st[NVN_LW_LETGO], 1); rw_disarm(q); break; }
         struct timespec ts = {0, 20000}; nanosleep(&ts, NULL); }
     const uint64_t us = (dirty_tick() - t0) * num / den / 1000;
+    if (q->wo) { int b = 0; while (b < NVN_LW_WO_HN - 1 && (us >> b) > 1) b++; atomic_fetch_add(&g_lw_wo_h[b], 1); atomic_fetch_add(&g_lw_st[NVN_LW_WO_WAIT], 1); }   // 写陷阱：等了多久按 2 的幂分桶（算 p95）
     atomic_fetch_add(&g_lw_st[NVN_LW_WAIT_US], us); uint64_t mx = atomic_load(&g_lw_st[NVN_LW_WAIT_MAX]); while (us > mx && !atomic_compare_exchange_weak(&g_lw_st[NVN_LW_WAIT_MAX], &mx, us)) {}
     return ok;
 }
@@ -814,7 +816,7 @@ void nvn_dirty_lw_reap(void) {   // 放掉 2 秒前就解除的别名映射（�
         lw_alias_free(q); q->lw = 0; atomic_store(&q->st, 0); }
 }
 // 给 [addr, addr + len) 所在的整页设读陷阱，id 由调用方给（不重复）。已武装、完全落在里面的旧陷阱并进来（中间没有放开的空档）；只部分重叠的算失败（调用方先并成大段）。返回 1 = 武装好
-int nvn_dirty_lw_arm(const void *addr, size_t len, uint64_t id) {
+static int lw_arm_x(const void *addr, size_t len, uint64_t id, int wo) {
     if (!g_lw_poke || !len || !g_pg) return 0;
     const uintptr_t lo = (uintptr_t)addr & ~(g_pg - 1), hi = ((uintptr_t)addr + len + g_pg - 1) & ~(g_pg - 1);
     range_t *r = NULL; int cnt = 0; const int n = atomic_load(&g_nr);
@@ -822,7 +824,7 @@ int nvn_dirty_lw_arm(const void *addr, size_t len, uint64_t id) {
     int bad = cnt != 1 || lo < r->base || hi > r->end || lw_held(lo, hi);
     int old[64], no = 0;
     for (int i = 0, hw = atomic_load(&g_rw_hw); i < hw && !bad; i++) { rw_t *q = &g_rw[i]; if (atomic_load(&q->st) != 2 || q->lo >= hi || q->hi <= lo) continue;
-        if (!q->lw || q->lo < lo || q->hi > hi || no == 64) bad = 1; else old[no++] = i; }
+        if (!q->lw || q->lo < lo || q->hi > hi || no == 64 || (wo && !q->wo)) bad = 1; else old[no++] = i; }   // 写陷阱不并读陷阱（会把读放开）
     for (uintptr_t p = lo; p < hi && !bad; ) {   // 没被旧陷阱盖着的部分核保护
         uintptr_t l, h; if (!lw_next(p, hi, &l, &h)) l = h = hi;
         if (l > p && !lw_prot_ok(r, p, l)) bad = 1;
@@ -832,22 +834,25 @@ int nvn_dirty_lw_arm(const void *addr, size_t len, uint64_t id) {
     if (!bad && vm_protect(mach_task_self(), al, hi - lo, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) bad = 1;
     rw_t *q = bad ? NULL : rw_slot();
     if (!q) { if (al) vm_deallocate(mach_task_self(), al, hi - lo); atomic_fetch_add(&g_lw_st[NVN_LW_SKIP], 1); return 0; }
-    q->lo = lo; q->hi = hi; q->r = r; q->fence = id; q->lw = 1; q->alias = (uint8_t *)al; atomic_store(&q->req, 0); atomic_store(&q->ev, 0); atomic_store(&q->tlo, UINTPTR_MAX); atomic_store(&q->thi, 0);
+    q->lo = lo; q->hi = hi; q->r = r; q->fence = id; q->lw = 1; q->wo = wo; q->alias = (uint8_t *)al; atomic_store(&q->req, 0); atomic_store(&q->ev, 0); atomic_store(&q->tlo, UINTPTR_MAX); atomic_store(&q->thi, 0);
     for (uintptr_t p = lo; p < hi; p += g_pg) rw_seen_add(p);
     atomic_fetch_add(&g_rw_live, 1); atomic_fetch_add(&g_lw_live, 1);
     atomic_store(&q->st, 2); atomic_fetch_add(&g_lw_epoch, 1);   // 先公布再改保护：缺页的人总能查到槽
-    const int ok = rw_protect(r, (lo - r->base) >> g_shift, (hi - 1 - r->base) >> g_shift, 1);
+    const int ok = rw_protect(r, (lo - r->base) >> g_shift, (hi - 1 - r->base) >> g_shift, wo ? 2 : 1);
     for (int i = 0; i < no; i++) { rw_t *o = &g_rw[old[i]]; int two = 2;   // 旧陷阱并掉：页已经归新槽管，不恢复保护。有人正等它的，转到新槽上要
         if (!atomic_compare_exchange_strong(&o->st, &two, 3)) continue;
         if (atomic_load(&o->req)) { lw_touch(q, atomic_load(&o->tlo), atomic_load(&o->thi)); atomic_fetch_or(&q->ev, atomic_load(&o->ev)); atomic_store(&q->req, 1); g_lw_poke(); }
         rw_off(o); }
     if (!ok || lw_held(lo, hi)) { rw_disarm(q); atomic_fetch_add(&g_lw_st[NVN_LW_SKIP], 1); return 0; }   // 设好之后再查一遍有没有服务正拿着
-    atomic_fetch_add(&g_lw_st[NVN_LW_ARM], 1);
+    atomic_fetch_add(&g_lw_st[wo ? NVN_LW_WO_ARM : NVN_LW_ARM], 1);
     return 1;
 }
+int nvn_dirty_lw_arm(const void *addr, size_t len, uint64_t id) { return lw_arm_x(addr, len, id, 0); }
+int nvn_dirty_lw_arm_wo(const void *addr, size_t len, uint64_t id) { return lw_arm_x(addr, len, id, 1); }
 #else
 void nvn_dirty_lw_reap(void) {}
-int nvn_dirty_lw_arm(const void *addr, size_t len, uint64_t id) { (void)addr; (void)len; (void)id; return 0; }   // 安卓 / 鸿蒙回放层另有自己的落回，不用这条
+int nvn_dirty_lw_arm(const void *addr, size_t len, uint64_t id) { (void)addr; (void)len; (void)id; return 0; }
+int nvn_dirty_lw_arm_wo(const void *addr, size_t len, uint64_t id) { (void)addr; (void)len; (void)id; return 0; }   // 安卓 / 鸿蒙回放层另有自己的落回，不用这条
 #endif
 // 缺页现场的 pc：判断是游戏代码（要等）还是宿主代码（只解除）。读不到 pc 按游戏代码保守处理。
 // module_of 在宿主单测里没有实现：按弱引用声明，缺实现时指针为空，一律当游戏代码（保守等，不读旧值）。
