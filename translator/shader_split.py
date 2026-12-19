@@ -583,16 +583,46 @@ def mtarc_shaders(d, label, out):
 SCNE, ZSTD_MAGIC = b'SCNE', bytes.fromhex('28b52ffd')
 BIG = 128 << 20   # plain files above this are scanned through mmap (scan_file); the same threshold as graphics/tools/shbake/nxsh_extract.py BIG
 
-class Mapped(mmap.mmap):
+CHUNK = 64 << 20   # one_pass 一块的大小：块内各标记逐个 find 时页已在内存，整份文件只从盘上读一遍
+
+def _needles():
+    """scan_plain / scan_blob 对整份大文件问「有没有」的全部标记（判这份文件要不要细读）。要加新标记就加在这里，否则那个标记照旧单独扫一遍"""
+    return (UE3_DNBC, b'BNSH\0\0\0\0', b'BAHS', ns2.CTL_MAGIC + ns2.CTL_VERSION, b'Yaz0', b'\x91\x68\x86\x19', MGFX)
+
+def one_pass(d, needles):
+    """大文件里有哪些标记：按 CHUNK 分块、整份只读一遍（块与块重叠最长标记长 - 1，跨块边界的标记照样认得），返回在的那些。
+    原先 scan_plain 对 Mapped 逐个 `x in d`，没有命中的文件每个标记各从头扫一遍整份：一款 CRI 中间件游戏 13.6 GB 的 CPK
+    七八遍，内存装不下整份时每遍都重新读盘（#3323 鸿蒙手机：「直连抽取 0/4」57 分钟不动；MateBook 32 GB 内存 400 秒）。
+    扫的时候按 MB 报进度（阶段「直连库·大文件扫描」，S2A_PROGRESS 由父进程环境传进工作进程）：长文件不再整段没有进度"""
+    n, over = len(d), max(len(x) for x in needles) - 1
+    left, found = list(needles), set()
+    tk = Ticker('直连库·大文件扫描', max(1, n >> 20)) if n > CHUNK else None
+    for s in range(0, n, CHUNK):
+        e = min(n, s + CHUNK + over)
+        for x in [x for x in left if d.find(x, s, e) >= 0]: found.add(x); left.remove(x)
+        if tk: tk.update(min(n, s + CHUNK) >> 20)
+        if not left: break
+    if tk: tk.update(tk.total)
+    return found
+
+class _OnePass:
+    """Mapped / MappedSpan 的「多字节包含」：问的是 _needles() 里的标记时，第一次问就 one_pass 一遍把全部标记的有无记下，之后直接查；别的内容照旧 find"""
+    def __contains__(self, x):
+        if not isinstance(x, (bytes, bytearray)): x = bytes([x])
+        x = bytes(x)
+        if x in _needles():
+            if getattr(self, '_present', None) is None: self._present = one_pass(self, _needles())
+            return x in self._present
+        return self.find(x) >= 0
+
+class Mapped(_OnePass, mmap.mmap):
     """A read-only map of a big file that the readers take like bytes. A bare mmap differs from bytes silently in two places: `b'BNSH' in m` is False even when
     m holds it (mmap's `in` only matches one byte), and iterating yields 1-byte bytes instead of ints. Slicing, len, indexing, find, re and struct already agree;
-    any other bytes method is missing and fails loudly"""
-    def __contains__(self, x): return self.find(x) >= 0 if isinstance(x, (bytes, bytearray)) else super().__contains__(x)
+    any other bytes method is missing and fails loudly. `in` for the markers scan_plain asks about reads the file once for all of them (_OnePass)"""
     def __iter__(self): return iter(memoryview(self))
 
-class MappedSpan(romfs_list._ImageSpan):
-    """镜像里起点不对齐的大文件（romfs_list.map_file 的 _ImageSpan：文件映射、下标平移）：补上 Mapped 的「多字节包含」按内容判与逐字节遍历给整数"""
-    def __contains__(self, x): return self.find(x if isinstance(x, (bytes, bytearray)) else bytes([x])) >= 0
+class MappedSpan(_OnePass, romfs_list._ImageSpan):
+    """镜像里起点不对齐的大文件（romfs_list.map_file 的 _ImageSpan：文件映射、下标平移）：补上 Mapped 的「多字节包含」按内容判（同 _OnePass）与逐字节遍历给整数"""
     def __iter__(self): return iter(memoryview(self))
 
 def map_big(path):
