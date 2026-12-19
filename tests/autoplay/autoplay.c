@@ -1159,7 +1159,7 @@ static void *ap_main(void *a) {
     // early_s（S2A_AP_EARLY_S，缺省 0 = 关）：MARK 后段全部销号、照常出帧 ≥ early_s 秒就提前收局（普查设 60，tools/census/census.sh）；没到 MARK 不受影响
     const double giveup = envd("S2A_AP_GIVEUP_S", 300), loop_s = envd("S2A_AP_LOOP_S", 120), early_s = envd("S2A_AP_EARLY_S", 0), end_left = envd("S2A_AP_END_LEFT_S", 20), vis_left = envd("S2A_AP_VIS_LEFT_S", 45);
     const int max_steps = (int)envd("S2A_AP_MAX_STEPS", 80);
-    const char *stage = "等首帧"; char fin_why[400] = ""; int marked = 0, steps = 0, replayed = 0; uint64_t t_first = 0, t_mark = 0, f_mark = 0;
+    const char *stage = "等首帧"; char fin_why[400] = ""; int marked = 0, fixed_end = 0, steps = 0, replayed = 0; uint64_t t_first = 0, t_mark = 0, f_mark = 0;
     // 等首帧（首帧前按键会把游戏弄卡）：出图停 / 墙钟按 run_left 兜底
     g_last_new_f_t = real_ns();
     // 出图帧数在涨、截图却一直拿不到（11-26：上屏取图请求被别的请求盖掉后再也不来，游戏照常出帧、自动玩家永远等首帧；即时存档恢复局的首帧兜底是 900 秒，
@@ -1192,7 +1192,19 @@ static void *ap_main(void *a) {
     // S2A_AP_PADREC_BOOT=<录手柄 tsv>[@<起始帧>]：首帧后先整段回放玩家那局录下的手柄（含导航段，按录像的上屏帧号对齐，误差 = 本局首帧帧号），放完再走常规导航 / MARK。
     //   真机定因要走到「玩家看到坏画面那一处」而自动玩家过不去某页时用（11-06 无人深空：模式页自动玩家过不去，维护者 那局的 padrec 能走进局；配 S2A_FRAME_REC=<帧>,…:<目录> 录坏帧）
     { const char *pb = getenv("S2A_AP_PADREC_BOOT"); if (pb && *pb) { stage = "回放手柄";
-        if (!padrec_play(pb, now_ns() + (uint64_t)(run_left_s() * 1e9 * tscale()))) LOG("【红】自动玩家：S2A_AP_PADREC_BOOT 没放成，照常导航"); } }
+        if (!padrec_play(pb, now_ns() + (uint64_t)(run_left_s() * 1e9 * tscale()))) LOG("【红】自动玩家：S2A_AP_PADREC_BOOT 没放成，%s", getenv("S2A_AP_FIXED") && *getenv("S2A_AP_FIXED") && strcmp(getenv("S2A_AP_FIXED"), "0") ? "固定输入局照样原地不动" : "照常导航"); } }
+    // S2A_AP_FIXED=1（固定输入局，对照局铁规：同一起点 + 同一份手柄输入、不用 AI 驾驶）：S2A_AP_PADREC_BOOT 放完（或没放成）就原地不动（全松开）到局时用完，
+    //   不转导航、不问驾驶员、不打 MARK。12-18 #2560 交替局：调用方以为录像末行 99999 能把局停在回放段，padrec_play 却按设计去掉末尾不改状态的行、放完就转常规导航——
+    //   开着驾驶员时驾驶员接着按，两臂进了不同画面；关掉驾驶员则「导航卡住」提前收局。回放段长短由录像定，之后停在哪由本开关定，不靠末行凑
+    { const char *fx = getenv("S2A_AP_FIXED"); if (fx && *fx && strcmp(fx, "0")) {
+        if (!getenv("S2A_AP_PADREC_BOOT") || !*getenv("S2A_AP_PADREC_BOOT")) LOG("【红】自动玩家：S2A_AP_FIXED 没配 S2A_AP_PADREC_BOOT，固定输入局没有输入，原地不动");
+        atomic_store(&g_mask, 0); atomic_store(&g_mask2, 0); stage = "固定输入";
+        uint64_t t_end = now_ns() + (uint64_t)(run_left_s() * 1e9 * tscale());
+        LOG("自动玩家：固定输入局，录像放完原地不动到局时用完（还剩 %.0f 秒；不导航、不问驾驶员、不打 MARK）", run_left_s());
+        while (now_ns() < t_end && (real_ns() - g_last_new_f_t) / 1e9 <= 60) { ap_sleep_us(200000); frame_tick(); }
+        if ((real_ns() - g_last_new_f_t) / 1e9 > 60) snprintf(fin_why, sizeof fin_why, "固定输入局出图停 60 秒（最后帧 %llu）", (unsigned long long)s2a_ap_frames());
+        else { snprintf(fin_why, sizeof fin_why, "固定输入局：录像放完、原地不动到局时用完"); fixed_end = 1; }
+        goto finish; } }
     lrn_load();
     if (!vision_available()) LOG("【红】自动玩家：视觉测试员不可用（%s）%s", vision_missing(), g_lrn_n ? "，只能回放学过的路线" : "");
     if (!vision_available() && !g_lrn_n) {
@@ -1448,9 +1460,9 @@ static void *ap_main(void *a) {
     }
 finish:
     atomic_store(&g_mask, 0); atomic_store(&g_mask2, 0); stage = marked ? "收局" : stage;
-    save_png(marked ? "ap_end.png" : "ap_stuck.png");
+    save_png(marked || fixed_end ? "ap_end.png" : "ap_stuck.png");
     if (!marked && g_vis_n) lrn_save(NULL);   // 没到 MARK 也存走过的前沿（11-01：银河2 / 异度3 卡住的款永远学不到，每局从头问模型）
-    if (!marked) { char w[460]; snprintf(w, sizeof w, "自动玩家没进可玩：%s", fin_why);
+    if (!marked && !fixed_end) { char w[460]; snprintf(w, sizeof w, "自动玩家没进可玩：%s", fin_why);
         if (s2a_thread_dump) { LOG("自动玩家：线程表（%s）", w); s2a_thread_dump(); } if (s2a_dump_threads) s2a_dump_threads(w); }
     uint64_t t = now_ns(), f = s2a_ap_frames();
     char path[1200]; snprintf(path, sizeof path, "%s/ap_summary.json", g_dir); FILE *o = fopen(path, "w");
