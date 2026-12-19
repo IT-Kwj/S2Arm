@@ -20,9 +20,26 @@ static void fits62(const s2a_layout *L) {
     uint64_t reg = (L->alias_base + 0x3FE00000ull + 0x1000 + GB - 1) & ~(GB - 1);
     if (reg + 62*GB > L->alias_base + L->alias_size - 0x1000) { printf("✗ 62 GiB 地址区放不下（起 %#llx）\n", (unsigned long long)reg); bad++; }
 }
+// #3099：SDK 在别名区里接连要两段 60 GiB（元数据之后按 GiB 对齐、每段前后 4 KiB 保护页，第二段在第一段之上按 GiB 对齐）
+static int fits2x60(const s2a_layout *L) {
+    uint64_t r1 = (L->alias_base + 0x3FE00000ull + 0x1000 + GB - 1) & ~(GB - 1), r2 = (r1 + 60*GB + 0x2000 + GB - 1) & ~(GB - 1);
+    return r2 + 60*GB + 0x1000 <= L->alias_base + L->alias_size;
+}
 int s2a_alias_big_tops_window(uint64_t alias_base, int alias_gb, uint64_t win_end);   // layout.c：地址空间不够这款的判据
 int main(void) {
     s2a_layout L; uint64_t mb, sb;
+    // 别名区加长（NPDM 位 6，#3099）：VAMM 跨度 + 64 GiB、堆模式不变；甲 Mac 大空洞（基址 64G、140G）别名区 127G + 32K − 2M、两段 60G 放得下；
+    //   乙 iOS 空洞（13G 起 50G）前段同乙不变（TLS/IO +6G），别名区同长、伸出窗口；别名优先乙（静态 61G）承诺 64 + 64 = 128G；堆模式布局读回 0；清掉后两段放不下（负对照）
+    s2a_layout_alias_extra_set(64*GB);
+    EQ(s2a_layout_need(3,80*MB,MOD),127*GB+(2+2048+3284+96+300)*MB); EQ(s2a_layout_need(3,0,MOD),32*GB+MOD);
+    EQ(s2a_layout_compute(3,80*MB,MOD,0,0x1000000000ull,140*GB,&L,&mb,&sb),0); EQ(L.tlsio_base,0x1000000000ull);
+    EQ(L.alias_size,127*GB+0x8000-2*MB); EQ(sb,0); EQ(fits2x60(&L),1); EQ(s2a_layout_alias_extra(),64*GB); sane(&L,mb);
+    EQ(s2a_layout_compute(3,80*MB,MOD,0,13*GB,50*GB,&L,&mb,&sb),0); EQ(L.tlsio_base,19*GB); EQ(L.alias_size,127*GB+0x8000-2*MB); EQ(sb,13*GB+2348*MB); EQ(fits2x60(&L),1); sane(&L,mb);
+    EQ(s2a_layout_compute(3,80*MB,MOD,61,13*GB,50*GB,&L,&mb,&sb),0); EQ(L.alias_size,128*GB); EQ(fits2x60(&L),1);
+    EQ(s2a_layout_compute(3,0,MOD,0,0x1000000000ull,140*GB,&L,&mb,&sb),0); EQ(s2a_layout_alias_extra(),0);
+    s2a_layout_alias_extra_set(0);
+    EQ(s2a_layout_compute(3,80*MB,MOD,0,13*GB,50*GB,&L,&mb,&sb),0); EQ(fits2x60(&L),0); EQ(s2a_layout_alias_extra(),0);
+
     // 标准布局跨度：VAMM = 63G + TLS 2M + 栈 2048M（Horizon 39 位栈区 0x80000000）+ 堆 3284M + 余量 96M + 模块；堆模式 = 32G + 模块
     EQ(s2a_layout_need(3,80*MB,MOD),63*GB+(2+2048+3284+96+300)*MB);
     EQ(s2a_layout_need(3,0,MOD),32*GB+MOD);
