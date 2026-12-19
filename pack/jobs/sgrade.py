@@ -112,11 +112,12 @@ def scan(c):
         pats = local_patches(c, gid, bid, oth) if bid else {}
         import patches as _p   # 维护者 11-15「两者合成一套」：没社区满屏补丁、这一版在宽屏已验证名单 → 满屏算我方通用满屏
         own = not pats.get("widescreen") and _p.own_widen(c, gid, bid)
-        import sgrade_bf   # 直连库缺可读瓦片版着色器（_bf）：iPhone 看 game.json ios.bfGen，Mac 看运行版本清单 bfGen
+        import sgrade_bf   # 直连库要不要补：iPhone 用 sgrade_bf.due，Mac 与 upgrade_mac 同一处判据（sgrade_bf.mac_due：bfGen / libGen / shaderMiss）
         from core import read
+        mac_dir = layout.image_mac(c, gid, create=False)
         bf = dict(iphone=iphone and sgrade_bf.due(c, gid),
-                  mac=mac and sgrade_bf.stale(read(layout.image_mac(c, gid, create=False) / "manifest.json", {}).get("bfGen"))
-                      and (layout.image_mac(c, gid, create=False) / "shaders/direct/keys.tsv").is_file())
+                  mac=mac and (mac_dir / "shaders/direct/keys.tsv").is_file()
+                      and sgrade_bf.mac_due(c, gid, read(mac_dir / "manifest.json", {})))
         games.append(dict(id=gid, name=g.get("name") or gid, bfPending=bf, program=where, build=bid, patches=pats, total=sum(pats.values()) + (1 if own else 0),
                           ownWiden=bool(own), iphone=iphone, mac=mac, off=info.get("sgradeOff") is True,
                           versions={"mine": _p.display_version(c, g) or "",
