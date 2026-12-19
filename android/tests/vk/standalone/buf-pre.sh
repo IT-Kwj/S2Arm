@@ -35,12 +35,16 @@ export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_
 . "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_VALIDATE_SYNC=1
 failed=0
+# 每个测试进程的外层时限只防挂死。红不红由 t_buf_pre.c 里有上限的等待判（wait_for 单次 10 秒，全文件 11 处顺序等待）。
+# 原先 30 秒比「11 处 × 10 秒」还短：门禁机忙时，靠等不到来判红的负对照，还没打出断言就被整个进程掐掉
+# （12-19 main ed99d2038 unproved 连红）。被掐时打一行具名原因，不再静默。
+run_t() { timeout 300 "$@"; local rc=$?; [ $rc = 124 ] && echo "buf_pre: 进程 300 秒没跑完，被防挂死时限掐掉"; return $rc; }
 for dq in ${S2A_BUF_PRE_DQ:-0 1}; do
     log="$out/dq$dq.log"
-    if timeout 30 "$out/test" "$dq" >"$log" 2>&1; then
+    if run_t "$out/test" "$dq" >"$log" 2>&1; then
         cache=$(mktemp -d "$out/cache.XXXXXXXX")
-        if timeout 30 "$out/test" "$dq" persist "$cache" >>"$log" 2>&1; then
-            timeout 30 "$out/test" "$dq" resume "$cache" >>"$log" 2>&1 || failed=1
+        if run_t "$out/test" "$dq" persist "$cache" >>"$log" 2>&1; then
+            run_t "$out/test" "$dq" resume "$cache" >>"$log" 2>&1 || failed=1
         else
             failed=1
         fi
