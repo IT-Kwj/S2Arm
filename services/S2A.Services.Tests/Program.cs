@@ -2447,7 +2447,8 @@ namespace S2A.Services.Tests
                     }
                 }
                 IFileWriteDone:
-                // DLC 登记（aoc.tsv + aoc/<idx>/）：一个有数据（idx 1）、一个仅授权（idx 2）→ aoc:u 数 / 列按清单回答；有数据的挂得上 RomFS，仅授权的挂不上（报红）
+                // DLC 登记（aoc.tsv + aoc/<idx>/）：一个有数据（idx 1）、一个仅授权（idx 2，files = -2 数据在原件里、解不开）、一个原件里没有数据（idx 3，files = -1）
+                //   → aoc:u 数 / 列只含 1、2（-1 真机上就是没装，不列，Aoc.Listed）；有数据的挂得上 RomFS，仅授权的挂不上（报红）
                 {
                     const ulong App = 0x01006F8002326000UL, Base = App + 0x1000;
                     // 目录带进程号（10-24 门禁偶发红 2002-1002：几棵树的门禁同时跑、共用 TMPDIR，固定目录被别的门禁删掉重建，DLC 数据中途消失）
@@ -2458,7 +2459,7 @@ namespace S2A.Services.Tests
                     Aoc.Reset(); Host.Device.System.ContentManager.ClearAocData();
                     Directory.CreateDirectory(Path.Combine(ad, "aoc", "1"));
                     File.WriteAllText(Path.Combine(ad, "aoc", "1", "hello.txt"), "s2a dlc");
-                    File.WriteAllText(Path.Combine(ad, "aoc.tsv"), $"idx\ttitle_id\tversion\tfiles\tbytes\n1\t{Base + 1:x16}\t0\t1\t7\n2\t{Base + 2:x16}\t0\t-1\t0\n");
+                    File.WriteAllText(Path.Combine(ad, "aoc.tsv"), $"idx\ttitle_id\tversion\tfiles\tbytes\n1\t{Base + 1:x16}\t0\t1\t7\n2\t{Base + 2:x16}\t0\t-2\t0\n3\t{Base + 3:x16}\t0\t-1\t0\n");
                     int nreg = Aoc.Register(ad);
                     Reply gaoc = Call(sm, Msg.Cmif(1, Name8("aoc:u")));
                     uint aocs = gaoc.Move.Count == 1 ? gaoc.Move[0] : 0;
@@ -2466,7 +2467,7 @@ namespace S2A.Services.Tests
                     uint* lb = (uint*)(_game + 0x3000);
                     Msg lsm = Msg.Cmif(1, Bytes(App, 0u, 8u)); lsm.B.Add(((ulong)lb, 32));
                     Reply lsr = Call(aocs, lsm);
-                    Check("DLC 登记：清单 2 个 → 登记 / Count / List", "2 / 结果 0、2 / 结果 0、2 个：1 2",
+                    Check("DLC 登记：清单 3 个（有数据 / 仅授权 / 原件里没有）→ 登记 / Count / List 只含前两个", "2 / 结果 0、2 / 结果 0、2 个：1 2",
                         $"{nreg} / 结果 {cnt.Result}、{*(uint*)cnt.Data} / 结果 {lsr.Result}、{*(uint*)lsr.Data} 个：{lb[0]} {lb[1]}");
                     // aoc 列表（怪猎每分钟约 37 次，原先每次把全部 DLC 编号复制成新列表 4.4 KB）：按序号读，稳态 0 字节
                     //   夹具没登记游戏进程：GetProcess 每次走「找不到 pid → 退回当前应用」并打一行 Warning（插值字符串约 500 B）；
