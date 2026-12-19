@@ -196,8 +196,6 @@ uint64_t s2a_lowva_need(uint64_t t, uint64_t b, uint64_t r, int fn, uint64_t fs,
 // 应用内存池 = Switch（4 GB 机型）给应用的 3285 MiB；Switch 2 给游戏 9 GiB（12 GiB 里系统留 3 GiB；同 参考实现 金刚 app_pool 0x240000000）。
 //   SetHeapSize 合法上限不会超过它，VAMM 款堆区按它给（2 MiB 对齐）。svc_mem.c 读 NPDM 认出 Switch 2 时设（布局之前），之后不变
 uint64_t s2a_app_pool(void); void s2a_app_pool_set(uint64_t v);   // layout.c
-void s2a_layout_alias_extra_set(uint64_t v); uint64_t s2a_layout_alias_extra(void);   // layout.c：NPDM 别名区加长（设 = 要加多少，读 = 本局布局实际加上的）
-uint64_t s2a_layout_alias_extra_want(void); void s2a_layout_alias_extra_used_set(uint64_t v);   // layout.c：平台自排布局读要的、记实际加上的
 #define S2A_APP_POOL (s2a_app_pool())
 #define S2A_HEAP_DEFAULT (S2A_APP_POOL & ~((2ull << 20) - 1))
 // 标准布局（各区全有宿主地址）的跨度，含模块段；0 = 地址空间类型不支持

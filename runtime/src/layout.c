@@ -28,19 +28,9 @@
 //   宿主放进去的东西会被游戏的远端访问静默读写；乙的宿主保留段由 vawin.c 放在窗口下方
 #define HOST_KEEP (768 * MB)
 
-// 别名区加长（NPDM 头 +0x0C 位 6 EnableAliasRegionExtraSize，Horizon 18.0.0+）：39 位款的别名区多给 2^39 / 8 = 64 GiB（Ryujinx KPageTableBase
-//   AliasRegionExtraSize = addrSpaceEnd / 8），总共 128 GiB。12-19 #3099（D-SS2T iPad / D-4KEF Mac）：一款 Switch 2 大型 RPG 开局在别名区
-//   各预留一段 60 GiB 地址，我方只给 63 GiB，第二段 AllocateAddressRegion 回 0x1803、游戏拿 0 清零即崩。svc_mem.c npdm_read 读到就设；
-//   只加在 39 位 VAMM 布局（系统资源非 0）的别名区上，GetInfo 28 报的就是这里实际加上的（s2a_layout_alias_extra）
-static uint64_t g_alias_extra, g_alias_extra_used;
-void s2a_layout_alias_extra_set(uint64_t v) { g_alias_extra = v; }
-uint64_t s2a_layout_alias_extra(void) { return g_alias_extra_used; }
-// 平台自排布局（安卓 / 鸿蒙 layout_android.inc）：读 NPDM 要的加长，算完记下本局实际加上的（GetInfo 28 报它）
-uint64_t s2a_layout_alias_extra_want(void) { return g_alias_extra; }
-void s2a_layout_alias_extra_used_set(uint64_t v) { g_alias_extra_used = v; }
 static void vamm_alias(s2a_layout *o, uint64_t t) {   // t：1 GiB 对齐的 TLS/IO 起点
     o->tlsio_base = t;                 o->tlsio_size = 2 * MB - 0x4000;
-    o->alias_base = t + 2 * MB - 0x4000; o->alias_size = VAMM_ALIAS + 0x8000 - 2 * MB + g_alias_extra;
+    o->alias_base = t + 2 * MB - 0x4000; o->alias_size = VAMM_ALIAS + 0x8000 - 2 * MB;
 }
 static void vamm_small(s2a_layout *o, uint64_t at, uint64_t stack, uint64_t heap) {   // 栈 → 堆 → 共享余量，可随机区罩住三者
     o->stack_base = at;                o->stack_size = stack;
@@ -95,7 +85,7 @@ uint64_t s2a_layout_need(uint32_t as_type, uint64_t sys_resource_size, uint64_t 
     if ((as_type != 3 && as_type != 1) || module_span > 64 * GB) return 0;
     uint64_t mod = A2M(module_span);
     if (as_type == 1) return mod + AS36_TLR >= AS36_CODE ? 0 : 32 * GB;   // 模块在代码区里，跨度就是可随机区
-    return sys_resource_size ? VAMM_ALIAS + g_alias_extra + 2 * MB + VAMM_STACK + S2A_HEAP_DEFAULT + VAMM_SHARED + mod : 32 * GB + mod;
+    return sys_resource_size ? VAMM_ALIAS + 2 * MB + VAMM_STACK + S2A_HEAP_DEFAULT + VAMM_SHARED + mod : 32 * GB + mod;
 }
 
 // 多款容器选定游戏后按学到的跨度收窗口前的试算判据（svc_mem.c layout_prepare，D-PR33）：收窄后布局算得出（rc 0），且堆区起点到窗口末端
@@ -182,7 +172,7 @@ uint64_t s2a_sainit_size(uint64_t alias_base, uint64_t alias_size, uint64_t win_
 }
 
 int s2a_layout_compute(uint32_t as_type, uint64_t sys_resource_size, uint64_t module_span, int alias_gb, uint64_t W, uint64_t S, s2a_layout *o, uint64_t *mod_base, uint64_t *shadow_base) {
-    memset(o, 0, sizeof *o); *mod_base = *shadow_base = 0; g_alias_extra_used = 0;
+    memset(o, 0, sizeof *o); *mod_base = *shadow_base = 0;
     uint64_t top = s2a_as_type_top(as_type);
     if (!top) return -1;
     if ((W & (GB - 1)) || module_span > 64 * GB || !s2a_as_type_end(as_type, W, S)) return -2;   // 36 位款可在 2^36 以上按 2^36 对齐的一块里（as_type.h）
@@ -192,15 +182,14 @@ int s2a_layout_compute(uint32_t as_type, uint64_t sys_resource_size, uint64_t mo
     if (sys_resource_size) {
         // 甲：别名区在前、整段有宿主地址；其后栈 / 堆 / 余量 / 模块。堆只对别名优先的款让位（从应用池上限往下让到窗口放得下，至少 32 MiB）——
         //   别的款不知道要多大堆（王国之泪首次就要 2.05 GB），放不下「别名 + 满额堆」就走乙：堆给满放前段、别名区伸出窗口（承诺，远端翻译兜底）
-        uint64_t stack = alias_gb ? ALIAS_FIRST_STACK : VAMM_STACK, fixed = VAMM_ALIAS + g_alias_extra + 2 * MB + stack + VAMM_SHARED + mod;
-        g_alias_extra_used = g_alias_extra;
+        uint64_t stack = alias_gb ? ALIAS_FIRST_STACK : VAMM_STACK, fixed = VAMM_ALIAS + 2 * MB + stack + VAMM_SHARED + mod;
         uint64_t min_heap = A2M(g_heap_floor) > MIN_HEAP ? A2M(g_heap_floor) : MIN_HEAP;   // 记过真要的堆（g_heap_floor）：甲放不下它就走乙（堆给够、别名区伸出窗口走远端）——慢一点也要起得来
         if (alias_gb ? S >= fixed + min_heap : S >= fixed + S2A_HEAP_DEFAULT) {
             uint64_t heap = S >= fixed + HOST_KEEP + MIN_HEAP ? (S - fixed - HOST_KEEP) & ~(2 * MB - 1) : MIN_HEAP;
             if (heap > S2A_HEAP_DEFAULT) heap = S2A_HEAP_DEFAULT;
             if (alias_gb && A2M(g_heap_floor) > heap && S >= fixed + A2M(g_heap_floor)) heap = A2M(g_heap_floor);   // 上一局真要过这么多（见 g_heap_floor），窗口放得下就给
             vamm_alias(o, W);
-            vamm_small(o, W + VAMM_ALIAS + g_alias_extra + 2 * MB, stack, heap);
+            vamm_small(o, W + VAMM_ALIAS + 2 * MB, stack, heap);
             *mod_base = o->aslr_base + o->aslr_size;
             o->win_size = fixed + heap;
             return 0;
@@ -236,9 +225,8 @@ int s2a_layout_compute(uint32_t as_type, uint64_t sys_resource_size, uint64_t mo
         //   每字节提交最坏占地址 = (4 KiB + 64 KiB + 0xFFF) / 4 KiB < 18（4 KiB 小区；≥2 MiB 的区不到 2.01）→ 18 P；末区之后再留 4 KiB 保护页
         //   出包读码判「上限不定」（alias_gb < 0：有只占地址、尺寸非常量的申请，addr_need.py alias_unbounded）：证明不了就不收，照旧 64 GiB + 远端（宁慢不崩）
         if (alias_gb) {
-            //   别名区加长的款（g_alias_extra）：静态只认得出一段大区，加长那 64 GiB 是给更多大区的（#3099 两段各 60 GiB），要的照加，承诺也照加
-            uint64_t fit = W + S - o->alias_base, need = (uint64_t)(alias_gb < 0 ? -alias_gb : alias_gb) * GB + GB + 18 * S2A_APP_POOL + 0x2000 + g_alias_extra;
-            o->alias_size = alias_gb > 0 && fit >= need ? fit : 64 * GB + g_alias_extra;
+            uint64_t fit = W + S - o->alias_base, need = (uint64_t)(alias_gb < 0 ? -alias_gb : alias_gb) * GB + GB + 18 * S2A_APP_POOL + 0x2000;
+            o->alias_size = alias_gb > 0 && fit >= need ? fit : 64 * GB;
         }
         *mod_base = W; *shadow_base = o->alias_base + o->alias_size > W + S ? o->heap_base : 0; o->win_size = S;
         return 0;
