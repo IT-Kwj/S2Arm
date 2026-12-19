@@ -350,6 +350,9 @@ if [ "$TGT" = android ]; then
   ai=(); [ "$CONSUME" = 1 ] && ai+=(--consume); [ -z "$IMGDIR" ] || ai+=(--img-dir "$IMGDIR")
   "$PY" "$P/targets/android/package.py" --root "$(root_cur "$G")" --out "$OUT" ${ai[@]+"${ai[@]}"} > "$OUT/logs/android.log" 2>&1 || { unbeat; die "Android 出包失败（$OUT/logs/android.log）：$(tail -4 "$OUT/logs/android.log" | tr '\n' ' ' | s2a_clip 600)"; }   # 末行只是「构建步骤失败，退出码 1」，真原因在它上面几行（手机正式包读不到私有目录里的这份日志）
   unbeat
+  # 商店横图那一行（package.py fetch_store_banner：取到 / 🟡 没取到及原因）进出包日志：android.log 在私有出包目录里、出好就清，手机上看不到（#3151 第 3 项）
+  BL=$(grep -a -E '^(🟡 )?商店横图' "$OUT/logs/android.log" | tail -1)
+  [ -z "$BL" ] || t "   $(printf '%s' "$BL" | s2a_clip 600)"
   delivery=$(tail -1 "$OUT/logs/android.log")
   PROG=$("$PY" -c 'import json,sys; print(json.load(sys.stdin)["program"])' <<< "$delivery") || die "Android 出包没有程序目录"
   RES=$("$PY" -c 'import json,sys; print(json.load(sys.stdin)["pack"])' <<< "$delivery") || die "Android 出包没有资源包路径"
