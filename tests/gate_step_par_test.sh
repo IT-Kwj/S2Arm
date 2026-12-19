@@ -7,6 +7,7 @@
 #   ⑧ 持有令牌的步被 kill -9：令牌空出，别人拿得到（11-04 gate-host 漏令牌回归）
 #   ④ 排队期间本份早停（$L/stop 在）→ 不开跑，.rc 记 143，命令没执行
 #   ⑥ 不设 GATE_STEP_PAR：缺省 = 核数 × 2/3（12 核 → 8）
+#   ⑥b 不设 GATE_STEP_PAR、重活锁导出 HEAVY_CORES=3（12 核）→ 3 个令牌、第 4 个排队（服从核预算，不按核数 × 2/3 给 8）
 #   ⑦ 嵌套：步里（GATE_IN_STEP 在）再起的步不拿令牌——令牌池被活进程占满时照样立刻开跑；开跑的步里能看到 GATE_IN_STEP
 #   11-10 门禁减压 C：令牌改由调用者（门禁主进程）逐步排、拿到才起步子 shell，持锁者 = 调用者；① 改判「只起 2 步、排队者只有 1 个」，④ 早停不靠放令牌，
 #   ⑧ 拆成「持锁者（门禁主进程）被 kill -9 → 3 秒内空出」与「步被 kill -9 → 收尾 tok_putall 放」；⑨ 级与先来后到
@@ -14,7 +15,7 @@
 set -u; unset GATE_IN_STEP   # 本单测自己就在门禁的一步里跑：先清掉外层带进来的「在步里」标记
 # 被测函数读的其余门禁配置也一并清掉，各用例只认自己显式给的值（11-14 新门禁 step.sh 给 gate.sh 导出 GATE_STEP_PAR=1，一路继承进本单测：
 #   ⑥ 验缺省令牌数时第 2 个 tok_get 就排不到、无限排队，整步跑满 720 秒被杀；本机直跑没有这个变量，36 秒绿）
-unset GATE_STEP_PAR GATE_TOKEN_DIR GATE_TOK_POLL_S GATE_NOSTALL_S GATE_HARD_X S2A_NOSTALL_POLL TPRIO
+unset GATE_STEP_PAR HEAVY_CORES GATE_TOKEN_DIR GATE_TOK_POLL_S GATE_NOSTALL_S GATE_HARD_X S2A_NOSTALL_POLL TPRIO
 H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/t_gate_par.XXXXXX"); trap 'rm -rf "$T"' EXIT; bad=0
 chk() { if [ "$2" = "$3" ]; then echo "🟢 $1"; else echo "🔴 $1：期望「$2」→ 真结果「$3」"; bad=1; fi; }
 export GATE_FLOCK_PY=$H/tools/flock_hold.py   # 令牌 = 内核文件锁（tools/flock_hold.py）；单测不在仓库根跑，给绝对路径
@@ -63,6 +64,9 @@ mkdir -p $T/bin; printf '#!/bin/bash\necho 12\n' > $T/bin/sysctl; chmod +x $T/bi
 for i in $(seq 1 8); do ( PATH=$T/bin:$PATH; GATE_TOKEN_DIR=$T/tok.f; export PATH GATE_TOKEN_DIR; timeout 30 bash -c "$(declare -f tok_get tok_ahead); tok_get $$" > /dev/null ) && got=$((got + 1)); done
 ( PATH=$T/bin:$PATH; GATE_TOKEN_DIR=$T/tok.f; export PATH GATE_TOKEN_DIR; timeout 3 bash -c "$(declare -f tok_get tok_ahead); tok_get $$" > /dev/null ); r9=$?
 chk "⑥ 缺省（12 核）→ 8 个令牌，第 9 个排队" "8 124" "$got $r9"
+got=0; for i in $(seq 1 3); do ( PATH=$T/bin:$PATH; GATE_TOKEN_DIR=$T/tok.f2 HEAVY_CORES=3; export PATH GATE_TOKEN_DIR HEAVY_CORES; timeout 30 bash -c "$(declare -f tok_get tok_ahead); tok_get $$" > /dev/null ) && got=$((got + 1)); done
+( PATH=$T/bin:$PATH; GATE_TOKEN_DIR=$T/tok.f2 HEAVY_CORES=3; export PATH GATE_TOKEN_DIR HEAVY_CORES; timeout 3 bash -c "$(declare -f tok_get tok_ahead); tok_get $$" > /dev/null ); r4=$?
+chk "⑥b 重活锁 HEAVY_CORES=3（12 核）→ 3 个令牌，第 4 个排队" "3 124" "$got $r4"
 # ⑦ 嵌套不占令牌（11-04 首次自检：外层占满令牌、单测里的门禁等内层令牌 → 互等到超时）
 L=$T/g; mkdir -p "$L"; sleep 30 & hp=$!; occupy $T/tok.g 1 $hp; LJ=()
 ( export GATE_IN_STEP=1; GATE_STEP_PAR=1 GATE_TOKEN_DIR=$T/tok.g job n 'echo "$GATE_IN_STEP" > '"$L"'/seen' 10; wait "${LJ[@]}" ); hg=$(held $T/tok.g 1); kill $hp; wait $hp 2> /dev/null

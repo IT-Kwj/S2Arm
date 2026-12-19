@@ -303,6 +303,7 @@ fi
 # >>> step_par（单测 tests/gate_step_par_test.sh 按这两行标记抽出来测）
 # 全机步数上限（11-04 合入运维线）：一份门禁原先把所有步同时起（job 全部 &），gate-host 上 3 份门禁叠起来 300+ 进程、负载 18–23，单测跑满 600 秒被杀成假红。
 #   每步开跑前先拿一个全机令牌（内核文件锁，见下），令牌数 GATE_STEP_PAR 缺省 = 核数 × 2/3（至少 2）：
+#   12-19：GATE_STEP_PAR 没给时先用 HEAVY_CORES（重活锁取锁后导出的声明核数）：持重活锁跑的门禁不超申报核数；不在锁里才退回核数 × 2/3。
 #   gate-host 12 核 24 GB → 8（有的步自己还并行编译，留余量；8 × 约 3 GB）。同一台机器上不管几份门禁、哪条线起的，同时在跑的步不超过它。超时从拿到令牌开跑才算（排队不算）；排队期间本份早停 → 不开跑、记被早停（143）。
 #   嵌套：步里再起的门禁（单测夹具跑 gate.sh / train.sh）不再拿令牌——外层这步已占一个；不然外层 8 步占满令牌、各自等内层令牌 → 互等到 600 秒全被杀
 #   （11-04 首次自检：gate_budget / detstop / layer / gate-host / test_cache 五步超时、train_test 红）。job 开跑前 export GATE_IN_STEP，tok_get 见它直接放行。
@@ -325,7 +326,7 @@ tok_get() {   # tok_get <持有者 pid> [级]：拿到一个令牌，回显「�
   [ -n "${GATE_IN_STEP:-}" ] && return 0
   [ -f "${GATE_FLOCK_PY:-tools/flock_hold.py}" ] || return 0   # 单测夹具只拷了 gate.sh 的临时仓库：不参与全机令牌（真仓库里 gate.sh 与 flock_hold.py 同一提交带来，必在）
   local c n d=${GATE_TOKEN_DIR:-${TMPDIR:-/tmp}/s2a_gate_tokens} i ls= r rc w0=$SECONDS lw=$SECONDS pr=${2:-${TPRIO:-2}} t0 me=$BASHPID wf
-  c=$(sysctl -n hw.ncpu 2> /dev/null || nproc 2> /dev/null || echo 6); n=${GATE_STEP_PAR:-$(( c * 2 / 3 > 2 ? c * 2 / 3 : 2 ))}
+  c=$(sysctl -n hw.ncpu 2> /dev/null || nproc 2> /dev/null || echo 6); n=${GATE_STEP_PAR:-${HEAVY_CORES:-$(( c * 2 / 3 > 2 ? c * 2 / 3 : 2 ))}}
   mkdir -p "$d"; for i in $(seq 1 "$n"); do ls="$ls${ls:+:}$d/lk.$i"; done
   t0=$(date +%s); wf=$d/want.$pr.$t0.$me; : > "$wf"
   while :; do
