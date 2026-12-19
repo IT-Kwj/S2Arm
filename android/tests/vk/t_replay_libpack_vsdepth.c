@@ -223,7 +223,9 @@ static void make_library(const char *tag, const uint8_t *vs_spv, size_t vs_n, co
 
 static void clip_control_draws(nvn_gpu_tex depth, uint64_t signal, int clamp_only) {
     const char *tag = clamp_only ? "depthClamp control" : "clipControl";
-    const float expected[] = {1.0f, clamp_only ? 0.0f : 0.25f, 1.0f};
+    // 夹深度那一笔：设备有 depthClamp → 夹到 0；没有（模拟机型档 no_depth_clamp）→ 按不夹照画，同 0、2 两笔一样被近裁掉、
+    //   深度留清屏值 1.0。期望跟设备事实走。
+    const float expected[] = {1.0f, clamp_only ? (g_dev.depth_clamp_enabled ? 0.0f : 1.0f) : 0.25f, 1.0f};
     nvn_gpu_buf readback = make_buf(3 * 64, NVN_GPU_MEM_SHARED, NULL);
     memset(buf_cpu(readback), 0xee, 3 * 64);
     nvn_gpu_cmd cmd = begin_cmd();
