@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <stdio.h>
+#include <string.h>
 #include "../gfx/nvn/nvn_mem_account.inc"
 static unsigned checks, failures;
 #define CK(c,msg) do{checks++;if(!(c)){failures++;fprintf(stderr,"RED %s\n",msg);}}while(0)
@@ -76,6 +77,22 @@ int main(void) {@autoreleasepool {
         CK(buf && t1 && t2,"real Metal buffer-texture fixtures must exist");
         if(buf && t1 && t2){l=[NvnMemAccount new];[l addResource:t1];[l addResource:t2];[l addResource:buf];CK(l.bytes==buf.allocatedSize && l.buffers==1 && l.textures==0,"real Metal two aliases + buffer counted once");real=1;}
     }}
+    // 按类拆 / 用途标签 / 前 N 大（期望按 nvn_mem_account.inc 注释里的规则手写）
+    CK(nvn_mem_cls(NVN_MEM_HEAP,1)==NVN_MEMCLS_SPHEAP && nvn_mem_cls(NVN_MEM_HEAP,0)==NVN_MEMCLS_PLHEAP,"heap splits into sparse / placement by the sparse flag");
+    CK(nvn_mem_cls(NVN_MEM_TEXTURE,1)==NVN_MEMCLS_TEX && nvn_mem_cls(NVN_MEM_BUFFER,0)==NVN_MEMCLS_BUF && nvn_mem_cls(NVN_MEM_OTHER,0)==NVN_MEMCLS_OTHER,"non-heap kinds ignore the sparse flag");
+    CK(!strcmp(nvn_mem_tag(NVN_MEMCLS_SPHEAP,1,NVN_MO_POOLS),"游戏稀疏贴图的块存储"),"sparse heap tag wins over render target and pools");
+    CK(!strcmp(nvn_mem_tag(NVN_MEMCLS_TEX,1,NVN_MO_LIVE),"渲染目标"),"game render target is tagged render target");
+    CK(!strcmp(nvn_mem_tag(NVN_MEMCLS_BUF,0,NVN_MO_POOLS|NVN_MO_LIVE),"游戏内存本身（零拷贝池，不另占）"),"pool owner wins over live");
+    CK(!strcmp(nvn_mem_tag(NVN_MEMCLS_BUF,0,128|32),"我们的中转（上传 / 每帧缓冲 / 命令）") && !strcmp(nvn_mem_tag(NVN_MEMCLS_BUF,0,1024),"我们的中转（上传 / 每帧缓冲 / 命令）"),"upload and command-allocator owners are our staging");
+    CK(!strcmp(nvn_mem_tag(NVN_MEMCLS_TEX,0,NVN_MO_ALIAS|32),"游戏贴图") && !strcmp(nvn_mem_tag(NVN_MEMCLS_BUF,0,NVN_MO_LIVE),"游戏对象"),"live / alias owners are the game's");
+    CK(!strcmp(nvn_mem_tag(NVN_MEMCLS_TEX,0,NVN_MO_GHOST|32),"游戏已放、我们还留着（ghost）"),"ghost-only texture is kept by us");
+    CK(!strcmp(nvn_mem_tag(NVN_MEMCLS_PLHEAP,0,2048),"回收贴图堆（等待复用）") && !strcmp(nvn_mem_tag(NVN_MEMCLS_TEX,0,32|64),"无主（只在驻留集 / 待放 / 视图表）"),"heap-only and residency-only fall through");
+    {   nvn_mem_top_ent t[3]; memset(t,0,sizeof t); FakeNode *n5=node(NVN_MEM_BUFFER,5),*n9=node(NVN_MEM_BUFFER,9),*n7=node(NVN_MEM_BUFFER,7),*n1=node(NVN_MEM_BUFFER,1),*n9b=node(NVN_MEM_TEXTURE,9);
+        nvn_mem_top_put(t,3,5,n5); nvn_mem_top_put(t,3,9,n9); nvn_mem_top_put(t,3,7,n7); nvn_mem_top_put(t,3,1,n1); nvn_mem_top_put(t,3,9,n9b);
+        // 5,9,7 → 9,7,5；1 进不了；第二个 9 排在先来的 9 后面、挤掉 5：9(n9),9(n9b),7
+        CK(t[0].obj==n9 && t[1].obj==n9b && t[2].obj==n7 && t[0].bytes==9 && t[1].bytes==9 && t[2].bytes==7,"top keeps the 3 largest, equal sizes in arrival order");
+        nvn_mem_top_ent u[3]; memset(u,0,sizeof u); nvn_mem_top_put(u,3,0,n1);
+        CK(u[0].obj==n1 && u[1].obj==nil,"zero-byte object still fills an empty slot"); }
     fprintf(stderr,"Ledger checks %u/%u; realMetalObjectFixture=%u (no command submission)\n",checks-failures,checks,real);
     if (failures) { fprintf(stderr,"✗ t_nvn_mem_account: %u/%u checks failed\n",failures,checks); return 1; }
     if (!d) { fprintf(stderr,"UNTESTED real Metal fixture:no device\n"); return 75; }
