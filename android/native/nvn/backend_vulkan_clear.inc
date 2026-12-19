@@ -237,7 +237,7 @@ static VkPipeline clr_pipe_get(struct nvn_gpu_cmd_s *c, const struct clr_key *k)
     gp.layout = g_clr.layout; gp.renderPass = pass;
     if (g.dynrender) gp.pNext = &dyn_ri;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) {
+    if (plc_vk_gfx(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) {
         if (pass) vkDestroyRenderPass(g.d, pass, NULL);
         return VK_NULL_HANDLE;
     }

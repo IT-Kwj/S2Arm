@@ -195,7 +195,17 @@ static void fr_perf_project(int i, uint64_t v) {
 // 弱链接[replay]：s2a_trace_end
 // 弱链接[replay]：s2a_trace_count
 void nvn_vk_frame_log_fence_wait(uint64_t wait_ns) __attribute__((weak));
-static void fl_fence(uint64_t ns) { if (nvn_vk_frame_log_fence_wait) nvn_vk_frame_log_fence_wait(ns); }
+// 等围栏的进程累计（常开，慢帧行用：上屏那边每帧取一次差）：回放侧所有等待点都过这里
+static _Atomic uint64_t g_wait_all_ns, g_wait_all_n;
+void rp_wait_totals(uint64_t *ns, uint64_t *n) {
+    *ns = atomic_load_explicit(&g_wait_all_ns, memory_order_relaxed);
+    *n = atomic_load_explicit(&g_wait_all_n, memory_order_relaxed);
+}
+static void fl_fence(uint64_t ns) {
+    atomic_fetch_add_explicit(&g_wait_all_ns, ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_wait_all_n, 1, memory_order_relaxed);
+    if (nvn_vk_frame_log_fence_wait) nvn_vk_frame_log_fence_wait(ns);
+}
 #ifdef S2A_REPLAY_LINKED
 void rp_perf_add_enabled(int i, uint64_t v, unsigned mode) {
 #ifdef S2A_TEST_REPLAY_PERF

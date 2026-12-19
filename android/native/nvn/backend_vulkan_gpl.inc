@@ -500,7 +500,7 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
     }
     VkPipeline lib = VK_NULL_HANDLE;
     const uint64_t t0 = now_ns();
-    VkResult r = vkCreateGraphicsPipelines(g.d, g_plc, 1, ci, NULL, &lib);
+    VkResult r = plc_vk_gfx(g.d, g_plc, 1, ci, NULL, &lib);
     const uint64_t dt = now_ns() - t0;
     if (!is_warm) {
         atomic_fetch_add_explicit(&st->build_ns_sum, dt, memory_order_relaxed);
@@ -814,7 +814,7 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
         const VkGraphicsPipelineCreateInfo link = {.sType = gp->sType, .pNext = &libs, .layout = gp->layout,
             .renderPass = dyn_ri ? VK_NULL_HANDLE : gp->renderPass, .subpass = dyn_ri ? 0 : gp->subpass, .basePipelineIndex = -1};
         const uint64_t lt0 = now_ns();
-        r = vkCreateGraphicsPipelines(g.d, g_plc, 1, &link, NULL, result);
+        r = plc_vk_gfx(g.d, g_plc, 1, &link, NULL, result);
         const uint64_t ldt = now_ns() - lt0;
         atomic_fetch_add_explicit(&gpl_link_calls, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&gpl_link_ns_sum, ldt, memory_order_relaxed);

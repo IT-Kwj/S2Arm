@@ -1114,6 +1114,22 @@ struct nvn_gpu_vk {
 // Stop 可在后端还在 open 时报告；计数清零也走原子操作，不与 g 的 memset 共用内存。
 static _Atomic enum nvk_pipe_feedback_mode g_pipe_feedback;
 static struct pipe_creation_counters g_pipe_creation[NVK_PIPE_CREATION_BUCKETS];
+// 慢帧行的后端累计读数（nvn_backend.h nvn_vk_slowframe_counters）。驱动缓存那三项的变量定义在后面「驱动管线缓存」一节
+static uint64_t g_plcw_get_ns, g_plcw_started;
+static int g_plcw_busy;
+void nvn_vk_slowframe_counters(uint64_t out[NVN_SF_N]) {
+    out[NVN_SF_DRAW_N] = out[NVN_SF_DRAW_NS] = out[NVN_SF_WARM_N] = out[NVN_SF_WARM_NS] = 0;
+    for (unsigned b = 0; b < NVK_PIPE_CREATION_BUCKETS; b++) {
+        const int warm = b == NVK_PIPE_GFX_WARM || b == NVK_PIPE_COMPUTE_WARM;
+        out[warm ? NVN_SF_WARM_N : NVN_SF_DRAW_N] += atomic_load_explicit(&g_pipe_creation[b].wall_n, memory_order_relaxed);
+        out[warm ? NVN_SF_WARM_NS : NVN_SF_DRAW_NS] += atomic_load_explicit(&g_pipe_creation[b].wall_ns, memory_order_relaxed);
+    }
+    out[NVN_SF_MISS_N] = atomic_load_explicit(&g_demand_builds, memory_order_relaxed);
+    out[NVN_SF_MISS_NS] = atomic_load_explicit(&g_demand_build_ns, memory_order_relaxed);
+    out[NVN_SF_PLC_GET_NS] = __atomic_load_n(&g_plcw_get_ns, __ATOMIC_RELAXED);
+    out[NVN_SF_PLC_SAVES] = __atomic_load_n(&g_plcw_started, __ATOMIC_RELAXED);
+    out[NVN_SF_PLC_BUSY] = (__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & 1) != 0;
+}
 static void pipe_creation_open(const struct s2a_vk_device *dev) {
     enum nvk_pipe_feedback_mode mode = NVK_PIPE_FEEDBACK_UNAVAILABLE;
     if (dev->pipeline_creation_feedback_enabled)
@@ -1352,12 +1368,151 @@ static int g_plc_aux = 1;   // nvk_plc_aux（缺省 1）：后端辅助计算管
 // 这把锁保护的是我们自己的状态：g_plc 的销毁不能和取数据撞上、g_plc_size_saved 的读写要成对。
 static pthread_mutex_t g_plc_mu = PTHREAD_MUTEX_INITIALIZER;
 enum { PLCW_BUSY = 1, PLCW_FLUSH = 2 };
-static int g_plcw_busy;                      // 后台写所有权及 Stop 追写标记（进程级，原子读写）
+// g_plcw_busy：后台写所有权及 Stop 追写标记（进程级，原子读写）；定义在 g_pipe_creation 之后（慢帧读数要读它）
 static int g_plcw_failed;                    // 本会话最近一次后台取数或写失败。持 g_plc_mu。
 static int g_plc_miss_log;                   // 首用探测未命中诊断日志开关（debug.s2a.nvk_pipe_miss_log，默认 0）
 static uint64_t g_plc_miss_logged;           // 本会话已输出的首用未命中日志条数（上限 64）
-static uint64_t g_plcw_started, g_plcw_ok, g_plcw_fail, g_plcw_same;   // 读数（进程累计，不随会话清零）：交给后台写的次数 / 成功 / 失败 / 与上次一致没写
-static uint64_t g_plcw_get_ns;   // 触发线程上「查大小 + 取数据 + 拷字节」的累计纳秒（后台写盘不算；长帧归因读它）
+static uint64_t g_plcw_ok, g_plcw_fail, g_plcw_same;   // （与 g_plcw_started 一起）读数（进程累计，不随会话清零）：交给后台写的次数 / 成功 / 失败 / 与上次一致没写
+// g_plcw_get_ns：「查大小 + 取数据 + 拷字节」的累计纳秒（不论在哪个线程取；后台写盘不算；长帧归因读它）；定义在 g_pipe_creation 之后
+
+// ---- 驱动管线缓存的增量段（12-18）----
+// 改前：局中补写每次把整份驱动缓存（真机 30–60 MB）取出来整份重写，取数据 13–84 毫秒落在触发它的建管线线程上，
+//   写盘 0.1–1 秒；一局写 26 次，绝大部分字节是起局就读进来、一字没变的旧数据。
+// 现在（设备有 VK_EXT_pipeline_creation_cache_control、开关 nvk_plc_delta 缺省 1）：
+//   · 盘上 = 基础文件（原来那份，文件名不变）+ 至多 PLC_SEG_MAX 个增量段（同一驱动标识按段号派生的标识，文件层不变）。
+//   · 起局：基础文件建主缓存 g_plc，各段依次合并进去（vkMergePipelineCaches，开会话时还没人建管线）；另建一个空的当前段缓存 g_pld。
+//   · 建管线（plc_vk_gfx / plc_vk_compute）：先带 FAIL_ON_PIPELINE_COMPILE_REQUIRED 只查主缓存和本局换下的段（命中就零编译），
+//     查不到才编进当前段。新编出来的管线只在当前段里，局中写盘只取当前段（小），在后台写盘线程上取，不在建管线的线程上取。
+//   · 当前段写出后够 PLC_SEG_ROTATE 字节就换一个空段接着收（换下的段留着只读查，关会话时销毁）。换段与正在建的管线没有互斥：
+//     换段前一刻拿到旧段句柄的线程可能在写盘之后才把管线编进旧段，所以换下的段在停局刷盘时再核一次、有变化就重写。
+//   · 段号取盘上和本局都没占用的最小号，合并删段后号码回收，不会一路涨到上限。
+//   · 合并：起局读到的段累计够大（≥ 基础文件的 1/4 且 ≥ PLC_COMPACT_MIN）、段数 ≥ 8 或还没有基础文件时，本局停局刷盘那一步
+//     先写本局的段，再把主缓存（基础 + 起局读到的段）取一份重写成新的基础文件、删掉那几段。放在停局做、不在起局做：
+//     起局时预热完成标记还没核对（lp_warm_mark_hit），这时改了缓存身份，标记就对不上、要整轮重新预热。
+//     安卓上停局几乎走不到（划掉 / 被系统杀），所以退后台（nvn_gpu_vk_pipe_cache_background）也做同一步；
+//     两处都没走到就留到下一次；段号全被占满时本局新管线不落盘，合并照样做、腾出段号。
+//   · 缓存身份（预热完成标记认的摘要，status.saved_digest）：只有基础文件时 = 基础文件负载的摘要，与改前同一口径（升级后旧标记照认）；
+//     有段时 = 基础 + 各段（段号、字节数、是否部分、负载摘要）按段号串起来的摘要。字节数 = 各文件负载之和。
+// 设备没有缓存控制扩展、或开关关掉：走改前的整份路径（下面 plcw_* 那一套），一行不变。
+#define PLC_SEG_MAX 64u
+#define PLC_SEG_ROTATE (8u << 20)
+#define PLC_COMPACT_MIN (16u << 20)
+struct plc_file { size_t size; uint8_t digest[32]; int partial; };
+static int g_pld_on;                          // 本会话走增量段（开会话时定，原子读）
+static VkPipelineCache g_pld;                 // 当前段缓存：新编的管线编进这里（原子读写；换段时换掉）
+static VkPipelineCache g_pld_old[64];          // 本局换下的段：只读查；条目先写、再发布个数（g_pld_old_n，release）
+static unsigned g_pld_old_n;
+static unsigned g_pld_old_seg[64];      // 换下的段各自的段号
+static uint64_t g_pld_recheck;                // 换下的段里「写盘后可能又收进管线」、收尾前要再核一次的（位 i = g_pld_old[i]）。持 g_plc_mu
+static unsigned g_seg_cur;                    // 当前段号 1..PLC_SEG_MAX；0 = 本局新管线不落盘（段号用完，等合并）。持 g_plc_mu
+static unsigned char g_seg_used[PLC_SEG_MAX + 1];   // 本局用过的段号（当前段 + 换下的段）。持 g_plc_mu
+static struct plc_file g_plcf[PLC_SEG_MAX + 1];   // 盘上现状：[0] 基础文件，[k] 第 k 段；size 0 = 没有。持 g_plc_mu
+static unsigned char g_seg_merged[PLC_SEG_MAX + 1];   // 起局读进主缓存的段（合并时删的就是这些）。持 g_plc_mu
+static int g_plc_compact;                     // 本局停局时要合并（持 g_plc_mu；合并做完 / 放弃清零）
+static uint64_t g_seg_rotated, g_plc_compacted, g_seg_merge_ns;   // 读数
+
+static int plc_delta_on(void) { return __atomic_load_n(&g_pld_on, __ATOMIC_ACQUIRE); }
+
+// 第 k 段的文件标识：驱动缓存标识派生（文件名仍是 <32 位十六进制>-v1.bin，文件层与清旧标识的规矩不变；换驱动时随驱动头一起被清）
+static void plc_seg_uuid(const uint8_t base[VK_UUID_SIZE], unsigned k, uint8_t out[VK_UUID_SIZE]) {
+    static const char tag[] = "s2a:plc:seg-v1";
+    const uint8_t kb[4] = {(uint8_t)k, (uint8_t)(k >> 8), (uint8_t)(k >> 16), (uint8_t)(k >> 24)};
+    s2a_sha256 sha;
+    uint8_t digest[32];
+    s2a_sha256_init(&sha);
+    s2a_sha256_update(&sha, tag, sizeof tag);
+    s2a_sha256_update(&sha, base, VK_UUID_SIZE);
+    s2a_sha256_update(&sha, kb, sizeof kb);
+    s2a_sha256_final(&sha, digest);
+    memcpy(out, digest, VK_UUID_SIZE);
+}
+
+// 缓存身份（见本节说明），持 g_plc_mu：写进 g_plc_size_saved / g_plc_required_saved / g_plc_partial_saved / g_plc_digest_saved
+static void plc_chain_locked(void) {
+    size_t bytes = g_plcf[0].size;
+    int partial = g_plcf[0].size ? g_plcf[0].partial : 0, segs = 0;
+    for (unsigned k = 1; k <= PLC_SEG_MAX; k++)
+        if (g_plcf[k].size) { bytes += g_plcf[k].size; partial |= g_plcf[k].partial; segs++; }
+    g_plc_size_saved = g_plc_required_saved = bytes;
+    g_plc_partial_saved = partial;
+    if (!segs) {
+        if (g_plcf[0].size) memcpy(g_plc_digest_saved, g_plcf[0].digest, sizeof g_plc_digest_saved);
+        else memset(g_plc_digest_saved, 0, sizeof g_plc_digest_saved);
+        return;
+    }
+    static const char tag[] = "s2a:plc:chain-v1";
+    s2a_sha256 sha;
+    s2a_sha256_init(&sha);
+    s2a_sha256_update(&sha, tag, sizeof tag);
+    for (unsigned k = 0; k <= PLC_SEG_MAX; k++) {
+        if (!g_plcf[k].size) continue;
+        const uint64_t n = g_plcf[k].size;
+        const uint8_t head[13] = {(uint8_t)k, (uint8_t)(k >> 8), (uint8_t)(k >> 16), (uint8_t)(k >> 24),
+                                  (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24),
+                                  (uint8_t)(n >> 32), (uint8_t)(n >> 40), (uint8_t)(n >> 48), (uint8_t)(n >> 56),
+                                  (uint8_t)(g_plcf[k].partial != 0)};
+        s2a_sha256_update(&sha, head, sizeof head);
+        s2a_sha256_update(&sha, g_plcf[k].digest, sizeof g_plcf[k].digest);
+    }
+    s2a_sha256_final(&sha, g_plc_digest_saved);
+}
+
+// 增量模式下建管线：先只查主缓存与本局换下的段（不编译），查不到才编进当前段。调用方传 g_plc 才走这条（别的缓存照原样建）。
+//   调用方自己带了 FAIL_ON_PIPELINE_COMPILE_REQUIRED（只探命中的那条路）：连当前段也只查，查不到就回 VK_PIPELINE_COMPILE_REQUIRED。
+//   缓存对象都没设 EXTERNALLY_SYNCHRONIZED（见 plc_open），多线程同时查 / 编同一个缓存由驱动同步。
+static VkResult plc_vk_gfx(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
+                           const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    if (n != 1 || cache == VK_NULL_HANDLE || cache != g_plc || !plc_delta_on())
+        return vkCreateGraphicsPipelines(dev, cache, n, ci, alloc, out);
+    VkGraphicsPipelineCreateInfo probe = *ci;
+    probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+    VkResult r = vkCreateGraphicsPipelines(dev, cache, 1, &probe, alloc, out);
+    if (r != VK_PIPELINE_COMPILE_REQUIRED) return r;
+    const unsigned old = __atomic_load_n(&g_pld_old_n, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < old; i++) {
+        r = vkCreateGraphicsPipelines(dev, g_pld_old[i], 1, &probe, alloc, out);
+        if (r != VK_PIPELINE_COMPILE_REQUIRED) return r;
+    }
+    const VkPipelineCache seg = __atomic_load_n(&g_pld, __ATOMIC_ACQUIRE);
+    if (ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT)
+        return seg ? vkCreateGraphicsPipelines(dev, seg, 1, &probe, alloc, out) : VK_PIPELINE_COMPILE_REQUIRED;
+    return vkCreateGraphicsPipelines(dev, seg ? seg : cache, 1, ci, alloc, out);
+}
+static VkResult plc_vk_compute(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                               const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    if (n != 1 || cache == VK_NULL_HANDLE || cache != g_plc || !plc_delta_on())
+        return vkCreateComputePipelines(dev, cache, n, ci, alloc, out);
+    VkComputePipelineCreateInfo probe = *ci;
+    probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+    VkResult r = vkCreateComputePipelines(dev, cache, 1, &probe, alloc, out);
+    if (r != VK_PIPELINE_COMPILE_REQUIRED) return r;
+    const unsigned old = __atomic_load_n(&g_pld_old_n, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < old; i++) {
+        r = vkCreateComputePipelines(dev, g_pld_old[i], 1, &probe, alloc, out);
+        if (r != VK_PIPELINE_COMPILE_REQUIRED) return r;
+    }
+    const VkPipelineCache seg = __atomic_load_n(&g_pld, __ATOMIC_ACQUIRE);
+    if (ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT)
+        return seg ? vkCreateComputePipelines(dev, seg, 1, &probe, alloc, out) : VK_PIPELINE_COMPILE_REQUIRED;
+    return vkCreateComputePipelines(dev, seg ? seg : cache, 1, ci, alloc, out);
+}
+static void plcd_reset(void) {
+    __atomic_store_n(&g_pld_on, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pld, VK_NULL_HANDLE, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pld_old_n, 0, __ATOMIC_RELEASE);
+    memset(g_plcf, 0, sizeof g_plcf);
+    memset(g_seg_merged, 0, sizeof g_seg_merged);
+    memset(g_seg_used, 0, sizeof g_seg_used);
+    g_pld_recheck = 0;
+    g_seg_cur = 0;
+    g_plc_compact = 0;
+}
+// 盘上和本局都没占用的最小段号；0 = 没有了。持 g_plc_mu
+static unsigned plcd_free_seg_locked(void) {
+    for (unsigned k = 1; k <= PLC_SEG_MAX; k++)
+        if (!g_plcf[k].size && !g_seg_used[k]) return k;
+    return 0;
+}
 static pthread_mutex_t g_submit_mu = PTHREAD_MUTEX_INITIALIZER; // 提交串行化：校验 signal、vkQueueSubmit、入队
 static pthread_mutex_t g_bc_mu = PTHREAD_MUTEX_INITIALIZER;  // 只护解码器状态的发布与关闭
 static pthread_cond_t g_bc_cv;
@@ -3998,10 +4153,12 @@ static void plc_ensure_dir(const char *dir) {
 // 开会话时：读旧文件（有就喂给驱动）→ 建缓存。线程：与 open 同。任何失败都落到「没有缓存」，不让 open 失败。
 static void plc_digest(const void *data, size_t bytes, uint8_t out[32]);
 
+static void plcd_open(void);
 static void plc_open(const char *dir) {
     g_plc_epoch++;
     g_plc_committed = 0;
     g_plc = VK_NULL_HANDLE;
+    plcd_reset();
     g_plc_dir[0] = 0;
     g_plc_loaded = 0;
     g_plc_rejected = 0;
@@ -4158,6 +4315,85 @@ static void plc_open(const char *dir) {
     g_plc_loaded = bytes;
     g_plc_size_saved = bytes;
     g_plc_partial_saved = bytes ? partial : 0;
+    plcd_open();
+}
+static int pipe_cache_ctl_on(void);
+
+// 增量模式的起局（plc_open 末尾调，主缓存已按基础文件建好）：读各段并合进主缓存，建当前段，定缓存身份。线程：与 open 同。
+static void plcd_open(void) {
+    plcd_reset();
+    if (!g_plc || !g_plc_dir[0] || !g.dev->pipeline_creation_cache_control_enabled || !pipe_cache_ctl_on() ||
+        !nvn_plat_flag("nvk_plc_delta", 1))
+        return;
+    if (g_plc_loaded) {
+        g_plcf[0].size = g_plc_loaded;
+        g_plcf[0].partial = g_plc_partial_saved;
+        memcpy(g_plcf[0].digest, g_plc_digest_saved, sizeof g_plcf[0].digest);
+    }
+    const uint64_t t0 = now_ns();
+    unsigned segs = 0, dropped = 0;
+    size_t seg_bytes = 0;
+    for (unsigned k = 1; k <= PLC_SEG_MAX; k++) {
+        uint8_t uuid[VK_UUID_SIZE];
+        char why[96] = "", name[NVK_DRIVER_CACHE_NAME], path[sizeof g_plc_dir + NVK_DRIVER_CACHE_NAME + 2];
+        void *data = NULL;
+        size_t n = 0;
+        int partial = 0;
+        plc_seg_uuid(g_plc_uuid, k, uuid);
+        const int r = nvk_driver_cache_read(g_plc_dir, uuid, &data, &n, &partial, why, sizeof why);
+        if (r > 0) continue;   // 没有这一段
+        VkResult vr = VK_ERROR_INITIALIZATION_FAILED;
+        if (r == 0) {
+            VkPipelineCacheCreateInfo ci;
+            memset(&ci, 0, sizeof ci);
+            ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+            ci.initialDataSize = n;
+            ci.pInitialData = data;
+            VkPipelineCache tmp = VK_NULL_HANDLE;
+            vr = vkCreatePipelineCache(g.d, &ci, NULL, &tmp);
+            if (vr == VK_SUCCESS) {
+                vr = vkMergePipelineCaches(g.d, g_plc, 1, &tmp);
+                vkDestroyPipelineCache(g.d, tmp, NULL);
+            }
+        }
+        if (vr != VK_SUCCESS) {   // 坏段 / 驱动不收 / 合不进：删掉，别每局都读一遍
+            dropped++;
+            g_plc_rejected++;
+            if (!nvk_driver_cache_name(uuid, name) && snprintf(path, sizeof path, "%s/%s", g_plc_dir, name) < (int)sizeof path)
+                (void)unlink(path);
+            plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：第 %u 段不能用（%s VkResult %d），删掉", k, r < 0 ? why : "", (int)vr);
+            free(data);
+            continue;
+        }
+        g_plcf[k].size = n;
+        g_plcf[k].partial = partial;
+        plc_digest(data, n, g_plcf[k].digest);
+        g_seg_merged[k] = 1;
+        free(data);
+        segs++;
+        seg_bytes += n;
+    }
+    g_seg_merge_ns = now_ns() - t0;
+    VkPipelineCacheCreateInfo ci;
+    memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    VkPipelineCache seg = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(g.d, &ci, NULL, &seg) != VK_SUCCESS) {
+        // 主缓存里已经合进了段：身份按盘上现状算，下面整份路径收尾时写成一份基础文件（段留着，下一局还会被合进来，内容只多不少）
+        plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：建不出当前段缓存，本局走整份写盘");
+        return;
+    }
+    __atomic_store_n(&g_pld, seg, __ATOMIC_RELEASE);
+    g_seg_cur = plcd_free_seg_locked();
+    if (g_seg_cur) g_seg_used[g_seg_cur] = 1;
+    const size_t base = g_plcf[0].size, want = base / 4 > PLC_COMPACT_MIN ? base / 4 : PLC_COMPACT_MIN;
+    g_plc_compact = segs && (!base || seg_bytes >= want || segs >= 8 || !g_seg_cur);
+    plc_chain_locked();
+    g_plc_loaded = g_plc_size_saved;   // 交给驱动的 = 基础 + 各段：身份完整时「读到的就是盘上的」（loaded_complete）照旧成立
+    __atomic_store_n(&g_pld_on, 1, __ATOMIC_RELEASE);
+    plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：增量模式：基础 %zu 字节 + 增量 %u 段 %zu 字节（读入合并 %.1f ms，删坏段 %u）；本局新管线写进第 %u 段%s",
+             base, segs, seg_bytes, plc_ms(0, g_seg_merge_ns), dropped, g_seg_cur,
+             g_plc_compact ? "；停局时合并进基础文件" : "");
 }
 
 // 局中仍按原阈值取快照；Stop 和写盘期间新增的代际由同一个 worker 取最终快照。
@@ -4390,6 +4626,259 @@ static int plcw_start_locked(int midrun) {
     return started;
 }
 
+// ---- 增量模式的写盘（后台线程，同一时刻至多一个；所有权与 Stop 追写标记沿用 g_plcw_busy）----
+// 每一轮挑一件事（持 g_plc_mu）：① 当前段有没写出的新管线 → 写当前段；② 停局刷盘的写者（final）：换下的段要复核 → 复核那一段；
+// ③ final 且合并挂着 → 取主缓存写成新基础文件、删起局合进来的段。取数据持 g_plc_mu，摘要与写文件在锁外。
+// 取数据也在这个线程上：建管线的线程（含游戏线程）只在 plc_created / kick 里判到点、起线程。
+struct plcd_job {
+    uint64_t epoch;
+    int final;   // 停局刷盘派的（或局中写者被 Stop 追写升格的）：要做复核与合并
+    int did;     // 已做过一件事：局中写者只写一次，写盘期间新增的留给下一次到点（与整份路径同一节流）
+    char dir[sizeof g_plc_dir];
+    uint8_t uuid[VK_UUID_SIZE];
+};
+
+// 取一个缓存的数据（有上限，超了按驱动给的部分快照）。持 g_plc_mu。1 = 取到，-1 = 失败
+static int plcd_capture_locked(VkPipelineCache cache, void **out, size_t *size, int *partial) {
+    const uint64_t started = now_ns();
+    size_t want = 0;
+    VkResult vr = vkGetPipelineCacheData(g.d, cache, &want, NULL);
+    if (vr != VK_SUCCESS || !want) {
+        plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：取不到有效大小（VkResult %d，%zu 字节）", (int)vr, want);
+        return -1;
+    }
+    size_t cap = NVK_DRIVER_CACHE_LIMIT();
+    if (want < cap) {
+        const size_t with_headroom = want + want / 4 + 4096;
+        if (with_headroom < cap) cap = with_headroom;
+    }
+    void *buf = malloc(cap);
+    if (!buf) return -1;
+    size_t got = cap;
+    vr = vkGetPipelineCacheData(g.d, cache, &got, buf);
+    __atomic_fetch_add(&g_plcw_get_ns, now_ns() - started, __ATOMIC_RELAXED);
+    if ((vr != VK_SUCCESS && vr != VK_INCOMPLETE) || !got || got > cap) {
+        free(buf);
+        plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：取数据失败（VkResult %d，%zu 字节）", (int)vr, got);
+        return -1;
+    }
+    *out = buf;
+    *size = got;
+    *partial = vr == VK_INCOMPLETE;
+    return 1;
+}
+
+static void plcd_unlink_seg(const char *dir, const uint8_t base[VK_UUID_SIZE], unsigned k) {
+    uint8_t su[VK_UUID_SIZE];
+    char name[NVK_DRIVER_CACHE_NAME], path[sizeof g_plc_dir + NVK_DRIVER_CACHE_NAME + 2];
+    plc_seg_uuid(base, k, su);
+    if (!nvk_driver_cache_name(su, name) && snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path)
+        (void)unlink(path);
+}
+
+static int plcd_file_absent(const char *dir, const uint8_t uuid[VK_UUID_SIZE]) {
+    char name[NVK_DRIVER_CACHE_NAME], path[sizeof g_plc_dir + NVK_DRIVER_CACHE_NAME + 2];
+    struct stat st;
+    if (nvk_driver_cache_name(uuid, name) || snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path) return 0;
+    return stat(path, &st) != 0 && errno == ENOENT;
+}
+
+enum { PLCD_NONE = -1, PLCD_BASE = 0 };   // 其余：1..PLC_SEG_MAX = 当前段；PLCD_OLD + i = 复核换下的第 i 段
+#define PLCD_OLD 1000
+static int plcd_pick_locked(const struct plcd_job *job, uint64_t made) {
+    if (g_plc_committed < made && (job->final || !job->did)) {
+        if (g_seg_cur) return (int)g_seg_cur;
+        g_plc_committed = made;   // 段号用完：本局新管线不落盘（等停局合并），不让 Stop 一直等
+    }
+    if (!job->final) return PLCD_NONE;
+    if (g_pld_recheck) return PLCD_OLD + __builtin_ctzll(g_pld_recheck);
+    if (g_plc_compact) return PLCD_BASE;
+    return PLCD_NONE;
+}
+
+static void *plcd_main(void *arg) {
+    struct plcd_job *job = arg;
+    pthread_mutex_lock(&g_plc_mu);
+    for (;;) {
+        __atomic_fetch_and(&g_plcw_busy, ~PLCW_FLUSH, __ATOMIC_ACQ_REL);
+        const uint64_t made = __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE);
+        const int unit = !g_plc || g_plc_epoch != job->epoch || g.device_lost || !plc_delta_on() ? PLCD_NONE
+                                                                                                  : plcd_pick_locked(job, made);
+        if (unit == PLCD_NONE) {
+            // 没事可做。局中写者在这时被 Stop 追写（FLUSH 位又被置上）就升格成 final、再挑一轮
+            int expected = PLCW_BUSY;
+            if (!job->final && g_plc && g_plc_epoch == job->epoch &&
+                !__atomic_compare_exchange_n(&g_plcw_busy, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                job->final = 1;
+                continue;
+            }
+            __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
+            break;
+        }
+        const int compact = unit == PLCD_BASE, old = unit >= PLCD_OLD;
+        const unsigned oi = old ? (unsigned)(unit - PLCD_OLD) : 0;
+        const unsigned k = old ? g_pld_old_seg[oi] : (unsigned)unit;
+        const VkPipelineCache src = compact ? g_plc : old ? g_pld_old[oi] : __atomic_load_n(&g_pld, __ATOMIC_ACQUIRE);
+        if (!old && !compact) {
+            __atomic_store_n(&g_plc_made_saved, made, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_plc_t_saved, now_ns(), __ATOMIC_RELAXED);
+        }
+        job->did = 1;
+        if (old) g_pld_recheck &= ~(1ull << oi);   // 复核只做一次（再有漏的留给下次停局 / 下一局重编）
+        void *data = NULL;
+        size_t size = 0;
+        int partial = 0;
+        const uint64_t g0 = now_ns();
+        const int got = plcd_capture_locked(src, &data, &size, &partial) == 1;
+        const double get_ms = plc_ms(g0, now_ns());
+        if (!got || (compact && partial)) {
+            // 合并取到的是部分快照：基础文件装不下全部，删段就丢内容。放弃合并，段留着（下一局照样合进来）
+            if (got) plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：合并放弃（主缓存超上限，只取到部分 %zu 字节），增量段留着", size);
+            free(data);
+            if (compact) { g_plc_compact = 0; continue; }
+            g_plcw_failed = 1;
+            __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
+            break;
+        }
+        const struct plc_file prev = g_plcf[k];
+        uint8_t prev_id[32];
+        memcpy(prev_id, g_plc_digest_saved, sizeof prev_id);
+        const int prev_complete = g_plc_size_saved > NVK_PIPELINE_CACHE_HEADER_BYTES && !g_plc_partial_saved;
+        pthread_mutex_unlock(&g_plc_mu);
+
+        uint8_t uuid[VK_UUID_SIZE], digest[32];
+        if (k) plc_seg_uuid(job->uuid, k, uuid);
+        else memcpy(uuid, job->uuid, sizeof uuid);
+        plc_digest(data, size, digest);
+        // 只有文件头（这一段还没收到任何管线）不写；与盘上这一份一字不差也不写
+        const int same = (!compact && size <= NVK_PIPELINE_CACHE_HEADER_BYTES) ||
+                         (prev.size == size && prev.partial == partial && !memcmp(prev.digest, digest, sizeof digest));
+        int written = 0, continued = 0;
+        const uint64_t w0 = now_ns();
+        char why[96] = "";
+        if (same) {
+            __atomic_fetch_add(&g_plcw_same, 1, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&g_plcw_started, 1, __ATOMIC_RELAXED);
+            // 接续：盘上这一份仍是上次确认的（没有别的写者动过），预热完成标记跟着续
+            continued = prev_complete && (prev.size ? nvk_driver_cache_matches(job->dir, uuid, prev.size, prev.digest)
+                                                    : plcd_file_absent(job->dir, uuid));
+            plc_ensure_dir(job->dir);
+            written = nvk_driver_cache_write(job->dir, uuid, data, size, partial, why, sizeof why) == 0;
+            if (written && !__atomic_exchange_n(&g_plc_pruned, 1, __ATOMIC_RELAXED)) {
+                uint64_t freed = 0;
+                int n = nvk_driver_cache_prune(job->dir, job->uuid, &freed);
+                plc_logf(n < 0 ? NVN_PLAT_LOG_WARN : NVN_PLAT_LOG_INFO, "管线缓存：清旧标识文件 %d 个（%llu 字节）", n, (unsigned long long)freed);
+            }
+        }
+        free(data);
+        if (!same && !written)
+            plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：后台写盘没写成（%s %u，%s）", compact ? "合并基础文件" : "增量段", k, why);
+
+        pthread_mutex_lock(&g_plc_mu);
+        const int live = g_plc && g_plc_epoch == job->epoch && !g.device_lost;
+        unsigned drop[PLC_SEG_MAX], ndrop = 0, rotated = 0;
+        uint8_t id_mid[32];
+        if (live) {
+            g_plcw_failed = !same && !written;
+            if (written) {
+                g_plcf[k].size = size;
+                g_plcf[k].partial = partial;
+                memcpy(g_plcf[k].digest, digest, sizeof digest);
+            }
+            if (!compact && !old && (same || written)) g_plc_committed = made;
+            if (compact) {
+                g_plc_compact = 0;
+                if (written) {
+                    for (unsigned m = 1; m <= PLC_SEG_MAX; m++)
+                        if (g_seg_merged[m]) drop[ndrop++] = m;
+                    __atomic_fetch_add(&g_plc_compacted, 1, __ATOMIC_RELAXED);
+                }
+            }
+            plc_chain_locked();
+            memcpy(id_mid, g_plc_digest_saved, sizeof id_mid);
+            // 换段：当前段写出后够大，换个空段接着收；换下的留着只读查，停局时复核一次
+            const unsigned n_old = __atomic_load_n(&g_pld_old_n, __ATOMIC_RELAXED), next = plcd_free_seg_locked();
+            if (!compact && !old && written && size >= PLC_SEG_ROTATE && next && n_old < 64) {
+                VkPipelineCacheCreateInfo ci;
+                memset(&ci, 0, sizeof ci);
+                ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+                VkPipelineCache fresh = VK_NULL_HANDLE;
+                if (vkCreatePipelineCache(g.d, &ci, NULL, &fresh) == VK_SUCCESS) {
+                    g_pld_old[n_old] = __atomic_load_n(&g_pld, __ATOMIC_ACQUIRE);
+                    g_pld_old_seg[n_old] = k;
+                    __atomic_store_n(&g_pld_old_n, n_old + 1, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_pld, fresh, __ATOMIC_RELEASE);
+                    g_pld_recheck |= 1ull << n_old;
+                    g_seg_cur = next;
+                    g_seg_used[next] = 1;
+                    rotated = next;
+                    __atomic_fetch_add(&g_seg_rotated, 1, __ATOMIC_RELAXED);
+                }
+            }
+        }
+        if (!same) __atomic_fetch_add(written ? &g_plcw_ok : &g_plcw_fail, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_plc_mu);
+        if (written) {
+            if (compact)
+                plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：合并：新基础文件 %zu 字节（取数据 %.1f ms，写盘 %.1f ms），删旧增量段 %u 个",
+                         size, get_ms, plc_ms(w0, now_ns()), ndrop);
+            else
+                plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：增量第 %u 段写出 %zu 字节%s（取数据 %.1f ms，写盘 %.1f ms）%s",
+                         k, size, old ? "（复核）" : "", get_ms, plc_ms(w0, now_ns()), rotated ? "，换到新段" : "");
+        }
+        // 预热完成标记跟着缓存身份走（与整份路径同一个接口）；合并分两步：新基础文件写成（旧段还在）、旧段删掉，各续一次
+        if (live && written && nvk_shader_driver_cache_saved)
+            nvk_shader_driver_cache_saved(job->epoch, made, prev_complete ? prev_id : NULL, id_mid, continued);
+        if (live && ndrop) {
+            for (unsigned i = 0; i < ndrop; i++) plcd_unlink_seg(job->dir, job->uuid, drop[i]);
+            uint8_t id_end[32];
+            pthread_mutex_lock(&g_plc_mu);
+            const int still = g_plc && g_plc_epoch == job->epoch;
+            if (still) {
+                for (unsigned i = 0; i < ndrop; i++) { memset(&g_plcf[drop[i]], 0, sizeof g_plcf[drop[i]]); g_seg_merged[drop[i]] = 0; }
+                plc_chain_locked();
+            }
+            memcpy(id_end, g_plc_digest_saved, sizeof id_end);
+            pthread_mutex_unlock(&g_plc_mu);
+            if (still && nvk_shader_driver_cache_saved) nvk_shader_driver_cache_saved(job->epoch, made, id_mid, id_end, 1);
+        }
+        pthread_mutex_lock(&g_plc_mu);
+        if (!live || g_plcw_failed) {
+            __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_plc_mu);
+    free(job);
+    return NULL;
+}
+
+// 持 g_plc_mu、没有写者时派一个增量写者（不在调用线程上取数据）
+static int plcd_start_locked(int final) {
+    struct plcd_job *job = calloc(1, sizeof *job);
+    if (!job) return 0;
+    job->epoch = g_plc_epoch;
+    job->final = final;
+    memcpy(job->dir, g_plc_dir, sizeof job->dir);
+    memcpy(job->uuid, g_plc_uuid, sizeof job->uuid);
+    __atomic_store_n(&g_plcw_busy, PLCW_BUSY, __ATOMIC_RELEASE);
+    pthread_attr_t attr;
+    int started = 0;
+    if (pthread_attr_init(&attr) == 0) {
+        pthread_t thread;
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 256 * 1024);
+        started = pthread_create(&thread, &attr, plcd_main, job) == 0;
+        pthread_attr_destroy(&attr);
+    }
+    if (!started) {
+        __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
+        free(job);
+    }
+    return started;
+}
+
 static int plc_midrun_due(uint64_t made) {
     if (made < __atomic_load_n(&g_plc_made_saved, __ATOMIC_RELAXED) + g_plc_thr_new) return 0;
     uint64_t saved = __atomic_load_n(&g_plc_t_saved, __ATOMIC_RELAXED);
@@ -4414,7 +4903,7 @@ static void plc_created(void) {
     if (pthread_mutex_trylock(&g_plc_mu) != 0) return;
     if (g_plc && !(__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY) && !g.device_lost &&
         plc_midrun_due(__atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE)))
-        (void)plcw_start_locked(1);
+        (void)(plc_delta_on() ? plcd_start_locked(0) : plcw_start_locked(1));
     pthread_mutex_unlock(&g_plc_mu);
 }
 
@@ -4441,8 +4930,10 @@ static void plc_flush_until(uint64_t deadline, int retained) {
             }
             epoch = g_plc_epoch;
             wanted = __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE);
-            if (g_plc_size_saved && g_plc_committed == wanted &&
-                !(__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY)) {
+            // 增量模式：本局的段写齐、换下的段复核过、合并做完（或放弃）才算落盘；本局一条新管线都没有时没有文件也算
+            const int delta = plc_delta_on();
+            if ((delta ? !g_pld_recheck && !g_plc_compact && (!started || !g_plcw_failed) : g_plc_size_saved != 0) &&
+                g_plc_committed == wanted && !(__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY)) {
                 char hash[65];
                 s2a_sha256_hex(g_plc_digest_saved, hash);
                 size_t size = g_plc_size_saved, required = g_plc_required_saved;
@@ -4460,7 +4951,8 @@ static void plc_flush_until(uint64_t deadline, int retained) {
             if (plcw_request_flush()) {
                 dispatched = 1;
             } else {
-                if ((started && (g_plcw_failed || !g_plc_size_saved)) || !plcw_start_locked(0)) {
+                if ((started && (g_plcw_failed || (!delta && !g_plc_size_saved))) ||
+                    !(delta ? plcd_start_locked(1) : plcw_start_locked(0))) {
                     pthread_mutex_unlock(&g_plc_mu);
                     plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：最终落盘失败 driver_blob_final complete=0 generation=%llu wait_ms=%.1f",
                              (unsigned long long)wanted, plc_ms(t0, now_ns()));
@@ -4491,17 +4983,23 @@ static int plc_close(uint64_t deadline) {
         if (now_ns() >= deadline) return 0;
         plc_pause();
     }
-    VkPipelineCache pc = g_plc;
+    VkPipelineCache pc = g_plc, seg = __atomic_load_n(&g_pld, __ATOMIC_ACQUIRE);
+    const unsigned n_old = __atomic_load_n(&g_pld_old_n, __ATOMIC_ACQUIRE);
+    VkPipelineCache old[64];
+    memcpy(old, g_pld_old, n_old * sizeof old[0]);
     g_plc = VK_NULL_HANDLE;
+    plcd_reset();
     pthread_mutex_unlock(&g_plc_mu);
     if (pc) vkDestroyPipelineCache(g.d, pc, NULL);
+    if (seg) vkDestroyPipelineCache(g.d, seg, NULL);
+    for (unsigned i = 0; i < n_old; i++) vkDestroyPipelineCache(g.d, old[i], NULL);
     return 1;
 }
 
 // 缓存的宿主访问由驱动同步（见 plc_open）。辅助管线只计代际，避免在启动或持其他锁时触发取数。
 static VkResult plc_create_aux_compute(const VkComputePipelineCreateInfo *info, VkPipeline *pipe) {
     VkPipelineCache cache = g_plc_aux ? g_plc : VK_NULL_HANDLE;   // 关时辅助管线照建、不进缓存不计数（宿主单测只核游戏管线）
-    VkResult result = vkCreateComputePipelines(g.d, cache, 1, info, NULL, pipe);
+    VkResult result = plc_vk_compute(g.d, cache, 1, info, NULL, pipe);
     if (result == VK_SUCCESS && cache)
         __atomic_add_fetch(&g_plc_made, 1, __ATOMIC_RELEASE);
     return result;
@@ -5311,7 +5809,26 @@ int nvn_gpu_vk_pipe_cache_kick(void) {
     if (pthread_mutex_trylock(&g_plc_mu) == 0) {   // 拿不到锁 = 有人在取数 / 收尾：这一轮不抢，下一轮再判
         if (g_plc && g_plc_dir[0] && !g.device_lost && !(__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY) &&
             __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE) > __atomic_load_n(&g_plc_made_saved, __ATOMIC_RELAXED))
-            started = plcw_start_locked(1);
+            started = plc_delta_on() ? plcd_start_locked(0) : plcw_start_locked(1);
+        pthread_mutex_unlock(&g_plc_mu);
+    }
+    pipe_call_leave();
+    return started;
+}
+
+// 退后台（bridge.cpp setForeground(false)）：安卓上局几乎从不走停局收尾（玩家划掉 / 系统杀 / 跑局脚本 force-stop），
+//   合并与换下段复核若只在停局做就永远做不到：段越积越多、起局合并越来越慢，段号用完后本局新管线不再落盘。
+//   所以退后台派一个 final 写者（不等）：写本局没写出的段、复核换下的段、合并挂着就把主缓存重写成基础文件并删起局读进来的段。
+//   主缓存起局后只读（新管线编进当前段），这时取它与停局取到的是同一份；身份照常首尾相接（同停局那条回执路径）。
+//   增量模式以外同 kick。返回 1 = 派了写者。
+int nvn_gpu_vk_pipe_cache_background(void) {
+    if (!plc_delta_on()) return nvn_gpu_vk_pipe_cache_kick();
+    if (!pipe_call_enter(NULL)) return 0;
+    int started = 0;
+    if (pthread_mutex_trylock(&g_plc_mu) == 0) {
+        if (g_plc && g_plc_dir[0] && !g.device_lost && !(__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY) &&
+            (g_plc_compact || g_pld_recheck || __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE) > g_plc_committed))
+            started = plcd_start_locked(1);
         pthread_mutex_unlock(&g_plc_mu);
     }
     pipe_call_leave();
@@ -9585,7 +10102,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         if (canon) atomic_fetch_add_explicit(&g_canon_creating, 1, memory_order_relaxed);
         else if (!t_warm_scope) draw_create_begin();
         const uint64_t c0 = thread_cpu_ns(), w0 = now_ns();
-        gvr = vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &p->pipe);
+        gvr = plc_vk_gfx(g.d, g_plc, 1, &gp, NULL, &p->pipe);
         const uint64_t w1 = now_ns(), c1 = thread_cpu_ns();
         if (canon) atomic_fetch_sub_explicit(&g_canon_creating, 1, memory_order_relaxed);
         else if (!t_warm_scope) draw_create_end();
@@ -10199,7 +10716,7 @@ static VkResult cpipe_create_handle(VkShaderModule module, const char *entry,
     if (want_feedback) cp.pNext = &feedback_info;
     const uint64_t pc_t0 = now_ns();   // 同图形管线：超过 3 毫秒打一行，用来对长帧
     if (!t_warm_scope) draw_create_begin();
-    VkResult cpvr = vkCreateComputePipelines(g.d, g_plc, 1, &cp, NULL, out);
+    VkResult cpvr = plc_vk_compute(g.d, g_plc, 1, &cp, NULL, out);
     if (!t_warm_scope) draw_create_end();
     const uint64_t wall_ns = now_ns() - pc_t0;
     pipe_creation_note(1, wall_ns, cpvr == VK_SUCCESS && want_feedback ? &feedback : NULL);
@@ -17533,6 +18050,11 @@ void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) {
     fn(user, "pipe_cache_saves_ok", __atomic_load_n(&g_plcw_ok, __ATOMIC_RELAXED));           // 其中写成功的
     fn(user, "pipe_cache_saves_failed", __atomic_load_n(&g_plcw_fail, __ATOMIC_RELAXED));     // 其中写失败的（只记日志；收尾时会再试）
     fn(user, "pipe_cache_saves_same", __atomic_load_n(&g_plcw_same, __ATOMIC_RELAXED));       // 触发了但数据大小与上次保存一致、没写的次数
+    fn(user, "pipe_cache_delta", (uint64_t)plc_delta_on());                                   // 本会话走增量段（见「驱动管线缓存的增量段」）
+    fn(user, "pipe_cache_seg_cur", g_seg_cur);                                                // 本局新管线写进的段号（0 = 不落盘）
+    fn(user, "pipe_cache_seg_rotated", __atomic_load_n(&g_seg_rotated, __ATOMIC_RELAXED));    // 段满换新段的次数（进程累计）
+    fn(user, "pipe_cache_compacted", __atomic_load_n(&g_plc_compacted, __ATOMIC_RELAXED));    // 停局合并成新基础文件的次数（进程累计）
+    fn(user, "pipe_cache_seg_merge_ns", g_seg_merge_ns);                                      // 起局读段并合进主缓存的耗时
     // 命令段暂存缓冲的回收表（开会话起累计，不随 take 清零）
     pthread_mutex_lock(&g_seg_mu);
     uint64_t sh = g_seg_stg_hit, sm = g_seg_stg_miss, sk = g_seg_stg_kept, sr = g_seg_stg_rej, sf = g_seg_stg_full;

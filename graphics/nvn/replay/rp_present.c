@@ -113,7 +113,60 @@ void rp_present_test_hitch_reset(void) { g_gap_last = 0; g_hitch_hms = -1; }
 #endif
 // 弱链接[replay]：nvk_prog_epoch_hitch_take
 void nvk_prog_epoch_hitch_take(char *line, size_t n) __attribute__((weak));
-static void frame_gap_note(void) {
+// 慢帧行（缺省开、玩家包里也有，12-18）：相邻两次交上屏隔了 100 毫秒以上就打一行这一帧的账，判卡在哪一类：
+//   上屏线程在 CPU 上 / 不在 CPU 上各多久（不在 = 等围栏、等锁、被抢占、睡眠）、其中等围栏多久；回放本身多久；
+//   取窗口图 / 交上屏各多久；建管线（游戏线程按需建 / 后台预热，各几条多久，其中驱动缓存也没命中、真编了的几条多久）；
+//   驱动管线缓存取数据多久、起了几次写盘、此刻有没有写盘在进行。每局最多 SF_MAX_LINES 行（到顶打一行说明后不再打），
+//   读数都是常开的原子累计，每帧取一次差：正常帧只多一次读线程 CPU 时钟与十来个原子读。
+// 弱链接[replay]：nvn_vk_slowframe_counters
+// 弱链接[replay]：s2a_log_text
+void s2a_log_text(const char *line) __attribute__((weak));
+#pragma weak nvn_vk_slowframe_counters
+enum { SF_MAX_LINES = 120 };
+#define SF_SLOW_NS 100000000ull
+static struct { uint64_t cpu, wait_ns, wait_n, be[NVN_SF_N]; pthread_t tid; int have; unsigned lines; } g_sf;
+static void slowframe_note(uint64_t gap, uint64_t ex, uint64_t draws, uint64_t subs, uint64_t acquire_ns, uint64_t present_ns) {
+    uint64_t cpu = tc_thread_cpu_ns(), wns = 0, wn = 0, be[NVN_SF_N] = {0};
+    rp_wait_totals(&wns, &wn);
+    if (nvn_vk_slowframe_counters) nvn_vk_slowframe_counters(be);
+    const pthread_t self = pthread_self();
+    if (g_sf.have && gap > SF_SLOW_NS && g_sf.lines <= SF_MAX_LINES) {
+        char b[720];
+        if (g_sf.lines++ == SF_MAX_LINES) {
+            snprintf(b, sizeof b, "慢帧：本局已打满 %d 行，之后的慢帧不再逐帧打（帧率行照旧）", SF_MAX_LINES);
+        } else {
+            // 上屏线程换了（极少）就没有可比的线程 CPU 时钟，两项写「-」
+            const int same = cpu && g_sf.cpu && pthread_equal(self, g_sf.tid);
+            char on[24] = "-", off[24] = "-";
+            if (same) {
+                const uint64_t c = cpu - g_sf.cpu;
+                snprintf(on, sizeof on, "%.1f 毫秒", (double)c / 1e6);
+                snprintf(off, sizeof off, "%.1f 毫秒", gap > c ? (double)(gap - c) / 1e6 : 0.0);
+            }
+            uint64_t d[NVN_SF_N];
+            for (int i = 0; i < NVN_SF_N; i++) d[i] = be[i] - g_sf.be[i];
+            const double ms = (double)gap / 1e6;
+            snprintf(b, sizeof b, "慢帧：第 %llu 帧 间隔 %.1f 毫秒｜上屏线程 在 CPU 上 %s 不在 %s｜等围栏 %llu 次 %.1f 毫秒｜回放 %.1f 毫秒（%llu 笔、提交 %llu 次）"
+                     "｜取窗口图 %.1f 毫秒 交上屏 %.1f 毫秒｜建管线 绘制路径 %llu 条 %.1f 毫秒 预热 %llu 条 %.1f 毫秒 其中真编 %llu 条 %.1f 毫秒"
+                     "｜驱动缓存 取数据 %.1f 毫秒 起写盘 %llu 次 写盘中 %s",
+                     (unsigned long long)rp_frame(), ms,
+                     on, off,
+                     (unsigned long long)(wn - g_sf.wait_n), (double)(wns - g_sf.wait_ns) / 1e6,
+                     (double)ex / 1e6, (unsigned long long)draws, (unsigned long long)subs,
+                     acquire_ns == UINT64_MAX ? -1.0 : (double)acquire_ns / 1e6, present_ns == UINT64_MAX ? -1.0 : (double)present_ns / 1e6,
+                     (unsigned long long)d[NVN_SF_DRAW_N], (double)d[NVN_SF_DRAW_NS] / 1e6,
+                     (unsigned long long)d[NVN_SF_WARM_N], (double)d[NVN_SF_WARM_NS] / 1e6,
+                     (unsigned long long)d[NVN_SF_MISS_N], (double)d[NVN_SF_MISS_NS] / 1e6,
+                     (double)d[NVN_SF_PLC_GET_NS] / 1e6, (unsigned long long)d[NVN_SF_PLC_SAVES],
+                     be[NVN_SF_PLC_BUSY] || g_sf.be[NVN_SF_PLC_BUSY] ? "是" : "否");
+        }
+        // 玩家包要见到：有宿主日志（s2a_log_text）就只写它；nvn_plat_log 的普通行只在调试入口开着时进宿主日志，两个都写会在调试局里重一行
+        if (s2a_log_text) s2a_log_text(b); else nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
+    }
+    g_sf.cpu = cpu; g_sf.wait_ns = wns; g_sf.wait_n = wn; g_sf.tid = self; g_sf.have = 1;
+    memcpy(g_sf.be, be, sizeof be);
+}
+static void frame_gap_note(uint64_t acquire_ns, uint64_t present_ns) {
     uint64_t now = plat_now_ns(), d = g_gap_last ? now - g_gap_last : 0; g_gap_last = now;
     if (!d) return;
     int k = d < 29000000ull ? 0 : d < 37500000ull ? 1 : d < 46000000ull ? 2 : d < 54000000ull ? 3 : 4;
@@ -127,6 +180,7 @@ static void frame_gap_note(void) {
     static int was_hitch;
     const int hitch = rp_fr_perf_on();
     uint64_t ex = 0, dr = 0, sb = 0; rp_frame_take(&ex, &dr, &sb);   // 每帧都取（不清账时相邻两帧会累加，读数会虚高）
+    slowframe_note(d, ex, dr, sb, acquire_ns, present_ns);
     uint64_t fr[RP_FR_N];
     if (hitch || was_hitch) rp_fr_perf_take(fr);
     was_hitch = hitch;
@@ -811,7 +865,7 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
         }
         rp_sync_lag_present();   // 开关 nvk_sync_lag=3：补一次「本帧只放行一次同步等待」的额度
         rp_lrw_present();        // 开关 nvk_lwb_readwait：每 600 帧一行读数（缺省关直接返回）
-        frame_gap_note();
+        frame_gap_note(acquire_ns, present_ns);
         rp_capture_on_present(g_n_shown + 1);   // 调试开关 nvk_capture_frame：缺省关，先读开关就返回
 #if defined(__ANDROID__) || defined(__OHOS__)
         s2a_present_fps_note(S2A_PRESENT_NVN);   // 上屏帧率行：与浮层计数 g_n_shown（rp_present_stats）同一处记
@@ -867,5 +921,6 @@ void rp_present_tc_take(uint64_t out[4]) {
 }
 void rp_present_stats(uint64_t *shown, uint64_t *dropped) { pthread_mutex_lock(&g_pmu); if (shown) *shown = g_n_shown; if (dropped) *dropped = g_n_dropped; pthread_mutex_unlock(&g_pmu); }
 void rp_present_reset(void) { atomic_store(&g_adpf_seq, 0);
+    g_gap_last = 0; memset(&g_sf, 0, sizeof g_sf);   // 新会话：头一帧不与上一局最后一帧算间隔，慢帧行数重新数
     pthread_mutex_lock(&g_tc_mu); g_tc_have = 0; g_tc_wall = g_tc_cpu = g_tc_n = g_tc_cross = 0; pthread_mutex_unlock(&g_tc_mu);   // 新会话不与上一局的最后一次上屏配对
     pthread_mutex_lock(&g_pmu); g_surf = NULL; g_hz = 0; g_ticket = 0; g_n_shown = g_n_dropped = 0; g_mp_bd_init = 0; memset(g_shown, 0, sizeof g_shown); memset(&g_fseg, 0, sizeof g_fseg); pthread_mutex_unlock(&g_pmu); }

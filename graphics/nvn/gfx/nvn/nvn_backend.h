@@ -813,6 +813,12 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
 // 枚举后端自己的计数，name 为稳定的 ASCII 名；取代三十多个 nvn_be_*_stats 出口与安卓那排返回 0 的桩。take = 1：读后清零的计数清零。线程：[任意]。
 typedef void (*nvn_gpu_stat_fn)(void *user, const char *name, uint64_t value);
 void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take);
+// 慢帧行（回放层上屏点每帧取一次、按帧取差，见 rp_present.c「慢帧」一节）：后端常开的进程累计读数，只读原子量、不加锁。
+//   建管线：绘制路径（游戏线程上按需建）与预热（后台）分开，各给条数与墙钟；首用未命中 = 驱动缓存也没命中、真编了的那部分。
+//   驱动缓存：取数据（vkGetPipelineCacheData，在哪个线程都算）的纳秒、写盘次数，以及此刻是否有写盘在进行。线程：[任意]。
+enum { NVN_SF_DRAW_N, NVN_SF_DRAW_NS, NVN_SF_WARM_N, NVN_SF_WARM_NS, NVN_SF_MISS_N, NVN_SF_MISS_NS,
+       NVN_SF_PLC_GET_NS, NVN_SF_PLC_SAVES, NVN_SF_PLC_BUSY, NVN_SF_N };
+void nvn_vk_slowframe_counters(uint64_t out[NVN_SF_N]);
 
 _Static_assert(NVN_GPU_E_LAST >= NVN_GPU_E_BASE - 99 && NVN_GPU_E_ARG < NVN_GPU_E_BASE, "nvn_gpu 错误码必须留在 [-1099, -1000]");
 

@@ -462,17 +462,17 @@ static int easu_pipelines_locked(VkFormat fmt, enum present_pipe mode) {
     ci.pRasterizationState = &rs; ci.pMultisampleState = &ms; ci.pColorBlendState = &cb; ci.pDynamicState = &dyn;
     ci.layout = g_easu.layout; ci.renderPass = g_easu.pass;
     if (!g_easu.pipe[mode]) {
-        if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, &g_easu.pipe[mode]) != VK_SUCCESS) { g_easu.failed[mode] = 1; return 0; }
+        if (plc_vk_gfx(g.d, g_plc, 1, &ci, NULL, &g_easu.pipe[mode]) != VK_SUCCESS) { g_easu.failed[mode] = 1; return 0; }
         plc_created();
     }
     if (mode == PRESENT_EASU && !g_easu.rcas_pipe) {
         stages[1].module = g_easu.rcas_fs;   // RCAS：同一套固定状态，只换片元着色器
-        if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, &g_easu.rcas_pipe) != VK_SUCCESS) { g_easu.failed[mode] = 1; return 0; }
+        if (plc_vk_gfx(g.d, g_plc, 1, &ci, NULL, &g_easu.rcas_pipe) != VK_SUCCESS) { g_easu.failed[mode] = 1; return 0; }
         plc_created();
     }
     if (mode == PRESENT_EASU && !g_easu.mp_pipe) {
         stages[1].module = g_easu.mp_fs;
-        if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, &g_easu.mp_pipe) != VK_SUCCESS) { g_easu.failed[mode] = 1; return 0; }
+        if (plc_vk_gfx(g.d, g_plc, 1, &ci, NULL, &g_easu.mp_pipe) != VK_SUCCESS) { g_easu.failed[mode] = 1; return 0; }
         plc_created();
     }
     g_easu.fmt = fmt;
@@ -527,7 +527,7 @@ static VkPipeline easu_fast_pipeline_locked(VkFormat fmt, uint32_t swap_rb, uint
     ci.stageCount = 2; ci.pStages = stages; ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia; ci.pViewportState = &vp;
     ci.pRasterizationState = &rs; ci.pMultisampleState = &ms; ci.pColorBlendState = &cb; ci.pDynamicState = &dyn;
     ci.layout = g_easu.layout; ci.renderPass = g_easu.pass;
-    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, &g_easu.pipe_easu_fast[idx]) != VK_SUCCESS) {
+    if (plc_vk_gfx(g.d, g_plc, 1, &ci, NULL, &g_easu.pipe_easu_fast[idx]) != VK_SUCCESS) {
         g_easu.fast_failed = 1; return VK_NULL_HANDLE;
     }
     plc_created();
@@ -820,7 +820,7 @@ static int tensor_pipe_locked(int k) {
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = g_tensor.mod[k]; ci.stage.pName = "main";
     ci.layout = g_tensor.layout[k];
-    if (vkCreateComputePipelines(g.d, g_plc, 1, &ci, NULL, &g_tensor.pipe[k]) != VK_SUCCESS) { g_tensor.pipe[k] = VK_NULL_HANDLE; g_tensor.failed = 1; return 0; }
+    if (plc_vk_compute(g.d, g_plc, 1, &ci, NULL, &g_tensor.pipe[k]) != VK_SUCCESS) { g_tensor.pipe[k] = VK_NULL_HANDLE; g_tensor.failed = 1; return 0; }
     plc_created();
     return 1;
 }
@@ -1152,7 +1152,7 @@ static int dlss_temporal_pipe_locked(void) {
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = g_dlss_pipe.mod; ci.stage.pName = "main";
     ci.layout = g_dlss_pipe.layout;
-    if (vkCreateComputePipelines(g.d, g_plc, 1, &ci, NULL, &g_dlss_pipe.pipe) != VK_SUCCESS) { g_dlss_pipe.pipe = VK_NULL_HANDLE; dlss_fail_locked("DLSS 时域超分核：计算管线建不出（设备可能不支持 RGBA16F 存储图像写）"); return 0; }
+    if (plc_vk_compute(g.d, g_plc, 1, &ci, NULL, &g_dlss_pipe.pipe) != VK_SUCCESS) { g_dlss_pipe.pipe = VK_NULL_HANDLE; dlss_fail_locked("DLSS 时域超分核：计算管线建不出（设备可能不支持 RGBA16F 存储图像写）"); return 0; }
     plc_created();
     return 1;
 }
