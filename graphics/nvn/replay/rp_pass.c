@@ -70,6 +70,7 @@ static struct {
     // 形状变了必须重取管线（见 rp_pass_begin 末尾）；形状没变、目标只是换了张同格式的图，管线与绑定都不用重发
     uint32_t shape_c[8], shape_d, shape_s, shape_smp; int shape_ok;
     uint32_t na_w, na_h;          // 无附件通道（一个附件都没挂，只为片元副作用 / 遮挡计数）的帧缓冲尺寸；有附件的通道是 0
+    uint32_t tgt_w, tgt_h;        // 这次会话最近开过的有目标通道的目标尺寸（游戏坐标，缩放前）：无附件绘制没设视口 / 裁剪时的「整张目标」（D-HK48）
     float rs;                     // 内部分辨率：当前通道的比例（rp_rscale.h；1 = 原尺寸）。通道尺寸、视口 / 裁剪 / 清除矩形按它从游戏坐标换成存储坐标
     uint32_t pass_w, pass_h;    // 实际公共通道尺寸；不跨视图 pin 窗口保存可重录的后端句柄
 } P = {.want_colors = 0xff, .rs = 1.0f, .ds_next_use = 1};
@@ -456,7 +457,9 @@ void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { level_size(P.rt.color[
 void rp_pass_noatt_size(uint32_t *w, uint32_t *h) { if (P.na_w && P.na_h) { *w = P.na_w; *h = P.na_h; } }
 
 // 无附件通道的帧缓冲尺寸。NVN 允许不挂任何渲染目标照样绘制（片元着色器只写存储缓冲 / 图像、或只为遮挡计数），
-// 光栅范围由视口与裁剪矩形定：片元落不出视口，所以帧缓冲盖住视口 0 的右下角就够；没设视口时用裁剪矩形；两样都没有返回 0。
+// 光栅范围由视口与裁剪矩形定：片元落不出视口，所以帧缓冲盖住视口 0 的右下角就够；没设视口时用裁剪矩形。
+// 没设过视口、裁剪也给不出 ≥1 的范围：NVN 语义里没设视口 / 裁剪 = 整张目标（nvn_semantics.md §13，有附件时 rp_draw fill_dyn 同样做），
+//   无附件时整张目标取这次会话最近开过的目标尺寸（D-HK48 安卓玩家一款游戏开场全黑：原先整笔丢掉）；会话里还没开过目标才返回 0。
 // 夹到设备的最大目标尺寸（Vulkan maxFramebufferWidth / Height 与 maxImageDimension2D 同级，caps.max_tex_dim）。
 static int noatt_extent(uint32_t *w, uint32_t *h) {
     double x1 = 0, y1 = 0;
@@ -467,7 +470,10 @@ static int noatt_extent(uint32_t *w, uint32_t *h) {
     } else if (rp_R.has_sc) {
         x1 = (double)rp_R.sc.x + rp_R.sc.w; y1 = (double)rp_R.sc.y + rp_R.sc.h;
     }
-    if (!(x1 >= 1) || !(y1 >= 1)) return 0;
+    if (!(x1 >= 1) || !(y1 >= 1)) {
+        if (rp_S.has_vp || !P.tgt_w || !P.tgt_h) return 0;   // 设了视口却是零宽高：照旧不画（零宽视口交给 Vulkan 违规）
+        x1 = P.tgt_w; y1 = P.tgt_h;
+    }
     nvn_gpu_caps cp; nvn_gpu_caps_get(&cp);
     double lim = cp.max_tex_dim ? (double)cp.max_tex_dim : 16384.0;
     *w = (uint32_t)ceil(x1 < lim ? x1 : lim); *h = (uint32_t)ceil(y1 < lim ? y1 : lim);
@@ -1453,7 +1459,12 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         if (any_color && !P.colors) {
             for (int i = 0; i < P.rt.n; i++) if (P.rt.color[i]) { level_size(P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i], &d.w, &d.h); break; }
             P.na_from_rt = 1;
-        } else if (!noatt_extent(&d.w, &d.h)) { rp_view_pin_end(); nvn_unimpl("pass", "no_attachment_no_extent", NULL); return 0; }
+        } else if (!noatt_extent(&d.w, &d.h)) {   // 会话里还没开过任何目标、也没视口 / 裁剪：拿不到「整张目标」。红行带计数（首次之后每到 2 的幂再报一次）
+            rp_view_pin_end();
+            const uint64_t n = nvn_unimpl("pass", "no_attachment_no_extent", NULL);
+            if (n > 1 && !(n & (n - 1))) { char b[200]; snprintf(b, sizeof b, "无附件绘制没有视口 / 裁剪、会话里也没开过目标，拿不到尺寸：累计丢了 %llu 笔", (unsigned long long)n); nvn_plat_log(NVN_PLAT_LOG_RED, "pass", b); }
+            return 0;
+        }
         P.na_w = d.w; P.na_h = d.h;
     }
     int pdpk = park_depth();   // 深度模板挂着的待折清除（一项可以带两面）
@@ -1591,6 +1602,7 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
             rp_perf_add(RP_PERF_P_AREA_KPIX, (uint64_t)w * h / 1000);
         }
     }
+    if (!P.na_w || P.na_from_rt) { P.tgt_w = d.w; P.tgt_h = d.h; }   // 有目标（含全零掩码按逻辑目标定尺寸）的通道：记下整张目标尺寸，缩放前的游戏坐标
     if (P.rs != 1.0f) { d.w = rp_rs_up(d.w, P.rs); d.h = rp_rs_up(d.h, P.rs); }   // 内部分辨率：帧缓冲按存储尺寸（缩放开关缺省关）；缩放的通道不收缩区域
     P.pass_w = d.w; P.pass_h = d.h;
     if (rp_rec_trace && rp_rec_trace()) { char b[300]; int o = snprintf(b, sizeof b, "PASS\t开 %ux%u 色%u", d.w, d.h, d.ncolor);
