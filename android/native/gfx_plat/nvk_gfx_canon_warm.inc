@@ -21,6 +21,7 @@ struct canon_recipe_key {
 enum canon_result {
     CANON_COMPILED, CANON_MISSING, CANON_REFLECTION, CANON_INTERFACE, CANON_UNSUPPORTED,
     CANON_STOPPED, CANON_FAILED, CANON_RESULTS,
+    CANON_DEFERRED,   // 大配方让开（canon_heavy_gate）：不计结果，这一次调用改取别的一份
 };
 struct canon_late {
     struct canon_recipe *recipes;
@@ -57,6 +58,12 @@ struct nvk_gfx_warm_plan {
     size_t nseen, seen_cap;
     uint32_t *order;       // 上面这串在规范表中的序号（去重、按首用序）：栈空时按它建，不再按键序
     size_t norder, order_at, ordered;   // 份数；取到第几份；按首用序建了几份
+    // 大配方同时只建一份（canon_heavy_gate）：让开的份数在 deferred 里（canon_pick_mu 下），状态记 3；槽空时先取它们
+    uint32_t *deferred;
+    size_t ndeferred, deferrals;
+    _Atomic int heavy_busy;
+    _Atomic size_t size_n[4];      // 程序大小分档（<1、1–2、2–4、≥4 MiB）的份数与墙钟毫秒：收尾一行读数
+    _Atomic uint64_t size_ms[4];
 };
 
 static int canon_stopping(const struct nvk_gfx_warm_plan *plan) {
@@ -129,6 +136,14 @@ static void canon_blend_key(struct canon_recipe_key *key, const struct canon_rec
     }
 }
 
+// 单份分段（本线程）：取程序（包内程序 / 现翻）、搭描述（build_graphics）、建管线（含晚深度变体与 NaN 护栏）的墙钟，与程序字节数
+static _Thread_local uint64_t t_canon_fetch_ns, t_canon_build_ns, t_canon_vk_ns, t_canon_bytes;
+static nvn_gpu_rc canon_vk_pipeline(const nvn_gpu_pipe_desc *desc, int require_nan_guard) {
+    const uint64_t t0 = now_ns();
+    const nvn_gpu_rc r = nvn_gpu_vk_gfx_warm_pipeline(desc, require_nan_guard, NULL);
+    t_canon_vk_ns += now_ns() - t0;
+    return r;
+}
 #include "nvk_gfx_canon_late.inc"
 
 static int canon_recipe_add(struct nvk_gfx_warm_plan *p, nvn_hmap *map, uint32_t pair,
@@ -299,6 +314,7 @@ void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
     s2a_libpack_close(plan->lp);
     free(plan->recipes);
     free(plan->pairs);
+    free(plan->deferred);
     free(plan);
 }
 
@@ -306,6 +322,10 @@ void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
 //   键表在第一次排好序后常驻一份只读副本（每份 16 字节，2.7 万份约 430 KB），不随计划释放：后端任何时刻查都不碰已释放的计划
 static uint8_t (*g_canon_keys)[2][8];
 static _Atomic size_t g_canon_nkeys, g_canon_next;
+// 规范配方单份建慢的读数门槛与在建份数（nvk_gfx_warm_build）
+#define CANON_SLOW_MS 2000u
+static _Atomic int g_canon_inflight;
+static uint64_t canon_thread_cpu_ns(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static int canon_key_compare(const void *a, const void *b) { return memcmp(a, b, sizeof(uint8_t[2][8])); }
 static size_t canon_key_find(const uint8_t vs[8], const uint8_t fs[8], size_t n) {   // 返回序号；n = 不在表里
     uint8_t want[2][8];
@@ -396,10 +416,13 @@ static int canon_install_keys(const struct nvk_gfx_warm_plan *p) {
 // 规范预热在并行预热池里多路建（nvk_gpl_warm.inc 的工作线程）：取下一份的游标（order_at / seq）和提前建计数只在这把锁下动，
 //   两路不会取到同一份（状态 0 → 1 也在锁里）；建本身（canon_compile）不持锁
 static pthread_mutex_t canon_pick_mu = PTHREAD_MUTEX_INITIALIZER;
-static size_t canon_pick(struct nvk_gfx_warm_plan *p, size_t index, int *hinted) {
+static size_t canon_pick(struct nvk_gfx_warm_plan *p, size_t index, int *hinted, int *may_defer) {
     *hinted = 0;
+    *may_defer = p->keys_owner;
     if (!p->keys_owner) return index;
     size_t pick = p->count;
+    if (p->ndeferred && !atomic_load_explicit(&p->heavy_busy, memory_order_acquire))
+        pick = p->deferred[--p->ndeferred];   // 大配方槽空着：先建让开过的（取来的程序再判一次，别路抢先占了就再让）
     pthread_mutex_lock(&g_hint_mu);
     while (g_hint_top && pick == p->count) {
         const uint32_t i = g_hint_stack[--g_hint_top];
@@ -414,7 +437,9 @@ static size_t canon_pick(struct nvk_gfx_warm_plan *p, size_t index, int *hinted)
         if (!atomic_load_explicit(&g_canon_state[index], memory_order_relaxed)) pick = index;
         else {
             while (p->seq < p->count && atomic_load_explicit(&g_canon_state[p->seq], memory_order_relaxed)) ++p->seq;
-            pick = p->seq < p->count ? p->seq : index;
+            if (p->seq < p->count) pick = p->seq;
+            else if (p->ndeferred) { pick = p->deferred[--p->ndeferred]; *may_defer = 0; }   // 只剩让开过的大配方：这次等槽，不再让
+            else pick = index;
         }
     }
     atomic_store_explicit(&g_canon_state[pick], 1, memory_order_relaxed);
@@ -432,6 +457,7 @@ int nvk_gfx_canon_pair_where(const uint8_t vs[8], const uint8_t fs[8], size_t *i
     if (at == n) return 0;
     *index = at;
     *state = atomic_load_explicit(&g_canon_state[at], memory_order_relaxed);
+    if (*state == 3) *state = 0;   // 让开排队的大配方：还没建
     const uint64_t ms = atomic_load_explicit(&g_canon_hint_ms[at], memory_order_relaxed);
     if (ms) *hint_age_ms = (int64_t)(now_ns() / 1000000u + 1 - ms);
     return 1;
@@ -537,7 +563,39 @@ skip:
     return 0;
 }
 
-static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct canon_pair *pair) {
+// 大配方同时只建一份（12-18 真机读数：规范表里程序 4.5–6.3 MB 的几份，单份驱动建管线 55–287 秒、几乎全是 CPU；
+//   4 路同时落在这几份上时 4–5 分钟没有一路空出来，这段里玩家走到的新场景只能当场建。程序 ≥2 MiB 的这批同一时刻只许一路建，
+//   别的路取到就让开改取别的；槽空时先建让开过的；只剩它们时等槽）。门槛取实测最小那份（4.47 MiB）一半以下，留余量；收尾一行报各档份数与耗时
+#define CANON_HEAVY_BYTES (2u << 20)
+static _Thread_local int t_canon_heavy;   // 本线程这一份占着大配方槽
+// 返回 2 = 不是大配方；1 = 占到槽；0 = 让开（序号进 deferred、状态记 3）；-1 = 等槽时停局
+static int canon_heavy_gate(struct nvk_gfx_warm_plan *p, size_t index, size_t bytes, int may_defer) {
+    if (bytes < CANON_HEAVY_BYTES) return 2;
+    for (;;) {
+        int idle = 0;
+        if (atomic_compare_exchange_strong_explicit(&p->heavy_busy, &idle, 1, memory_order_acq_rel, memory_order_acquire)) return 1;
+        if (may_defer) {
+            pthread_mutex_lock(&canon_pick_mu);
+            if (!p->deferred) p->deferred = malloc(p->count * sizeof *p->deferred);
+            const int queued = p->deferred != NULL;
+            if (queued) {
+                p->deferred[p->ndeferred++] = (uint32_t)index;   // 每份同一时刻最多在队里一次，容量 = 份数
+                ++p->deferrals;
+                atomic_store_explicit(&g_canon_state[index], 3, memory_order_relaxed);
+            }
+            pthread_mutex_unlock(&canon_pick_mu);
+            if (queued) return 0;
+            may_defer = 0;   // 记不下就等槽
+        }
+        if (canon_stopping(p)) return -1;
+        nanosleep(&(const struct timespec){.tv_nsec = 20000000L}, NULL);
+    }
+}
+static void canon_heavy_release(struct nvk_gfx_warm_plan *p) {
+    atomic_store_explicit(&p->heavy_busy, 0, memory_order_release);
+}
+
+static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct canon_pair *pair, int may_defer) {
     if (canon_stopping(p)) return CANON_STOPPED;
     uint8_t key[6][8] = {{0}};
     memcpy(key, pair->key, sizeof pair->key);
@@ -550,15 +608,16 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
     uint8_t *bytes = NULL;
     size_t size = 0;
     char why[192] = "";
-    int got = s2a_libpack_program_v1(p->lp, key, 3, &gfx, p->pc.direct_abi, p->pc.profile_hash,
-                                     p->pc.translator_closure, &bytes, &size, why, sizeof why);
+    int got;
+    { const uint64_t tf0 = now_ns(); got = s2a_libpack_program_v1(p->lp, key, 3, &gfx, p->pc.direct_abi, p->pc.profile_hash,
+                                     p->pc.translator_closure, &bytes, &size, why, sizeof why); t_canon_fetch_ns += now_ns() - tf0; }
     if (got == S2A_LIBPACK_REJECT && gfx.zremap && strstr(why, "vsdepth_") &&
         !(p->late.status == LATE_VALID && strstr(why, "vsdepth_nomem")) && !canon_stopping(p)) {
         // Some modules cannot be remapped. Their original variant can still warm zero-to-one draws.
         gfx.zremap = 0;
         why[0] = 0;
-        got = s2a_libpack_program_v1(p->lp, key, 3, &gfx, p->pc.direct_abi, p->pc.profile_hash,
-                                    p->pc.translator_closure, &bytes, &size, why, sizeof why);
+        { const uint64_t tf0 = now_ns(); got = s2a_libpack_program_v1(p->lp, key, 3, &gfx, p->pc.direct_abi, p->pc.profile_hash,
+                                    p->pc.translator_closure, &bytes, &size, why, sizeof why); t_canon_fetch_ns += now_ns() - tf0; }
     }
     if (got != S2A_LIBPACK_HIT) {
         free(bytes);
@@ -567,6 +626,11 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
         return result;
     }
     if (canon_stopping(p)) { free(bytes); return CANON_STOPPED; }
+    t_canon_bytes = size;
+    const int gate = canon_heavy_gate(p, (size_t)(pair - p->pairs), size, may_defer);
+    if (gate == 0) { free(bytes); return CANON_DEFERRED; }
+    if (gate < 0) { free(bytes); return CANON_STOPPED; }
+    t_canon_heavy = gate == 1;
     nvn_gpu_pipe_desc desc;
     struct lp_build_options opt = {
         .canon = &desc, .c0_bound = nvn_plat_flag("nvk_c0_bound", 1) != 0,
@@ -574,7 +638,9 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
     };
     const uint8_t unpublished[32] = {0};
     const struct s2a_source_entry_view views[RP_PROG_STAGES] = {{.key = key[0]}, {.key = key[1]}};
+    const uint64_t tb0 = now_ns();
     struct entry *e = build_graphics(bytes, size, views, 3, unpublished, 1, &opt);
+    t_canon_build_ns += now_ns() - tb0;
     free(bytes);
     enum canon_result result;
     if (canon_stopping(p)) result = CANON_STOPPED;
@@ -597,7 +663,7 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
                 atomic_fetch_add(&p->recipe_unsupported, 1);
                 continue;
             }
-            const nvn_gpu_rc r = nvn_gpu_vk_gfx_warm_pipeline(&exact, 0, NULL);
+            const nvn_gpu_rc r = canon_vk_pipeline(&exact, 0);
             if (nvn_gpu_ok(r)) {
                 atomic_fetch_add(&p->recipe_built, 1);
                 result = CANON_COMPILED;
@@ -611,14 +677,14 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
             }
         }
         if (result == CANON_UNSUPPORTED && !canon_stopping(p)) {
-            const nvn_gpu_rc r = nvn_gpu_vk_gfx_warm_pipeline(&desc, 0, NULL);
+            const nvn_gpu_rc r = canon_vk_pipeline(&desc, 0);
             if (nvn_gpu_ok(r) && desc.cfmt[0] == NVN_FORMAT_RGBA8 && desc.chmask.mask == 0xf && !canon_stopping(p)) {
                 desc.cfmt[0] = NVN_FORMAT_RGBA16F;
                 desc.color.blend_en = 1;
                 desc.blend[0] = (blend_st){.src_rgb = NVN_BLEND_FUNC_SRC_ALPHA, .dst_rgb = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA,
                     .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA,
                     .eq_rgb = NVN_BLEND_EQUATION_ADD, .eq_a = NVN_BLEND_EQUATION_ADD};
-                const nvn_gpu_rc guard = nvn_gpu_vk_gfx_warm_pipeline(&desc, 1, NULL);
+                const nvn_gpu_rc guard = canon_vk_pipeline(&desc, 1);
                 if (nvn_gpu_ok(guard)) atomic_fetch_add(&p->nan_guard, 1);
                 else if (guard.code != NVN_GPU_E_UNSUPPORTED && guard.code != NVN_GPU_E_STOPPED)
                     atomic_fetch_add(&p->nan_failed, 1);
@@ -639,11 +705,42 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
 void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *p, size_t index) {
     if (!p || index >= p->count) return;
     if (shader_enter()) { atomic_fetch_add(&p->results[CANON_STOPPED], 1); return; }
-    int hinted;
-    pthread_mutex_lock(&canon_pick_mu);
-    index = canon_pick(p, index, &hinted);
-    pthread_mutex_unlock(&canon_pick_mu);
-    const enum canon_result result = canon_compile(p, &p->pairs[index]);
+    int hinted, may_defer, along;
+    enum canon_result result;
+    uint64_t wall_ms, cpu_ms;
+    const size_t asked = index;
+    for (;;) {   // 每次调用恰好建一份：取到的大配方让开了就改取别的（canon_heavy_gate）
+        pthread_mutex_lock(&canon_pick_mu);
+        index = canon_pick(p, asked, &hinted, &may_defer);
+        pthread_mutex_unlock(&canon_pick_mu);
+        // 单份耗时读数：≥2 秒的记一行（取程序 / 搭描述 / 建管线分段）；各档程序大小的份数与耗时收尾报
+        t_canon_fetch_ns = t_canon_build_ns = t_canon_vk_ns = t_canon_bytes = 0;
+        along = atomic_fetch_add_explicit(&g_canon_inflight, 1, memory_order_relaxed);
+        const uint64_t w0 = now_ns(), c0 = canon_thread_cpu_ns();
+        result = canon_compile(p, &p->pairs[index], may_defer);
+        wall_ms = (now_ns() - w0) / 1000000u;
+        cpu_ms = (canon_thread_cpu_ns() - c0) / 1000000u;
+        atomic_fetch_sub_explicit(&g_canon_inflight, 1, memory_order_relaxed);
+        if (t_canon_heavy) { canon_heavy_release(p); t_canon_heavy = 0; }
+        if (result != CANON_DEFERRED) break;
+    }
+    {
+        const uint64_t b = t_canon_bytes;
+        const unsigned at = b < (1u << 20) ? 0 : b < (2u << 20) ? 1 : b < (4u << 20) ? 2 : 3;
+        atomic_fetch_add_explicit(&p->size_n[at], 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&p->size_ms[at], wall_ms, memory_order_relaxed);
+    }
+    if (wall_ms >= CANON_SLOW_MS) {
+        size_t late = 0;
+        for (uint32_t i = p->pairs[index].late_first; i; i = p->late.recipes[i-1].next) ++late;
+        char b[384];
+        snprintf(b, sizeof b, "规范配方建得慢：第 %zu 份 墙钟 %llu 毫秒（取程序 %llu、搭描述 %llu、建管线 %llu）、本线程 CPU %llu 毫秒；程序 %llu 字节；晚深度变体 %zu 个；起建时另有 %d 份规范在建；结果 %d；%s",
+                 index, (unsigned long long)wall_ms, (unsigned long long)(t_canon_fetch_ns / 1000000u),
+                 (unsigned long long)(t_canon_build_ns / 1000000u), (unsigned long long)(t_canon_vk_ns / 1000000u),
+                 (unsigned long long)cpu_ms, (unsigned long long)t_canon_bytes, late, along, (int)result,
+                 hinted == 1 ? "按程序创建取的" : hinted == 2 ? "按种子表首用序取的" : "按键序取的");
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", b);
+    }
     if (p->keys_owner) atomic_store_explicit(&g_canon_state[index], 2, memory_order_relaxed);
     const size_t built = atomic_fetch_add_explicit(&g_canon_next, 1, memory_order_relaxed) + 1;
     if (hinted) {
@@ -671,6 +768,16 @@ void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *p, size_t index) {
 
 void nvk_gfx_warm_finished(struct nvk_gfx_warm_plan *p) {
     if (!p) return;
+    {
+        size_t n[4];
+        uint64_t ms[4];
+        for (int i = 0; i < 4; ++i) { n[i] = atomic_load(&p->size_n[i]); ms[i] = atomic_load(&p->size_ms[i]); }
+        char b[320];
+        snprintf(b, sizeof b, "规范配方按程序大小：<1 MiB %zu 份 %.1f 秒、1–2 MiB %zu 份 %.1f 秒、2–4 MiB %zu 份 %.1f 秒、≥4 MiB %zu 份 %.1f 秒；"
+                 "≥2 MiB 的同时只建一份，取到时槽被占让开 %zu 次",
+                 n[0], ms[0] / 1e3, n[1], ms[1] / 1e3, n[2], ms[2] / 1e3, n[3], ms[3] / 1e3, p->deferrals);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", b);
+    }
     struct nvk_driver_cache_status after = {0};
     const int measured = nvn_gpu_vk_pipe_cache_status(&after, 1);
     size_t attempted = 0;

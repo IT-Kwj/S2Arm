@@ -257,6 +257,22 @@ static void *overlap(void *plan) {
     return NULL;
 }
 
+static int heavy_stop_now(void *user) { (void)user; return 1; }
+static _Atomic int g_heavy_inside, g_heavy_peak, g_heavy_done;
+static void *heavy_worker(void *plan) {
+    struct nvk_gfx_warm_plan *p = plan;
+    for (int i = 0; i < 200; ++i) {
+        assert(canon_heavy_gate(p, 0, 3u << 20, 0) == 1);
+        const int in = atomic_fetch_add(&g_heavy_inside, 1) + 1;
+        for (int peak = atomic_load(&g_heavy_peak); in > peak && !atomic_compare_exchange_weak(&g_heavy_peak, &peak, in);) {}
+        for (volatile int spin = 0; spin < 2000; ++spin) {}
+        atomic_fetch_sub(&g_heavy_inside, 1);
+        atomic_fetch_add(&g_heavy_done, 1);
+        canon_heavy_release(p);
+    }
+    return NULL;
+}
+
 static void test_overlap(void) {
     struct nvk_gfx_warm_plan plan = {0};
     pthread_t worker;
@@ -652,7 +668,9 @@ int main(int argc, char **argv) {
         const size_t want[4] = {1, 3, 2, 0};
         const int want_hinted[4] = {1, 1, 2, 0};
         for (size_t call = 0; call < 4; ++call) {
-            const size_t got = canon_pick(&q, call, &hinted);
+            int may_defer = -1;
+            const size_t got = canon_pick(&q, call, &hinted, &may_defer);
+            assert(may_defer == 1);
             if (got != want[call] || hinted != want_hinted[call]) {
                 printf("FAIL: 第 %zu 次取份 期望 第 %zu 份（提前 %d），真结果 第 %zu 份（提前 %d）\n", call, want[call], want_hinted[call], got, hinted);
                 return 1;
@@ -666,6 +684,53 @@ int main(int argc, char **argv) {
         assert(nvk_gfx_canon_pair_where(keys[2][0], keys[2][1], &index, &built, &state, &age) == 1 && index == 2 && age == -1);
         free(q.order);
         puts("PASS canon warm builds pairs of newly created programs first, then the seed list first-use order");
+    }
+    {   // 大配方同时只建一份（canon_heavy_gate / canon_pick）。沿用上面 4 份的表与状态数组，手算：
+        //   槽被别路占着：第 1 份（3 MiB）让开 → 进 deferred、状态 3、探针报「没建」；第 2 份（1 MiB）不是大配方 → 2
+        //   槽占着时取份不取让开的：给序号 0 → 第 0 份（可让）；第 0、2、3 份都建完后只剩让开的 → 取第 1 份、这次不许让（等槽）
+        //   槽空出来后再让开一次：取份先取让开的那份、可让
+        for (int i = 0; i < 4; ++i) atomic_store(&g_canon_state[i], 0);
+        struct nvk_gfx_warm_plan h = {.count = 4, .keys_owner = 1};
+        atomic_store(&h.heavy_busy, 1);
+        assert(canon_heavy_gate(&h, 1, 3u << 20, 1) == 0 && h.ndeferred == 1 && h.deferrals == 1 && atomic_load(&g_canon_state[1]) == 3);
+        size_t index = 0, built = 0;
+        int state = -1, may_defer = -1, hinted = -1;
+        int64_t age = 0;
+        assert(nvk_gfx_canon_pair_where(g_canon_keys[1][0], g_canon_keys[1][1], &index, &built, &state, &age) == 1 && index == 1 && state == 0);
+        assert(canon_heavy_gate(&h, 2, 1u << 20, 1) == 2);
+        g_hint_top = 0;
+        size_t got = canon_pick(&h, 0, &hinted, &may_defer);
+        assert(got == 0 && may_defer == 1 && h.ndeferred == 1);
+        atomic_store(&g_canon_state[0], 2);
+        atomic_store(&g_canon_state[2], 2);
+        atomic_store(&g_canon_state[3], 2);
+        got = canon_pick(&h, 3, &hinted, &may_defer);
+        if (got != 1 || may_defer != 0 || h.ndeferred != 0) {
+            printf("FAIL: 只剩让开的大配方时 期望 取第 1 份且不许再让，真结果 第 %zu 份 可让 %d 队里 %zu 份\n", got, may_defer, h.ndeferred);
+            return 1;
+        }
+        atomic_store(&g_canon_state[1], 0);
+        assert(canon_heavy_gate(&h, 1, 5u << 20, 1) == 0 && h.ndeferred == 1);
+        atomic_store(&h.heavy_busy, 0);
+        got = canon_pick(&h, 0, &hinted, &may_defer);
+        assert(got == 1 && may_defer == 1 && h.ndeferred == 0);
+        // 等槽时停局：返回 -1，不占槽
+        atomic_store(&h.heavy_busy, 1);
+        h.stopping = heavy_stop_now;
+        assert(canon_heavy_gate(&h, 1, 5u << 20, 0) == -1 && atomic_load(&h.heavy_busy) == 1);
+        h.stopping = NULL;
+        atomic_store(&h.heavy_busy, 0);
+        // 4 路各 200 次抢大配方槽（不许让）：同时在里面的最多 1 路
+        pthread_t th[4];
+        for (int i = 0; i < 4; ++i) assert(!pthread_create(&th[i], NULL, heavy_worker, &h));
+        for (int i = 0; i < 4; ++i) assert(!pthread_join(th[i], NULL));
+        if (atomic_load(&g_heavy_peak) != 1 || atomic_load(&g_heavy_done) != 800) {
+            printf("FAIL: 大配方槽 期望 同时最多 1 路、共进 800 次，真结果 峰值 %d、%d 次\n", atomic_load(&g_heavy_peak), atomic_load(&g_heavy_done));
+            return 1;
+        }
+        free(h.deferred);
+        for (int i = 0; i < 4; ++i) atomic_store(&g_canon_state[i], 0);
+        puts("PASS heavy canon recipes: one at a time, others step aside, deferred ones first when the slot frees, wait when only they remain");
     }
     return 0;
 }
