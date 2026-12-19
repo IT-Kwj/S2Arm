@@ -866,6 +866,30 @@ s2a_gate_step "$PY" "$android_dir/native/runtime/fault/tests/run.py" --objects-o
 # 栈指针未对齐替做读写（runtime/src/emul_sp.c 安卓信号上下文版）：宿主没有 arm64 安卓信号上下文，只用固定 NDK 编译链接；执行在手机上（见用例文件末尾）
 s2a_gate_step "$ndk_cc" -O1 -Wall -Werror -I"$repo_dir/runtime/include" "$android_dir/tests/emul_sp_android_test.c" \
     "$repo_dir/runtime/src/emul_sp.c" "$repo_dir/runtime/src/emul_ld.c" "$repo_dir/runtime/src/emul_st.c" -o "$out/emul-sp-android-test"
+# 12-18 接线（单测接线扫描把 tests 目录下的 C / ObjC 源纳入后查出没人编，其中 nvk_pipe_pend_reset 因 12-12 改单调钟等待早已挂死没人知道）：
+#   宿主单测照跑；真机探针与只在安卓分支编的源用固定 NDK 编译链接、执行在手机上（各脚本 / 文件头写了真机跑法）
+s2a_gate_step bash "$android_dir/tools/direct_c2_control_check.sh"
+s2a_gate_step sh "$android_dir/tools/nvk_pipe_pend_reset_test.sh"
+if [ "$(uname -s)" = Linux ]; then
+    s2a_gate_step sh "$android_dir/tools/nvk_prog_warm_transaction_test.sh"
+    s2a_gate_step bash "$android_dir/tools/nvn_vk_bcdec_pool_sanitizers.sh"
+else
+    s2a_gate_note "未测：nvk_prog_warm_transaction_test.sh（生产源用 O_NOFOLLOW 等 Linux 声明）与 nvn_vk_bcdec_pool_sanitizers.sh（ASan / TSan 链接）需 Linux"
+fi
+export S2A_PROBE_BUILD_ONLY=1
+s2a_gate_step bash "$android_dir/tools/nvn_dirty_consume_probe.sh"
+s2a_gate_step bash "$android_dir/tools/nvn_host_hooks_probe.sh"
+s2a_gate_step bash "$android_dir/tools/vk_interlock_probe.sh"
+s2a_gate_step bash "$android_dir/tools/vk_surface_probe.sh"
+s2a_gate_step bash "$android_dir/tools/vk_timestamp_probe.sh"
+unset S2A_PROBE_BUILD_ONLY
+mkdir -p "$out/pipeprobe"
+s2a_gate_step "$PY" "$android_dir/tools/pipeprobe.py" build --out "$out/pipeprobe/pipeprobe"
+s2a_gate_step "$ndk_cc" -O1 -Wall -Werror -I"$repo_dir/runtime/src" -I"$repo_dir/runtime/include" \
+    "$android_dir/native/runtime/platform/tests/boot.c" "$repo_dir/runtime/src/boot.c" -Wl,--wrap=open -o "$out/boot-android-test"
+s2a_gate_step "$ndk_cc" -O1 -Wall -Werror -I"$repo_dir" -I"$repo_dir/runtime/src" -I"$repo_dir/runtime/include" \
+    "$android_dir/native/runtime/platform/tests/lowva_recursive.c" "$repo_dir/runtime/src/lowva.c" \
+    -Wl,--wrap=pthread_mutexattr_settype -o "$out/lowva-recursive-android-test"
 s2a_gate_step "$PY" "$android_dir/native/runtime/platform/tests/shutdown_wait_test.py"
 s2a_gate_step "$PY" "$android_dir/native/direct-vk-tests/run_shutdown_contract.py"
 # Switch 2 SDK 接管（直连 s2a_direct_lookup 对 nv:: / nn::vi 导入的应答）：真 direct_session.c + 假 nvn2 入口，6 组（选择状态 × 游戏代际）+ 内置负对照

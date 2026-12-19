@@ -36,6 +36,7 @@ rule	link-compiler	android/tests/w2_compute_request_test.py
 rule	link-compiler	android/tests/direct_compute_identity_test.py
 rule	link-compiler	android/tests/direct_input_identity_
 rule	link-compiler	android/tests/direct_compile_request_host_test.py
+rule	link-compiler	android/tools/direct_c2_control_check.sh
 rule	link-compiler	android/tests/compile_inflight_test.py
 rule	link-compiler	android/tests/t_spv_
 rule	link-compiler	$out/spv
@@ -66,6 +67,7 @@ rule	shader-misc	android/tools/nvk_pipe_
 rule	shader-misc	android/tools/nvn_vk_pipe_demand_test.sh
 rule	shader-misc	android/tools/nvk_shader_lease_test.sh
 rule	shader-misc	android/tools/nvk_shader_peek_test.sh
+rule	shader-misc	android/tools/pipeprobe.py build
 rule	shader-misc	android/tests/direct_batch_test.py
 rule	shader-misc	android/tests/direct_prepare_test.py
 rule	shader-misc	android/tests/shader_pack_test.py
@@ -80,6 +82,11 @@ rule	runtime-host	android/tests/threaded_host_suites.sh
 rule	runtime-host	android/tools/nvn_vk_
 rule	runtime-host	android/tests/aaudio_power_save_test.sh
 rule	runtime-host	android/tools/vk_poolahb_alias_test.sh
+rule	runtime-host	android/tools/nvn_dirty_consume_probe.sh
+rule	runtime-host	android/tools/nvn_host_hooks_probe.sh
+rule	runtime-host	android/tools/vk_interlock_probe.sh
+rule	runtime-host	android/tools/vk_surface_probe.sh
+rule	runtime-host	android/tools/vk_timestamp_probe.sh
 rule	runtime-host	android/tests/vk_dev_ext_test.sh
 rule	runtime-host	android/tests/vk_api_floor_test.sh
 rule	runtime-host	android/tests/caps_shape/run.sh

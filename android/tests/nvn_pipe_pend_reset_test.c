@@ -1,10 +1,14 @@
 /* Standalone ordinary pending-table cancellation regression. No GPU/backend.
- * Only the production TU redirects pthread_cond_timedwait to the test seam.
+ * Only the production TU redirects the timed-wait primitive under s2a_cond_wait_mono
+ * (pthread_cond_clockwait on Linux / Android, pthread_cond_timedwait_relative_np on
+ * macOS) to the test seam; it was pthread_cond_timedwait until the waits moved to the
+ * monotonic clock (12-12), after which the seam was never entered and the test hung.
  * The seam calls the real wait, then yields its table lock until the main thread
  * completes reset/reuse. No source edits or timing-based scheduling assumptions.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "nvn_pipe_pend.h"
+#include "../../runtime/include/s2a_mono_wait.h"
 #include <pthread.h>
 #include <errno.h>
 #include <signal.h>
@@ -47,16 +51,24 @@ static void wait_gate(int *flag) {
     unlock(&gate);
 }
 
-int nvk_pp_reset_test_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu,
-                              const struct timespec *deadline_at) {
-    if (!intercept) return pthread_cond_timedwait(cv, mu, deadline_at);
+struct real_wait { pthread_cond_t *cv; pthread_mutex_t *mu; clockid_t clock; const struct timespec *at; };
+static int real_wait(const struct real_wait *r) {
+#if defined(__APPLE__)
+    return pthread_cond_timedwait_relative_np(r->cv, r->mu, r->at);
+#else
+    return pthread_cond_clockwait(r->cv, r->mu, r->clock, r->at);
+#endif
+}
+static int seam(const struct real_wait *r) {
+    pthread_mutex_t *mu = r->mu;
+    if (!intercept) return real_wait(r);
     /* A canceled waiter must not wait on a replacement task. Bound regressions. */
     if (++wait_calls > 1) return ETIMEDOUT;
     lock(&gate);
     entered = 1;
     signal_gate();
     unlock(&gate);
-    int rc = pthread_cond_timedwait(cv, mu, deadline_at);
+    int rc = real_wait(r);
     /* Permit reset + reuse before production inspects the returned entry state.
      * Return with the caller's mutex locked, as required by timedwait. */
     unlock(mu);
@@ -67,6 +79,15 @@ int nvk_pp_reset_test_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu,
     unlock(&gate);
     lock(mu);
     return rc;
+}
+int nvk_pp_reset_test_clockwait(pthread_cond_t *cv, pthread_mutex_t *mu, clockid_t clock,
+                                const struct timespec *at) {
+    struct real_wait r = { cv, mu, clock, at };
+    return seam(&r);
+}
+int nvk_pp_reset_test_relwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *rel) {
+    struct real_wait r = { cv, mu, 0, rel };
+    return seam(&r);
 }
 
 static int key_equal(const void *a, const void *b) {
