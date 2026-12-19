@@ -3501,6 +3501,9 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
 void nvn_vk_frame_log_gpu_segment(uint64_t gpu_ns) __attribute__((weak));
 void nvn_vk_frame_log_gpu_frame_end(void) __attribute__((weak));
 // ADPF 复用实际完成段的时钟。只链后端的夹具和其他平台可以不提供这些入口。
+#ifdef __ANDROID__
+void s2a_adpf_completion_self(int active) __attribute__((weak));
+#endif
 uint64_t s2a_adpf_gpu_session(void) __attribute__((weak));
 uint64_t s2a_adpf_gpu_seq(void) __attribute__((weak));
 void s2a_adpf_gpu_segment(uint64_t epoch, uint64_t seq, uint64_t gpu_ns, int measured) __attribute__((weak));
@@ -3918,6 +3921,10 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
 
 static void *worker_main(void *arg) {
     struct nvn_gpu_vk *vk = arg;
+#ifdef __ANDROID__
+    const int hint = s2a_adpf_completion_self && nvn_plat_flag("nvk_done_adpf", 1);
+    if (hint) s2a_adpf_completion_self(1);
+#endif
     pthread_mutex_lock(&g_mu);
     for (;;) {
         if (vk->rhead) {
@@ -3952,6 +3959,9 @@ static void *worker_main(void *arg) {
         pthread_cond_timedwait(&g_cv, &g_mu, &ts);
     }
     pthread_mutex_unlock(&g_mu);
+#ifdef __ANDROID__
+    if (hint) s2a_adpf_completion_self(0);
+#endif
     return NULL;
 }
 

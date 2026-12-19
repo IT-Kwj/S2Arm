@@ -62,6 +62,27 @@ inline std::vector<unsigned> capacity_cpus(const std::vector<CpuCapacity>& cpus,
     return {};
 }
 
+// 角色 0 是游戏主线程，提交回放可以在另一条游戏线程上。
+// 用连续两次采样确认候选。已有热点仍活跃时，领先不足 10 个百分点不迁核。
+struct PrimeLeader {
+    int tid = 0, pending = 0;
+    unsigned quiet = 0;
+
+    void update(int candidate, uint64_t peak, bool present, uint64_t current) {
+        if (!present || (current < 5 && ++quiet >= 2)) tid = 0;
+        if (!tid || current >= 5) quiet = 0;
+        if (peak < 20 || candidate == tid || (tid && peak < current + 10)) {
+            pending = 0;
+        } else if (candidate == pending) {
+            tid = candidate;
+            pending = 0;
+            quiet = 0;
+        } else {
+            pending = candidate;
+        }
+    }
+};
+
 // 上屏停了多久算加载卡顿。闲时降帧（idle_pace.c）主动把上屏拉长到 33 毫秒一次，抖一下就过 50 毫秒，会误唤醒大核，
 // 所以闲时门槛放到 100 毫秒。不能闲时一律不判：闲时标志只在下一次上屏或有输入时才清，画面静止时游戏自己转进加载，
 // 上屏停住、标志一直是 1，整段加载就都用不上大核。
