@@ -215,7 +215,7 @@ static void t_rs_read(int mode, int norm) {
     g_fprog.ent[1][0] = (nvn_gpu_layout_ent){0};
     g_fprog.ent[1][0].src_kind = NVN_RB_TEX; g_fprog.ent[1][0].cls = NVN_GPU_RES_TEX_SAMP; g_fprog.ent[1][0].count = 1;
     g_fprog.ent[1][0].src_reg = 5; g_fprog.ent[1][0].src_reg2 = UINT16_MAX; g_fprog.ent[1][0].stages = 2;
-    g_fprog.rs_norm[1][0] = (uint8_t)norm;
+    g_fprog.rs_norm[0] = (uint8_t)norm;
     stream t = {0}; put_set_rt(&t, &other, NULL);
     p_bind_tex1 b = { .stage = 1, .slot = 5, .h = 77, .tbase = 0, .sbase = 0 };
     memcpy(put(&t, OP_BIND_TEX1, sizeof b), &b, sizeof b);

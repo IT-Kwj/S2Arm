@@ -177,7 +177,7 @@ static void fu_reflection(const char *fragment, int writable) {
 }
 
 // 内部分辨率（graphics/nvn/replay/rp_rscale.h）：生产 build 给片元阶段单项贴图记 rs_norm（回放 rp_draw.c 据此决定缩放图要不要退回原尺寸）。
-//   fragment = glslc 编的真片元 SPIR-V（set 2 / binding 0 的 sampler2D）；scale = nvk_res_scale；want = 期望的 rs_norm[1][0]。
+//   fragment = glslc 编的真片元 SPIR-V（set 2 / binding 0 的 sampler2D）；scale = nvk_res_scale；want = 期望的 rs_norm[0]。
 //   开关关着（100）不扫、一律 0；只按归一化坐标采样 → 1；取纹素（没经过 Ryujinx 倍率辅助函数，倍率表不精确）→ 0。
 static void rs_frag(const char *fragment, int scale, int want) {
     char json[16384];
@@ -197,9 +197,9 @@ static void rs_frag(const char *fragment, int scale, int want) {
     if (e && !e->failed) {
         char what[160];
         CHECK(e->prog.nent[1] == 1, "fragment stage has the one texture entry");
-        snprintf(what, sizeof what, "rs_norm[1][0] = %u (want %d, nvk_res_scale %d)", e->prog.rs_norm[1][0], want, scale);
-        CHECK(e->prog.rs_norm[1][0] == want && e->prog.rs_si[1][0] == 0, what);
-        if (e->prog.rs_norm[1][0] == want) printf("PASS: %s\n", what);
+        snprintf(what, sizeof what, "rs_norm[0] = %u (want %d, nvk_res_scale %d)", e->prog.rs_norm[0], want, scale);
+        CHECK(e->prog.rs_norm[0] == want && e->prog.rs_si[0] == 0, what);
+        if (e->prog.rs_norm[0] == want) printf("PASS: %s\n", what);
     }
     nvk_shader_stop();
     rp_shader_reset();
