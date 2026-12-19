@@ -21,7 +21,28 @@ while [ $i -lt $n ]; do
     esac
     i=$((i + 1))
 done
-[ -n "$out" ] && [ $srcs -ge 2 ] && [ "${S2A_VK_CCACHE:-1}" = 1 ] && command -v ccache > /dev/null 2>&1 || exec "$real" "$@"
+# 记依赖（run.sh 设了 S2A_VK_DEPS_DIR 才记，见 run.sh 的 vk_deps_dump）：本次出可执行文件编进去的、仓库内（S2A_VK_REPO 下、build/ 外）的文件，
+#   一行一个追加进 <夹具>.deps；头文件来自编译器 -MMD 报的依赖。只在出可执行文件（带 -o、有 .c）时记
+deps_file=; [ -n "${S2A_VK_DEPS_DIR:-}" ] && [ -n "${S2A_VK_REPO:-}" ] && [ -n "$out" ] && [ $srcs -ge 1 ] && deps_file=$S2A_VK_DEPS_DIR/${S2A_VK_FIXTURE:-main}.deps
+deps_add() {   # 读 stdin 的路径（.d 文件内容或 .c 路径），留仓库内、build/ 外的，相对化后追加
+    [ -n "$deps_file" ] || { cat > /dev/null; return 0; }
+    sed -e 's/^[^:]*:[[:space:]]*//' -e 's/\\$//' | tr ' \t' '\n\n' | while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        case $f in /*) ;; *) f=$PWD/$f ;; esac
+        f=$(cd "$(dirname "$f")" 2> /dev/null && echo "$(pwd -P)/${f##*/}") || continue
+        case $f in "$(cd "$S2A_VK_REPO" && pwd -P)"/build/*) continue ;; "$(cd "$S2A_VK_REPO" && pwd -P)"/*) echo "${f#"$(cd "$S2A_VK_REPO" && pwd -P)"/}" ;; esac
+    done >> "$deps_file"
+}
+if ! { [ -n "$out" ] && [ $srcs -ge 2 ] && [ "${S2A_VK_CCACHE:-1}" = 1 ] && command -v ccache > /dev/null 2>&1; }; then
+    if [ -n "$deps_file" ]; then   # 原样直编也记：单个 .c 加 -MMD 拿头文件；多个 .c（没 ccache）只记 .c 本身
+        if [ $srcs = 1 ]; then
+            dd=$(mktemp "${TMPDIR:-/tmp}/s2a-vk-dep.XXXXXX"); "$real" "$@" -MMD -MF "$dd"; r=$?
+            [ $r = 0 ] && deps_add < "$dd"; rm -f "$dd"; exit $r
+        fi
+        for a in "$@"; do case $a in *.c) [ -f "$a" ] && echo "$a" ;; esac; done | deps_add
+    fi
+    exec "$real" "$@"
+fi
 # 编译参数：去掉 -o 对、只管链接的 -l / -L / -Wl, / -Xlinker 对、源文件与其它输入文件
 comp=(); i=0
 while [ $i -lt $n ]; do
@@ -47,10 +68,11 @@ for a in "${args[@]}"; do
     # 预处理模式（CCACHE_NODIRECT=1）：键按预处理后的完整内容算。直接模式只核上次记下的那些头文件有没有变，看不出构建目录里后来拷进的同名文件
     #   已把原 include 遮住（ccache 文档写明的局限）：bc1-astc-scratch 先编原版、再把改坏的 .inc 拷进同一目录重编，直接模式命中原版目标文件，
     #   改坏项从没编进去，负对照在原生 Linux 上恒「未命中」（12-12 main 6757930ae 起 android_vk_test 连红）
-    CCACHE_NODIRECT=1 ccache "$real" "${comp[@]}" -c "$a" -o "$o" &
+    CCACHE_NODIRECT=1 ccache "$real" "${comp[@]}" ${deps_file:+-MMD -MF "$o.d"} -c "$a" -o "$o" &
     pids+=($!)
     while [ "$(jobs -rp | wc -l)" -ge "$jobs_max" ]; do sleep 0.05; done
 done
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 [ $fail = 0 ] || exit 1
-"$real" "${link[@]}"
+"$real" "${link[@]}" || exit $?
+[ -z "$deps_file" ] || cat "$tmpo"/*.d 2> /dev/null | deps_add

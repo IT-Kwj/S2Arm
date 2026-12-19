@@ -13,7 +13,7 @@ vk_fixture_pool() {
     logs=$(mktemp -d "${TMPDIR:-/tmp}/s2a-vk-fixtures.XXXXXX") || return 1
     vk_pool_one() {   # <序号> <夹具>：输出进 <序号>.log，返回码和用时进 <序号>.rc（先写临时名再改名，收的人不会读到半截）
         local t=$SECONDS r; set +e
-        bash "$2" 2>&1 | neg_relabel > "$logs/$1.log"; r=${PIPESTATUS[0]}
+        S2A_VK_FIXTURE=$(basename "$2" .sh) bash "$2" 2>&1 | neg_relabel > "$logs/$1.log"; r=${PIPESTATUS[0]}   # 夹具名给 ccshim/cc 记依赖用
         echo "$r $((SECONDS - t))" > "$logs/$1.tmp"; mv "$logs/$1.tmp" "$logs/$1.rc"
     }
     vk_pool_collect() {   # 跑完还没打的打出来、记红

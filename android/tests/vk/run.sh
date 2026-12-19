@@ -75,7 +75,19 @@ if [ -z "$mode" ] && [ -z "${S2A_GS_CHAIN_OUT:-}" ] && [ -z "${S2A_VULKAN_IMAGE_
 fi
 gs_out="$repo/${S2A_GS_CHAIN_OUT:-build/696-real-compiler}"
 shim_out=   # 窄 shim wrap 直通用例的输出目录（每次调用独立，见下）；退出时与链产物一起删
-gs_chain_drop() { if [ -n "$gs_chain_own" ]; then rm -rf "$gs_out"; fi; if [ -n "$shim_out" ]; then rm -rf "$shim_out"; fi; }
+# 夹具真实依赖（12-18）：ccshim/cc 把每次出可执行文件时编进去的 .c 与编译器报的头文件（-MMD）记进 S2A_VK_DEPS_DIR/<夹具>.deps；
+#   设垫片的最外层 run.sh 退出时每个夹具打一行「[vk 依赖] <夹具> <仓库内相对路径…>」（主套件记 main）。门禁按 main 上最近一次绿的这几行
+#   决定「本支改到某夹具编进去的文件 → 那一步合入前跑」，名单与夹具实际编链的同源，不另手写
+vk_deps_dump() {
+    [ "${S2A_VK_DEPS_OWNER:-}" = "$$" ] && [ -d "${S2A_VK_DEPS_DIR:-}" ] || return 0
+    local f
+    for f in "$S2A_VK_DEPS_DIR"/*.deps; do
+        [ -f "$f" ] || continue
+        echo "[vk 依赖] $(basename "$f" .deps) $(sort -u "$f" | tr '\n' ' ')"
+    done
+    rm -rf "$S2A_VK_DEPS_DIR"
+}
+gs_chain_drop() { vk_deps_dump; if [ -n "$gs_chain_own" ]; then rm -rf "$gs_out"; fi; if [ -n "$shim_out" ]; then rm -rf "$shim_out"; fi; }
 trap gs_chain_drop EXIT
 standalone_mode() { [ -n "$mode" ] && [ -f "$repo/android/tests/vk/standalone/${mode#--}.sh" ]; }
 # 窄 shim 的 wrap 直通用例（#1091 复审）：不设驱动时 5 个入口必须逐条落 __real_*。
@@ -227,6 +239,9 @@ if [ "${S2A_VK_CC_REUSE:-1}" = 1 ] && [ -z "${S2A_VK_REAL_CC:-}" ] && [ -n "$vk_
     rm -rf "$vk_obj_root"   # 只放每次调用的临时目标文件（链接完即删），这里清掉上次被打断留下的
     S2A_VK_REAL_CC=$vk_cc; S2A_VK_OBJDIR="$vk_obj_root/$$"
     export S2A_VK_REAL_CC S2A_VK_OBJDIR PATH="$repo/android/tests/vk/ccshim:$PATH"
+    if [ -z "${S2A_VK_DEPS_DIR:-}" ]; then
+        S2A_VK_DEPS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/s2a-vk-deps.XXXXXX") && S2A_VK_DEPS_OWNER=$$ && export S2A_VK_DEPS_DIR S2A_VK_DEPS_OWNER S2A_VK_REPO="$repo"
+    fi
 fi
 if [ -z "$mode" ] && part_main && [ ! -f "$gs_out/compiled/program.json" ]; then
     if [ -n "$in_container" ]; then
@@ -344,7 +359,7 @@ neg_relabel() {
          { print; fflush() }'
 }
 if standalone_mode; then
-    set +e; bash "$repo/android/tests/vk/standalone/${mode#--}.sh" | neg_relabel; r=${PIPESTATUS[0]}; set -e
+    set +e; S2A_VK_FIXTURE=${mode#--} bash "$repo/android/tests/vk/standalone/${mode#--}.sh" | neg_relabel; r=${PIPESTATUS[0]}; set -e
     exit "$r"
 fi
 if [ "$mode" = --copy-t2b-core ]; then
