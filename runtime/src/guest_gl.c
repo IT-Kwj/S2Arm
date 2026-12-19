@@ -43,9 +43,10 @@ static int name_is_vk(const char *tab, size_t n, uint32_t off) {
     return a == 'v' && b == 'k' && c >= 'A' && c <= 'Z';
 }
 
-// 读一个模块的动态符号表；只收本判定要的几项导入 / 导出。返回 1 = 读到。
-static int inspect_module(const struct s2a_loader_source *s, const char *file, int is_main, struct gg_mod *out) {
-    memset(out, 0, sizeof *out);
+// 读一个模块的整张动态符号表（OpenGL / Vulkan 两个判定共用）。返回 1 = 读到；*syms / *strs 由调用方 free，strs 以 NUL 收尾。
+static int load_symtab(const struct s2a_loader_source *s, const char *file, gg_sym **syms_out, unsigned *nsym_out,
+                       char **strs_out, size_t *strsz_out) {
+    *syms_out = NULL; *strs_out = NULL; *nsym_out = 0; *strsz_out = 0;
     uint64_t sz = 0;
     if (file_size(s, file, &sz) || sz < 16) return 0;
     uint8_t hdr[8];
@@ -91,11 +92,19 @@ static int inspect_module(const struct s2a_loader_source *s, const char *file, i
     if (nsym64 * sizeof(gg_sym) > sz - symtab) return 0;
     gg_sym *syms = malloc((size_t)nsym * sizeof *syms);
     char *strs = malloc((size_t)strsz + 1);
-    if (!syms || !strs) { free(syms); free(strs); return 0; }
-    int ok = !read_at(s, file, symtab, syms, (size_t)nsym * sizeof *syms) &&
-             !read_at(s, file, strtab, strs, (size_t)strsz);
+    if (!syms || !strs || read_at(s, file, symtab, syms, (size_t)nsym * sizeof *syms) ||
+        read_at(s, file, strtab, strs, (size_t)strsz)) { free(syms); free(strs); return 0; }
+    strs[strsz] = 0;
+    *syms_out = syms; *strs_out = strs; *nsym_out = nsym; *strsz_out = (size_t)strsz;
+    return 1;
+}
+
+// 读一个模块的动态符号表；只收本判定要的几项导入 / 导出。返回 1 = 读到。
+static int inspect_module(const struct s2a_loader_source *s, const char *file, int is_main, struct gg_mod *out) {
+    memset(out, 0, sizeof *out);
+    gg_sym *syms; char *strs; unsigned nsym; size_t strsz;
+    int ok = load_symtab(s, file, &syms, &nsym, &strs, &strsz);
     if (ok) {
-        strs[strsz] = 0;
         for (unsigned i = 1; i < nsym && ok; i++) {
             const gg_sym *y = &syms[i];
             if (y->st_name >= strsz) continue;
@@ -207,4 +216,128 @@ int s2a_loader_source_guest_gl(const struct s2a_loader_source *source, const cha
         return 1;
     }
     return 0;
+}
+
+// ---- Vulkan 客体判定（#3283 / #3328）：与 android/tools/vulkan_modules.py replaced_modules 同一判法 ----
+//   出包只在这一判法成立时写 direct-vulkan.txt；包里没有它（0.8.3 及以前的旧包、或出包那一步没写）时，
+//   运行时照同一判法从已签名模块的动态符号表现算要跳过的驱动模块，起局改走 Vulkan 直连，不要求玩家重出包。
+//   ① main 导入 vk* 且不导入 nvn* / egl*；② 换掉的驱动 = 导出 vkGetInstanceProcAddr / vk_icdGetInstanceProcAddr 的 subsdkN；
+//   ③ 留下的模块导入的非 vk 符号若只由驱动提供 → 不成立（驱动兼带非图形功能，不能整块换掉）。
+static int has_prefix(const char *tab, size_t n, uint32_t off, const char *p) {
+    size_t l = strlen(p);
+    return off < n && n - off >= l && !memcmp(tab + off, p, l);
+}
+static int cmp_str(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+
+struct gv_mod { gg_sym *syms; char *strs; unsigned nsym; size_t strsz; int loaded, replaced; };
+
+static int gv_is_exefs(const char *name) {
+    return !strcmp(name, "main") || !strcmp(name, "sdk") ||
+           (strlen(name) == 7 && !strncmp(name, "subsdk", 6) && name[6] >= '0' && name[6] <= '9');
+}
+
+int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const char *const *names, int n,
+                               unsigned *skip_mask, char *why, size_t why_n) {
+    if (why && why_n) why[0] = 0;
+    if (skip_mask) *skip_mask = 0;
+    if (!source || !source->read_at || !source->size || !names || n < 1 || n > GG_MAX_MOD || strcmp(names[0], "main")) return 0;
+    struct gv_mod mods[GG_MAX_MOD];
+    memset(mods, 0, sizeof mods);
+    char fname[64];
+    int result = 0;
+    const char **driver_only = NULL;
+    size_t ndrv = 0, cap = 0;
+    for (int i = 0; i < n; i++) {
+        if (!gv_is_exefs(names[i])) continue;
+        snprintf(fname, sizeof fname, "%s.patched.bin", names[i]);
+        struct gv_mod *m = &mods[i];
+        m->loaded = load_symtab(source, fname, &m->syms, &m->nsym, &m->strs, &m->strsz);
+        if (!m->loaded && i == 0) goto out;   // main 读不了：不猜
+    }
+    // ①
+    int main_vk = 0;
+    for (unsigned k = 1; k < mods[0].nsym; k++) {
+        const gg_sym *y = &mods[0].syms[k];
+        if (y->st_shndx != 0 || y->st_name >= mods[0].strsz) continue;
+        if (has_prefix(mods[0].strs, mods[0].strsz, y->st_name, "nvn") ||
+            has_prefix(mods[0].strs, mods[0].strsz, y->st_name, "egl")) goto out;
+        if (has_prefix(mods[0].strs, mods[0].strsz, y->st_name, "vk")) main_vk = 1;
+    }
+    if (!main_vk) goto out;
+    // ②
+    unsigned mask = 0;
+    for (int i = 1; i < n; i++) {
+        struct gv_mod *m = &mods[i];
+        if (!m->loaded || strncmp(names[i], "subsdk", 6)) continue;
+        for (unsigned k = 1; k < m->nsym; k++) {
+            const gg_sym *y = &m->syms[k];
+            unsigned bind = y->st_info >> 4;
+            if (y->st_shndx == 0 || (bind != 1 && bind != 2) || y->st_name >= m->strsz) continue;
+            const char *nm = m->strs + y->st_name;
+            if (!strcmp(nm, "vkGetInstanceProcAddr") || !strcmp(nm, "vk_icdGetInstanceProcAddr")) { m->replaced = 1; break; }
+        }
+        if (m->replaced) mask |= 1u << (names[i][6] - '0');
+    }
+    // ③ 驱动导出的非 vk 符号，去掉留下的模块也导出的，剩下的若被留下的模块导入就不成立
+    for (int i = 0; i < n; i++) {
+        struct gv_mod *m = &mods[i];
+        if (!m->replaced) continue;
+        for (unsigned k = 1; k < m->nsym; k++) {
+            const gg_sym *y = &m->syms[k];
+            unsigned bind = y->st_info >> 4;
+            if (y->st_shndx == 0 || (bind != 1 && bind != 2) || y->st_name >= m->strsz) continue;
+            if (has_prefix(m->strs, m->strsz, y->st_name, "vk")) continue;
+            if (ndrv == cap) {
+                cap = cap ? cap * 2 : 256;
+                const char **grown = realloc(driver_only, cap * sizeof *grown);
+                if (!grown) goto out;
+                driver_only = grown;
+            }
+            driver_only[ndrv++] = m->strs + y->st_name;
+        }
+    }
+    if (ndrv) {
+        qsort(driver_only, ndrv, sizeof *driver_only, cmp_str);
+        for (int i = 0; i < n; i++) {   // 留下的模块也导出的：从名单里划掉（置 NULL 前先查到）
+            struct gv_mod *m = &mods[i];
+            if (!m->loaded || m->replaced) continue;
+            for (unsigned k = 1; k < m->nsym; k++) {
+                const gg_sym *y = &m->syms[k];
+                unsigned bind = y->st_info >> 4;
+                if (y->st_shndx == 0 || (bind != 1 && bind != 2) || y->st_name >= m->strsz) continue;
+                const char *key = m->strs + y->st_name;
+                const char **hit = bsearch(&key, driver_only, ndrv, sizeof *driver_only, cmp_str);
+                if (!hit) continue;
+                while (hit > driver_only && !strcmp(hit[-1], key)) hit--;
+                const char **end = hit;
+                while (end < driver_only + ndrv && !strcmp(*end, key)) end++;
+                memmove(hit, end, (size_t)(driver_only + ndrv - end) * sizeof *driver_only);
+                ndrv -= (size_t)(end - hit);
+            }
+        }
+        for (int i = 0; i < n && ndrv; i++) {
+            struct gv_mod *m = &mods[i];
+            if (!m->loaded || m->replaced) continue;
+            for (unsigned k = 1; k < m->nsym; k++) {
+                const gg_sym *y = &m->syms[k];
+                if (y->st_shndx != 0 || y->st_name >= m->strsz) continue;
+                const char *key = m->strs + y->st_name;
+                if (bsearch(&key, driver_only, ndrv, sizeof *driver_only, cmp_str)) {
+                    if (why && why_n) snprintf(why, why_n, "driver supplies non-Vulkan import %s to %s", key, names[i]);
+                    goto out;
+                }
+            }
+        }
+    }
+    if (skip_mask) *skip_mask = mask;
+    if (why && why_n) {
+        size_t w = (size_t)snprintf(why, why_n, "main imports vk* without nvn/egl; driver modules replaced:");
+        for (int i = 0; i < n && w < why_n; i++) if (mods[i].replaced) w += (size_t)snprintf(why + w, why_n - w, " %s", names[i]);
+        if (!mask && w < why_n) snprintf(why + w, why_n - w, " (none)");
+    }
+    result = 1;
+out:
+    for (int i = 0; i < n; i++) { free(mods[i].syms); free(mods[i].strs); }
+    free(driver_only);
+    return result;
 }
