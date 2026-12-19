@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Copyright 2026 S2Arm contributors */
 
-// 管线缓存及其着色器在 worker / commit 退出后才销毁。只在实际录下 draw / dispatch 后记库程序。
+// 管线缓存及其着色器在 worker / commit 退出后才销毁。只在实际录下 draw / dispatch 后记程序：出包预编库的和现编的都记
+//   （12-19：只记库程序时，旧库被判不可用、整局走现编的玩家局丢设备，报告一支都点不出名）。
 static void loss_note_program(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
-    if (!p->lib_stages || p == c->loss_last_pipe || c->loss_programs_truncated) return;
+    if (p == c->loss_last_pipe || c->loss_programs_truncated) return;
     c->loss_last_pipe = p;
     for (unsigned i = 0; i < c->loss_nprograms; i++) {
         const struct nvn_gpu_pipe_s *other = c->loss_programs[i];
-        if (p->lib_stages != other->lib_stages) continue;
+        if (!p->cshader != !other->cshader) continue;
         if (p->cshader) {
             if (p->cshader == other->cshader) return;
             continue;
@@ -31,12 +32,12 @@ struct loss_candidate {
     uint64_t signal;
     unsigned program, stage;
     enum loss_role role;
-    uint8_t key[8], digest[32];
+    uint8_t key[8], digest[32], lib;
 };
 
 struct loss_snapshot {
     struct loss_candidate items[LOSS_SNAPSHOT_STAGES];
-    unsigned nitems, accepted, uncertain, wsi, library_segments, truncated_segments;
+    unsigned nitems, accepted, uncertain, wsi, program_segments, truncated_segments;
     int truncated_log;
 };
 
@@ -46,23 +47,24 @@ static void loss_capture(struct loss_snapshot *dst, const struct vk_segment *s, 
     if (s->internal) dst->wsi++;
     const struct nvn_gpu_cmd_s *c = s->cmd;
     if (!c || !c->loss_nprograms) return;
-    dst->library_segments++;
+    dst->program_segments++;
     dst->truncated_segments += c->loss_programs_truncated;
     for (unsigned i = 0; i < c->loss_nprograms; i++) {
         const struct nvn_gpu_pipe_s *p = c->loss_programs[i];
         for (unsigned st = 0; st <= NVN_GPU_SH_CS; st++) {
-            if (!(p->lib_stages & (1u << st))) continue;
+            const struct nvn_gpu_shader_s *sh = st == NVN_GPU_SH_CS ? p->cshader : p->key.st[st].sh;
+            if (!sh) continue;
             if (dst->nitems == LOSS_SNAPSHOT_STAGES) {
                 dst->truncated_log = 1;
                 return;
             }
-            const struct nvn_gpu_shader_s *sh = st == NVN_GPU_SH_CS ? p->cshader : p->key.st[st].sh;
             struct loss_candidate *row = &dst->items[dst->nitems++];
             row->signal = s->signal;
             row->program = i;
             row->stage = st;
             row->role = role;
-            memcpy(row->key, sh->stage_key, sizeof row->key);
+            row->lib = !!(p->lib_stages & (1u << st));   // 库件键 = 库阶段键；现编键 = 装载时调用方给的阶段键，摘要只在库件上算
+            memcpy(row->key, row->lib ? sh->stage_key : sh->src_key, sizeof row->key);
             memcpy(row->digest, sh->spirv_digest, sizeof row->digest);
         }
     }
@@ -123,7 +125,7 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
         return;
     }
     vk->loss_reported = 1;
-    snap.nitems = snap.accepted = snap.uncertain = snap.wsi = snap.library_segments = snap.truncated_segments = 0;
+    snap.nitems = snap.accepted = snap.uncertain = snap.wsi = snap.program_segments = snap.truncated_segments = 0;
     snap.truncated_log = 0;
     loss_capture(&snap, trigger, role);
     const struct vk_segment *submitting = atomic_load(&vk->submitting);
@@ -138,9 +140,9 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
     const char *fault = vk->dev->get_device_fault_info ? "enabled" : ext > 0 ? "advertised" : ext == 0 ? "absent" : "unknown";
     char line[360];
     snprintf(line, sizeof line,
-             "device-lost first site=%s signal=%llu wsi_seq=%llu VK_EXT_device_fault=%s accepted_unretired=%u submit_uncertain=%u wsi=%u library_segments=%u truncated_segments=%u truncated_rows=%d stage_rows=%u",
+             "device-lost first site=%s signal=%llu wsi_seq=%llu VK_EXT_device_fault=%s accepted_unretired=%u submit_uncertain=%u wsi=%u program_segments=%u truncated_segments=%u truncated_rows=%d stage_rows=%u",
              role == LOSS_OBSERVED ? "wait-fence" : "queue-submit", (unsigned long long)trigger->signal,
-             (unsigned long long)trigger->wsi_seq, fault, snap.accepted, snap.uncertain, snap.wsi, snap.library_segments,
+             (unsigned long long)trigger->wsi_seq, fault, snap.accepted, snap.uncertain, snap.wsi, snap.program_segments,
              snap.truncated_segments, snap.truncated_log, snap.nitems);
     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
 
@@ -151,16 +153,17 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
     static const char hex[] = "0123456789abcdef";
     for (unsigned i = 0; i < snap.nitems; i++) {
         const struct loss_candidate *row = &snap.items[i];
-        char key[17], digest[65];
+        char key[17], digest[65] = "-";
         for (unsigned b = 0; b < sizeof row->key; b++) {
             key[2 * b] = hex[row->key[b] >> 4];
             key[2 * b + 1] = hex[row->key[b] & 15];
         }
         key[16] = '\0';
-        s2a_sha256_hex(row->digest, digest);
+        if (row->lib) s2a_sha256_hex(row->digest, digest);
         snprintf(line, sizeof line,
-                 "device-lost candidate role=%s signal=%llu program=%u stage=%s key=%s spirv_sha256=%s",
-                 roles[row->role], (unsigned long long)row->signal, row->program, stages[row->stage], key, digest);
+                 "device-lost candidate role=%s signal=%llu program=%u stage=%s key=%s origin=%s spirv_sha256=%s",
+                 roles[row->role], (unsigned long long)row->signal, row->program, stages[row->stage], key,
+                 row->lib ? "lib" : "live", digest);
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
     }
 }
