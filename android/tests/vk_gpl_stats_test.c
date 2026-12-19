@@ -90,6 +90,12 @@ static uint64_t gpl_test_rss_kb_override(void) {
     return atomic_load_explicit(&g_fake_rss_kb, memory_order_relaxed);
 }
 #define S2A_GPL_TEST_RSS_HOOK 1
+// 宿主里 GPL 段与链接都经驱动管线缓存增量层 plc_vk_gfx 建管线（backend_vulkan.c）；本单测只测 GPL 统计与回收，
+//   增量层不在被测范围：同签名直通到上面打桩的 vkCreateGraphicsPipelines
+static VkResult plc_vk_gfx(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
+                           const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    return vkCreateGraphicsPipelines(dev, cache, n, ci, alloc, out);
+}
 
 #include "backend_vulkan_gpl.inc"
 
