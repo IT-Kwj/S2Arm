@@ -12,7 +12,7 @@
 //   unpack.tsv 的 title_id 写这支程序的程序号（应用号 + n），多程序合集另写 programs（支数）/ program_index 两行；DLC 仍按应用号认。缺省 0。
 // --romfs-image <清单> <输出镜像>：不要密钥，按清单建标准 RomFS 镜像（RomfsImageList.cs；Switch 2 镜像形态用）。
 // --aoc-only：只解追加内容到 aoc/<序号>/ 并写 aoc.tsv（序号、标题号、版本、文件数、字节），给已有产物根补 DLC；版本核对同 --nacp-only。
-//   清单里有、数据不在给的文件里或解不开的 DLC 也记一行，文件数 -1（仅授权：服务层只报已拥有、不挂数据——暗黑2 卡带里的 DLC 是 100 KB 的密钥代号 0 占位包，哈希校验过不了）。
+//   清单里有、没解出数据的 DLC 也记一行，第 6 列 why 写原因：数据不在给的文件里记文件数 -1（真机上是没装，服务层不列给游戏）；数据在、解不开记 -2（仅授权：服务层只报已拥有、不挂数据——暗黑2 卡带里的 DLC 是 100 KB 的密钥代号 0 占位包，哈希校验过不了）。
 // 追加内容按内容认：清单类型 AddOnContent 且标题号去掉低 12 位 = 程序号 + 0x1000（序号 = 低 12 位），别的游戏的 DLC / 更新文件一起给也只取本游戏的。
 // 资源包不在这里出（pack/pack.py 按文件 clonefile 出资源包 v2；旧库的第 1 版分卷输出已删）。
 // 完整性：先开 LibHac ErrorOnInvalid；遇数据哈希不符（2002-4604）不再整单失败（维护者 11-17）：RomFS（本体或叠加更新）就地重读一次 None、打黄并记 bypassed；
@@ -300,6 +300,27 @@ static partial class P {
         }
         foreach (var k in bad) if (good.TryGetValue(k, out var who)) return who;
         return null;
+    }
+    // aoc.tsv 的 files 列：≥ 0 = 解出的文件数；AocAbsent = 原件里没有这份 DLC 的数据（真机上是没装，服务层不列给游戏）；
+    //   AocLocked = 数据在原件里但解不开（真机上是装了的，服务层仍列为已拥有、不给数据，出包完成页点名缺什么）。why 列写原因（只负数行有）
+    internal const int AocAbsent = -1, AocLocked = -2;
+    static string AocRow(int idx, Cnmt m, int files, string why) =>
+        $"{idx}\t{m.TitleId:x16}\t{m.TitleVersion.Version}\t{files}\t0\t{why.Replace('\t', ' ').Replace('\n', ' ').Replace('\r', ' ')}";
+    // DLC 数据分区解不开时缺的是什么：先比密钥代（prod.keys 不够新），再看带 rights id 的有没有标题密钥（缺票据），
+    //   都不缺就是解出来过不了校验（暗黑2 卡带里 100 KB 的密钥代号 0 占位包）或解密结果不对（密钥值不对）
+    internal static string AocLockedWhy(string did, Exception e) {
+        string first = e.Message.Split('\n')[0];
+        try {
+            var n = new Nca(Ks, Where[did]()); int need = KeyIndex(n.Header.KeyGeneration), top = TopMasterKey(Ks);
+            if (need > top) return $"缺第 {need:x2} 代主密钥 master_key_{need:x2}，prod.keys {(top < 0 ? "一条 master_key 都没有" : $"只到 {top:x2}")}";
+            if (n.Header.HasRightsId) {
+                string rid = Convert.ToHexString(n.Header.RightsId);
+                if (!TitleKeyFrom.ContainsKey(rid)) return $"缺票据：rights id {rid} 的标题密钥，包里没有对应票据、title.keys 里也没有";
+            }
+            foreach (Exception x in Chain(e))
+                if (x is HorizonResultException h && MagicFail(h)) return $"解密结果不对：master_key_{need:x2} 的值{(n.Header.HasRightsId ? "或票据里的标题密钥" : "")}不对（{first}）";
+        } catch (Exception) { }
+        return HashFail(e) != null ? $"数据校验不过（{first}）" : $"{e.GetType().Name}：{first}";
     }
     internal static string KeyGenNote() {
         if (Ks == null) return "";   // 还没读 prod.keys 就失败（单测钩子）：不补这句
@@ -663,13 +684,15 @@ static partial class P {
         var aocIdx = new List<int>(); var aocRows = new List<string>();
         foreach (Cnmt m in dlc) {
             int idx = (int)(m.TitleId - tid - 0x1000); string did = Cid(m, ContentType.Data);
-            if (did == null || !Where.ContainsKey(did)) { Console.WriteLine($"🟡 DLC 序号 {idx}：数据内容不在给的文件里（{(Broken.Count > 0 ? "源文件损坏，已跳过" + BrokenNote() : "只有授权？")}），跳过"); aocRows.Add($"{idx}\t{m.TitleId:x16}\t{m.TitleVersion.Version}\t-1\t0"); continue; }
+            if (did == null || !Where.ContainsKey(did)) {
+                string why = did == null ? "内容清单里没有数据内容" : Broken.Count > 0 ? "数据内容不在给的文件里（源文件损坏，已跳过" + BrokenNote() + "）" : "数据内容不在给的文件里";
+                Console.WriteLine($"🟡 DLC 序号 {idx}：{why}，跳过（没装，不列给游戏）"); aocRows.Add(AocRow(idx, m, AocAbsent, why)); continue; }
             Involved.Add(($"DLC 序号 {idx} 数据", did)); Stage = $"DLC 序号 {idx} 数据分区（内容 {did[..8]}）";
             string id2 = did; Func<IStorage> op = () => new Nca(Ks, Where[id2]()).OpenStorage(NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid);
             Func<IStorage> lenient = () => new Nca(Ks, Where[id2]()).OpenStorage(NcaSectionType.Data, IntegrityCheckLevel.None);
             var part = new List<Item>();   // 先在临时清单里列全：DLC 解不开（缺标题密钥 / 票据时解密结果过不了哈希校验）只丢这一个 DLC、明确报出来，基础游戏照常解
             try { Walk(new RomFsFileSystem(op()), "/", $"aoc/{idx}", Path.Combine(D, "aoc", idx.ToString()), op, part); }
-            catch (Exception e) { Console.WriteLine($"🟡 DLC 序号 {idx}：数据分区解不开（{e.GetType().Name}：{e.Message.Split('\n')[0]}），不打包数据，aoc.tsv 记仅授权"); aocRows.Add($"{idx}\t{m.TitleId:x16}\t{m.TitleVersion.Version}\t-1\t0"); continue; }
+            catch (Exception e) { string why = AocLockedWhy(did, e); Console.WriteLine($"🟡 DLC 序号 {idx}：数据解不开（{why}），不打包数据，aoc.tsv 记仅授权"); aocRows.Add(AocRow(idx, m, AocLocked, why)); continue; }
             foreach (Item it in part) { it.Lenient = lenient; it.Aoc = idx; }
             aocIdx.Add(idx); items.AddRange(part); aocRows.Add($"{idx}\t{m.TitleId:x16}\t{m.TitleVersion.Version}\t{part.Count}\t{part.Sum(i => i.Size)}");
         }
@@ -721,12 +744,12 @@ static partial class P {
             SkipLine($"DLC 序号 {idx} 数据分区", "", place);
         }
         if (aocOnly) {
-            File.WriteAllText(Path.Combine(D, "aoc.tsv"), "idx\ttitle_id\tversion\tfiles\tbytes\n" + string.Concat(aocRows.Select(r => r + "\n")));
+            File.WriteAllText(Path.Combine(D, "aoc.tsv"), "idx\ttitle_id\tversion\tfiles\tbytes\twhy\n" + string.Concat(aocRows.Select(r => r + "\n")));
             Console.WriteLine($"🟢 追加内容：程序号 {tid:x16}；清单里 {dlc.Count} 个，解出 {aocIdx.Count} 个（{items.Sum(i => i.Size) >> 20} MB）{string.Concat(aocRows.Select(r => "；" + r.Split('\t')[1]))}；{(DateTime.UtcNow - t0).TotalSeconds:F0} 秒");
             return 0;
         }
         ExtractHtml();
-        if (aocIndex) File.WriteAllText(Path.Combine(D, "aoc.tsv"), "idx\ttitle_id\tversion\tfiles\tbytes\n" + string.Concat(aocRows.Select(r => r + "\n")));
+        if (aocIndex) File.WriteAllText(Path.Combine(D, "aoc.tsv"), "idx\ttitle_id\tversion\tfiles\tbytes\twhy\n" + string.Concat(aocRows.Select(r => r + "\n")));
         WriteResourceManifest(Path.Combine(D, "unpack.tsv"), $"title_id\t{pid:x16}\nname\t{name}\nname_zh\t{nameZh}\ndisplay_version\t{dver}\n{vers}{multi}builds\t{string.Join(' ', builds)}\naoc\t{string.Join(',', aocIdx)}\n", romfsResult);
         int nromfs = romfsResult?.Files ?? items.Count(i => i.Rel.StartsWith("romfs/"));
         long romfsBytes = romfsResult?.Bytes ?? items.Where(i => i.Rel.StartsWith("romfs/")).Sum(i => i.Size);

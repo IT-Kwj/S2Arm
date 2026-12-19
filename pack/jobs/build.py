@@ -1141,13 +1141,13 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
         isa = npdm_isa(c, extraction / "exefs/main.npdm", logs / "npdm_isa.log", env)
         if c.last_rc != 0 or isa != "aarch64":
             raise Failure("合并后的游戏程序不是有效的 AArch64 NPDM（nx_unpack --npdm-isa：" + (isa or "无输出") + "）。")  # 非玩家句
-        # 所选 DLC 有一行文件数 -1（nx_unpack：数据不在给的文件里 = 只有授权，或数据分区解不开）：本体照常出、不挡，
-        #   但不能静默变成仅授权——同 oneclick / pack/stages/aoc.sh 与出包完成的口径发黄字 aoc_missing，完成页画「完成（有警告）」
+        # 所选 DLC 有没解出数据的行（nx_unpack 文件数 -1 = 数据不在给的文件里，-2 = 数据在、解不开，第 6 列 why 写缺什么）：本体照常出、不挡，
+        #   但不能静默——同 oneclick / pack/stages/aoc.sh 与出包完成的口径发黄字 aoc_missing，完成页画「完成（有警告）」，逐份说清缺什么
         #   （审计 P1-89：原先整单失败、本体也不出，如暗黑2 卡带里 100 KB 的密钥代号 DLC；命令行 oneclick 不拦本体，两边口径不一）
         rows = (extraction / "aoc.tsv").read_text().splitlines() if (extraction / "aoc.tsv").is_file() else []
-        lic = [row.split("\t")[1] for row in rows[1:] if row.strip() and int(row.split("\t")[3]) < 0]
-        if lic:
-            c.diagnostic("追加内容 %d 份只有授权或数据解不开，包里不含（%s）" % (len(lic), "、".join(lic[:5]) + (" 等" if len(lic) > 5 else "")), code="aoc_missing", severity="warning")
+        note = aoc_missing_note(rows)
+        if note:
+            c.diagnostic(note, code="aoc_missing", severity="warning")
         atomic(base / "extract-checkpoint.json", {"inputIdentity": identity, "files": snapshot(c, extraction), **({"folderStamp": stamp} if stamp else {})})
     else:
         parked = parked_romfs(c, extraction)
@@ -1155,6 +1155,22 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
             restore_romfs(c, extraction, parked)
         c.emit("cache", "已验证并复用解包产物", cacheHit=True)
     return extraction
+
+
+def aoc_missing_note(rows):
+    """aoc.tsv 各行（含表头）→ 完成页黄字：没解出数据的 DLC 逐份写标题号与缺什么（最多 5 份，余下写个数）；都解出 → 空串。
+    -1 = 选的文件里没有这份 DLC 的数据（游戏里当没装）；-2 = 数据在、解不开（why 列：缺票据 / 缺第几代主密钥 / 校验不过）"""
+    bad = []
+    for row in rows[1:]:
+        cols = row.split("\t")
+        if len(cols) < 4 or not row.strip() or not cols[3].lstrip("-").isdecimal() or int(cols[3]) >= 0:
+            continue
+        why = cols[5] if len(cols) > 5 and cols[5] else ("数据在原件里、解不开" if cols[3] == "-2" else "选的文件里没有它的数据")  # 非玩家句：拼进下面整句的 {1}，同出包工具写的原因
+        bad.append("%s：%s%s" % (cols[1], why, "，游戏里当没装" if cols[3] != "-2" else ""))  # 非玩家句：拼句片段
+    if not bad:
+        return ""
+    more = "；另 %d 份" % (len(bad) - 5) if len(bad) > 5 else ""  # 非玩家句：拼进下面整句的 {1}
+    return "追加内容 %d 份没解出数据，包里不含（%s）" % (len(bad), "；".join(bad[:5]) + more)
 
 
 def oneclick_kuan(c, gid):

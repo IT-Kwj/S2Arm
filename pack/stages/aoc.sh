@@ -64,12 +64,17 @@ except OSError as error:
 PY
 }
 # 逐份兜底解出的各份结果并进 <目标>（审计 P2-30）：aoc_merge_parts <目标> <分份目录…>；各份 aoc.tsv 按序号去重（卡带里自带的 DLC 每份都会解出一遍，留第一份），
-#   aoc/<序号>/ 从分份目录挪过去，清单按序号的字符串序写（同 nx_unpack 的顺序），各份 aoc.log 接在目标 aoc.log 后
+#   同序号留最好的一份（解出数据 > 解不开 > 没数据，同级留第一份），aoc/<序号>/ 从分份目录挪过去，清单按序号的字符串序写（同 nx_unpack 的顺序），各份 aoc.log 接在目标 aoc.log 后
 aoc_merge_parts() {
   python3 - "$@" <<'PY'
 import os, shutil, sys
 dst, parts = sys.argv[1], sys.argv[2:]
-rows, head = {}, 'idx\ttitle_id\tversion\tfiles\tbytes\n'
+rows, head = {}, 'idx\ttitle_id\tversion\tfiles\tbytes\twhy\n'
+# 同一序号几份都有时留最好的一份：解出数据 > 数据在、解不开（-2）> 没有数据（-1 / 读不出）。DLC-NODATA：原先留第一份，
+#   某份只带了这份 DLC 的清单（-1）排在前面，带数据的那份就被丢掉，玩家给了数据、包里却没有
+def rank(line):
+    f = (line.split('\t') + [''] * 4)[3].strip()
+    return 2 if f.isdecimal() else 1 if f == '-2' else 0
 os.makedirs(os.path.join(dst, 'aoc'), exist_ok=True)
 with open(os.path.join(dst, 'aoc.log'), 'a', encoding='utf-8') as log:
     for p in parts:
@@ -77,7 +82,7 @@ with open(os.path.join(dst, 'aoc.log'), 'a', encoding='utf-8') as log:
         head = lines[0] + '\n' if lines else head
         for line in lines[1:]:
             idx = line.split('\t', 1)[0]
-            if not line.strip() or idx in rows: continue
+            if not line.strip() or (idx in rows and rank(line) <= rank(rows[idx])): continue
             rows[idx] = line
             src = os.path.join(p, 'aoc', idx)
             if os.path.isdir(src): shutil.move(src, os.path.join(dst, 'aoc', idx))

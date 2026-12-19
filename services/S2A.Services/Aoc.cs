@@ -8,9 +8,11 @@ using Path = System.IO.Path;
 namespace S2A.Services
 {
     // 追加内容（DLC）登记（维护者 10-20：维护者 要暗黑2 认出术士君临 DLC，九款通用）。
-    //   出包在游戏数据目录放 aoc.tsv（表头 idx / title_id / version / files / bytes，每个 DLC 一行；files = -1 = 仅授权，没有数据）
+    //   出包在游戏数据目录放 aoc.tsv（表头 idx / title_id / version / files / bytes [/ why]，每个 DLC 一行；files = -1 = 原件里没有数据，-2 = 数据在、解不开（仅授权））
     //   与 aoc/<idx>/（该 DLC 数据分区 RomFS 解开后的目录树，仅 files ≥ 0 的有；目录不在时可以是同内容的标准 RomFS 镜像 aoc/<idx>.std）。
-    //   全部 DLC（含仅授权）向 Ryujinx ContentManager 登记为已拥有 → aoc:u Count / List 按清单回答；
+    //   按真机口径登记已拥有（aoc:u Count / List 按它回答）：有数据的、和数据在原件里却解不开的（-2，仅授权：暗黑2 占位包要靠它认出 DLC）；
+    //   原件里没有数据的（-1）、文件数读不出的、清单写了文件而本机数据目录和镜像都不在的，真机上就是没装，不列——
+    //   列了游戏会去挂载、2002-1002 自 Abort（DLC-NODATA：D-V5BM / D-JBY6 等 6 份），不列游戏只是当没有这份 DLC
     //   游戏挂载数据（fs OpenDataStorageByDataId → ContentManager.GetAocDataStorage → S2AHooks.OpenAocDataStorage）：
     //   有数据的从 aoc/<idx>/ 现建 RomFS；仅授权的报红、不给数据（不静默回成功）
     public static class Aoc
@@ -22,10 +24,10 @@ namespace S2A.Services
         // 程序号 → 没有数据的原因：清单写没有数据（files = -1，出包时没拿到 / 解不开 / 只有授权），和清单写了 N 个文件、本机目录与镜像都不在（换资源包时被清掉、没解全），是两回事
         private static readonly Dictionary<ulong, string> _why = new();
 
-        internal readonly record struct Row(ulong Id, string Dir, string Files, string Why);
+        internal readonly record struct Row(ulong Id, string Dir, string Files, string Why, string Note = null);
 
         // 清单各行 → 程序号、数据目录、文件数原文、没有数据的原因（null = 有数据）
-        internal static List<Row> Rows(string gameDir, string[] lines, int ci, int ct, int cf)
+        internal static List<Row> Rows(string gameDir, string[] lines, int ci, int ct, int cf, int cw = -1)
         {
             List<Row> rows = new();
 
@@ -39,19 +41,28 @@ namespace S2A.Services
                 }
 
                 string dir = Path.Combine(gameDir, "aoc", c[ci].Trim());
-                rows.Add(new Row(id, dir, c[cf].Trim(), WhyNoData(c[cf].Trim(), Directory.Exists(dir) || RomFsIndex.StdOf(dir) != null)));   // 目录或标准 RomFS 镜像 aoc/<idx>.std
+                rows.Add(new Row(id, dir, c[cf].Trim(), WhyNoData(c[cf].Trim(), Directory.Exists(dir) || RomFsIndex.StdOf(dir) != null),   // 目录或标准 RomFS 镜像 aoc/<idx>.std
+                    cw >= 0 && cw < c.Length && c[cw].Trim().Length > 0 ? c[cw].Trim() : null));   // 出包写的原因（why 列：缺票据 / 缺第几代主密钥 / 不在给的文件里），进登记日志，诊断包里就看得到
             }
 
             return rows;
         }
 
-        internal static string Describe(Row r) => $"{r.Id:X16}（{(r.Why == null ? $"有数据 {r.Files} 个文件" : $"仅授权：{r.Why}")}）";
+        // 列不列给游戏：有数据，或数据在原件里只是解不开（files = -2）
+        internal static bool Listed(Row r) => r.Why == null || r.Files == "-2";
+
+        internal static string Describe(Row r)
+        {
+            string why = r.Why == null ? null : r.Note == null ? r.Why : $"{r.Why}：{r.Note}";
+            return $"{r.Id:X16}（{(why == null ? $"有数据 {r.Files} 个文件" : Listed(r) ? $"仅授权：{why}" : why)}）";
+        }
 
         // 一行清单算哪类；null = 有数据
         internal static string WhyNoData(string filesField, bool onDisk)
         {
             if (!int.TryParse(filesField, out int files)) return $"清单的文件数读不出「{filesField}」";
-            if (files < 0) return "清单写没有数据";
+            if (files == -2) return "数据在原件里、出包时解不开";
+            if (files < 0) return "原件里没有数据";
             return onDisk ? null : $"清单写 {files} 个文件、数据目录和镜像都不在";
         }
 
@@ -85,11 +96,17 @@ namespace S2A.Services
                 return 0;
             }
 
-            List<string> got = new();
+            List<string> got = new(), skip = new();
 
-            foreach (Row r in Rows(gameDir, lines, ci, ct, cf))
+            foreach (Row r in Rows(gameDir, lines, ci, ct, cf, Array.IndexOf(head, "why")))
             {
                 bool data = r.Why == null;
+
+                if (!Listed(r))
+                {
+                    skip.Add(Describe(r));
+                    continue;
+                }
 
                 if (_dirs.TryAdd(r.Id, data ? r.Dir : null))
                 {
@@ -100,6 +117,7 @@ namespace S2A.Services
             }
 
             Console.Error.WriteLine($"[S2A DLC] 登记 {got.Count} 个已拥有：{string.Join("、", got)}");
+            if (skip.Count > 0) Console.Error.WriteLine($"[S2A DLC] 不列给游戏（同真机没装）{skip.Count} 个：{string.Join("、", skip)}");
             return got.Count;
         }
 
