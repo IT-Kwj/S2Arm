@@ -46,7 +46,9 @@ bad = [f'{i} kept {kept.get(i)}' for i in order_cases if not kept.get(i)]
 print(f'memory-order kept: cases {len(kept)}, order shapes {[kept.get(i) for i in order_cases]}, other cases with kept>0 {len(hit)}/{len(other)}, other cases kept 0 {len(other) - len(hit)}')
 # 26（原 27）：integer/add_imnmx 那个读跨写的定义在同一父节点里出现两次，「只用一次」改按出现次数算后不进传播分支、直接保留，
 #   不再经过 #1414 的计数（保留的结果与原先相同；见 AstOptimizer Occurrences）
-if len(hit) != 26: bad.append(f'expected 26 cases changed by #1414, counter hit {len(hit)}: {hit}')
+# 27（#3300 起）：新增 memory/red64_add 里 R6/R7 只用一次，读在 RED@16 之前、用在 RED@24（storage 读跨写），进 #1414 计数；
+#   同批 memory/red64_logic 的 R4 用了三次，按上面「出现次数」规则不进传播分支，不计
+if len(hit) != 27: bad.append(f'expected 27 cases changed by #1414, counter hit {len(hit)}: {hit}')
 if bad: sys.exit('FAIL ' + '; '.join(bad))
 print('PASS memory-order counter')
 PY
