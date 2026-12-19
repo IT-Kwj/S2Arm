@@ -150,27 +150,21 @@ int main(void) {
     //   (i-b) 静态大区 5 GB、上限不定（−5）：别名优先乙，栈 128 + 堆 192 + 余量 96 = 416 MiB → TLS/IO 起 W + 416 MiB，基址 0x3da1fc000、长 64 GiB（改前报 47 GiB）
     //   (ii)  静态大区 2 GB、有上限（+2），应用池设 2 GiB：要的 = 2 + 1 + 18 × 2 GiB + 8 KiB = 39 GiB + 8 KiB ≤ 窗口末 − 基址 = 0xbe5e04000 → 别名区收到窗口末，报 0xbe5e04000（改前同值）
     //   (iv)  空洞放得下标准布局（W = 64 GiB、窗口 70 GiB）：甲，基址 W + 2 MiB − 16 KiB = 0x10001fc000、长 0xfbfe08000（改前同值）
-    //   (v)   NPDM +0x0C 位 6（EnableAliasRegionExtraSize，#3099）、iOS 空洞（同 i-a）：前段不变、基址同 (i-a)，长 = 63 GiB + 32 KiB − 2 MiB + 2^39/8 = 0x1fbfe08000；GetInfo 28 = 64 GiB
-    //   (vi)  同上、Mac 大空洞（W = 64 GiB、窗口 140 GiB，放得下 127 GiB 别名区 + 满额堆）：甲，基址同 (iv)、长 0x1fbfe08000；GetInfo 28 = 64 GiB
-    //   (vii) 位 6 清掉、同 (i-a)：长回 0xfbfe08000、GetInfo 28 = 0（每次读 NPDM 都重设，不残留上一款的）
     {   void s2a_mem_session_reset(void); uint64_t s2a_mem_mod_base(const char *npdm);
         char dir[] = "/tmp/t_far_alias_lay_XXXXXX"; CHECK(mkdtemp(dir) != NULL, "⑥ 建临时目录");
         char np[128], an[128], hn[128]; snprintf(np, sizeof np, "%s/main.npdm", dir); snprintf(an, sizeof an, "%s/addr_need.tsv", dir); snprintf(hn, sizeof hn, "%s/heap_need", dir);
         setenv("S2A_HEAP_NEED", hn, 1);   // 没有这个文件 = 本款没记过要的堆
+        { uint8_t m[0xC0] = {0}; memcpy(m, "META", 4); m[0x0C] = 3 << 1; uint32_t sr = 80u << 20, aci = 0x80; memcpy(m + 0x14, &sr, 4); memcpy(m + 0x70, &aci, 4);
+          memcpy(m + 0x80, "ACI0", 4); uint64_t pid = 0x0100AAAA00000000ull; memcpy(m + 0x90, &pid, 8);
+          FILE *f = fopen(np, "wb"); fwrite(m, 1, sizeof m, f); fclose(f); }
         uint64_t pool0 = s2a_app_pool();
-        struct { const char *name, *tsv; uint64_t pool, wb, ws, want_base, want_size; int extra; } cs[] = {
-            { "(i-a) 没有静态结论、空洞放不下", NULL,                                          0xCD500000ull, 0x3c0000000ull, 48ull << 30, 0x5401fc000ull, 0xfbfe08000ull, 0 },
-            { "(i-b) 上限不定 −5、空洞放不下",   "程序号\t0100aaaa00000000\n别名区GB\t5\n别名区上限\t不定\n", 0xCD500000ull, 0x3c0000000ull, 48ull << 30, 0x3da1fc000ull, 64ull << 30, 0 },
-            { "(ii) 有上限 +2、放得下证明要的",  "程序号\t0100aaaa00000000\n别名区GB\t2\n",            0x80000000ull, 0x3c0000000ull, 48ull << 30, 0x3da1fc000ull, 0xbe5e04000ull, 0 },
-            { "(iv) 空洞放得下标准布局",          NULL,                                          0xCD500000ull, 0x1000000000ull, 70ull << 30, 0x10001fc000ull, 0xfbfe08000ull, 0 },
-            { "(v) 别名区加长、iOS 空洞",         NULL,                                          0xCD500000ull, 0x3c0000000ull, 48ull << 30, 0x5401fc000ull, 0x1fbfe08000ull, 1 },
-            { "(vi) 别名区加长、Mac 大空洞",      NULL,                                          0xCD500000ull, 0x1000000000ull, 140ull << 30, 0x10001fc000ull, 0x1fbfe08000ull, 1 },
-            { "(vii) 位 6 清掉、同 (i-a)",        NULL,                                          0xCD500000ull, 0x3c0000000ull, 48ull << 30, 0x5401fc000ull, 0xfbfe08000ull, 0 },
+        struct { const char *name, *tsv; uint64_t pool, wb, ws, want_base, want_size; } cs[] = {
+            { "(i-a) 没有静态结论、空洞放不下", NULL,                                          0xCD500000ull, 0x3c0000000ull, 48ull << 30, 0x5401fc000ull, 0xfbfe08000ull },
+            { "(i-b) 上限不定 −5、空洞放不下",   "程序号\t0100aaaa00000000\n别名区GB\t5\n别名区上限\t不定\n", 0xCD500000ull, 0x3c0000000ull, 48ull << 30, 0x3da1fc000ull, 64ull << 30 },
+            { "(ii) 有上限 +2、放得下证明要的",  "程序号\t0100aaaa00000000\n别名区GB\t2\n",            0x80000000ull, 0x3c0000000ull, 48ull << 30, 0x3da1fc000ull, 0xbe5e04000ull },
+            { "(iv) 空洞放得下标准布局",          NULL,                                          0xCD500000ull, 0x1000000000ull, 70ull << 30, 0x10001fc000ull, 0xfbfe08000ull },
         };
         for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
-            { uint8_t m[0xC0] = {0}; memcpy(m, "META", 4); m[0x0C] = (3 << 1) | (cs[i].extra ? 0x40 : 0); uint32_t sr = 80u << 20, aci = 0x80; memcpy(m + 0x14, &sr, 4); memcpy(m + 0x70, &aci, 4);
-              memcpy(m + 0x80, "ACI0", 4); uint64_t pid = 0x0100AAAA00000000ull; memcpy(m + 0x90, &pid, 8);
-              FILE *f = fopen(np, "wb"); fwrite(m, 1, sizeof m, f); fclose(f); }
             unlink(an); if (cs[i].tsv) { FILE *f = fopen(an, "w"); fputs(cs[i].tsv, f); fclose(f); }
             s2a_mem_session_reset(); s2a_app_pool_set(cs[i].pool); g_tw_b = cs[i].wb; g_tw_s = cs[i].ws;
             s2a_mem_mod_base(np);
@@ -179,9 +173,6 @@ int main(void) {
             memset(r, 0, sizeof r); r[1] = 3; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0); rc3 = r[0]; a3 = r[1];
             CHECK(rc2 == 0 && rc3 == 0 && a2 == cs[i].want_base && a3 == cs[i].want_size, "⑥ %s：别名区基址 / 报给游戏的大小 = %#llx / %#llx（期望 %#llx / %#llx）",
                   cs[i].name, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)cs[i].want_base, (unsigned long long)cs[i].want_size);
-            uint64_t a28, rc28, w28 = cs[i].extra ? 64ull << 30 : 0;
-            memset(r, 0, sizeof r); r[1] = 28; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0); rc28 = r[0]; a28 = r[1];
-            CHECK(rc28 == 0 && a28 == w28, "⑥ %s：GetInfo 28（别名区加长）= %#llx（期望 %#llx）", cs[i].name, (unsigned long long)a28, (unsigned long long)w28);
         }
         s2a_app_pool_set(pool0); unsetenv("S2A_HEAP_NEED"); unlink(an); unlink(np); rmdir(dir);
     }

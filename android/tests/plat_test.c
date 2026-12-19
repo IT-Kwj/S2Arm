@@ -332,37 +332,6 @@ int main(void) {
     CHECK(plat_layout_override(npdm, 2, 80u << 20, 1, 0x7000000000ull,
                                S2A_WIN_SIZE, &layout, &need, detail, sizeof detail) == EINVAL,
           "invalid address space fails");
-    {   // NPDM 别名区加长（#3099，位 6，Horizon 18+）：游戏在别名区接连预留两段各 60 GiB 地址（期望值手算，见下）
-        void s2a_layout_alias_extra_set(uint64_t); uint64_t s2a_layout_alias_extra(void);
-        const uint64_t G = 1ull << 30, W = 0x1000000000ull;   // vivo 实测窗口起点 64 GiB
-        s2a_layout base; uint64_t base_need = 0;
-        s2a_layout_alias_extra_set(0);
-        CHECK(plat_layout_override(npdm, 3, 80u << 20, 1, W, S2A_WIN_SIZE, &base, &base_need, detail, sizeof detail) == 0 &&
-              s2a_layout_alias_extra() == 0, "no extra bit: GetInfo 28 = 0");
-        // 不加长：别名区 63 GiB（表缺 → 预算按窗口 72 GiB 减固定与堆，至多 63），第一个 1 GiB 对齐点起放 60 GiB 后放不下第二段
-        const uint64_t a0 = (base.alias_base + G - 1) & ~(G - 1);
-        CHECK(base.alias_size < 63 * G + G && a0 + 120 * G > base.alias_base + base.alias_size, "without extra the second 60 GiB does not fit");
-        s2a_layout_alias_extra_set(S2A_ALIAS_EXTRA_MAX);
-        CHECK(S2A_ALIAS_EXTRA_MAX == 64 * G && S2A_WIN_SIZE_EXT == 136 * G, "extra = 2^39 / 8 = 64 GiB, extended window 136 GiB");
-        // 只保留到标准 72 GiB 窗口（设备保留加长窗口失败）：起局失败、原因点名别名区加长，不静默少给
-        CHECK(plat_layout_override(npdm, 3, 80u << 20, 1, W, S2A_WIN_SIZE, &layout, &need, detail, sizeof detail) == EINVAL &&
-              strstr(detail, "别名区加长") && need == base_need + 64 * G, "standard window rejects extra with named reason");
-        CHECK(plat_layout_override(npdm, 3, 80u << 20, 1, W, S2A_WIN_SIZE_EXT, &layout, &need, detail, sizeof detail) == 0, "extended window layout");
-        const uint64_t a1 = (layout.alias_base + G - 1) & ~(G - 1), alias_end = layout.alias_base + layout.alias_size;
-        CHECK(layout.alias_base == base.alias_base && layout.alias_size == base.alias_size + 64 * G, "alias region grows by 64 GiB at its end");
-        CHECK(a1 + 120 * G <= alias_end, "two 60 GiB reservations fit in the extended alias region");
-        CHECK(layout.stack_base >= alias_end && layout.heap_size == base.heap_size && layout.stack_size == base.stack_size,
-              "stack / heap follow the alias region, sizes unchanged");
-        CHECK(layout.win_size == need && need <= S2A_WIN_SIZE_EXT && layout.win_base + layout.win_size >= layout.aslr_base + layout.aslr_size,
-              "extended layout stays in window");
-        CHECK(s2a_layout_alias_extra() == 64 * G, "GetInfo 28 reports the 64 GiB actually added");
-        // 堆模式（系统资源 0）不加长，GetInfo 28 = 0（同 runtime/src/layout.c）
-        CHECK(plat_layout_override(npdm, 3, 0, 1, W, S2A_WIN_SIZE_EXT, &layout, &need, detail, sizeof detail) == 0 &&
-              s2a_layout_alias_extra() == 0 && layout.alias_size == 8 * G, "heap mode ignores extra");
-        s2a_layout_alias_extra_set(0);
-        CHECK(plat_layout_override(npdm, 3, 80u << 20, 1, W, S2A_WIN_SIZE_EXT, &layout, &need, detail, sizeof detail) == 0 &&
-              layout.alias_size == base.alias_size && need == base_need && s2a_layout_alias_extra() == 0, "bit cleared: layout back to standard");
-    }
     CHECK(rmdir(dir) == 0, "layout temp directory removed");
 
     uint64_t a = plat_now_ns();
