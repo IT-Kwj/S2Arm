@@ -27,6 +27,17 @@ grep -Eq 'actual=0,1 .*original=0,1,2 .*result=external-drift' "$O/drift.log"
 "$CC" -std=c11 -Wall -Wextra -Werror -I"$H/android/tests/capacity/fake" -c "$H/android/tests/capacity/aaudio_fake.c" -o "$O/aaudio-fake.o"
 "$CXX" -std=c++17 -Wall -Wextra -Werror -DS2A_CAPACITY_TEST=1 -DS2A_CAPACITY_WRAP=1 -I"$H/android/tests/capacity/fake" "$H/android/native/capacity_affinity.cpp" "$H/android/tests/capacity/aaudio_route_test.cpp" "$O/aaudio.o" "$O/pcm.o" "$O/aaudio-fake.o" -pthread -Wl,--wrap=pthread_create -o "$O/aaudio-route"
 "$O/aaudio-route"
+"$CXX" -std=c++17 -Wall -Wextra -Werror "$H/android/tests/capacity/dual_prime_test.cpp" -pthread \
+    -Wl,--wrap=sched_getaffinity,--wrap=sched_setaffinity,--wrap=sysconf,--wrap=clock_gettime,--wrap=getpid,--wrap=syscall,--wrap=opendir,--wrap=fopen -o "$O/dual-prime"
+"$O/dual-prime"
+"$O/dual-prime" restore
+"$O/dual-prime" fallback
+"$O/dual-prime" limits
+"$O/dual-prime" loop
+"$O/dual-prime" backoff
+for mask in scan mid early entry little primary record cpuset restricted custom startup late drift; do
+    "$O/dual-prime" "inherit-$mask"
+done
 for test in policy snapshot; do
     "$CXX" -std=c++17 -Wall -Wextra -Werror "$H/android/tests/capacity/${test}_test.cpp" -o "$O/$test"
     "$O/$test"

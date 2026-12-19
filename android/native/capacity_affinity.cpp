@@ -128,10 +128,27 @@ void restore(Slot &s, int role, bool report) {
     s.last_drift.clear();
     clear(s);
 }
+void release_placements();
+void adopt_placement(Slot &s);
+void forget_placement(pid_t tid);
+bool dual_active = false;
+// 在本轮第一次收窄之前取进程主线程允许集。采样也会把主线程放到中档，
+// 届时再读 getpid() 已经丢失了上限。和 placements 一起在 mu 下管理。
+cpu_set_t process_allowed{};
+bool have_process_allowed = false;
+void capture_process_allowed() {
+    if (have_process_allowed) return;
+    cpu_set_t mask{};
+    if (!sched_getaffinity(getpid(), sizeof(mask), &mask) && CPU_COUNT(&mask)) {
+        process_allowed = mask;
+        have_process_allowed = true;
+    }
+}
 // Fail closed to mode0 for both roles: a partial placement is not split.
 void fallback_to_mode0(int role, pid_t tid, const char *reason, int error) {
     std::fprintf(stderr,"[s2a-capacity] fallback=mode0 role=%d tid=%d reason=%s errno=%d\n",role,tid,reason,error);
     topology_failed=true;
+    release_placements();
     for (int i=0; i<2; ++i) restore(slots[i],i,true);
 }
 // 6+2 同构两档（骁龙 8 Elite Gen 5：cpu0-5 与 cpu6-7 是同一种核、只差主频 3.63 / 4.61 GHz，算力比约 0.79）。
@@ -157,6 +174,10 @@ void apply(Slot &s,int role) {
     if(!s.original || !s.preferred || !s.scratch) { failed("allocation",ENOMEM); return; }
     CPU_ZERO_S(s.bytes,s.original); CPU_ZERO_S(s.bytes,s.preferred);
     if(sched_getaffinity(s.tid,s.bytes,s.original)) { int er=errno; failed("get-affinity",er); return; }
+    if (enabled() && foreground && !stopping && !topology_failed && s.bytes <= sizeof(cpu_set_t)) {
+        adopt_placement(s);
+        if (s.external) { forget_placement(s.tid); clear(s); return; }
+    }
     // A direct recorder can inherit the creator's narrowed mask at pthread_create. Only use the
     // registered creator's original mask after matching its actual inherited placement.
     const Slot &creator=slots[0];
@@ -229,12 +250,14 @@ void apply(Slot &s,int role) {
         clear(s);
         return;
     }
+    if (consolidate_2tier_oryon) capture_process_allowed();
     for(unsigned i:selected) CPU_SET_S(i,s.bytes,s.preferred);
     if(sched_setaffinity(s.tid,s.bytes,s.preferred)) {
         int er=errno; report("set-affinity",er,original); fallback_to_mode0(role,s.tid,"set-affinity",er); return;
     }
     if (inherits) std::memcpy(s.original,allowed,s.bytes);
     s.applied=true;
+    forget_placement(s.tid);
     cpu_set_t *actual=s.scratch;
     int er=0;
     if(actual && sched_getaffinity(s.tid,s.bytes,actual)) er=errno;
@@ -263,6 +286,90 @@ static std::atomic<uint64_t> g_cap_last_present_ns{0};
 static std::atomic<bool> g_cap_wide_active{false};
 static std::atomic<bool> g_cap_fast_poll{false};
 
+// 6+2 的普通线程和已注册角色需要相同的所有权规则。角色的原值与当前目标
+// 仍以 Slot 为准，避免调度改过的掩码在退后台时被误判为外部改动。
+struct Placement {
+    cpu_set_t original{}, preferred{};
+    uint64_t start = 0;
+    bool external = false;
+};
+std::unordered_map<pid_t, Placement> placements;
+s2a::PrimeLeader leader;
+bool recording = false;
+unsigned quiet_record = 0;
+unsigned policy_epoch = 0;
+
+// stat 的 comm 允许空格和括号。用启动时刻区分已退出线程与复用的 TID。
+struct TaskStat {
+    char name[64]{};
+    uint64_t ticks = 0, start = 0;
+};
+bool read_task(pid_t tid, TaskStat &task) {
+    char path[96], buf[512];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    FILE *f = std::fopen(path, "r");
+    if (!f) return false;
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = '\0';
+    char *lp = std::strchr(buf, '('), *rp = std::strrchr(buf, ')');
+    if (!lp || !rp || rp <= lp || !rp[1]) return false;
+    std::memcpy(task.name, lp + 1, std::min(sizeof(task.name) - 1, size_t(rp - lp - 1)));
+    const char *q = rp + 1;
+    for (int field = 3; field <= 22; ++field) {
+        while (*q == ' ') ++q;
+        if (!*q) return false;
+        if (field == 14 || field == 15) task.ticks += std::strtoull(q, nullptr, 10);
+        if (field == 22) task.start = std::strtoull(q, nullptr, 10);
+        while (*q && *q != ' ') ++q;
+    }
+    return true;
+}
+
+void release_placements() {
+    ++policy_epoch;
+    have_process_allowed = false;
+    leader = {};
+    recording = false;
+    quiet_record = 0;
+    for (auto it = placements.begin(); it != placements.end();) {
+        const pid_t tid = it->first;
+        auto &saved = it->second;
+        TaskStat task;
+        cpu_set_t cur{};
+        if (read_task(tid, task) && task.start == saved.start &&
+            !sched_getaffinity(tid, sizeof(cur), &cur) && !CPU_EQUAL(&cur, &saved.original)) {
+            if (saved.external || !CPU_EQUAL(&cur, &saved.preferred)) {
+                saved.external = true;
+                ++it;
+                continue;
+            }
+            if (sched_setaffinity(tid, sizeof(cur), &saved.original) ||
+                sched_getaffinity(tid, sizeof(cur), &cur) || !CPU_EQUAL(&cur, &saved.original))
+                placement_log("[s2a-capacity] tid=%d restore=unverified", tid);
+        }
+        it = placements.erase(it);
+    }
+    if (dual_active) {
+        g_cap_wide_active.store(false, std::memory_order_relaxed);
+        g_cap_fast_poll.store(false, std::memory_order_relaxed);
+    }
+}
+
+// 先在游戏线程入口缩到中档，再注册角色。交接时保留缩核前的允许集。
+void adopt_placement(Slot &s) {
+    auto it = placements.find(s.tid);
+    if (it == placements.end()) return;
+    const auto &saved = it->second;
+    TaskStat task;
+    if (read_task(s.tid, task) && task.start == saved.start) {
+        if (!saved.external && CPU_EQUAL_S(s.bytes, s.original, &saved.preferred))
+            std::memcpy(s.original, &saved.original, s.bytes);
+        else if (!CPU_EQUAL_S(s.bytes, s.original, &saved.original)) s.external = true;
+    }
+}
+void forget_placement(pid_t tid) { placements.erase(tid); }
+
 static uint64_t cap_mono_ns() {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
@@ -276,7 +383,7 @@ extern "C" void s2a_capacity_note_present(uint64_t now_ns) {
 
 void check_placement(int role) {
     Slot &s=slots[role];
-    if (g_cap_wide_active.load(std::memory_order_relaxed)) return;
+    if (!dual_active && g_cap_wide_active.load(std::memory_order_relaxed)) return;
     if (!s.applied || !foreground || stopping) return;
     if (sched_getaffinity(s.tid,s.bytes,s.scratch)) {
         const int error=errno;
@@ -393,6 +500,7 @@ struct ClusterPlan {
     std::vector<unsigned> little_cpus;
     std::vector<unsigned> mid_a_cpus;
     std::vector<unsigned> mid_all_cpus;
+    std::vector<unsigned> primary, record;
 };
 const ClusterPlan &cluster_plan() {
     static ClusterPlan plan;
@@ -428,18 +536,15 @@ const ClusterPlan &cluster_plan() {
                           ids_string(plan.mid_a_cpus).c_str(), ids_string(plan.mid_all_cpus).c_str(),
                           ids_string(plan.little_cpus).c_str());
         } else if (oryon_6p2(tiers, groups.first.size(), groups.second.size())) {
-            // 2-tier Oryon 6+2 SoC (Snapdragon 8 Elite Gen 5: cpu0-5 @ 3.63GHz + cpu6-7 @ 4.61GHz Prime).
-            // Steady state: light -> cpu0-1, heavy -> cpu2-5 (Prime cpu6-7 parked with 0 leaks).
-            // Boot / Loading / Present-Stall / Single-Thread Saturation: unpark Prime cpu6-7 onto heavy (cpu2-7)!
-            plan.active_2tier_oryon = true;
+            plan.active_2tier_oryon = groups.first.size() >= 2;
+            plan.primary = {groups.first.back()};
+            plan.record = {groups.first.front()};
             plan.little_cpus.assign(groups.second.begin(), groups.second.begin() + 2);
             plan.mid_a_cpus.assign(groups.second.begin() + 2, groups.second.end());
             plan.guest_cpus = groups.second;
-            plan.mid_all_cpus = plan.mid_a_cpus;
-            for (unsigned id : groups.first) plan.mid_all_cpus.push_back(id);
-            placement_log("[s2a-capacity] 2-tier Oryon v4 policy: fg=%s little=%s burst=%s (boot/load prime unpark enabled)",
+            placement_log("[s2a-capacity] 2-tier fg=%s little=%s primary=%u record=%u",
                           ids_string(plan.mid_a_cpus).c_str(), ids_string(plan.little_cpus).c_str(),
-                          ids_string(plan.mid_all_cpus).c_str());
+                          plan.primary.front(), plan.record.front());
         }
         plan.ready = true;
     });
@@ -468,9 +573,138 @@ void apply_cpu_list_tid(pid_t tid, const std::vector<unsigned> &target, bool int
 void apply_cpu_list_self(const std::vector<unsigned> &target) {
     apply_cpu_list_tid(0, target, true);
 }
+// 线程可能先被采样，随后才改名、进入游戏线程入口。继承判断只依赖实际掩码，
+// 不依赖线程名或哪个入口先到。外部的任意子集不能当作策略目标。
+bool inherited_allowed(pid_t tid, const cpu_set_t &cur, cpu_set_t &allowed) {
+    if (!have_process_allowed || tid == getpid() || CPU_EQUAL(&cur, &process_allowed)) return false;
+    cpu_set_t common{};
+    CPU_AND(&common, &cur, &process_allowed);
+    if (!CPU_EQUAL(&cur, &common)) return false;
+    const auto &plan = cluster_plan();
+    const auto matches = [&](const std::vector<unsigned> &cpus) {
+        return cpus.size() == static_cast<size_t>(CPU_COUNT(&cur)) &&
+               std::all_of(cpus.begin(), cpus.end(), [&](unsigned cpu) { return CPU_ISSET(cpu, &cur); });
+    };
+    if (matches(plan.little_cpus) || matches(plan.mid_a_cpus) || matches(plan.primary) || matches(plan.record)) {
+        allowed = process_allowed;
+        return true;
+    }
+    // 受限创建者的目标可能只是上述掩码的一部分。只认仍由策略控制的写入，
+    // 子线程可恢复的范围不能超过创建者自己的原允许集。
+    for (const auto &slot : slots) {
+        if (!slot.applied || slot.external || slot.bytes > sizeof(cur) ||
+            !CPU_EQUAL_S(slot.bytes, &cur, slot.preferred) ||
+            CPU_EQUAL_S(slot.bytes, slot.original, slot.preferred)) continue;
+        std::memcpy(&allowed, slot.original, slot.bytes);
+        CPU_AND(&allowed, &allowed, &process_allowed);
+        return true;
+    }
+    for (const auto &entry : placements) {
+        const auto &parent = entry.second;
+        if (entry.first == tid || parent.external || !CPU_EQUAL(&cur, &parent.preferred) ||
+            CPU_EQUAL(&parent.original, &parent.preferred)) continue;
+        TaskStat task;
+        cpu_set_t actual{};
+        if (!read_task(entry.first, task) || task.start != parent.start ||
+            sched_getaffinity(entry.first, sizeof(actual), &actual) || !CPU_EQUAL(&actual, &cur)) continue;
+        CPU_AND(&allowed, &parent.original, &process_allowed);
+        return true;
+    }
+    return false;
+}
+
+// mu 保护角色注册、生命周期和实际写入。
+bool place_thread(pid_t tid, uint64_t start, const std::vector<unsigned> &target) {
+    const int role = tid == slots[0].tid ? 0 : tid == slots[1].tid ? 1 : -1;
+    Slot *slot = role < 0 ? nullptr : &slots[role];
+    if (slot && (!slot->applied || slot->external)) return true;
+    const size_t bytes = slot ? slot->bytes : sizeof(cpu_set_t);
+    cpu_set_t cur{}, want{};
+    auto failed = [&](const char *op, int error) {
+        if (!slot && error == ESRCH) return true;
+        fallback_to_mode0(role, tid, op, error);
+        return false;
+    };
+    if (sched_getaffinity(tid, bytes, &cur)) return failed("get-affinity", errno);
+    if (!slot) {
+        auto it = placements.find(tid);
+        if (it == placements.end() || it->second.start != start) {
+            capture_process_allowed();
+            cpu_set_t allowed{};
+            if (inherited_allowed(tid, cur, allowed) && !CPU_EQUAL(&allowed, &cur)) {
+                // sched_getaffinity 返回的是当前亲和与 cpuset 的交集。只在首次识别到继承时
+                // 重新请求上限，由内核裁到本线程真正可用的集合，选举和恢复都使用读回值。
+                if (sched_setaffinity(tid, bytes, &allowed)) return failed("inherit-affinity", errno);
+                cpu_set_t actual{};
+                if (sched_getaffinity(tid, bytes, &actual)) {
+                    const int error = errno;
+                    (void)sched_setaffinity(tid, bytes, &cur);
+                    return failed("inherit-readback", error);
+                }
+                cpu_set_t retained{}, bounded{};
+                CPU_AND(&retained, &cur, &actual);
+                CPU_AND(&bounded, &actual, &allowed);
+                if (!CPU_EQUAL(&retained, &cur) || !CPU_EQUAL(&bounded, &actual)) {
+                    // 读回与内核裁剪不符，外部已接手，不再覆盖或恢复。
+                    placements[tid] = Placement{actual, actual, start, true};
+                    return true;
+                }
+                cur = actual;
+            }
+            placements[tid] = Placement{cur, cur, start};
+        }
+    }
+    Placement *saved = slot ? nullptr : &placements.at(tid);
+    auto *original = slot ? slot->original : &saved->original;
+    auto *preferred = slot ? slot->preferred : &saved->preferred;
+    bool &external = slot ? slot->external : saved->external;
+    if (external || (!CPU_EQUAL_S(bytes, &cur, preferred) && !CPU_EQUAL_S(bytes, &cur, original))) {
+        if (!external) placement_log("[s2a-capacity] tid=%d result=external-drift", tid);
+        external = true;
+        return true;
+    }
+    for (unsigned id : target)
+        if (CPU_ISSET_S(id, bytes, original)) CPU_SET_S(id, bytes, &want);
+    if (!CPU_COUNT_S(bytes, &want)) {
+        // 上一个目标可能是单颗大核，降档目标不可用也不能把旧绑定留在那颗核上。
+        std::memcpy(&want, original, bytes);
+    }
+    const bool changed = !CPU_EQUAL_S(bytes, &cur, &want);
+    if (changed && sched_setaffinity(tid, bytes, &want))
+        return failed("set-affinity", errno);
+    std::memcpy(preferred, &want, bytes);
+    if (changed) {
+        if (sched_getaffinity(tid, bytes, &cur)) return failed("get-affinity", errno);
+        if (!CPU_EQUAL_S(bytes, &cur, &want)) return failed("apply-readback", EAGAIN);
+    }
+    return true;
+}
+
+// 同一工作量换到较慢的核会表现为占用率上升。只把停泊后短时间内由负载
+// 触发的升档计作反复切换。保持窗从升档算起，正常运行时不延迟轻载退出。
+struct WideBackoff {
+    static constexpr uint64_t second = 1000000000ULL;
+    uint64_t last_wide_exit_ns = 0;
+    uint64_t entered_ns = 0;
+    uint64_t hold_ns = 0;
+
+    void enter(uint64_t now, bool load) {
+        const bool rebound = load && last_wide_exit_ns && now >= last_wide_exit_ns &&
+                             now - last_wide_exit_ns <= 10 * second;
+        if (rebound) hold_ns = hold_ns ? std::min(hold_ns * 2, 60 * second) : 15 * second;
+        else hold_ns = 0;
+        entered_ns = now;
+        last_wide_exit_ns = 0;
+    }
+    bool can_park(uint64_t now) const {
+        return !hold_ns || !now || now < entered_ns || now - entered_ns >= hold_ns;
+    }
+};
+
 struct TidTrack {
+    uint64_t start = 0;
     uint64_t last_ticks = 0;
-    int tier = -1;       // 0 = little, 1 = fg (midA), 2 = burst (midAll / +Prime)
+    int tier = -1;       // 0 = little, 1 = midA, 2 = midAll 或主回放核, 3 = 录制核
     int cool_ticks = 0;
     uint32_t gen = 0;
 };
@@ -481,12 +715,29 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
     if (!p.ready || (!p.active_4tier && !p.active_2tier_oryon) || p.mid_a_cpus.empty() || p.little_cpus.empty()) return;
     static std::unordered_map<pid_t, TidTrack> tracked;
     static uint32_t tick_gen = 0;
+    static unsigned last_epoch = 0;
     static uint32_t call_cnt = 0;
     static uint64_t last_tick_ns = 0;
     static int last_heavy = -1, last_light = -1, last_wide = -1;
     static bool wide_active = true;   // Start in boot turbo so cold boot uses full 4.61 GHz Prime!
     static int wide_cool = 0;
+    static WideBackoff backoff;
 
+    std::unique_lock<std::mutex> lock(mu, std::defer_lock);
+    if (p.active_2tier_oryon) {
+        lock.lock();
+        if (!foreground || stopping || topology_failed || !enabled() || (!slots[0].tid && !slots[1].tid)) return;
+        dual_active = true;
+        if (last_epoch != policy_epoch) {
+            tracked.clear();
+            last_epoch = policy_epoch;
+            call_cnt = 0;
+            last_tick_ns = 0;
+            backoff = {};
+            wide_active = false;
+            wide_cool = 0;
+        }
+    }
     const uint64_t now_ns = cap_mono_ns();
     const uint64_t p_cnt = g_cap_present_cnt.load(std::memory_order_relaxed);
     const uint64_t p_last = g_cap_last_present_ns.load(std::memory_order_relaxed);
@@ -512,48 +763,76 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
     std::vector<pid_t> heavy_tids, light_tids;
     uint64_t total_heavy_pct = 0;
     uint64_t max_single_pct = 0;
+    int candidate = 0;
+    uint64_t peak = 0, current = 0, record_pct = 0;
+    bool present = false, have_record = false;
+    // 读取 /proc 时不占角色锁。若此时退后台或停机，丢弃旧一轮读数。
+    struct Sample { pid_t tid; TaskStat stat; };
+    std::vector<Sample> samples;
+    if (lock.owns_lock()) lock.unlock();
     struct dirent *de;
     while ((de = readdir(dir)) != nullptr) {
         if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
         pid_t tid = static_cast<pid_t>(std::atoi(de->d_name));
         if (tid <= 0 || tid == self_tid) continue;
-        char path[96], buf[512];
-        std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
-        FILE *f = std::fopen(path, "r");
-        if (!f) continue;
-        size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-        std::fclose(f);
-        if (n == 0) continue;
-        buf[n] = '\0';
-        char *lp = std::strchr(buf, '(');
-        char *rp = std::strrchr(buf, ')');
-        if (!lp || !rp || rp <= lp) continue;
-        std::string comm(lp + 1, static_cast<size_t>(rp - lp - 1));
-        const char *q = rp + 2;
-        unsigned long long ut = 0, st = 0;
-        int fld = 3;
-        while (*q && fld <= 15) {
-            while (*q == ' ') q++;
-            if (fld == 14) ut = std::strtoull(q, nullptr, 10);
-            else if (fld == 15) { st = std::strtoull(q, nullptr, 10); break; }
-            while (*q && *q != ' ') q++;
-            fld++;
-        }
-        uint64_t ticks = static_cast<uint64_t>(ut + st);
+        TaskStat task;
+        if (!read_task(tid, task)) continue;
+        samples.push_back({tid, task});
+    }
+    closedir(dir);
+    if (p.active_2tier_oryon) {
+        lock.lock();
+        if (last_epoch != policy_epoch || !foreground || stopping || topology_failed) return;
+    }
+    for (const auto &sample : samples) {
+        const pid_t tid = sample.tid;
+        const auto &task = sample.stat;
+        const std::string comm(task.name);
+        const uint64_t ticks = task.ticks;
         auto &tr = tracked[tid];
+        if (p.active_2tier_oryon && tr.start != task.start) {
+            tr = {};
+            tr.start = task.start;
+            if (leader.tid == tid) leader = {};
+            if (leader.pending == tid) leader.pending = 0;
+        }
         uint64_t dt = (tr.gen > 0 && ticks >= tr.last_ticks) ? (ticks - tr.last_ticks) : 0;
         tr.last_ticks = ticks;
         const bool first_seen = (tr.gen == 0);
         tr.gen = tick_gen;
         const uint64_t pct = (dt * 100000ULL) / (static_cast<uint64_t>(hz) * elapsed_ms);
 
-        if (tid == main_pid || comm == "RenderThread" || comm == "s2a-vk-record") {
+        const bool is_nx = comm.rfind("nx-", 0) == 0;
+        if (p.active_2tier_oryon) {
+            auto allowed = [&](unsigned cpu) {
+                for (const auto &slot : slots) {
+                    if (slot.tid == tid) return slot.applied && !slot.external &&
+                        CPU_ISSET_S(cpu, slot.bytes, slot.original) != 0;
+                }
+                const auto it = placements.find(tid);
+                return it != placements.end() && it->second.start == task.start &&
+                       !it->second.external && CPU_ISSET(cpu, &it->second.original);
+            };
+            if (tid == slots[1].tid && allowed(p.record.front())) {
+                have_record = true;
+                record_pct = pct;
+            } else if ((is_nx || tid == slots[0].tid) && tid != main_pid &&
+                       tid != slots[1].tid && allowed(p.primary.front())) {
+                if (tid == leader.tid) { present = true; current = pct; }
+                if (pct > peak || (pct == peak && (tid == slots[0].tid ||
+                    (candidate != slots[0].tid && tid < candidate)))) {
+                    candidate = tid;
+                    peak = pct;
+                }
+            }
+        }
+        if (tid == main_pid || comm == "RenderThread" || comm == "s2a-vk-record" ||
+            (p.active_2tier_oryon && (tid == slots[1].tid || tid == slots[0].tid))) {
             heavy_tids.push_back(tid);
             total_heavy_pct += pct;
             if (pct > max_single_pct) max_single_pct = pct;
             continue;
         }
-        const bool is_nx = (comm.rfind("nx-", 0) == 0);
         if (!is_nx) {
             if (pct >= 20) {
                 heavy_tids.push_back(tid);
@@ -595,47 +874,79 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
             }
         }
     }
-    closedir(dir);
     for (auto it = tracked.begin(); it != tracked.end(); ) {
         if (it->second.gen != tick_gen) it = tracked.erase(it);
         else ++it;
     }
 
     const uint64_t wide_enter = p.active_2tier_oryon ? 280ULL : 235ULL;
-    const uint64_t wide_exit = p.active_2tier_oryon ? 210ULL : 180ULL;
-    const bool single_sat = p.active_2tier_oryon && (max_single_pct >= 72ULL);
-    const bool want_wide = !p.mid_all_cpus.empty() && (in_boot || present_stalled || single_sat || total_heavy_pct > wide_enter);
+    // 双顶核下允许约两倍的档间速度差，退出阈值低于进入阈值的一半。
+    const uint64_t wide_exit = p.active_2tier_oryon ? 110ULL : 180ULL;
+    const uint64_t single_exit = p.active_2tier_oryon ? 30ULL : 60ULL;
+    const bool single_sat = p.active_2tier_oryon && max_single_pct >= 72;
+    const bool load = single_sat || total_heavy_pct > wide_enter;
+    const bool want_wide = (p.active_2tier_oryon || !p.mid_all_cpus.empty()) &&
+                           (in_boot || present_stalled || load);
 
     if (!wide_active) {
         if (want_wide) {
+            if (p.active_2tier_oryon) backoff.enter(now_ns, !in_boot && load);
             wide_active = true;
             wide_cool = 0;
         }
-    } else {
-        if (!in_boot && !present_stalled && max_single_pct < 60ULL && total_heavy_pct < wide_exit) {
-            if (++wide_cool >= 5) {
-                wide_active = false;
-                wide_cool = 0;
-            }
-        } else {
+    } else if (!in_boot && !present_stalled && max_single_pct < single_exit && total_heavy_pct < wide_exit) {
+        // 保持窗和连续五次轻载必须同时满足，窗内任何负载回升都重新计数。
+        if (wide_cool < 5) ++wide_cool;
+        if (wide_cool == 5 && (!p.active_2tier_oryon || backoff.can_park(now_ns))) {
+            if (p.active_2tier_oryon) backoff.last_wide_exit_ns = now_ns;
+            wide_active = false;
             wide_cool = 0;
         }
+    } else {
+        wide_cool = 0;
     }
     g_cap_wide_active.store(wide_active, std::memory_order_relaxed);
     g_cap_fast_poll.store(in_boot || present_stalled || wide_active, std::memory_order_relaxed);
 
-    const auto &heavy_cpus = wide_active ? p.mid_all_cpus : p.mid_a_cpus;
+    if (p.active_2tier_oryon) {
+        cpu_set_t scratch{};
+        for (auto it = placements.begin(); it != placements.end();) {
+            // 枚举期间刚注册的游戏线程尚无采样，不能丢掉它在入口保存的掩码。
+            if (!tracked.count(it->first) && sched_getaffinity(it->first, sizeof(cpu_set_t), &scratch) &&
+                errno == ESRCH) it = placements.erase(it);
+            else ++it;
+        }
+        const int old_leader = leader.tid;
+        const bool old_record = recording;
+        if (wide_active) leader.update(candidate, peak, present, current);
+        else leader = {};
+        if (!wide_active || !have_record) recording = false;
+        else if (record_pct >= 5) { recording = true; quiet_record = 0; }
+        else if (recording && ++quiet_record >= 2) recording = false;
+        if (old_leader != leader.tid || old_record != recording)
+            placement_log("[s2a-capacity] wide=%d primary_tid=%d record_tid=%d",
+                          wide_active, leader.tid, recording ? slots[1].tid : 0);
+    }
+    const auto &heavy_cpus = wide_active && !p.active_2tier_oryon ? p.mid_all_cpus : p.mid_a_cpus;
     const int heavy_tier = wide_active ? 2 : 1;
     for (pid_t tid : heavy_tids) {
         auto &tr = tracked[tid];
-        if (tr.tier != heavy_tier) {
+        if (p.active_2tier_oryon) {
+            const int tier = tid == leader.tid ? 2 : recording && tid == slots[1].tid ? 3 : 1;
+            const auto &target = tier == 2 ? p.primary : tier == 3 ? p.record : p.mid_a_cpus;
+            if ((tier != tr.tier || tier > 1) && !place_thread(tid, tr.start, target)) return;
+            tr.tier = tier;
+        } else if (tr.tier != heavy_tier) {
             apply_cpu_list_tid(tid, heavy_cpus, false);
             tr.tier = heavy_tier;
         }
     }
     for (pid_t tid : light_tids) {
         auto &tr = tracked[tid];
-        if (tr.tier != 0) {
+        if (p.active_2tier_oryon) {
+            if (tr.tier != 0 && !place_thread(tid, tr.start, p.little_cpus)) return;
+            tr.tier = 0;
+        } else if (tr.tier != 0) {
             apply_cpu_list_tid(tid, p.little_cpus, false);
             tr.tier = 0;
         }
@@ -643,7 +954,7 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
     if ((int)heavy_tids.size() != last_heavy || (int)light_tids.size() != last_light || (int)wide_active != last_wide) {
         last_heavy = (int)heavy_tids.size(); last_light = (int)light_tids.size(); last_wide = (int)wide_active;
         placement_log("[s2a-capacity] %s: heavy=%d (%llu%% max1=%llu%%) on %s, light=%d on %s (boot=%d stall=%d burst=%s prime=%s)",
-                      p.active_2tier_oryon ? "oryon2-v4" : "sd8g3-v4",
+                      p.active_2tier_oryon ? "dual-prime" : "sd8g3-v4",
                       last_heavy, (unsigned long long)total_heavy_pct, (unsigned long long)max_single_pct,
                       ids_string(heavy_cpus).c_str(),
                       last_light, ids_string(p.little_cpus).c_str(),
@@ -656,6 +967,14 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
 extern "C" void s2a_capacity_pin_guest_cluster(void) {
     const auto &p = cluster_plan();
     if (!p.ready || (!p.active_4tier && !p.active_2tier_oryon)) return;
+    if (p.active_2tier_oryon) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!foreground || stopping || topology_failed || !enabled()) return;
+        const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+        TaskStat task;
+        if (read_task(tid, task)) place_thread(tid, task.start, p.mid_a_cpus);
+        return;
+    }
     if (g_cap_wide_active.load(std::memory_order_relaxed) && !p.mid_all_cpus.empty()) {
         apply_cpu_list_self(p.mid_all_cpus);
     } else {
@@ -664,6 +983,15 @@ extern "C" void s2a_capacity_pin_guest_cluster(void) {
 }
 extern "C" void s2a_capacity_pin_little(void) {
     const auto &p = cluster_plan();
+    if (p.active_2tier_oryon) {
+        // 启动线程和普通工作线程也会创建子线程。首次压到低档前同样保留允许集。
+        std::lock_guard<std::mutex> lock(mu);
+        if (!foreground || stopping || topology_failed || !enabled()) return;
+        const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+        TaskStat task;
+        if (read_task(tid, task)) place_thread(tid, task.start, p.little_cpus);
+        return;
+    }
     if (p.ready && !p.little_cpus.empty()) apply_cpu_list_self(p.little_cpus);
 }
 extern "C" void s2a_capacity_child(void) {
@@ -676,6 +1004,11 @@ extern "C" void s2a_capacity_child(void) {
         if(!sched_getaffinity(tid,s.bytes,cur) && CPU_EQUAL_S(s.bytes,cur,s.preferred)) {
             const auto &cp_ = cluster_plan();
             if (cp_.ready && (cp_.active_4tier || cp_.active_2tier_oryon)) {
+                if (cp_.active_2tier_oryon) {
+                    // 游戏线程入口已经按创建者的允许集放置，不能再绕过所有权检查改一次。
+                    std::free(cur);
+                    return;
+                }
                 const auto &dst_ = (g_cap_wide_active.load(std::memory_order_relaxed) && !cp_.mid_all_cpus.empty()) ? cp_.mid_all_cpus : (cp_.mid_a_cpus.empty() ? cp_.guest_cpus : cp_.mid_a_cpus);
                 apply_cpu_list_tid(tid, dst_, false);
             } else {
@@ -692,13 +1025,20 @@ extern "C" void s2a_capacity_leave(int role) {
     std::unique_lock<std::mutex> lock(mu);
     Slot &s=slots[role];
     if (s.tid!=syscall(SYS_gettid)) return;
+    if (leader.tid == s.tid) leader = {};
+    if (leader.pending == s.tid) leader.pending = 0;
     restore(s,role,true); s={}; role_thread=false;
-    if (!slots[0].tid && !slots[1].tid) stop_sampling(lock);
+    if (role == 1) recording = false;
+    if (!slots[0].tid && !slots[1].tid) {
+        release_placements();
+        stop_sampling(lock);
+    }
 }
 extern "C" void s2a_capacity_foreground(int fg) {
     std::lock_guard<std::mutex> lock(mu);
     if (stopping || foreground==(fg!=0)) return;
     foreground=fg!=0;
+    if (!foreground) release_placements();
     for (int i=0;i<2;++i) {
         if (foreground) apply(slots[i],i); else restore(slots[i],i,true);
     }
@@ -746,6 +1086,7 @@ extern "C" void s2a_capacity_check(void) {
 extern "C" void s2a_capacity_stop(void) {
     std::unique_lock<std::mutex> lock(mu);
     stopping=true; foreground=false;
+    release_placements();
     for (int i=0;i<2;++i) restore(slots[i],i,true);
     stop_sampling(lock);
 }
