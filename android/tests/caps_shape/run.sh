@@ -191,6 +191,8 @@ neg 'BC 原生采样位不查' vk_device.c \
 neg '裁剪距离不看支持就开' vk_device.c \
   'enabled_features.shaderClipDistance = features.shaderClipDistance;' 'enabled_features.shaderClipDistance = VK_TRUE;' 'mali-g710-r32p1 minimal-1.1' 'shaderClipDistance'
 # #3033 起几何着色器按设备支持启用（vk_device.c hw_gs），gs_path.c 只判「几何 + 遮挡查询」组合：变异点跟着挪到 vk_device.c
+# D-BYB9：depthClamp 不再是必需项，minimal-1.1 档没有它；不看支持就开 → 假驱动拒建设备
+neg '深度夹取不看支持就开' vk_device.c '    enabled_features.depthClamp = features.depthClamp;' '    enabled_features.depthClamp = VK_TRUE;' minimal-1.1 'depthClamp'
 neg '几何着色器不看设备支持就开' vk_device.c '    enabled_features.geometryShader = hw_gs;' '    enabled_features.geometryShader = VK_TRUE;' minimal-1.1 'geometryShader'
 neg '数组层夹取缺省对谁都开' array_query_default.inc \
   'return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);' 'return 1;' 'adreno-8xx-qcom mali-g710-r32p1 minimal-1.1' 'array_query_default'
@@ -204,7 +206,7 @@ neg '摘要行不按代去重' dev_facts.c 'if (!digest[0] || strncmp(g_logged_d
 # 后端在应用 1.1 下的两处入口：驱动属性（1.2 核心 / VK_KHR_driver_properties）、能力表里的 A4B4G4R4 格式（1.3 核心 / VK_EXT_4444_formats）
 neg '驱动属性不看有效版本和扩展就查' vk_device.c 'if (s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_2 ||' 'if (1 || s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_2 ||' minimal-1.1 'driver properties'
 neg '能力表不看 4444 启用就查 A4B4G4R4' device_caps.c 'js_bool(d->formats_4444_enabled && optimal_all(d, k_r4g4b4a4,' 'js_bool(optimal_all(d, k_r4g4b4a4,' minimal-1.1 'A4B4G4R4 格式查询'
-echo "PASS: 负对照 11 种改法、$neg_n 档次全部按预期变红"
+echo "PASS: 负对照 12 种改法、$neg_n 档次全部按预期变红"
 
 # 设备事实负对照：dev_facts.c 漏记一组扩展特性（只改副本）→ 生成的档案和档案文件逐字段比必须红在那一项上；
 #   漏查一个格式 → 建设备时 vk_device.c 查到的格式不在事实里，比对红在该格式上

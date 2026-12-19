@@ -9075,7 +9075,13 @@ static nvn_gpu_rc pipe_gpl_prepare_states(const nvn_gpu_pipe_desc *d, uint32_t g
     { int ccw_ndc = d->poly.front != 0, ccw_fb = d->origin_ll ? !ccw_ndc : ccw_ndc;
       s->rs.frontFace = ccw_fb ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE; }
     s->rs.lineWidth = 1.0f;
-    s->rs.depthClampEnable = d->depth_clamp ? VK_TRUE : VK_FALSE;   // 设备特性 depthClamp 是必需项（vk_device.c）
+    // 深度夹取：设备有 depthClamp 才开（不是必需项，vk_device.c）；没有时按不夹建，本局第一次遇到记一行
+    s->rs.depthClampEnable = d->depth_clamp && g.dev->depth_clamp_enabled ? VK_TRUE : VK_FALSE;
+    if (d->depth_clamp && !g.dev->depth_clamp_enabled) {
+        static atomic_int told;
+        if (!atomic_exchange(&told, 1))
+            nvn_plat_log(NVN_PLAT_LOG_WARN, "gpu", "【黄】设备不支持深度夹取（depthClamp）：游戏要夹深度的管线按不夹建，超出深度范围的部分会被裁掉（本局只记这一次）");
+    }
     s->rs.depthBiasEnable = (d->poly.offset_en & (1u << d->poly.mode)) ? VK_TRUE : VK_FALSE;   // NVN 点 / 线 / 填充偏移位分别为 1 / 2 / 4
     s->rs.rasterizerDiscardEnable = d->rast_discard ? VK_TRUE : VK_FALSE;
 

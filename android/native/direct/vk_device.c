@@ -257,7 +257,9 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
 #endif
         // shaderInt16 不在这里（#1340）：生成器不声明 Int16，设备有就启用；声明了的程序在建程序时按程序拒收。
         "shaderStorageImageWriteWithoutFormat",
-        "occlusionQueryPrecise", "shaderImageGatherExtended", "samplerAnisotropy", "depthClamp",
+        "occlusionQueryPrecise", "shaderImageGatherExtended", "samplerAnisotropy",
+        // depthClamp 不在这里（D-BYB9 / D-7QBR，MT6785 Mali-G76 等没有）：它是每条管线的游戏状态（NVN 深度夹取），
+        //   设备有就启用；没有时后端把要夹深度的管线按不夹建（超出深度范围的片元被裁掉），记一行具名日志，不拒整机。
     };
     for (unsigned i = 0; i < sizeof required / sizeof *required; i++) {
         const char *name = required[i];
@@ -271,7 +273,6 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
         else if (!strcmp(name, "occlusionQueryPrecise")) value = features.occlusionQueryPrecise;
         else if (!strcmp(name, "shaderImageGatherExtended")) value = features.shaderImageGatherExtended;
         else if (!strcmp(name, "samplerAnisotropy")) value = features.samplerAnisotropy;
-        else if (!strcmp(name, "depthClamp")) value = features.depthClamp;
         if (!value) {
             char text[96];
             snprintf(text, sizeof text, "required feature missing: %.64s", name);
@@ -290,6 +291,9 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     enabled_features.multiDrawIndirect = features.multiDrawIndirect;
     enabled_features.drawIndirectFirstInstance = features.drawIndirectFirstInstance;
     enabled_features.depthClamp = features.depthClamp;
+    out->depth_clamp_enabled = features.depthClamp == VK_TRUE;
+    if (!out->depth_clamp_enabled)
+        fprintf(stderr, "[s2a] vk depthClamp: 设备不支持深度夹取，要夹深度的绘制按不夹照画（超出深度范围的部分被裁掉）\n");
     enabled_features.depthBiasClamp = features.depthBiasClamp;
     enabled_features.fillModeNonSolid = features.fillModeNonSolid;
     enabled_features.largePoints = features.largePoints;

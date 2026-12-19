@@ -193,7 +193,8 @@ static void check_gpl_fs_ds_ri(const char *tag) {
 }
 
 static void run_main_suite(const char *shader_dir, const char *mode) {
-    const int mode_on    = !strcmp(mode, "--gpl-eds-on");
+    const int no_dclamp  = !strcmp(mode, "--no-depth-clamp");   // 设备当作没有 depthClamp：要夹深度的管线按不夹建
+    const int mode_on    = !strcmp(mode, "--gpl-eds-on") || no_dclamp;
     const int mode_off   = !strcmp(mode, "--gpl-eds-off") || !strcmp(mode, "--driver-default");
     const int mode_nogpl = !strcmp(mode, "--no-gpl");
 
@@ -457,7 +458,10 @@ static void run_main_suite(const char *shader_dir, const char *mode) {
         CHECK(px_near(p1,  51, 204, 102, 255), "Case 1 static-VI layB got (%u,%u,%u,%u)", p1[0], p1[1], p1[2], p1[3]);
         CHECK(px_near(p2, 204,  51, 102, 255), "Case 2 Cull CCW/CW got (%u,%u,%u,%u)", p2[0], p2[1], p2[2], p2[3]);
         CHECK(px_near(p3,  10,  20,  30, 255), "Case 3 depthClamp=0 clip got (%u,%u,%u,%u)", p3[0], p3[1], p3[2], p3[3]);
-        CHECK(px_near(p4, 255, 204,   0, 255), "Case 4 depthClamp=1 draw got (%u,%u,%u,%u)", p4[0], p4[1], p4[2], p4[3]);
+        if (no_dclamp)
+            CHECK(px_near(p4,  10,  20,  30, 255), "Case 4 depthClamp=1 但设备没有深度夹取：应按不夹裁掉、保留清屏色 got (%u,%u,%u,%u)", p4[0], p4[1], p4[2], p4[3]);
+        else
+            CHECK(px_near(p4, 255, 204,   0, 255), "Case 4 depthClamp=1 draw got (%u,%u,%u,%u)", p4[0], p4[1], p4[2], p4[3]);
         CHECK(px_near(p5,  10,  20,  30, 255), "Case 5 clip_neg1=0 clip got (%u,%u,%u,%u)", p5[0], p5[1], p5[2], p5[3]);
         CHECK(px_near(p6,   0, 153, 255, 255), "Case 6 clip_neg1=1+clear_rect got (%u,%u,%u,%u)", p6[0], p6[1], p6[2], p6[3]);
         CHECK(px_near(p7,  26,  77, 230, 255), "Case 7 MSAA4x+static-VI got (%u,%u,%u,%u)", p7[0], p7[1], p7[2], p7[3]);
@@ -553,7 +557,7 @@ int main(int argc, char **argv) {
         unsetenv("debug.s2a.nvk_gpl_dynrender");
         unsetenv("debug.s2a.nvk_gpl_eds");
         unsetenv("debug.s2a.nvk_gpl_stage_sets");
-    } else if (!strcmp(mode, "--gpl-eds-on") || !strcmp(mode, "--neg-fs-no-ds-ri")) {
+    } else if (!strcmp(mode, "--gpl-eds-on") || !strcmp(mode, "--neg-fs-no-ds-ri") || !strcmp(mode, "--no-depth-clamp")) {
         unsetenv("debug.s2a.nvk_pipe_gpl");
         setenv("debug.s2a.nvk_gpl_dynrender", "1", 1);
         setenv("debug.s2a.nvk_gpl_eds", "1", 1);
@@ -584,6 +588,7 @@ int main(int argc, char **argv) {
               "non-Turnip defaults: GPL=%d dynrender=%d EDS=%d", g_dev.graphics_pipeline_library_enabled,
               g_dev.dynamic_rendering_enabled, g_dev.gpl_eds_enabled);
     }
+    if (!strcmp(mode, "--no-depth-clamp")) g_dev.depth_clamp_enabled = 0;   // 驱动照样有这项特性；后端只看这一位决定开不开
     g_desc.host_device = &g_dev;
     g_desc.app_label = "gpl-eds";
     if (!open_backend()) return 2;

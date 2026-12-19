@@ -81,6 +81,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // 深度夹取（D-BYB9）：不是必需项，设备有才启用；没有也要建得成设备（上面已过），后端按 depth_clamp_enabled 决定开不开
+    EXPECT(d.depth_clamp_enabled == !!s->features.depthClamp, "depth_clamp_enabled=%d，形态档 depthClamp=%d", d.depth_clamp_enabled, s->features.depthClamp);
     const int fault = cs_has_ext(s, VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && cs_fault_feature;
     int fault_ext_enabled = 0;
     for (uint32_t i = 0; i < cs_enabled_ext_count; i++)
