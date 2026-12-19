@@ -1108,9 +1108,12 @@ namespace S2A.Services
             return false;
         }
 
+        // 不可达：软键盘小程序只在宿主给了界面主题（HostUITheme 非 null，上游 Ryujinx 自画键盘、收实体键）时才调这里；本宿主主题恒为 null（本类 HostUITheme），
+        //   内嵌键盘（游戏自画）走无界面分支：IAsyncTextInput → TextInput.Begin → 平台输入框（s2a_text_input_provide），前台键盘同。
+        //   读到这条别当「内嵌键盘没接」（12-19 #3323 误判过一次）；真打出来说明有人给了主题，按契约回 null
         public IDynamicTextInputHandler CreateDynamicTextInputHandler()
         {
-            Red.Report("宿主界面未接：内嵌软键盘");
+            Red.Report("软键盘：宿主主题恒为 null 时不该走到实体键文字处理器（CreateDynamicTextInputHandler）");
             return null;
         }
 
