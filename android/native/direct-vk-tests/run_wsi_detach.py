@@ -62,5 +62,7 @@ with tempfile.TemporaryDirectory(prefix="s2a-wsi-detach-") as tmp:
     if q.returncode == 0 or not fails or "s2a_wsi_revoke → 110" not in fails[0]:
         sys.stderr.write(q.stdout + q.stderr)
         sys.exit("负对照没按预期红：期望红在 s2a_wsi_revoke → 110（ETIMEDOUT），实际退出码 %d" % q.returncode)
+    print("【负对照开始】")
     print("负对照红（符合预期）：" + fails[0])
+    print("【负对照结束】")
 print("PASS wsi_detach：正跑过 + 负对照红在 revoke 超时")

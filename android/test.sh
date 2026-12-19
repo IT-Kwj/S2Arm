@@ -900,6 +900,13 @@ else
     s2a_gate_step "$PY" "$android_dir/native/direct-vk-tests/run_ns2_lookup.py" --wiring-only
     s2a_gate_note "未测：run_ns2_lookup.py 的 6 组查找与负对照（链 wsi_lease.c 的 pthread_condattr_setclock、direct/selection.c 的 getrandom）需 Linux；接线检查已跑"
 fi
+# Vulkan 客体直连切后台 / 回前台（窗口撤销拆宿主交换链、回前台重建，不再 1 秒超时 abort）：真 direct_vk.c + 真 wsi_lease.c + 假驱动，来回 3 次 + 内置负对照
+#   wsi_lease.c 用 pthread_condattr_setclock，只在 Linux 编得过；非 Linux 宿主登记未测（设备上由 run.py 的 wsi-detach-test 跑）
+if [ "$(uname -s)" = Linux ]; then
+    s2a_gate_step "$PY" "$android_dir/native/direct-vk-tests/run_wsi_detach.py"
+else
+    s2a_gate_note "未测：run_wsi_detach.py（链 wsi_lease.c 的 pthread_condattr_setclock）需 Linux"
+fi
 # App 纯 Java 层整体编译：抓 import 漏缺 / 签名不匹配这类编译错（#38 GameLibrary 漏 import 让 main 编不过就是这类）。
 # SDK 依赖的类（GameLibrary / MainActivity / NativeBridge / BootSpecSource / TouchPadView 等 import android.*）需 Android SDK，
 # 留给带 SDK 的 Gradle 构建，不在无设备门禁编。新增纯 Java 类时补到这份清单。
