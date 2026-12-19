@@ -45,6 +45,7 @@ void s2a_heat_count(const unsigned char *vec, size_t np, uint64_t *dirty, uint64
 int s2a_guest_heat_scan(uint64_t r[10], uint64_t top[3], uint64_t topi[3]);
 int s2a_heat_log_due(uint64_t last[10], const uint64_t r[10], int *logged);
 void s2a_pf_step(const unsigned char *vec, uint8_t *st, size_t np, uint64_t *reload, uint64_t *reload2, uint64_t *evict);
+void s2a_anon_region(uint64_t cl, uint64_t ch, const unsigned char *vec, size_t pg, uint64_t hl, uint64_t he, uint64_t al, uint64_t ae, uint64_t acc[3][3]);
 // 单测不链图形层：强定义一份，按 g_alias_lo / g_alias_hi 假装这段被 GPU 缓冲指着（验证别名块不进换位上限）
 static uint64_t g_alias_lo, g_alias_hi;
 uint64_t nvn_be_pool_host_overlap(uint64_t lo, uint64_t hi) { uint64_t a = lo > g_alias_lo ? lo : g_alias_lo, c = hi < g_alias_hi ? hi : g_alias_hi; return c > a ? c - a : 0; }
@@ -121,6 +122,21 @@ int main(void) {
                 CHECK(r == want[t][0] && r2 == want[t][1] && e == want[t][2], "⑤d 第 %d 次扫：读回 %llu / 再次读回 %llu / 挤出 %llu（期望 %llu / %llu / %llu）", t + 1,
                       (unsigned long long)r, (unsigned long long)r2, (unsigned long long)e, (unsigned long long)want[t][0], (unsigned long long)want[t][1], (unsigned long long)want[t][2]); }
             CHECK((st[1] & 0x3f) == 2 && (st[2] & 0x3f) == 0, "⑤d p1 读回 2 次、p2 一直在内存 0 次：%u / %u", st[1] & 0x3f, st[2] & 0x3f);
+        }
+        {   // ⑤e 匿名块按区（12-18 D-MN9Q）纯函数：一块 8 页（页 4 KB），堆区 = 页 2–4、别名区 = 页 6 起（伸出块外），其余 = 页 0、1、5。
+            //   每页状态：p0 在、p1 换出、p2 在、p3 都不是、p4 换出、p5 在、p6 在且脏、p7 都不是；期望手算（字节 = 页数 × 4096）——
+            //   堆 跨度 3 页 / 在内存 1（p2）/ 换出 1（p4）；物理映射 2 / 1（p6）/ 0；其余 3 / 2（p0、p5）/ 1（p1）。再加同一块一次 → 每格翻倍（累加不清零）
+            const size_t pg = 4096; const uint64_t cl = 0x100000, ch = cl + 8 * pg;
+            const unsigned char v[8] = {MINCORE_INCORE, MINCORE_PAGED_OUT, MINCORE_INCORE, 0, MINCORE_PAGED_OUT, MINCORE_INCORE, MINCORE_INCORE | MINCORE_MODIFIED, 0};
+            uint64_t acc[3][3] = {{0}}, want[3][3] = {{3, 1, 1}, {2, 1, 0}, {3, 2, 1}};
+            s2a_anon_region(cl, ch, v, pg, cl + 2 * pg, cl + 5 * pg, cl + 6 * pg, cl + 100 * pg, acc);
+            for (int t = 0; t < 2; t++) {
+                for (int rg = 0; rg < 3; rg++) CHECK(acc[rg][0] == want[rg][0] * (t + 1) * pg && acc[rg][1] == want[rg][1] * (t + 1) * pg && acc[rg][2] == want[rg][2] * (t + 1) * pg,
+                    "⑤e 第 %d 次累加 区 %d：跨度 / 在内存 / 换出 = %llu / %llu / %llu 页（期望 %llu / %llu / %llu）", t + 1, rg,
+                    (unsigned long long)(acc[rg][0] / pg), (unsigned long long)(acc[rg][1] / pg), (unsigned long long)(acc[rg][2] / pg),
+                    (unsigned long long)(want[rg][0] * (t + 1)), (unsigned long long)(want[rg][1] * (t + 1)), (unsigned long long)(want[rg][2] * (t + 1)));
+                if (!t) s2a_anon_region(cl, ch, v, pg, cl + 2 * pg, cl + 5 * pg, cl + 6 * pg, cl + 100 * pg, acc);
+            }
         }
         {   // ⑤c 冷热行有界：同读数不打、脏页差 < 16 MB 不打、块数一变就打；一局最多 40 条（期望手算：1000 次心跳、每次都变 → 40）
             uint64_t last[10] = {0}, q[10] = {0}; int lg = 0, n = 0;
