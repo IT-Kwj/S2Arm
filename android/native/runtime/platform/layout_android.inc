@@ -140,13 +140,15 @@ uint64_t s2a_android_layout_need(uint32_t as_type, uint64_t sys_resource_size, c
     uint64_t alias = alias_budget(req);
     if (!alias) return 0;
     // TLS/保护页到别名末共 alias + 2MiB；尾部：栈 2GiB + 按需堆 + 共享映射余量96MiB。
-    uint64_t fixed = alias + S2A_LAYOUT_FIXED;
+    // NPDM 别名区加长（runtime/src/layout.c，svc_mem.c npdm_read 读到才非 0）：加在别名区末，不占需求表的别名 / 堆预算（#3099：两段各 60 GiB 的地址预留）
+    uint64_t fixed = alias + s2a_layout_alias_extra_want() + S2A_LAYOUT_FIXED;
     if (req->heap_size > UINT64_MAX - fixed) return 0;
     return fixed + req->heap_size;
 }
 
 int s2a_android_layout_compute(uint32_t as_type, uint64_t sys_resource_size, const s2a_layout_requirements *req, uint64_t W, uint64_t S, s2a_layout *o) {
     memset(o, 0, sizeof *o);
+    s2a_layout_alias_extra_used_set(0);   // GetInfo 28：只有下面 VAMM 布局真加上了才报
     if (as_type == 1) return as36_layout(sys_resource_size, W, S, o);
     if (as_type != 3) return -1;
     uint64_t need = s2a_android_layout_need(as_type, sys_resource_size, req);
@@ -162,12 +164,13 @@ int s2a_android_layout_compute(uint32_t as_type, uint64_t sys_resource_size, con
         o->heap_base = tail + 128 * MB;       o->heap_size = 6 * GB;
         o->aslr_base = tail;                 o->aslr_size = 7 * GB - 2 * MB;
 #else
-        uint64_t A = alias_budget(req);
+        uint64_t A = alias_budget(req), X = s2a_layout_alias_extra_want();
         // SDK 元数据占0x3FE00000，>=1GiB分配按GiB对齐且前后留4KiB。
-        // 既有起点使62GiB地址区域能容纳于63GiB别名预算（地址空间.md A11）。
+        // 既有起点使62GiB地址区域能容纳于63GiB别名预算（地址空间.md A11）。别名区加长 X 接在别名区末（同 runtime/src/layout.c vamm_alias）
         o->tlsio_base = W;                       o->tlsio_size = 2 * MB - 0x4000;
-        o->alias_base = W + 2 * MB - 0x4000;     o->alias_size = A + 0x8000 - 2 * MB;
-        uint64_t tail = W + A + 2 * MB;
+        o->alias_base = W + 2 * MB - 0x4000;     o->alias_size = A + X + 0x8000 - 2 * MB;
+        uint64_t tail = W + A + X + 2 * MB;
+        s2a_layout_alias_extra_used_set(X);
         o->stack_base = tail;                   o->stack_size = S2A_LAYOUT_STACK;
         o->heap_base = tail + S2A_LAYOUT_STACK; o->heap_size = req->heap_size;
         o->aslr_base = tail;                    o->aslr_size = S2A_LAYOUT_STACK + 96 * MB + req->heap_size;

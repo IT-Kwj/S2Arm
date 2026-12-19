@@ -463,8 +463,10 @@ int plat_layout_override(const char *npdm, uint32_t as_type, uint64_t sysres,
     *need = s2a_android_layout_need(as_type, sysres, &req);
     int rc = s2a_android_layout_compute(as_type, sysres, &req, window_base, window_size, out);
     if (rc) {
-        snprintf(detail, detail_size, "Android 地址布局失败：%d（NPDM 地址空间类型 %u = %s，窗口 %llu MiB，要 %llu MiB）", rc, as_type, s2a_as_type_bits(as_type),
-                 (unsigned long long)(window_size >> 20), (unsigned long long)(*need >> 20));
+        const uint64_t extra = s2a_layout_alias_extra_want();
+        snprintf(detail, detail_size, "Android 地址布局失败：%d（NPDM 地址空间类型 %u = %s，窗口 %llu MiB，要 %llu MiB%s）", rc, as_type, s2a_as_type_bits(as_type),
+                 (unsigned long long)(window_size >> 20), (unsigned long long)(*need >> 20),
+                 extra && window_size < *need ? "；这款要别名区加长 64 GiB，这台设备启动时没保留到加长窗口" : "");
         return EINVAL;
     }
     return 0;
