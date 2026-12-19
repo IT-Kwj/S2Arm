@@ -5,7 +5,6 @@ struct buf_alias { uint64_t lo, hi, phys, pool; };
 static struct buf_alias *aliases;
 static size_t alias_count, alias_cap;
 static int aliases_live;
-static uint64_t g_alias_min, g_alias_max;
 static unsigned g_alias_bounds_seq;
 // 别名表代际：表一变就推进。buf_address 的 64 格直接映射备忘据此整体失效，池指针 / 映射区被复用时不会答旧物理地址。
 static uint64_t g_alias_gen = 1;
@@ -81,6 +80,7 @@ static void alias_publish(struct alias_snap *s) {   // 持 g_bmu
     __atomic_store_n(&g_alias_max, alias_count ? aliases[alias_count - 1].hi : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&aliases_live, alias_count != 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_alias_bounds_seq, seq + 2, __ATOMIC_RELEASE);
+    actr_pub();   // 活跃池不变时，改映射也可能改变写侧与包络的交集。仍在 alias_seq 的奇数窗口内。
 }
 static void alias_pub(void) {   // 持 g_bmu
     struct alias_snap *s = NULL;
@@ -110,7 +110,7 @@ static int alias_outside(uint64_t addr, uint64_t len) {
     if (seq & 1) return 0;
     const uint64_t min = __atomic_load_n(&g_alias_min, __ATOMIC_RELAXED);
     const uint64_t max = __atomic_load_n(&g_alias_max, __ATOMIC_RELAXED);
-    if (addr < max && (addr >= min || min - addr < len)) return 0;
+    if (alias_intersects(addr, len, min, max)) return 0;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return seq == __atomic_load_n(&g_alias_bounds_seq, __ATOMIC_RELAXED);
 }

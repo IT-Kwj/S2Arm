@@ -518,6 +518,8 @@ static void dq_rec_end(void *payload) {
         }
         g_dq_producer.pending = 0;
     }
+    // Capture before publication. The recorder can retire and recycle this slot immediately.
+    const int is_call = h->op == OP_DQ_CALL;
     atomic_store(&g_dq_pub, w);   // (seq_cst, against the recorder's sleep flag: either it sees this record or this sees it asleep)
     if (batch) dq_batch_leave();
     else dq_pl_unlock();
@@ -525,6 +527,8 @@ static void dq_rec_end(void *payload) {
         if (atomic_load_explicit(&g_dq_stat, memory_order_relaxed) && !atomic_load_explicit(&g_dq_t0, memory_order_relaxed)) {   // 读数：记下睡着期间第一条记录发布的时刻（只在睡着时记，醒着时发布的记录不读时钟）
             uint64_t z = 0; atomic_compare_exchange_strong_explicit(&g_dq_t0, &z, dq_now_ns(), memory_order_relaxed, memory_order_relaxed);
         }
+        // The worker can already be waiting for this callback, with no later publish or drain.
+        if (is_call) { dq_wake(); return; }
         const uint64_t wb = atomic_load_explicit(&g_dq_wake_bytes, memory_order_relaxed), rd = atomic_load_explicit(&g_dq_rd, memory_order_acquire);   // 睡着时 g_dq_rd 不动，读它不会和录制线程抢缓存行
         if (!wb || (w > rd && w - rd >= wb)) dq_wake();   // 按批叫（wb > 0）：积压不够就让它睡着，等定时醒 / 下一次过线 / 清空来叫（w <= rd：别的生产者发布了更靠后的记录、已被取走，这一条也做完了，积压为零）
     }

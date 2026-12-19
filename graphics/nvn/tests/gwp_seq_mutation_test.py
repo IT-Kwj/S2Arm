@@ -31,6 +31,10 @@ mutations = [
     ('改映射后不发布别名副本', ALIAS, '    alias_pub();\n    alias_seq_step();\n    pthread_mutex_unlock(&g_bmu);\n    return 1;', '    alias_seq_step();\n    pthread_mutex_unlock(&g_bmu);\n    return 1;'),   # #2975 起发布前后各推一次别名序号
 ]
 envelope_mutations = [
+    ('忽略别名序号变化', 'before != rp_buf_alias_seq()', '0', '归一化后换映射必须按新物理地址查池'),
+    ('忽略别名奇数窗口', '(before & 1) || before', 'before', '相等的奇数别名序号不能拒绝'),
+    ('忽略写池别名', '!__atomic_load_n(&g_actr.writer_alias, __ATOMIC_RELAXED)', '1', '虚拟跨段写物理读不能拒绝'),
+    ('忽略读侧别名', '!alias_intersects(addr, len,', '!alias_intersects(UINT64_MAX, len, ', '物理写虚拟跨段读不能拒绝'),
     ('丢包络拒绝', 'if (addr <= max_last && (addr >= min_lo || min_lo - addr < len)) {',
      'if (1 || (addr <= max_last && (addr >= min_lo || min_lo - addr < len))) {', '包络左界接触不扫区间'),
     ('丢尾界饱和', 'const uint64_t last = tail > UINT64_MAX - r.lo ? UINT64_MAX : r.lo + tail;',
