@@ -68,6 +68,7 @@
 #include "nvn_vk_float_blend_nan.h"
 #include "nvn_vk_late_depth_spv.h"
 #include "nvn_vk_subgroup64.h"
+#include "nvn_vk_shuffle_guard.h"
 #include "nvn_vk_dref_arr.h"       // 显式 LOD 2D 阵列深度比较 → Gather + 双线性（Mali 缺省开）
 #include "nvn_pipe_flight.h"   // 配方级在途表（纯逻辑）：同配方合并成一份创建，不同配方不互相排队
 #include "nvn_vk_texview.h"
@@ -8007,6 +8008,32 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                                              (unsigned)s->stage, (unsigned)g.subgroup_stages);
                     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
                 }
+            }
+        }
+        // 跨线程交换只读活跃线程（nvn_vk_shuffle_guard.h）：Switch 上 SHFL 读不活跃线程无害，Vulkan 里取值未定义；
+        //   Adreno 上一款游戏的计算程序把 352 处交换放在逐线程条件里，跑到每秒几帧后丢设备（只把这些交换换成取自己的值就不丢）。
+        //   非一致控制流里的交换先投票：源线程不活跃就改读一个活跃线程、结果取自己的值；最外层的交换不动。
+        //   要在 32 宽改写之前（用逻辑 lane 号）；本机没有投票能力就不改。nvk_shuffle_guard=0 可关（只作定因对照）。
+        if ((g.subgroup_ops & VK_SUBGROUP_FEATURE_BALLOT_BIT) && ci.codeSize / 4 <= UINT32_MAX && nvn_plat_flag("nvk_shuffle_guard", 1)) {
+            uint32_t *sh_code = NULL, sh_words = 0; unsigned sh_g = 0, sh_u = 0, sh_s = 0;
+            const int r = nvn_vk_shuffle_guard(ci.pCode, (uint32_t)(ci.codeSize / 4), &sh_code, &sh_words, &sh_g, &sh_u, &sh_s);
+            if (r == -2) {
+                free(array_code);
+                destroy_shader_objects(g.d, sh);
+                return fail(err, NVN_GPU_E_OOM, "shuffle guard: out of memory (stage %d)", s->stage);
+            }
+            static unsigned sh_logs;
+            if ((r > 0 || r == -1 || sh_s) && __atomic_fetch_add(&sh_logs, 1, __ATOMIC_RELAXED) < 16) {
+                char line[220];
+                snprintf(line, sizeof line, "%s程序 %02x%02x%02x%02x%02x%02x%02x%02x 阶段 %u：非一致控制流里的交换 %u 处，加保护 %u 处、改不了 %u 处，最外层 %u 处不动",
+                         r < 0 || sh_s ? "【红】" : "", s->key[0], s->key[1], s->key[2], s->key[3], s->key[4], s->key[5], s->key[6], s->key[7],
+                         (unsigned)s->stage, sh_g, sh_g - sh_s, sh_s, sh_u);
+                nvn_plat_log(r < 0 || sh_s ? NVN_PLAT_LOG_RED : NVN_PLAT_LOG_INFO, "gpu", line);
+            }
+            if (r > 0) {
+                free(array_code);   // 链式改写：前面改写的结果已复制进 sh_code
+                array_code = sh_code;
+                ci.pCode = sh_code; ci.codeSize = (size_t)sh_words * 4;
             }
         }
         // Only the portable library assumes a 32-lane host. Device-profile
