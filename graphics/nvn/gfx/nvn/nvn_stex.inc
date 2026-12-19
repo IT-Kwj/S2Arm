@@ -40,11 +40,12 @@ static pthread_mutex_t g_stx_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_stx_pages, g_stx_tiles;   // 用着的堆页 / 映射到它们的块，g_stx_mu 下
 static nvn_hmap g_stx_shared = {.klen = 8};  // 共享键 → 堆页 + 1，g_stx_mu 下
 static uint64_t stx_share_key(uint64_t phys, MTLPixelFormat pf, int gpu) { return phys ? phys | (uint64_t)pf << 52 | (uint64_t)gpu << 62 : 0; }
-// 诊断（GPU 写的贴图）：页已还回堆、客体仍留着那块物理内存的共享键。GPU 上那块内存的内容还在，宿主这边没了：之后再映射到它的块从零开始（记「丢失」），映射到从没块用过的内存记「新」
-enum { STX_FREED_MAX = 1 << 20 };
+// GPU 写的贴图，页装的是客体那块物理内存的内容（真机上内容在内存里，不在块上）：最后一块解除映射后页不还，按共享键留着（ref 0，「留存」），
+//   之后再映射到同一块内存的块拿回这一页、读到 GPU 写过的内容（记「保留」）；映射到从没块用过的内存记「新」。
+//   游戏释放那块物理内存（池收尾 → nvn_stex_phys_drop）时留存页才还回堆：之后映射那个地址是新内存，从零开始
 #define STX_KEY_GPU (1ull << 62)
-static nvn_hmap g_stx_freed = {.klen = 8};
-static uint64_t g_stx_lost_tiles, g_stx_fresh_tiles;
+#define STX_KEY_PHYS ((1ull << 52) - 1)
+static uint64_t g_stx_retained, g_stx_kept_tiles, g_stx_fresh_tiles;   // 留存页数 / 累计保留、新，g_stx_mu 下
 
 typedef struct { int32_t page; uint8_t dirty; uint64_t key; } stx_ent;   // page：堆号 << 16 | 页号（一块），0（尾项，已映射），-1 = 没映射；key：所在页的共享键（0 不共享）
 typedef struct nvn_stex {
@@ -62,7 +63,7 @@ typedef struct nvn_stex {
     stx_ent *e;
     int32_t *tailpg;                 // 各层映射的尾所用的页（slices × tail_tiles）
     int pending;
-    uint64_t lost, fresh;
+    uint64_t kept, fresh;
 } nvn_stex;
 
 static uint32_t stx_mipd(uint32_t s, unsigned l) { s >>= l; return s ? s : 1; }
@@ -125,17 +126,20 @@ static __attribute__((unused)) int nvn_stex_pending(const nvn_stex *s) { return 
 static uint64_t nvn_stex_mapped_bytes(void) { pthread_mutex_lock(&g_stx_mu); uint64_t b = g_stx_pages * STX_TILE; pthread_mutex_unlock(&g_stx_mu); return b; }
 static uint64_t nvn_stex_tile_bytes(void) { pthread_mutex_lock(&g_stx_mu); uint64_t b = g_stx_tiles * STX_TILE; pthread_mutex_unlock(&g_stx_mu); return b; }
 static __attribute__((unused)) uint64_t nvn_stex_heap_bytes(void) { pthread_mutex_lock(&g_stx_mu); uint64_t b = (uint64_t)g_stx_live * STX_HEAP_PAGES * STX_TILE; pthread_mutex_unlock(&g_stx_mu); return b; }
-static void nvn_stex_lost(const nvn_stex *s, uint64_t *lost, uint64_t *fresh) {
-    pthread_mutex_lock(&g_stx_mu); *lost = s ? s->lost : g_stx_lost_tiles; *fresh = s ? s->fresh : g_stx_fresh_tiles; pthread_mutex_unlock(&g_stx_mu);
+static uint64_t nvn_stex_retained_bytes(void) { pthread_mutex_lock(&g_stx_mu); uint64_t b = g_stx_retained * STX_TILE; pthread_mutex_unlock(&g_stx_mu); return b; }
+static void nvn_stex_counts(const nvn_stex *s, uint64_t *kept, uint64_t *fresh) {
+    pthread_mutex_lock(&g_stx_mu); *kept = s ? s->kept : g_stx_kept_tiles; *fresh = s ? s->fresh : g_stx_fresh_tiles; pthread_mutex_unlock(&g_stx_mu);
 }
 
-// 一块要的堆页（→ 堆号 << 16 | 页号，拿不到 -1）：已经装着 key 那块内存的页（key 0：自己一页）；*alone：这页对这块是新的（内容未定）；*lost：GPU 写的键，它的页曾还回堆
+// 一块要的堆页（→ 堆号 << 16 | 页号，拿不到 -1）：已经装着 key 那块内存的页（key 0：自己一页）；*alone：这页对这块是新的（内容未定）；*kept：GPU 写的键，拿回的是留存页
 API_AVAILABLE(macos(26.0), ios(26.0))
-static int stx_page_alloc(id<MTLDevice> dev, const nvn_stex_host *h, uint64_t key, int *alone, int *lost) {
-    *lost = 0;
+static int stx_page_alloc(id<MTLDevice> dev, const nvn_stex_host *h, uint64_t key, int *alone, int *kept) {
+    *kept = 0;
     pthread_mutex_lock(&g_stx_mu);
     void *sh = key ? nvn_hm_get(&g_stx_shared, &key) : NULL;
-    if (sh) { int p = (int)((intptr_t)sh - 1); g_stx_heaps[p >> 16]->ref[p & 0xffff]++; g_stx_tiles++; pthread_mutex_unlock(&g_stx_mu); *alone = 0; return p; }
+    if (sh) { int p = (int)((intptr_t)sh - 1);
+        if (!g_stx_heaps[p >> 16]->ref[p & 0xffff]++) { g_stx_retained--; g_stx_kept_tiles++; *kept = 1; }   // 留存页：内存的内容还在
+        g_stx_tiles++; pthread_mutex_unlock(&g_stx_mu); *alone = 0; return p; }
     int p = -1; id<MTLHeap> fresh = nil;
     for (unsigned i = 0; i < g_stx_nheaps && p < 0; i++) if (g_stx_heaps[i]->heap && g_stx_heaps[i]->nfree) p = (int)(i << 16 | g_stx_heaps[i]->free[--g_stx_heaps[i]->nfree]);
     if (p < 0) {
@@ -154,20 +158,32 @@ static int stx_page_alloc(id<MTLDevice> dev, const nvn_stex_host *h, uint64_t ke
         p = (int)(slot << 16);
     }
     stx_heap *hp = g_stx_heaps[p >> 16]; hp->ref[p & 0xffff] = 1; hp->key[p & 0xffff] = key;
-    if (key & STX_KEY_GPU) { *lost = nvn_hm_del(&g_stx_freed, &key) != NULL; if (*lost) g_stx_lost_tiles++; else g_stx_fresh_tiles++; }
+    if (key & STX_KEY_GPU) g_stx_fresh_tiles++;
     if (key) nvn_hm_put(&g_stx_shared, &key, (void *)(intptr_t)(p + 1));
     g_stx_pages++; g_stx_tiles++;
     pthread_mutex_unlock(&g_stx_mu);
     if (fresh && h && h->resident) h->resident(h->ctx, (id<MTLAllocation>)fresh);
     *alone = 1; return p;
 }
-static void stx_page_free(int p) {   // 页上少一块；最后一块走时页还回堆
+static void stx_page_release(stx_heap *hp, unsigned i) {   // g_stx_mu 下：页还回堆
+    if (hp->key[i]) nvn_hm_del(&g_stx_shared, &hp->key[i]);
+    hp->key[i] = 0; hp->free[hp->nfree++] = (uint16_t)i; g_stx_pages--;
+}
+static void stx_page_free(int p) {   // 页上少一块；最后一块走时页还回堆（GPU 写的键：留存，等那块内存释放）
     pthread_mutex_lock(&g_stx_mu); stx_heap *hp = g_stx_heaps[p >> 16]; unsigned i = (unsigned)(p & 0xffff);
-    if (!--hp->ref[i]) {
-        if (hp->key[i] & STX_KEY_GPU) { if (g_stx_freed.n >= STX_FREED_MAX) nvn_hm_clear(&g_stx_freed, NULL); nvn_hm_put(&g_stx_freed, &hp->key[i], (void *)1); }
-        if (hp->key[i]) nvn_hm_del(&g_stx_shared, &hp->key[i]);
-        hp->key[i] = 0; hp->free[hp->nfree++] = (uint16_t)i; g_stx_pages--; }
+    if (!--hp->ref[i]) { if (hp->key[i] & STX_KEY_GPU) g_stx_retained++; else stx_page_release(hp, i); }
     g_stx_tiles--; pthread_mutex_unlock(&g_stx_mu);
+}
+// 客体释放了物理内存 [lo, hi)（池收尾）：装着这段内存、没块映射着的留存页还回堆（→ 还了几页）。还映射着的页不动（块解除映射时再留存，下次释放时还）
+static unsigned nvn_stex_phys_drop(uint64_t lo, uint64_t hi) {
+    unsigned n = 0;
+    pthread_mutex_lock(&g_stx_mu);
+    for (unsigned h = 0; h < g_stx_nheaps && g_stx_retained; h++) { stx_heap *hp = g_stx_heaps[h]; if (!hp->heap) continue;
+        for (unsigned i = 0; i < STX_HEAP_PAGES; i++) { uint64_t k = hp->key[i], ph = k & STX_KEY_PHYS;
+            if (!(k & STX_KEY_GPU) || hp->ref[i] || ph < lo || ph >= hi) continue;
+            stx_page_release(hp, i); g_stx_retained--; n++; } }
+    pthread_mutex_unlock(&g_stx_mu);
+    return n;
 }
 
 typedef struct { MTLSparseTextureMappingMode mode; MTLRegion r; NSUInteger lv, z, off; int heap; } stx_op;   // heap -1：解除映射
@@ -237,15 +253,15 @@ static int stx_ent_map(nvn_stex *s, stx_oplist *o, id<MTLDevice> dev, const nvn_
     uint64_t a, n; unsigned lv; uint32_t x, y; stx_ent_geom(s, z, k, &a, &n, &lv, &x, &y);
     if (lv < s->tiled) {
         if (!map) { stx_op_add(o, 0, MTLRegionMake3D(x, y, 0, 1, 1, 1), lv, z, 0); stx_page_free(e->page); e->page = -1; e->key = 0; return 0; }
-        int alone, lost, p = stx_page_alloc(dev, h, key, &alone, &lost); if (p < 0) return -1;
-        if (key & STX_KEY_GPU) { if (lost) s->lost++; else if (alone) s->fresh++; }
+        int alone, kept, p = stx_page_alloc(dev, h, key, &alone, &kept); if (p < 0) return -1;
+        if (key & STX_KEY_GPU) { if (kept) s->kept++; else if (alone) s->fresh++; }
         stx_op_add(o, 1, MTLRegionMake3D(x, y, 0, 1, 1, 1), lv, z, p); e->page = p; e->key = key; return alone;
     }
     int32_t *pg = s->tailpg + (size_t)z * s->tail_tiles;
     for (unsigned j = 0; j < s->tail_tiles; j++) {
         unsigned tl; MTLRegion r; stx_tail_tile(s, j, &tl, &r);
         if (!map) { stx_op_add(o, 0, r, tl, z, 0); stx_page_free(pg[j]); continue; }
-        int alone, lost, p = stx_page_alloc(dev, h, 0, &alone, &lost); (void)alone; (void)lost;   // 尾的页是它自己的
+        int alone, kept, p = stx_page_alloc(dev, h, 0, &alone, &kept); (void)alone; (void)kept;   // 尾的页是它自己的
         if (p < 0) { while (j--) { stx_tail_tile(s, j, &tl, &r); stx_op_add(o, 0, r, tl, z, 0); stx_page_free(pg[j]); } return -1; }
         stx_op_add(o, 1, r, tl, z, p); pg[j] = p;
     }
