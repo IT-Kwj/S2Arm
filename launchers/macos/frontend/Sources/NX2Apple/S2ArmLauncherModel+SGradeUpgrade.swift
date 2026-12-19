@@ -127,6 +127,6 @@ extension S2ArmLauncherModel {
         return running
     }
 
-    /// 启动器打开 / 重读游戏库时：作业层队列还在跑（别的窗口起的）就接着轮询
-    func resumeSGradeWatch() { if provider.library.sgradeBatch?.running == true { pollSGrade() } }
+    /// 启动器打开 / 打开升级页（readSGradeStatus 写入 sgradeBatchLive 后）：作业层队列还在跑就接着轮询
+    func resumeSGradeWatch() { if sgradeBatch != nil { pollSGrade() } }
 }
