@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
 #include <pthread.h>
 #include "direct/installed_seed.h"
 #include "direct/program_cache.h"
@@ -731,6 +734,57 @@ int main(int argc, char **argv) {
         free(h.deferred);
         for (int i = 0; i < 4; ++i) atomic_store(&g_canon_state[i], 0);
         puts("PASS heavy canon recipes: one at a time, others step aside, deferred ones first when the slot frees, wait when only they remain");
+    }
+    {   // 大配方判据先看实测耗时表，没测过才按程序大小（canon_is_heavy）。手算：
+        //   第 1 份实测 500 毫秒、程序 3 MiB → 不算大 → 2（程序大但实测快，light_by_cost 记 1）
+        //   第 2 份实测 20000 毫秒、程序 100 KiB → 算大 → 槽被占、不许让、停局 → -1（heavy_by_cost 记 1）
+        //   第 0 份没测过：3 MiB → 算大 → -1（heavy_by_size 记 1）；100 KiB → 2
+        uint32_t cost[4] = {0, 500, 20000, 0};
+        struct nvk_gfx_warm_plan h = {.count = 4, .cost_ms = cost, .stopping = heavy_stop_now};
+        atomic_store(&h.heavy_busy, 1);
+        const int fast_big = canon_heavy_gate(&h, 1, 3u << 20, 0), slow_small = canon_heavy_gate(&h, 2, 100u << 10, 0);
+        const int unmeasured_big = canon_heavy_gate(&h, 0, 3u << 20, 0), unmeasured_small = canon_heavy_gate(&h, 0, 100u << 10, 0);
+        if (fast_big != 2 || slow_small != -1 || unmeasured_big != -1 || unmeasured_small != 2 ||
+            atomic_load(&h.light_by_cost) != 1 || atomic_load(&h.heavy_by_cost) != 1 || atomic_load(&h.heavy_by_size) != 1) {
+            printf("FAIL: 大配方判据 期望 2/-1/-1/2、按实测快不限 1 按实测判大 1 按大小判大 1，真结果 %d/%d/%d/%d、%zu %zu %zu\n",
+                   fast_big, slow_small, unmeasured_big, unmeasured_small, atomic_load(&h.light_by_cost),
+                   atomic_load(&h.heavy_by_cost), atomic_load(&h.heavy_by_size));
+            return 1;
+        }
+        // 实测耗时表落盘 / 载入：3 份（键按序）；第 1 份记 30000 再记 5000（取大，表里留 30000），第 2 份记 12000；
+        //   再起一个计划载入 → {0, 30000, 12000}、读到 2 行、对上 2 份；表尾追加一行坏的 → 读到 3 行、仍对上 2 份
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s/costtest", argv[1]);
+        assert(!mkdir(dir, 0700) || errno == EEXIST);
+        assert(!setenv("S2A_DIRECT_CACHE_DIR", dir, 1));
+        struct canon_pair pairs[3] = {0};
+        for (int i = 0; i < 3; ++i) { pairs[i].key[0][0] = (uint8_t)(0x10 + i); pairs[i].key[1][7] = (uint8_t)(0xa0 + i); }
+        struct nvk_gfx_warm_plan q = {.count = 3, .pairs = pairs};
+        canon_cost_load(&q);
+        assert(q.cost_ms && q.cost_path[0] && q.cost_rows == 0);
+        canon_cost_note(&q, 1, 30000);
+        canon_cost_note(&q, 1, 5000);
+        canon_cost_note(&q, 2, 12000);
+        struct nvk_gfx_warm_plan r = {.count = 3, .pairs = pairs};
+        canon_cost_load(&r);
+        if (!r.cost_ms || r.cost_ms[0] != 0 || r.cost_ms[1] != 30000 || r.cost_ms[2] != 12000 || r.cost_rows != 2 || r.cost_known != 2) {
+            printf("FAIL: 实测耗时表 期望 {0,30000,12000} 读 2 行对上 2 份，真结果 {%u,%u,%u} 读 %zu 行对上 %zu 份\n",
+                   r.cost_ms ? r.cost_ms[0] : 9, r.cost_ms ? r.cost_ms[1] : 9, r.cost_ms ? r.cost_ms[2] : 9, r.cost_rows, r.cost_known);
+            return 1;
+        }
+        FILE *t = fopen(q.cost_path, "r");
+        char line[96];
+        assert(t && fgets(line, sizeof line, t) && !strcmp(line, "1100000000000000\t00000000000000a1\t30000\n"));
+        fclose(t);
+        t = fopen(q.cost_path, "a");
+        assert(t && fputs("zz\tnot-a-row\n", t) >= 0);
+        fclose(t);
+        struct nvk_gfx_warm_plan u = {.count = 3, .pairs = pairs};
+        canon_cost_load(&u);
+        assert(u.cost_rows == 3 && u.cost_known == 2 && u.cost_ms[1] == 30000);
+        free(q.cost_ms); free(r.cost_ms); free(u.cost_ms);
+        assert(!setenv("S2A_DIRECT_CACHE_DIR", argv[1], 1));
+        puts("PASS heavy canon recipes judged by measured build time first, program size only when unmeasured; the time table keeps the max and survives a bad row");
     }
     return 0;
 }

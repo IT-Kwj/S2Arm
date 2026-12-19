@@ -64,6 +64,11 @@ struct nvk_gfx_warm_plan {
     _Atomic int heavy_busy;
     _Atomic size_t size_n[4];      // 程序大小分档（<1、1–2、2–4、≥4 MiB）的份数与墙钟毫秒：收尾一行读数
     _Atomic uint64_t size_ms[4];
+    // 实测耗时表（canon_cost_*）：每份上次冷建实测的墙钟毫秒（0 = 没测过）；判大配方先看它，没测过才按程序大小
+    uint32_t *cost_ms;
+    char cost_path[600];
+    size_t cost_rows, cost_known;
+    _Atomic size_t heavy_by_cost, heavy_by_size, light_by_cost;   // 收尾读数：按实测判大 / 按大小判大 / 程序大但实测快没限
 };
 
 static int canon_stopping(const struct nvk_gfx_warm_plan *plan) {
@@ -315,6 +320,7 @@ void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
     free(plan->recipes);
     free(plan->pairs);
     free(plan->deferred);
+    free(plan->cost_ms);
     free(plan);
 }
 
@@ -481,6 +487,91 @@ static void canon_order_build(struct nvk_gfx_warm_plan *p) {
     snprintf(b, sizeof b, "规范预热按种子表首用序：%zu 行，排上 %zu 份", p->nseen, p->norder);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", b);
 }
+// 实测耗时表：大配方的判据先看「这一份上次冷建实测花了多久」，没测过才退回程序大小（大小只是代理：同样大的程序驱动建法不同、
+//   换驱动后也会变）。存在本款可写状态目录（同规范预热完成标记，S2A_DIRECT_CACHE_DIR/libpack-gfx-canon），每行「VS 键 FS 键 毫秒」，
+//   只记 ≥ CANON_SLOW_MS 的（一局十来份），同一份取多局里最大的一次（驱动缓存命中那局快，不能把冷建的代价冲掉）。
+//   预热完成标记命中时整段规范预热跳过、表不读不写：用到它的只有冷局（驱动缓存失效），正是要防 4 路一起卡住的时候
+#define CANON_COST_FILE "canon-cost-v1.tsv"
+static pthread_mutex_t canon_cost_mu = PTHREAD_MUTEX_INITIALIZER;
+static size_t canon_pair_find(const struct nvk_gfx_warm_plan *p, const uint8_t key[2][8]) {
+    struct canon_pair want;
+    memcpy(want.key, key, sizeof want.key);
+    const struct canon_pair *hit = bsearch(&want, p->pairs, p->count, sizeof *p->pairs, canon_pair_compare);
+    return hit ? (size_t)(hit - p->pairs) : p->count;
+}
+static void canon_cost_load(struct nvk_gfx_warm_plan *p) {
+    const char *state = getenv("S2A_DIRECT_CACHE_DIR");
+    if (!state || !state[0] || !p->count) return;
+    const int n = snprintf(p->cost_path, sizeof p->cost_path, "%s/libpack-gfx-canon/" CANON_COST_FILE, state);
+    if (n < 0 || (size_t)n >= sizeof p->cost_path || !(p->cost_ms = calloc(p->count, sizeof *p->cost_ms))) {
+        p->cost_path[0] = 0;
+        return;
+    }
+    FILE *f = fopen(p->cost_path, "re");
+    if (!f) return;
+    char row[96];
+    while (fgets(row, sizeof row, f)) {
+        uint8_t key[2][8];
+        unsigned long ms = 0;
+        char *end = NULL;
+        ++p->cost_rows;
+        if (strlen(row) < 35 || row[16] != '\t' || row[33] != '\t' || !canon_unhex(row, key[0], 8) ||
+            !canon_unhex(row + 17, key[1], 8))
+            continue;
+        ms = strtoul(row + 34, &end, 10);
+        if (end == row + 34 || !ms || ms > UINT32_MAX) continue;
+        const size_t i = canon_pair_find(p, (const uint8_t (*)[8])key);
+        if (i < p->count && ms > p->cost_ms[i]) {
+            p->cost_known += !p->cost_ms[i];
+            p->cost_ms[i] = (uint32_t)ms;
+        }
+    }
+    fclose(f);
+}
+// 记一份实测（≥ CANON_SLOW_MS 才调）：比表里大才改，改了就整表重写（写临时文件 → fsync → rename，进程被杀不留半张表）
+static void canon_hex8(char out[17], const uint8_t key[8]) {
+    static const char digit[] = "0123456789abcdef";
+    for (int i = 0; i < 8; ++i) { out[2 * i] = digit[key[i] >> 4]; out[2 * i + 1] = digit[key[i] & 15]; }
+    out[16] = 0;
+}
+static int canon_cost_store_locked(const struct nvk_gfx_warm_plan *p) {
+    char dir[sizeof p->cost_path], tmp[sizeof p->cost_path + 8];
+    snprintf(dir, sizeof dir, "%s", p->cost_path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return 0;
+    *slash = 0;
+    if (mkdir(dir, 0700) && errno != EEXIST) return 0;
+    snprintf(tmp, sizeof tmp, "%s.tmp", p->cost_path);
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return 0;
+    int ok = 1;
+    for (size_t i = 0; ok && i < p->count; ++i) {
+        if (!p->cost_ms[i]) continue;
+        char vs[17], fs[17], row[64];
+        canon_hex8(vs, p->pairs[i].key[0]);
+        canon_hex8(fs, p->pairs[i].key[1]);
+        const int n = snprintf(row, sizeof row, "%s\t%s\t%u\n", vs, fs, (unsigned)p->cost_ms[i]);
+        ok = n > 0 && write(fd, row, (size_t)n) == n;
+    }
+    ok = ok && fsync(fd) == 0;
+    ok = close(fd) == 0 && ok;
+    if (!ok || rename(tmp, p->cost_path)) { unlink(tmp); return 0; }
+    return 1;
+}
+static void canon_cost_note(struct nvk_gfx_warm_plan *p, size_t index, uint64_t wall_ms) {
+    if (!p->cost_ms || !p->cost_path[0] || index >= p->count) return;
+    const uint32_t ms = wall_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)wall_ms;
+    pthread_mutex_lock(&canon_cost_mu);
+    int stored = -1;
+    if (ms > p->cost_ms[index]) {
+        p->cost_known += !p->cost_ms[index];
+        p->cost_ms[index] = ms;
+        stored = canon_cost_store_locked(p);
+    }
+    pthread_mutex_unlock(&canon_cost_mu);
+    if (!stored) nvn_plat_log(NVN_PLAT_LOG_WARN, "warm", "规范配方实测耗时表写不进（下一局这份没有实测、按程序大小判）");
+}
+
 int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user) {
     *out = NULL;
     if (!nvn_plat_flag("nvk_libpack_gfx_warm", 1) || nvn_plat_flag("no_libpack", 0) || shader_enter()) return 0;
@@ -549,6 +640,7 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     p->before.live_bytes = measured.live_bytes;
     for (size_t i = 0; i < p->count; ++i) p->pairs_only += !p->pairs[i].first;
     qsort(p->pairs, p->count, sizeof *p->pairs, canon_pair_compare);
+    canon_cost_load(p);
     p->keys_owner = canon_install_keys(p);
     if (p->keys_owner) canon_order_build(p);
     *out = p;
@@ -566,11 +658,25 @@ skip:
 // 大配方同时只建一份（12-18 真机读数：规范表里程序 4.5–6.3 MB 的几份，单份驱动建管线 55–287 秒、几乎全是 CPU；
 //   4 路同时落在这几份上时 4–5 分钟没有一路空出来，这段里玩家走到的新场景只能当场建。程序 ≥2 MiB 的这批同一时刻只许一路建，
 //   别的路取到就让开改取别的；槽空时先建让开过的；只剩它们时等槽）。门槛取实测最小那份（4.47 MiB）一半以下，留余量；收尾一行报各档份数与耗时
+//   判据先看实测耗时表（canon_cost_load）：这份上次冷建 ≥ CANON_HEAVY_MS 就算大、不到就不算（程序再大也不限）；没测过才按程序大小。
+//   CANON_HEAVY_MS：同一真机局里大配方单份 55–287 秒、其余最慢一份 2.1 秒，10 秒落在中间，一份占一路 10 秒以上才值得限
 #define CANON_HEAVY_BYTES (2u << 20)
+#define CANON_HEAVY_MS 10000u
 static _Thread_local int t_canon_heavy;   // 本线程这一份占着大配方槽
+static int canon_is_heavy(struct nvk_gfx_warm_plan *p, size_t index, size_t bytes) {
+    const uint32_t ms = p->cost_ms && index < p->count ? p->cost_ms[index] : 0;
+    if (ms) {
+        if (ms >= CANON_HEAVY_MS) { atomic_fetch_add_explicit(&p->heavy_by_cost, 1, memory_order_relaxed); return 1; }
+        if (bytes >= CANON_HEAVY_BYTES) atomic_fetch_add_explicit(&p->light_by_cost, 1, memory_order_relaxed);
+        return 0;
+    }
+    if (bytes < CANON_HEAVY_BYTES) return 0;
+    atomic_fetch_add_explicit(&p->heavy_by_size, 1, memory_order_relaxed);
+    return 1;
+}
 // 返回 2 = 不是大配方；1 = 占到槽；0 = 让开（序号进 deferred、状态记 3）；-1 = 等槽时停局
 static int canon_heavy_gate(struct nvk_gfx_warm_plan *p, size_t index, size_t bytes, int may_defer) {
-    if (bytes < CANON_HEAVY_BYTES) return 2;
+    if (!canon_is_heavy(p, index, bytes)) return 2;
     for (;;) {
         int idle = 0;
         if (atomic_compare_exchange_strong_explicit(&p->heavy_busy, &idle, 1, memory_order_acq_rel, memory_order_acquire)) return 1;
@@ -730,6 +836,7 @@ void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *p, size_t index) {
         atomic_fetch_add_explicit(&p->size_n[at], 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&p->size_ms[at], wall_ms, memory_order_relaxed);
     }
+    if (wall_ms >= CANON_SLOW_MS && result != CANON_STOPPED) canon_cost_note(p, index, wall_ms);
     if (wall_ms >= CANON_SLOW_MS) {
         size_t late = 0;
         for (uint32_t i = p->pairs[index].late_first; i; i = p->late.recipes[i-1].next) ++late;
@@ -772,10 +879,13 @@ void nvk_gfx_warm_finished(struct nvk_gfx_warm_plan *p) {
         size_t n[4];
         uint64_t ms[4];
         for (int i = 0; i < 4; ++i) { n[i] = atomic_load(&p->size_n[i]); ms[i] = atomic_load(&p->size_ms[i]); }
-        char b[320];
+        char b[512];
         snprintf(b, sizeof b, "规范配方按程序大小：<1 MiB %zu 份 %.1f 秒、1–2 MiB %zu 份 %.1f 秒、2–4 MiB %zu 份 %.1f 秒、≥4 MiB %zu 份 %.1f 秒；"
-                 "≥2 MiB 的同时只建一份，取到时槽被占让开 %zu 次",
-                 n[0], ms[0] / 1e3, n[1], ms[1] / 1e3, n[2], ms[2] / 1e3, n[3], ms[3] / 1e3, p->deferrals);
+                 "大配方同时只建一份：按实测耗时（≥%u 秒）判大 %zu 次、没测过按程序 ≥2 MiB 判大 %zu 次、程序大但实测快不限 %zu 次，"
+                 "取到时槽被占让开 %zu 次；实测耗时表读到 %zu 行、本局表里有实测 %zu 份",
+                 n[0], ms[0] / 1e3, n[1], ms[1] / 1e3, n[2], ms[2] / 1e3, n[3], ms[3] / 1e3, CANON_HEAVY_MS / 1000u,
+                 atomic_load(&p->heavy_by_cost), atomic_load(&p->heavy_by_size), atomic_load(&p->light_by_cost),
+                 p->deferrals, p->cost_rows, p->cost_known);
         nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", b);
     }
     struct nvk_driver_cache_status after = {0};
