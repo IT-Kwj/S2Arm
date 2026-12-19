@@ -1096,6 +1096,9 @@ struct nvn_gpu_vk {
     int tex_calls_active;    // 贴图建图和后台备块都借用仍活着的 VkDevice
     int close_active;    // 已有一个线程在跑 close，防止重复 join
     _Atomic int device_lost;
+    unsigned fence_waiters;      // 睡在 g_done_cv 的线程数，close 等最后一个退出再允许重开
+    int signal_exhausted;        // MAX 后被拒的段没有可表示的 F，不能让合法的 MAX 失败
+    uint64_t min_waiter_target;   // g_mu，0 表示尚无登记；会话清零
     uint64_t completed;
     uint64_t failed;
     uint64_t last_signal;
@@ -1560,8 +1563,36 @@ static unsigned plcd_free_seg_locked(void) {
 static pthread_mutex_t g_submit_mu = PTHREAD_MUTEX_INITIALIZER; // 提交串行化：校验 signal、vkQueueSubmit、入队
 static pthread_mutex_t g_bc_mu = PTHREAD_MUTEX_INITIALIZER;  // 只护解码器状态的发布与关闭
 static pthread_cond_t g_bc_cv;
-static pthread_cond_t g_cv;
+static pthread_cond_t g_cv, g_done_cv;
 static int g_cv_ready;
+
+// 两个条件变量共用 g_mu。正常推进只叫醒已经够到最小目标的那批等待者。
+// 广播前清门槛：仍未满足者会在锁内重新登记。超时不撤别人的目标，
+// 留下偏小的门槛至多多播一次。不能 signal，拿到锁的未必是目标最小的线程。
+static void fence_notify_locked(int terminal) {
+    if (terminal || (g.min_waiter_target && g.completed >= g.min_waiter_target)) {
+        g.min_waiter_target = 0;
+        pthread_cond_broadcast(&g_done_cv);
+    }
+}
+
+static void terminal_notify_locked(void) {
+    fence_notify_locked(1);
+    pthread_cond_broadcast(&g_cv);
+}
+
+// 同步和异步提交失败都在 g_mu 内发布第一张失败票，并通知两类等待者。
+static void signal_failed_locked(struct nvn_gpu_vk *vk, uint64_t signal) {
+    if (!vk->failed || signal < vk->failed) vk->failed = signal;
+    terminal_notify_locked();
+}
+
+static void probe_device_lost(void) {
+    pthread_mutex_lock(&g_mu);
+    g.device_lost = 1;
+    terminal_notify_locked();
+    pthread_mutex_unlock(&g_mu);
+}
 static _Thread_local int g_in_callback;   // [回调] 线程：只许调 [任意] 函数
 
 // ---------------------------------------------------------------- 小工具
@@ -3924,8 +3955,7 @@ static void asub_failed(struct nvn_gpu_vk *vk, struct vk_segment *s) {
     pthread_mutex_lock(&g_mu);
     if (vk->active_segment == s) vk->active_segment = NULL;
     mirror_upload_close_locked();
-    if (!vk->failed || s->signal < vk->failed) vk->failed = s->signal;
-    pthread_cond_broadcast(&g_cv);
+    signal_failed_locked(vk, s->signal);
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -3965,7 +3995,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             if (r == VK_ERROR_DEVICE_LOST || !s->internal) mirror_upload_close_locked();
             if (r == VK_ERROR_DEVICE_LOST) { vk->device_lost = 1; fbpool_drain_locked(vk); }
             if (!s->internal && (!vk->failed || s->signal < vk->failed)) vk->failed = s->signal;
-            pthread_cond_broadcast(&g_cv);
+            terminal_notify_locked();
             pthread_mutex_unlock(&g_mu);
             if (r == VK_ERROR_DEVICE_LOST) device_loss_report(vk, s, LOSS_OBSERVED);
             failed = 1;
@@ -4067,7 +4097,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             mirror_upload_close_locked();
             if (!vk->failed || s->signal < vk->failed) vk->failed = s->signal;
             vk->stats[STAT_LAND_INVALIDATE]++;
-            pthread_cond_broadcast(&g_cv);
+            terminal_notify_locked();
             pthread_mutex_unlock(&g_mu);
             failed = 1;
             code = rc(NVN_GPU_E_FAILED);
@@ -4093,7 +4123,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         segment_done(s, NVN_GPU_DONE_FAILED, code.code, why);
         pthread_mutex_lock(&g_mu);
         vk->stats[STAT_DONE_FAILED]++;
-        pthread_cond_broadcast(&g_cv);
+        terminal_notify_locked();
         pthread_mutex_unlock(&g_mu);
     } else {
         // 发布顺序：先 done（核心回写），done 返回后才推进已完成值。
@@ -4110,7 +4140,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         const uint64_t published_ns = diag_on(NVN_DIAG_SYNC) ? now_ns() : 0;
         submitted_compact_locked(vk);
         vk->stats[STAT_DONE_OK]++;
-        pthread_cond_broadcast(&g_cv);
+        fence_notify_locked(0);
         pthread_mutex_unlock(&g_mu);
         if (published_ns) diag_fence_note(s->signal, DIAG_PUBLISHED, published_ns, 0, 0);
     }
@@ -5326,13 +5356,23 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g.queue = dev->queue;
     if (!g_cv_ready) {
         pthread_condattr_t ca;
-        pthread_condattr_init(&ca);
-        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);   // 与 deadline_after 同一时钟
+        if (pthread_condattr_init(&ca) != 0)
+            return fail(err, NVN_GPU_E_DEVICE, "cond 属性初始化失败");
+        if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0) {   // 与 deadline_after 同一时钟
+            pthread_condattr_destroy(&ca);
+            return fail(err, NVN_GPU_E_DEVICE, "cond 无法使用单调时钟");
+        }
         if (pthread_cond_init(&g_cv, &ca) != 0) {
             pthread_condattr_destroy(&ca);
             return fail(err, NVN_GPU_E_DEVICE, "cond 初始化失败");
         }
+        if (pthread_cond_init(&g_done_cv, &ca) != 0) {
+            pthread_cond_destroy(&g_cv);
+            pthread_condattr_destroy(&ca);
+            return fail(err, NVN_GPU_E_DEVICE, "完成通知 cond 初始化失败");
+        }
         if (pthread_cond_init(&g_bc_cv, &ca) != 0) {
+            pthread_cond_destroy(&g_done_cv);
             pthread_cond_destroy(&g_cv);
             pthread_condattr_destroy(&ca);
             return fail(err, NVN_GPU_E_DEVICE, "BC 解码 cond 初始化失败");
@@ -5602,6 +5642,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     atomic_store(&g_pd_inherit_valid, 0);
     mirror_upload_close_locked();
     atomic_store_explicit(&g.closing, 1, memory_order_release);
+    fence_notify_locked(1);   // close 可能在 stop 前超时，先叫醒在途等待者
     atomic_store_explicit(&g_texsub_accepting, 0, memory_order_release);
     pthread_mutex_unlock(&g_mu);
     uint64_t deadline = add_sat(now_ns(), timeout_ns);
@@ -5630,7 +5671,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
             return fail(err, waited == VK_TIMEOUT ? NVN_GPU_E_TIMEOUT : NVN_GPU_E_FAILED,
                         "close 未确认校时探针完成（保留资源，可再调一次）");
         }
-        if (waited == VK_ERROR_DEVICE_LOST) g.device_lost = 1;
+        if (waited == VK_ERROR_DEVICE_LOST) probe_device_lost();
         report_probe_destroy(&g.pending_probe);
     }
     if (g.pending_vattr_probe.fence) {
@@ -5643,7 +5684,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
             return fail(err, waited == VK_TIMEOUT ? NVN_GPU_E_TIMEOUT : NVN_GPU_E_FAILED,
                         "close 未确认顶点属性探针完成（保留资源，可再调一次）");
         }
-        if (waited == VK_ERROR_DEVICE_LOST) g.device_lost = 1;
+        if (waited == VK_ERROR_DEVICE_LOST) probe_device_lost();
         nvn_vk_vattr_probe_pending_destroy(g.d, &g.pending_vattr_probe);
     }
 
@@ -5662,7 +5703,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     // ②③④ 等在途段 / 退休队列 / 并发 commit / 管线调用全部结束。
     pthread_mutex_lock(&g_mu);
     for (;;) {
-        if (!g.qhead && !g.busy && !g.rhead && g.commit_active == 0 && g.abort_active == 0 &&
+        if (!g.qhead && !g.busy && !g.rhead && !g.fence_waiters && g.commit_active == 0 && g.abort_active == 0 &&
             g.pipe_calls_active == 0 && !g.buf_creates_active && g.tex_calls_active == 0) {
             wsi_close_locked();   // 在途段都完成了：还接着的面连同交换链一起收掉
             // 先销毁视图、放下其持有的底层缓冲引用，再由 worker 完成退休回调。
@@ -5692,7 +5733,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     texsub_stop_worker();
     pthread_mutex_lock(&g_mu);
     g.stop = 1;
-    pthread_cond_broadcast(&g_cv);
+    terminal_notify_locked();
     pthread_mutex_unlock(&g_mu);
     pthread_join(g.worker, NULL);
     g.worker_started = 0;
@@ -5819,11 +5860,6 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     if (g.dirty_copy_pipe) vkDestroyPipeline(g.d, g.dirty_copy_pipe, NULL);
     if (g.dirty_copy_layout) vkDestroyPipelineLayout(g.d, g.dirty_copy_layout, NULL);
     if (g.dirty_copy_dsl) vkDestroyDescriptorSetLayout(g.d, g.dirty_copy_dsl, NULL);
-    free(g.submitted);
-    g.submitted = NULL;
-    g.nsub = g.capsub = 0;
-    g.closed = 1;
-    g.close_active = 0;
     if (g_nvn_diag) diag_report_window(1);
     nvn_vk_diag_hooks = (struct nvn_gpu_diag_hooks){0};
     vk_dq_shutdown();
@@ -5831,7 +5867,14 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     dpk_drain(g.d);   // 描述符池复用对照的空闲表（backend_vulkan_objcount.inc）：回放队列排空之后真删
     stage_watch_close();
     nvn_vk_vattr_set_scaled_ok_mask(0u);
+    pthread_mutex_lock(&g_mu);
+    free(g.submitted);
+    g.submitted = NULL;
+    g.nsub = g.capsub = 0;
+    g.closed = 1;
+    g.close_active = 0;
     g_open = 0;
+    pthread_mutex_unlock(&g_mu);
     return rc(NVN_GPU_OK);
 }
 
@@ -17499,7 +17542,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
     if (!g_open) return fail(err, NVN_GPU_E_STOPPED, "后端未打开");
     if (g_in_callback) return fail(err, NVN_GPU_E_ORDER, "回调里不许开命令段");
     pthread_mutex_lock(&g_mu);
-    int closing = g.closing, lost = g.device_lost, failed = g.failed != 0;
+    int closing = g.closing, lost = g.device_lost, failed = g.failed != 0 || g.signal_exhausted;
     pthread_mutex_unlock(&g_mu);
     if (closing) return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭");
     if (failed) return fail(err, NVN_GPU_E_FAILED, "时间线已进入失败终态（恢复只能关会话重开）");
@@ -17662,9 +17705,11 @@ static void enqueue_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
     if (vk->qtail) vk->qtail->next = s;
     else vk->qhead = s;
     vk->qtail = s;
-    if (!s->internal && !submitted_add(vk, s->signal) && (!vk->failed || s->signal < vk->failed)) {
+    // 已判失败的段只入回调队列，错误由 F 发布。被拒的低票尤其不能混入二分查找的递增表。
+    if (!s->internal && !s->failed && !submitted_add(vk, s->signal) && (!vk->failed || s->signal < vk->failed)) {
         mirror_upload_close_locked();
         vk->failed = s->signal;
+        fence_notify_locked(1);
     }
     pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
@@ -17691,12 +17736,12 @@ static void publish_signal(uint64_t signal, struct nvn_gpu_cmd_s *submitted) {
     g.last_signal = signal;
     if (!submitted) {
         mirror_upload_close_locked();
-        if (!g.failed || signal < g.failed) g.failed = signal;
+        signal_failed_locked(&g, signal);
     } else {
         pd_save_tail_locked(submitted);
         g.stats[STAT_SUBMITS]++;
+        pthread_cond_broadcast(&g_cv);
     }
-    pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -17880,10 +17925,13 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     if (signal == 0 || signal <= last) {
         // 违约被拒：不提交、不推进 last_signal，但按失败处理——发布 F = 上一次合法值 + 1，
         // 再以 FAILED（rc = E_ARG）回调本段一次，signal 用调用方给的原值。
-        uint64_t f = add_sat(last, 1);
+        // 合法末票 MAX 仍须照常完成。它之后没有可等待的更高票，不能用饱和加法把 F 压回 MAX。
+        const uint64_t f = last == UINT64_MAX ? 0 : last + 1;
         pthread_mutex_lock(&g_mu);
         mirror_upload_close_locked();
-        g.failed = g.failed ? (f < g.failed ? f : g.failed) : f;
+        if (!f) g.signal_exhausted = 1;
+        else if (!g.failed || f < g.failed) g.failed = f;
+        terminal_notify_locked();
         pthread_mutex_unlock(&g_mu);
         s->failed = 1;
         s->rc = rc(NVN_GPU_E_ARG);
@@ -18224,47 +18272,58 @@ uint64_t nvn_gpu_fence_failed(void) {
 }
 
 static nvn_gpu_rc fence_wait_impl(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) {
-    if (!g_open) return fail(err, NVN_GPU_E_STOPPED, "后端未打开");
-    if (g_in_callback) return fail(err, NVN_GPU_E_ORDER, "回调里不许等栅栏");
-    if (v == 0) return fail(err, NVN_GPU_E_ARG, "v = 0 不是提交过的值");
     pthread_mutex_lock(&g_mu);
-    if (g.completed >= v) {   // 已完成的旧值不再保留在提交集合里
+    if (!g_open || g.closing || g.stop) {
         pthread_mutex_unlock(&g_mu);
-        return rc(NVN_GPU_OK);
+        return fail(err, NVN_GPU_E_STOPPED, "会话未打开或正在关闭");
     }
-    if (g.failed && v >= g.failed) {
-        uint64_t f = g.failed;
+    if (g_in_callback || !v) {
         pthread_mutex_unlock(&g_mu);
-        return fail(err, NVN_GPU_E_FAILED, "时间线首个失败段 F=%llu", (unsigned long long)f);
-    }
-    if (!submitted_has(&g, v)) {
-        pthread_mutex_unlock(&g_mu);
-        return fail(err, NVN_GPU_E_ARG, "v=%llu 从未提交过", (unsigned long long)v);
-    }
-    if (timeout_ns == 0) {
-        pthread_mutex_unlock(&g_mu);
-        return rc(NVN_GPU_E_TIMEOUT);
+        return g_in_callback ? fail(err, NVN_GPU_E_ORDER, "回调里不许等栅栏")
+                             : fail(err, NVN_GPU_E_ARG, "v = 0 不是提交过的值");
     }
     struct timespec ts;
-    deadline_after(&ts, timeout_ns);
-    while (g.completed < v) {
-        if (g.failed && v >= g.failed) {
+    int waiting = 0, wait_rc = 0;
+    for (;;) {
+        // 超时和广播可能同时发生。重新拿到 g_mu 后先判终态，不能把关停、失败或完成报成超时。
+        if (g.closing || g.stop) {
             pthread_mutex_unlock(&g_mu);
-            return fail(err, NVN_GPU_E_FAILED, "时间线首个失败段 F=%llu", (unsigned long long)g.failed);
+            return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭");
+        }
+        if (g.completed >= v) {
+            pthread_mutex_unlock(&g_mu);
+            return rc(NVN_GPU_OK);
+        }
+        const uint64_t failed = g.failed;
+        if (failed && v >= failed) {
+            pthread_mutex_unlock(&g_mu);
+            return fail(err, NVN_GPU_E_FAILED, "时间线首个失败段 F=%llu", (unsigned long long)failed);
+        }
+        if (!waiting && !submitted_has(&g, v)) {
+            pthread_mutex_unlock(&g_mu);
+            return fail(err, NVN_GPU_E_ARG, "v=%llu 从未提交过", (unsigned long long)v);
         }
         if (g.device_lost) {
             pthread_mutex_unlock(&g_mu);
             return fail(err, NVN_GPU_E_DEVICE, "设备已丢失");
         }
-        if (pthread_cond_timedwait(&g_cv, &g_mu, &ts) != 0) {
-            if (g.completed < v) {
-                pthread_mutex_unlock(&g_mu);
-                return rc(NVN_GPU_E_TIMEOUT);
-            }
+        if (!timeout_ns || wait_rc == ETIMEDOUT) {
+            pthread_mutex_unlock(&g_mu);
+            return rc(NVN_GPU_E_TIMEOUT);
         }
+        if (wait_rc) {
+            pthread_mutex_unlock(&g_mu);
+            return fail(err, NVN_GPU_E_DEVICE, "等待栅栏失败（%d）", wait_rc);
+        }
+        if (!waiting) {
+            deadline_after(&ts, timeout_ns);
+            waiting = 1;
+        }
+        if (!g.min_waiter_target || v < g.min_waiter_target) g.min_waiter_target = v;
+        ++g.fence_waiters;
+        wait_rc = pthread_cond_timedwait(&g_done_cv, &g_mu, &ts);
+        if (!--g.fence_waiters && g.closing) pthread_cond_broadcast(&g_cv);
     }
-    pthread_mutex_unlock(&g_mu);
-    return rc(NVN_GPU_OK);
 }
 
 nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) {
@@ -18645,7 +18704,7 @@ void nvn_gpu_vk_test_device_lost(int on) {
     if (!g_open) return;
     pthread_mutex_lock(&g_mu);
     g.device_lost = on != 0;
-    pthread_cond_broadcast(&g_cv);
+    terminal_notify_locked();
     pthread_mutex_unlock(&g_mu);
 }
 

@@ -214,6 +214,64 @@ static int record_clear_copy_seg(nvn_gpu_tex tex, nvn_gpu_view view, nvn_gpu_buf
     return 0;
 }
 
+// 只观察等待线程第一次持后端锁进入真实 timedwait。close 也拿同一把锁，
+// 所以它只能在等待已登记、解锁后开始关停，不靠定长延时猜测。
+static _Thread_local int waiting_ticket;
+static _Atomic int registered;
+int __real_pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
+int __wrap_pthread_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *ts) {
+    if (waiting_ticket) atomic_store(&registered, 1);
+    return __real_pthread_cond_timedwait(cv, mu, ts);
+}
+static void *wait_pending(void *arg) {
+    waiting_ticket = 1;
+    *(nvn_gpu_rc *)arg = nvn_gpu_fence_wait(UINT64_MAX, UINT64_MAX, NULL);
+    return NULL;
+}
+
+// reject / closing 两档锁住回调，使合法的末票一直在途。提交和 close 均走生产入口。
+static int run_timeline(const char *mode) {
+    struct s2a_vk_device dev = {0};
+    char why[256] = "";
+    REQUIRE(s2a_vk_device_create(&dev, why, sizeof why) == 0);
+    nvn_gpu_open_desc od = {.host_device = &dev};
+    nvn_gpu_err err = {0};
+    GPU(nvn_gpu_open(&od, &err));
+    struct done_log log = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+    const int reject = !strcmp(mode, "reject");
+    nvn_gpu_cmd a, b;
+    GPU(nvn_gpu_cmd_begin(NULL, &a, &err));
+    if (reject) GPU(nvn_gpu_cmd_begin(NULL, &b, &err));
+    pthread_mutex_lock(&log.mu);
+    GPU(nvn_gpu_cmd_commit(a, UINT64_MAX, on_done_log, &log, &err));
+    if (reject) {
+        REQUIRE(nvn_gpu_cmd_commit(b, 1, on_done_log, &log, &err).code == NVN_GPU_E_ARG);
+        REQUIRE(nvn_gpu_fence_wait(1, 0, &err).code == NVN_GPU_E_ARG);
+        REQUIRE(nvn_gpu_fence_wait(UINT64_MAX, 0, &err).code == NVN_GPU_E_TIMEOUT);
+        REQUIRE(nvn_gpu_fence_failed() == 0);
+        REQUIRE(nvn_gpu_cmd_begin(NULL, &b, &err).code == NVN_GPU_E_FAILED);
+    } else {
+        pthread_t th;
+        nvn_gpu_rc result;
+        REQUIRE(!pthread_create(&th, NULL, wait_pending, &result));
+        while (!atomic_load(&registered)) sched_yield();
+        REQUIRE(nvn_gpu_close(0, &err).code == NVN_GPU_E_TIMEOUT);
+        REQUIRE(nvn_gpu_fence_wait(UINT64_MAX, 0, &err).code == NVN_GPU_E_STOPPED);
+        REQUIRE(!pthread_join(th, NULL));
+        REQUIRE(result.code == NVN_GPU_E_STOPPED);
+    }
+    pthread_mutex_unlock(&log.mu);
+    if (reject) GPU(nvn_gpu_fence_wait(UINT64_MAX, S2A_TEST_FENCE_NS, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+    REQUIRE(log.count == (reject ? 2u : 1u));
+    REQUIRE(log.sigs[0] == UINT64_MAX && log.statuses[0] == NVN_GPU_DONE_OK);
+    if (reject) REQUIRE(log.sigs[1] == 1 && log.statuses[1] == NVN_GPU_DONE_FAILED);
+    REQUIRE(nvn_gpu_fence_wait(1, 0, &err).code == NVN_GPU_E_STOPPED);
+    s2a_vk_device_destroy(&dev, 1);
+    printf("dq-async-submit mode=%s dq=%d callbacks=%u\n", mode, g_dq_on, log.count);
+    return 0;
+}
+
 static int run_multi_seg(const char *mode, int expect_async) {
     struct s2a_vk_device dev = {0};
     char why[256] = "";
@@ -537,6 +595,7 @@ int main(int argc, char **argv) {
     const char *mode = argv[1];
     g_dq_on = atoi(argv[2]) != 0;
 
+    if (!strcmp(mode, "reject") || !strcmp(mode, "closing")) return run_timeline(mode);
     if (!strcmp(mode, "on")) {
         g_async_flag = 1;
         return run_multi_seg(mode, g_dq_on ? 1 : 0);
