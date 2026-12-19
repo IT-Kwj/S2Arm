@@ -7608,7 +7608,7 @@ static nvn_hmap g_lazy_wn = {.klen = sizeof(alias_key)};   // 只被写碰过的
 //   同页没被游戏碰过的字节就一直留着 GPU 写之前的旧内容。Switch 上是 GPU 先写完、游戏后写：游戏写的字节是游戏的，其余是 GPU 的。
 //   所以 GPU 每写完一次，给它挂一个只拦写的陷阱（nvn_dirty_lw_arm_wo，页保持可读）：游戏 / 宿主写进来先落完整张再放行。g_eager_wo = 为哪次 GPU 写挂过（under g_smu）
 static nvn_hmap g_eager_wo = {.klen = sizeof(alias_key)};
-enum { LAZY_WRITES = 2, LW_WO_CAP = 48 };   // LW_WO_CAP：写陷阱同时武装的上限（nvn_dirty 陷阱槽共 96）   // 写过、GPU 又重画了、又来写：是反复写，不是一次性的初始化
+enum { LAZY_WRITES = 2 };   // 写陷阱同时武装的上限见 nvn_dirty.h NVN_LW_WO_CAP（只数写陷阱，读陷阱占满不挤它）   // 写过、GPU 又重画了、又来写：是反复写，不是一次性的初始化
 static uint64_t g_lzt_ns, g_lzt_max, g_lzt_n, g_wo_n, g_wo_fail;   // g_wo_*：挂上 / 挂不上的写陷阱（提交线程上）   // 设 / 查陷阱自己的开销：累计、最长一帧、帧数（提交线程上）
 static int g_lazy_off = -1; static uint64_t g_lazy_id; static semaphore_t g_lazy_sem;
 static void lazy_poke(void) { semaphore_signal(g_lazy_sem); }   // 缺页里调：mach 陷入，信号安全
@@ -7755,9 +7755,9 @@ static void gpu_land_eager(void) {
             if (n == cap) { uint32_t nc = cap ? 2 * cap : 64; alias_key *q = realloc(ks, nc * sizeof *q); if (!q) break; ks = q; cap = nc; }
             ks[n++] = zs[i]; pthread_mutex_lock(&g_smu); nvn_hm_put(&g_lazy_rd, &zs[i], (void *)1); nvn_hm_put(&g_eager_at, &zs[i], (void *)(uintptr_t)(f + 1)); pthread_mutex_unlock(&g_smu); }
     }
-    uint64_t lv[NVN_LW_ST_N]; if (wn) nvn_dirty_lw_stats(lv); uint64_t live = wn ? lv[NVN_LW_ARMED] : 0;
-    for (uint32_t i = 0; i < wn; i++) {   // 读过的贴图：只拦写的陷阱。挂不上就照旧（按轮主动落）。最多占一半陷阱槽：没人读的贴图（上面）挂不上会永久转主动落回，它们优先
-        if (live >= LW_WO_CAP) { g_wo_fail++; continue; }
+    uint64_t lv[NVN_LW_ST_N]; if (wn) nvn_dirty_lw_stats(lv); uint64_t live = wn ? lv[NVN_LW_WO_ARMED] : 0;
+    for (uint32_t i = 0; i < wn; i++) {   // 读过的贴图：只拦写的陷阱。挂不上就照旧（按轮主动落）。写陷阱另有自己那一半槽（NVN_LW_WO_CAP，只数写陷阱）：没人读的贴图（上面）占的是读陷阱那一半，互不挤占
+        if (live >= NVN_LW_WO_CAP) { g_wo_fail++; continue; }
         pool_t *p = (pool_t *)(uintptr_t)ws[i].pool; nvn_texlayout TL; nvn_tex_layout(&ws[i].d, &TL);
         if (!p || !p->mem || !TL.size || ws[i].off < 0 || (uint64_t)ws[i].off + TL.size > p->size || (p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) || nvn_sparse_pool(p)) continue;
         uint64_t *r = NULL, b = 0; int ns = gpw_stale(p->mem + ws[i].off, TL.size, &r, &b); free(r); if (!ns) continue;

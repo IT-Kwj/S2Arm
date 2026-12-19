@@ -119,6 +119,14 @@ int main(void) {
          (unsigned long long)(st(NVN_LW_WO_WAIT) - w0), (unsigned long long)hs, (unsigned long long)h[14]);
       CK(nvn_dirty_lw_arm(g_m + 54 * pg, pg, 121) == 1 && nvn_dirty_lw_arm_wo(g_m + 54 * pg, 2 * pg, 122) == 0 && nvn_dirty_lw_armed(121), "⑫ 写陷阱不并掉里面的读陷阱（会把读放开）");
       nvn_dirty_lw_release(121); }
+    // ⑬ 读 / 写陷阱各占一半槽、互不挤占（GPW-PAGE 真机局：读陷阱常驻 92 个时写陷阱一个都挂不上）：读陷阱挂满 96 个后第 97 个拒；写陷阱照样挂得上 96 个、第 97 个拒
+    { const size_t n2 = 200 * pg; uint8_t *m2 = mmap(NULL, n2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); CK(m2 != MAP_FAILED, "⑬ 映射"); memset(m2, 0x22, n2); nvn_dirty_add_range(m2, n2);
+      int r = 0, w = 0; for (int i = 0; i < 96; i++) r += nvn_dirty_lw_arm(m2 + (size_t)(2 * i) * pg, pg, 1000 + i);
+      CK(r == 96 && nvn_dirty_lw_arm(m2 + 192 * pg, pg, 1196) == 0, "⑬ 读陷阱挂上 %d 个（期望 96）、第 97 个拒", r);
+      for (int i = 0; i < 96; i++) w += nvn_dirty_lw_arm_wo(m2 + (size_t)(2 * i + 1) * pg, pg, 1100 + i);
+      CK(w == 96 && nvn_dirty_lw_arm_wo(m2 + 194 * pg, pg, 1197) == 0, "⑬ 读陷阱占满后写陷阱挂上 %d 个（期望 96）、第 97 个拒", w);
+      CK(st(NVN_LW_ARMED) == 192 && st(NVN_LW_WO_ARMED) == 96, "⑬ 在册 %llu（期望 192）、其中写陷阱 %llu（期望 96）", (unsigned long long)st(NVN_LW_ARMED), (unsigned long long)st(NVN_LW_WO_ARMED));
+      nvn_dirty_remove_range(m2); CK(st(NVN_LW_ARMED) == 0 && st(NVN_LW_WO_ARMED) == 0, "⑬ 池注销：全解除（在册 %llu、写 %llu）", (unsigned long long)st(NVN_LW_ARMED), (unsigned long long)st(NVN_LW_WO_ARMED)); munmap(m2, n2); }
     // ⑪ 别名映射解除 2 秒后放掉、槽可再用；池注销时陷阱解除
     { ms(2100); nvn_dirty_lw_reap(); CK(nvn_dirty_lw_arm(g_m + 52 * pg, pg, 110) == 1 && st(NVN_LW_ARMED) == 1, "⑪ 再武装，在册 %llu（期望 1）", (unsigned long long)st(NVN_LW_ARMED)); nvn_dirty_remove_range(g_m); CK(g_m[52 * pg] == 0x11 && !nvn_dirty_lw_armed(110), "⑪ 池注销：陷阱解除"); }
     g_stop = 1; pthread_join(th, NULL);
