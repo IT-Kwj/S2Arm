@@ -109,6 +109,7 @@ final class GameInstall {
         boolean linked;                  // revision files are hard links to shared objects (else plain copies)
         String inPlaceRoot;              // 原地来源的根（内容没复制），否则 null
         String retiredTitleId;           // 旧应用号安装目录迁到程序本体号后删掉的旧号（没有迁移 = null）
+        String migratedFromTitleId;      // 这次装包从哪个旧应用号迁过来（存档已迁；每款设置由有 Context 的一层用 GameIdentityPrefs 迁）；没有 = null
         Result(String titleId, String contentRoot, String previousContentRoot, GamePack.Info info, boolean alreadyActive) {
             this.titleId = titleId; this.contentRoot = contentRoot; this.previousContentRoot = previousContentRoot;
             this.info = info; this.alreadyActive = alreadyActive;
@@ -449,6 +450,7 @@ final class GameInstall {
     private static void migrateIdentity(File library, GamePack.Info info, Result result) throws IOException {
         String oldTitle = info.controlTitleId, newTitle = info.titleId;
         if (oldTitle == null || oldTitle.isEmpty() || oldTitle.equals(newTitle)) return;
+        result.migratedFromTitleId = oldTitle;
         // 先迁存档根 user/0/saves/<titleId>（含 ryujinx-android 里的存档、mod、金手指与缓存）和存档事务目录；目标已有内容时不覆盖。
         // 迁不动就保留旧包目录（旧号仍能访问旧存档），重导同一新包时会再试一次迁移。
         File privateRoot = library.getParentFile();

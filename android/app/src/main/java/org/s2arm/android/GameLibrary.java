@@ -106,6 +106,7 @@ final class GameLibrary {
     private void reportInstalled(String logText, GameInstall.Result r) {
         tell(logText);
         if (r.retiredTitleId != null) GameInstall.removeMediaFiles(mediaGames(), r.retiredTitleId);
+        if (r.migratedFromTitleId != null) GameIdentityPrefs.migrate(context, r.migratedFromTitleId, r.titleId);
         listener.onStatus(context.getString(r.alreadyActive ? R.string.library_already_installed
             : r.inPlaceRoot != null && !r.artifactRefreshed ? R.string.library_registered_in_place
             : r.artifactRefreshed ? R.string.library_updated : R.string.library_installed, r.info.name));
@@ -294,6 +295,7 @@ final class GameLibrary {
         TwoFileImport.scan(media[0], context.getFilesDir(), this::stageNative, progress(), new TwoFileImport.Listener() {
             @Override public void result(TwoFileImport.Result result, GameInstall.Result installed) {
                 // 玩家看到的那句由界面按结果码出（ImportNotice），这里只写日志
+                if (installed != null && installed.migratedFromTitleId != null) GameIdentityPrefs.migrate(context, installed.migratedFromTitleId, installed.titleId);
                 if (installed != null) tell("Game " + outcome(installed) + " from " + TwoFileImport.DROP + "/" + result.file);
                 else tell(result.toString());
                 listener.onImportResult(result);

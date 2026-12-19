@@ -35,9 +35,9 @@ import java.util.Set;
  * </ul>
  */
 final class CommunityPatchSettings {
-    private static final String PREFS = "cpatch";
-    private static final String FULLSCREEN = "fullscreen";   // 游戏库「满屏」按款的明确选择（键 = 程序号，"1" / "0"；没有这个键 = 没选过）
-    private static final String FPS = "fps60";   // 游戏库「帧率」按款的明确选择（#3176；键 = 程序号，"1" / "0"；没有这个键 = 没选过）
+    static final String PREFS = "cpatch";
+    static final String FULLSCREEN = "fullscreen";   // 游戏库「满屏」按款的明确选择（键 = 程序号，"1" / "0"；没有这个键 = 没选过）
+    static final String FPS = "fps60";   // 游戏库「帧率」按款的明确选择（#3176；键 = 程序号，"1" / "0"；没有这个键 = 没选过）
     static final String EXTRA = "org.s2arm.android.CPATCH_ON";
     static final String EXTRA_WIDESCREEN = "org.s2arm.android.WIDESCREEN";
     static final String EXTRA_FPS60 = "org.s2arm.android.FPS60";

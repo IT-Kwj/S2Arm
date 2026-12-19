@@ -789,6 +789,7 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
 s2a_gate_step java -cp "$out/java" org.s2arm.android.GameLanguagesTest "$android_dir/.." "$android_dir/app/src/main/res"
 s2a_gate_step "$PY" "$android_dir/tests/game_language_reference_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/game_language_settings_test.py"
+s2a_gate_step "$PY" "$android_dir/tests/game_identity_prefs_test.py"
 # 游戏音量（GameVolume / GameVolumeSettings，按款 0–100，同 iOS #1186）：五档、起局变量与「100 不设」、文案对 iOS，按款文件读写；
 # 起局设 S2A_AUDIO_VOLUME、局内五档当场走 JNI、游戏库滑条、接线（含负对照）。真 AAudio 会话乘它（一半 / 原样 / 局中）见 tests/android_game_volume_test.sh
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
