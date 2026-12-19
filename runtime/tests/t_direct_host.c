@@ -1,6 +1,8 @@
 // 直连模式系统层接点单测（runtime/src/direct_host.c，接口 runtime/include/s2a_direct_host.h）：bash runtime/gate.sh 里自动跑
 // 期望手写：① 缺页钩子没登记回 0、登记后原样回钩子结果，重复登记同一个无害，登记第二个不同的钩子 → 报错退出（子进程 SIGABRT）；
-//   ② 写前回调直接登记到写跟踪（s2a_track_set_write_prep 收到同一个函数）；③ 崩溃现场 / 资源行回调：没登记时调用无事，登记后各调一次
+//   ② 写前回调直接登记到写跟踪（s2a_track_set_write_prep 收到同一个函数）；③ 崩溃现场 / 资源行回调：没登记时调用无事，登记后各调一次；
+//   ⑤ 读前回调经写跟踪的 land 钩子转接（地址 / 长度原样到回调，drop 不挂），会话重置后转接不再调到旧回调
+#include <stddef.h>
 #include "../src/native.h"
 #include "../include/s2a_direct_host.h"
 #include <stdio.h>
@@ -10,6 +12,9 @@
 
 static void (*g_track_fn)(uint64_t, uint64_t); static int g_track_set;
 void s2a_track_set_write_prep(void (*fn)(uint64_t, uint64_t)) { g_track_fn = fn; g_track_set++; }   // 桩：本测不链 graphics/track
+static void (*g_land_prep)(const void *, size_t), (*g_land_drop)(const void *, size_t); static int g_land_set;
+void s2a_guest_land_hooks_register(void (*p)(const void *, size_t), void (*d)(const void *, size_t)) { g_land_prep = p; g_land_drop = d; g_land_set++; }   // 桩：同上
+void s2a_direct_host_session_reset(void);
 int s2a_direct_fault(void *addr, int is_write, void *uctx);
 void s2a_direct_wait_dump(void), s2a_direct_res_report(void);
 
@@ -17,6 +22,8 @@ static void *g_mine;
 static int h(void *a, int w, void *uc) { (void)uc; return w && a == g_mine; }
 static int h_other(void *a, int w, void *uc) { (void)a; (void)w; (void)uc; return 0; }
 static void prep(uint64_t a, uint64_t n) { (void)a; (void)n; }
+static uint64_t g_ra, g_rn; static int g_rcalls;
+static void rprep(uint64_t a, uint64_t n) { g_ra = a; g_rn = n; g_rcalls++; }
 static int g_wd, g_rr, g_normal, g_timeout;
 static void summary(int normal) { if (normal) g_normal++; else g_timeout++; }
 static void wd(void) { g_wd++; }
@@ -47,6 +54,13 @@ int main(void) {
     s2a_direct_summary_register(summary); s2a_direct_summary_register(summary);
     s2a_direct_summary(1); s2a_direct_summary(0);
     check("④ 汇总原样传正常/超时，重复登记同一个无害", g_normal == 1 && g_timeout == 1);
+    s2a_guest_read_prep_register(rprep);
+    check("⑤ 读前回调登记到写跟踪的 land 钩子（prep 挂上、drop 不挂，登记 1 次）", g_land_prep && !g_land_drop && g_land_set == 1);
+    if (g_land_prep) g_land_prep(page + 4, 12);
+    check("⑤ 转接把地址 / 长度原样交给读前回调", g_rcalls == 1 && g_ra == (uint64_t)(uintptr_t)(page + 4) && g_rn == 12);
+    s2a_direct_host_session_reset();
+    if (g_land_prep) g_land_prep(page + 4, 12);
+    check("⑤ 会话重置后转接不再调到旧回调", g_rcalls == 1);
     printf("%s t_direct_host：%d 处不符\n", bad ? "✗" : "✓", bad);
     return bad != 0;
 }

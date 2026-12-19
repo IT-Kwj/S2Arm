@@ -13,6 +13,7 @@ extern int s2a_direct_fault(void *addr, int is_write, void *uctx);
 static void (*g_wprep)(uint64_t, uint64_t);
 static int g_quiet_calls; static uint64_t g_quiet_addr, g_quiet_len;
 void s2a_track_set_write_prep(void (*fn)(uint64_t, uint64_t)) { g_wprep = fn; }
+void s2a_guest_land_hooks_register(void (*prep)(const void *, size_t), void (*drop)(const void *, size_t)) { (void)prep; (void)drop; }   // 桩：本测不链 graphics/track
 void s2a_track_write_quiet(uint64_t addr, uint64_t size) { g_quiet_calls++; g_quiet_addr = addr; g_quiet_len = size; }
 
 static int g_fault_calls, g_fault_write; static void *g_fault_addr;

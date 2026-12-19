@@ -16,6 +16,9 @@ extern "C" {
 int plat_backing_open(uint64_t limit);
 // 把 [pgoff, pgoff+size) 以 MAP_SHARED|MAP_FIXED 映射到 addr，prot 用 PLAT_PROT_*。
 int plat_backing_map(void *addr, size_t size, uint32_t plat_prot, uint64_t pgoff);
+// 只为单一背板的直接映射创建回写别名，同时持有该范围的背板引用。
+void *plat_backing_dirty_alias(void *addr, size_t size);
+void plat_backing_dirty_unmap(void *alias, size_t size, uintptr_t base);
 // 区间内任一页 refs>0 时 *deferred=1、不调内核、回 0；否则打洞并置 *deferred=0。
 // 返回值不再兼作 deferred 标志。deferred 必须非空。
 int plat_backing_punch(uint64_t pgoff, size_t size, int *deferred);

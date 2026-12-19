@@ -20,7 +20,7 @@ CASES = (
      "(void)timeout_ns; return lag6_wait_until(wait, start, 2000000000ull);", "lrw", "!g_wait_budget[0]"),
     ("每次重新给足预算", "wait_left(start, timeout_ns)", "((void)start, timeout_ns)",
      "budget", "g_wait_budget[1] == 400"),
-    ("先发布再执行回调", "if (s->fence) publish_done(s->fence);", "",
+    ("先发布再执行回调", "if (s->executed) publish_done(s->fence);", "",
      "gland0", "!rp_fence_done(f)"),
     ("漏记延迟回调", "s->n || s->noe || s->ngw || s->ncb)) {", "s->n || s->noe || s->ngw)) {",
      "gland1", "!nvn_be_wait(f, 0)"),
@@ -34,7 +34,7 @@ CASES = (
      "failed0", "nvn_be_wait(f, UINT64_MAX) == -1"),
     ("终态失败报成超时", "return term < 0 || wait_failed(fence) ? -1 : 0;", "return 0;",
      "failed6", "nvn_be_wait(f, 0) == -1"),
-    ("失败也推进完成值", "if (!executed) s->fence = 0;", "",
+    ("失败也推进完成值", "s->executed = executed;", "s->executed = 1;",
      "failed6", "!rp_fence_done(f) && nvn_be_wait(f, 0) == -1"),
     ("完成值倒退", "while (done < fence && !__atomic_compare_exchange_n", "while (!__atomic_compare_exchange_n",
      "budget", "rp_fence_done(last)"),
@@ -42,6 +42,11 @@ CASES = (
      "budget", "!nvn_be_wait(mid, 0)"),
     ("只读提交忽略失败", "(term = lrw_release(prev, fence, t0, timeout_ns)) <= 0 || wait_failed(fence)",
      "(term = lrw_release(prev, fence, t0, timeout_ns)) <= 0", "budget", "nvn_be_wait(g_fake_failed, 0) == -1"),
+    ("发布前解除页保护", "if (s->executed) publish_done(s->fence);\n    if (s->fence) lrw_land(s->fence);",
+     "if (s->fence) lrw_land(s->fence);\n    if (s->executed) publish_done(s->fence);",
+     "defer", "g_defer_callback && rp_fence_done(f)"),
+    ("失败未清除读保护", "if (s->fence) lrw_land(s->fence);", "if (s->executed) lrw_land(s->fence);",
+     "failed6", "g_last_land == f"),
     ("旧帧重复翻镜像", "cur > g_lag6_flip_fence", "cur != g_lag6_flip_fence",
      "budget", "rp_buf_epoch() == before + 1"),
 )
@@ -67,6 +72,8 @@ def main(compiler):
             command = [str(src) if arg == EXEC else arg for arg in compiler]
             cc_cache.run([*command, "-o", str(exe)], check=True, timeout=120)
             args = ["--lrw-readwait"] if mode == "lrw" else ["--sync-wait", mode]
+            if mode == "defer":
+                args = ["--lrw-defer"]
             result = subprocess.run([str(exe), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, timeout=15)
             failures = [s for s in result.stdout.splitlines() if s.startswith("【红】") and expected in s]

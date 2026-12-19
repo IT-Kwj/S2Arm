@@ -1,11 +1,16 @@
 // 回写读时等（graphics/nvn/gfx/nvn/nvn_dirty.c nvn_dirty_rw_*）单测：真的 PROT_NONE、真的缺页，期望值手算，不由被测实现推出。
 // 场景：跨帧重叠放行时，GPU 还没落地的线性回写目标所在页先加读保护；游戏代码读到那页 → 在缺页里等那次提交落地再重执行，
-//   读到的是落地后的值；宿主代码（完成回调写事件 / 解码线程）碰到只解除、不等；等过上限报红后继续等——宁可慢，不静默读到旧值。
+//   读到的是落地后的值；宿主普通读写也等，完成回调走稳定别名；等过上限报红后继续等——宁可慢，不静默读到旧值。
 #include "../gfx/nvn/nvn_dirty.h"
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include "s2a_direct_host.h"
+#include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -17,11 +22,25 @@ static void (*g_prep)(void *, size_t);
 void dm_guest_write_prep_register(void (*fn)(void *addr, size_t len)) { g_prep = fn; }
 void dm_log(const char *fmt, ...) { (void)fmt; }
 
-static int g_guest = 1;   // 1 = 缺页算游戏代码（要等），0 = 宿主代码（只解除）
+void s2a_track_set_write_prep(void (*fn)(uint64_t, uint64_t)) { (void)fn; }
+// 写跟踪读前入口的桩（本测不链 graphics/track）：同 track.c，按登记的 land 钩子转
+static void (*g_land_prep)(const void *, size_t);
+void s2a_guest_land_hooks_register(void (*prep)(const void *, size_t), void (*drop)(const void *, size_t)) { (void)drop; g_land_prep = prep; }
+void s2a_guest_read_prep(uint64_t a, uint64_t n) { if (g_land_prep && n) g_land_prep((const void *)(uintptr_t)a, (size_t)n); }
+static int g_guest = 1;   // 1 = 缺页算游戏代码（要等），0 = 宿主代码
 struct module; struct module *module_of(const void *p) { (void)p; return g_guest ? (struct module *)1 : 0; }
 
 static volatile int g_done;
-static int done_stub(uint64_t f) { (void)f; return __atomic_load_n(&g_done, __ATOMIC_ACQUIRE); }
+static _Atomic int removing, checked, removed;
+static void *remove_pool(void *mem) {
+    atomic_store(&removing, 1);
+    nvn_dirty_remove_range(mem);
+    atomic_store(&removed, 1);
+    return NULL;
+}
+static int done_stub(uint64_t f) {
+    if (f == 105 && atomic_load(&removing)) atomic_store(&checked, 1);
+    return __atomic_load_n(&g_done, __ATOMIC_ACQUIRE); }
 
 static volatile int g_is_write;
 static void on_sig(int s, siginfo_t *si, void *uc) { if (g_hook && g_hook(si->si_addr, g_is_write, uc)) return; signal(s, SIG_DFL); }
@@ -33,6 +52,25 @@ static uint64_t now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC
 
 // 同一个文件映射两次：a 交给写跟踪（会被 PROT_NONE），b 当「GPU 写」的通道（写 b 不碰 a 的页保护，物理页是同一份）
 static uint8_t *g_a, *g_b;
+static uint8_t *g_big_a = MAP_FAILED, *g_big_b = MAP_FAILED;   // ⑦ 的 5000 页范围与它的别名
+static int g_maps, g_reuse;
+void *dm_dirty_alias_map(void *p, size_t n) {
+    ++g_maps;
+    nvn_dirty_rw_land(0);   // 回调重取表锁，若仍持锁会被外层超时截住
+    if (g_reuse) {
+        g_reuse = 0;
+        nvn_dirty_remove_range(p);
+        nvn_dirty_add_range(p, n);
+    }
+    return p == g_a ? g_b : p == g_big_a ? g_big_b : NULL;
+}
+static int g_unmaps;
+void dm_dirty_alias_unmap(void *p, size_t n, uintptr_t base) {
+    (void)n;
+    nvn_dirty_rw_land(0);   // 平台解映射重入时不得持槽表锁
+    CK(p == g_b && base == (uintptr_t)g_a, "释放正确别名");
+    g_unmaps++;
+}
 static int map_twice(size_t n) {
     char path[] = "/tmp/t_dirty_readwait_XXXXXX";
     int fd = mkstemp(path); if (fd < 0) return 0; unlink(path);
@@ -46,10 +84,19 @@ struct thr_arg { long delay_us; uint8_t *b; size_t off; uint8_t val; };
 static void *land_after(void *p) {   // 「GPU 落地」：延迟写 b（另一份映射），然后发布完成序号
     struct thr_arg *a = p;
     struct timespec ts = {a->delay_us / 1000000, (a->delay_us % 1000000) * 1000};
+    nvn_dirty_rw_nowait(1);
+    uint8_t *alias = nvn_dirty_rw_alias(g_a + a->off, 1);
+    CK(alias == a->b + a->off, "完成线程须取稳定别名");
     nanosleep(&ts, NULL);
-    a->b[a->off] = a->val;
+    *alias = a->val;
+    nvn_dirty_rw_written(g_a + a->off, 1);
+    nvn_dirty_rw_nowait(-1);
     __atomic_store_n(&g_done, 1, __ATOMIC_RELEASE);
+    nvn_dirty_rw_land(100);
     return NULL;
+}
+static void note_write(void *user, uintptr_t a, uintptr_t b) {
+    if (a == (uintptr_t)g_a + 64 && b == a + 1) ++*(int *)user;
 }
 static uint64_t st(int i) { uint64_t v[NVN_DIRTY_RW_ST_N]; nvn_dirty_rw_stats(v); return v[i]; }
 
@@ -59,11 +106,21 @@ int main(void) {
     const size_t pg = (size_t)getpagesize(), n = 8 * pg;
     CK(map_twice(n), "两次映射同一文件（GPU 写通道）");
     if (fails) return 1;
-    nvn_dirty_add_range(g_a, n);
+    nvn_dirty_rw_configure(dm_dirty_alias_map, dm_dirty_alias_unmap);
+    s2a_guest_read_prep_register(nvn_dirty_rw_prep);
     nvn_dirty_rw_enable(done_stub);
+    CK(nvn_dirty_log_configure(1), "启用写日志");
+    nvn_dirty_add_range(g_a, n);
+    CK(g_maps == 0, "登记池不扫描映射表");
+    const void *span = nvn_dirty_span(g_a, n);
+    uint64_t ident = 0, cursor = 0, stamp = nvn_dirty_now();
+    CK(nvn_dirty_log_open(span, &ident, &cursor), "打开写日志");
     // ① 游戏代码读到还没落地的回写目标：缺页里等到落地，读到落地后的值（改前：页没被保护，直接读到旧值 0）
     __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
     g_guest = 1; g_is_write = 0;
+    nvn_dirty_rw_nowait(1);
+    CK(nvn_dirty_rw_alias(g_a, 1) == g_a, "初次武装前借用原地址");
+    nvn_dirty_rw_nowait(-1);
     CK(nvn_dirty_rw_arm(g_a + 64, 64, 7) == 1, "武装 64 字节（跟踪范围内）");
     { pthread_t th; struct thr_arg a = {20000, g_b, 64, 0xAB}; pthread_create(&th, NULL, land_after, &a);
       const uint64_t t0 = now_us(); volatile uint8_t v = g_a[64]; const uint64_t us = now_us() - t0;
@@ -71,14 +128,17 @@ int main(void) {
       CK(v == 0xAB, "游戏读到落地后的值（实得 %#x）", (unsigned)v);
       CK(us >= 15000, "等到落地才重执行（等了 %llu 微秒，期望 ≥ 15000）", (unsigned long long)us);
       CK(st(NVN_DIRTY_RW_ARM) == 1 && st(NVN_DIRTY_RW_WAIT_N) == 1 && st(NVN_DIRTY_RW_TIMEOUT) == 0, "读数：武装 1、真等 1、超时 0"); }
-    // ② 宿主代码（完成回调写事件等）碰到被武装的页：只解除、不等，写入照常落地（读到的是当前值，GPU 还没落地就是旧值）
-    __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
-    g_guest = 0;
-    CK(nvn_dirty_rw_arm(g_a + 128, 64, 9) == 1, "再武装 64 字节");
-    { const uint64_t w0 = st(NVN_DIRTY_RW_WAIT_N); volatile uint8_t v = g_a[128];
-      CK(v == 0x00, "宿主读到的是当前值（没等，实得 %#x）", (unsigned)v);
-      CK(st(NVN_DIRTY_RW_HOST) == 1 && st(NVN_DIRTY_RW_WAIT_N) == w0, "读数：宿主只解除 1 次、真等不增");
-      g_b[128] = 0x5A; }   // 解除后宿主写入照常落地
+    int logged = 0;
+    CK(nvn_dirty_since_span(span, g_a + 64, 1, stamp) &&
+       nvn_dirty_log_read(span, ident, &cursor, note_write, &logged) && logged == 1,
+       "别名写更新原地址写代号、last 和日志");
+    CK(g_maps == 1, "首次武装仅建一次别名");
+    // 普通宿主读者也必须等，不能把完成线程的豁免给所有宿主。
+    g_done = 0; g_guest = 0;
+    CK(nvn_dirty_rw_arm(g_a + 128, 64, 9), "宿主读前武装");
+    { pthread_t th; struct thr_arg a = {20000, g_b, 128, 0x5A}; pthread_create(&th, NULL, land_after, &a);
+      volatile uint8_t v = g_a[128]; pthread_join(th, NULL);
+      CK(v == 0x5A, "宿主读到 %#x，期望 0x5A", v); }
     // ③ 等过上限（100 毫秒）：报红、继续等，落地后重执行读到新值——不静默读旧值
     __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
     g_guest = 1;
@@ -92,49 +152,173 @@ int main(void) {
       CK(st(NVN_DIRTY_RW_TIMEOUT) == to0 + 1, "超时读数 +1（报红并继续等）"); }
     // ④ 不在跟踪范围：武装失败（调用方据此改成放行前等那一笔）
     { uint8_t *o = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-      CK(nvn_dirty_rw_arm(o, 64, 13) == 0, "没登记的内存：武装返回 0"); munmap(o, pg); }
+      CK(!nvn_dirty_rw_arm(o, 64, 13), "没登记的内存：武装返回 0");
+      nvn_dirty_add_range(o, pg);
+      CK(!nvn_dirty_rw_arm(o, 64, 13), "无别名的私页：武装返回 0");
+      nvn_dirty_remove_range(o); munmap(o, pg); }
     // ⑤ 这次提交落地：land(fence) 解除它的陷阱，页恢复可读写
     __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
     CK(nvn_dirty_rw_arm(g_a, 64, 15) == 1, "武装第四块");
     nvn_dirty_rw_land(15);
     g_a[0] = 0x77;
     CK(g_a[0] == 0x77, "落地解除后写入不缺页");
-    // ⑥ 宿主写前通知（prep_write）：先解除陷阱，写入不等
-    __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
-    CK(nvn_dirty_rw_arm(g_a + 256, 64, 17) == 1, "武装第五块");
-    if (g_prep) g_prep(g_a + 256, 64);
-    g_a[256] = 0x99;
-    CK(g_a[256] == 0x99, "宿主写前解除后写入不等、落地");
+    // 在完成线程已取写地址、尚未写值时读写同一页。旧路径先解防。
+    for (int wr = 0; wr <= 2; wr++) {
+        g_done = 0; g_is_write = !!wr;
+        size_t off = 2 * pg + wr;
+        CK(nvn_dirty_rw_arm(g_a + off, 1, 17), "武装回写目标");
+        pthread_t th; struct thr_arg a = {20000, g_b, off, 0xCD};
+        pthread_create(&th, NULL, land_after, &a);
+        if (wr) { if (wr == 2 && g_prep) g_prep(g_a + off, 1); g_a[off] = 0xAB; }
+        volatile uint8_t v = g_a[off]; pthread_join(th, NULL);
+        if (wr) CK(g_a[off] == 0xAB, "客体写被覆盖，实得 %#x", g_a[off]);
+        else CK(v == 0xCD, "读到旧值 %#x", v);
+    }
+    g_done = 0; g_is_write = 0;
+    CK(nvn_dirty_rw_arm(g_a + pg, 2 * pg, 19), "武装页 1–2");
+    (void)nvn_dirty_rw_arm(g_a + 2 * pg, 2 * pg, 20);
+    { pthread_t th; struct thr_arg a = {20000, g_b, pg, 0xDE}; pthread_create(&th, NULL, land_after, &a);
+      volatile uint8_t v = g_a[pg]; pthread_join(th, NULL);
+      CK(v == 0xDE, "重叠后页 1 提前解除，实得 %#x", v); }
+    g_done = 0;
+    CK(nvn_dirty_rw_arm(g_a + 4 * pg, 1, 21), "武装系统调用源");
+    { int fd[2]; if (pipe(fd)) return 1;
+      CK(write(fd[1], g_a + 4 * pg, 1) == -1 && errno == EFAULT, "负对照，未准备的系统调用应 EFAULT");
+      pthread_t th; struct thr_arg a = {20000, g_b, 4 * pg, 0xEF}; pthread_create(&th, NULL, land_after, &a);
+      s2a_guest_read_prep((uintptr_t)g_a + 4 * pg, 1);
+      uint8_t v = 0;
+      CK(write(fd[1], g_a + 4 * pg, 1) == 1 && read(fd[0], &v, 1) == 1 && v == 0xEF, "读前准备后内核应读到新值");
+      pthread_join(th, NULL); close(fd[0]); close(fd[1]); }
+    g_done = 0;
+    nvn_dirty_set_chunk_pages(4);
+    nvn_dirty_protect(g_a + 5 * pg, pg);
+    CK(nvn_dirty_rw_arm(g_a + 6 * pg, 1, 22), "预留同块相邻页");
+    g_prep(g_a + 5 * pg, 1);
+    nvn_dirty_protect(g_a + 7 * pg, 1);
+    nvn_dirty_rw_nowait(1);
+    uint8_t *neighbor = nvn_dirty_rw_alias(g_a + 6 * pg + 1, 1);
+    CK(neighbor == g_b + 6 * pg + 1 && !*neighbor, "持锁读同页相邻字节用别名");
+    nvn_dirty_rw_nowait(-1);
+    { pthread_t th; struct thr_arg a = {20000, g_b, 6 * pg, 0x76}; pthread_create(&th, NULL, land_after, &a);
+      volatile uint8_t v = g_a[6 * pg]; pthread_join(th, NULL);
+      CK(v == 0x76, "邻页解防、重保护不得撤销保留页"); }
+    CK(!st(NVN_DIRTY_RW_HOST), "RW_LOCKED_FAULT 必须为 0");
+    g_done = 0;
+    CK(nvn_dirty_rw_arm(g_a, 1, 105), "销毁前再武装");
+    // 销毁与最后一次写回交错：销毁不能提前摘掉别名、暴露旧页或持表锁等回调。
+    pthread_t destroy;
+    if (pthread_create(&destroy, NULL, remove_pool, g_a)) return 1;
+    while (!atomic_load(&checked) && !atomic_load(&removed)) sched_yield();
+    CK(!atomic_load(&removed), "池在回写落地前已销毁");
+    nvn_dirty_rw_land(100);
+    CK(!g_unmaps, "尚未到 105，不可提前释放");
+    nvn_dirty_rw_nowait(1);
+    uint8_t *out = nvn_dirty_rw_alias(g_a, 1);
+    CK(out == g_b, "销毁中的写回仍须借到旧别名");
+    if (out == g_b) { *out = 0xDB; nvn_dirty_rw_written(g_a, 1); }
+    nvn_dirty_rw_land(105);
+    pthread_join(destroy, NULL);
+    CK(g_a[0] == 0xDB, "池归还时必须看到最终内容");
+    CK(!g_hook(g_a, 0, NULL), "已销毁池的地址不能吞掉无关读故障");
+    CK(!g_unmaps, "别名借用期间不可释放");
+    nvn_dirty_rw_nowait(-1);
+    CK(g_unmaps == 1, "最后一个借用者退出时应释放别名");
+    nvn_dirty_rw_land(106);
+    CK(g_unmaps == 1, "别名释放一次");
+    nvn_dirty_add_range(g_a, n);
+    g_reuse = 1;
+    CK(!nvn_dirty_rw_arm(g_a, 1, 107) && g_unmaps == 2, "建别名时槽被复用，不能装回旧别名");
+    CK(nvn_dirty_rw_arm(g_a, 1, 108) && nvn_dirty_rw_arm(g_a + 1, 1, 109), "同页两次武装");
+    nvn_dirty_rw_nowait(1);
+    uint8_t *used = nvn_dirty_rw_alias(g_a, 1);
+    *used = 0xB1; nvn_dirty_rw_written(g_a, 1);
+    nvn_dirty_rw_nowait(-1);
+    nvn_dirty_rw_land(108);
+    { int fd[2]; if (pipe(fd)) return 1;
+      CK(write(fd[1], g_a, 1) == -1 && errno == EFAULT, "N1 完成后仍受 N2 保护");
+      close(fd[0]); close(fd[1]); }
+    nvn_dirty_rw_land(109);
+    CK(g_a[0] == 0xB1 && !st(NVN_DIRTY_RW_HOST), "完成回调没有持锁缺页");
+    // 每页一槽：八页占到此前没用过的高号槽，land 必须扫到每一个武装槽、按栅栏分批解除；低号槽放出后再武装，
+    //   新武装占回低号槽，高号槽里的旧武装照样要被扫到。探测：write() 从受保护页取数据得 EFAULT，不进缺页、不改读数
+    { int fd[2]; if (pipe(fd)) return 1;
+      const uint64_t host0 = st(NVN_DIRTY_RW_HOST);
+      int ok = 1, open4 = 1, shut4 = 1;
+      g_done = 0;
+      for (int k = 0; k < 8; k++) ok &= nvn_dirty_rw_arm(g_a + k * pg, 1, 120 + (uint64_t)k);
+      CK(ok, "八页各占一槽武装");
+      nvn_dirty_rw_land(123);
+      for (int k = 0; k < 4; k++) open4 &= write(fd[1], g_a + k * pg, 1) == 1;
+      for (int k = 4; k < 8; k++) shut4 &= write(fd[1], g_a + k * pg, 1) == -1 && errno == EFAULT;
+      CK(open4 && shut4, "land 扫到每个武装槽：120..123 解除，124..127 仍受保护");
+      ok = 1; open4 = 1; shut4 = 1;
+      for (int k = 0; k < 4; k++) ok &= nvn_dirty_rw_arm(g_a + k * pg, 1, 130 + (uint64_t)k);
+      CK(ok, "低号槽放出后再武装");
+      nvn_dirty_rw_land(127);
+      for (int k = 0; k < 4; k++) shut4 &= write(fd[1], g_a + k * pg, 1) == -1 && errno == EFAULT;
+      for (int k = 4; k < 8; k++) open4 &= write(fd[1], g_a + k * pg, 1) == 1;
+      CK(open4 && shut4, "高号槽里的旧武装照样被 land 扫到：124..127 解除，130..133 仍受保护");
+      nvn_dirty_rw_land(133);
+      open4 = 1;
+      for (int k = 0; k < 8; k++) open4 &= write(fd[1], g_a + k * pg, 1) == 1;
+      CK(open4 && st(NVN_DIRTY_RW_HOST) == host0, "全部解除，探测不计宿主误触");
+      close(fd[0]); close(fd[1]);
+      if (fails) { printf("✗ t_dirty_readwait：%d 处不符（槽扫描没解干净，后面的销毁会一直等，就此退出）\n", fails); return 1; } }
+    // 多个池覆盖同页时，不能让任一登记独占页保护。
+    nvn_dirty_add_range(g_a + 128, pg);
+    CK(!nvn_dirty_rw_arm(g_a + 5, 1, 110), "重叠池必须退回真等");
+    nvn_dirty_rw_land(110);   // 即使负对照错误地武装，也要让销毁走到终点
+    nvn_dirty_remove_range(g_a + 128);
+    // 故障钩子负对照：故意不借别名，不能让同页保护失效。
+    CK(nvn_dirty_rw_arm(g_a, 1, 111), "负对照武装");
+    nvn_dirty_rw_nowait(1);
+    CK(!g_hook(g_a, 0, NULL), "持锁误读不得吃掉故障");
+    nvn_dirty_rw_nowait(-1);
+    { int fd[2]; if (pipe(fd)) return 1;
+      CK(write(fd[1], g_a, 1) == -1 && errno == EFAULT, "持锁误读不能解除保护");
+      close(fd[0]); close(fd[1]); }
+    CK(st(NVN_DIRTY_RW_HOST) == 1, "负对照应只命中一次");
+    nvn_dirty_rw_land(111);
+    nvn_dirty_remove_range(g_a);
+    CK(g_unmaps == 3, "已落地别名在移除时回收");
     // ⑦ #3348：一局武装过的不同页超过 4096 之后，宿主线程读到「刚被别人解除」的页（缺页已在路上、查槽表时槽已空）仍要重执行，不能崩。
-    //   模拟：新开一段 5000 页的跟踪范围，逐页武装再落地解除；每次解除后立刻按「缺页已在路上」直接调缺页处理（宿主代码），期望每次都返回 1（已处理）。
-    //   期望值按规则手写：5000 次全是 1。改前：过期页登记表 4096 页、只增不减，第 4097 个起登不进 → 返回 0（进程按真非法访问崩掉）
+    //   模拟：新开一段 5000 页的跟踪范围（同一文件映射两次，第二份当别名），逐页武装再落地解除；每次解除后立刻按「缺页已在路上」
+    //   直接调缺页处理（宿主代码），期望每次都返回 1。期望值按规则手写：5000 次全是 1。
     //   另核：从没武装过、被别的机制设成不可访问的跟踪页 → 返回 0（当下不可读，交原路径，不吞真崩溃）；跟踪范围外的可读地址 → 返回 0
     {
-        const int np = 5000; uint8_t *big = mmap(NULL, (size_t)np * pg + pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-        CK(big != MAP_FAILED, "5000 页跟踪范围");
-        if (big != MAP_FAILED) {
-            nvn_dirty_add_range(big, (size_t)np * pg + pg);
+        const int np = 5000; const size_t bn = (size_t)np * pg + pg;
+        char path[] = "/tmp/t_dirty_readwait_big_XXXXXX"; int fd = mkstemp(path);
+        if (fd >= 0) { unlink(path); if (ftruncate(fd, (off_t)bn)) { close(fd); fd = -1; } }
+        g_big_a = fd < 0 ? MAP_FAILED : mmap(NULL, bn, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        g_big_b = fd < 0 ? MAP_FAILED : mmap(NULL, bn, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (fd >= 0) close(fd);
+        CK(g_big_a != MAP_FAILED && g_big_b != MAP_FAILED, "5000 页跟踪范围");
+        if (g_big_a != MAP_FAILED && g_big_b != MAP_FAILED) {
+            nvn_dirty_add_range(g_big_a, bn);
             g_guest = 0; int handled = 0, armed = 0; int first_bad = -1;
             for (int i = 0; i < np; i++) {
                 __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
                 const uint64_t f = 100000u + (uint64_t)i;
-                if (nvn_dirty_rw_arm(big + (size_t)i * pg, 64, f) != 1) continue;
+                if (nvn_dirty_rw_arm(g_big_a + (size_t)i * pg, 64, f) != 1) continue;
                 armed++;
+                __atomic_store_n(&g_done, 1, __ATOMIC_RELEASE);
                 nvn_dirty_rw_land(f);   // 别的线程解除了；本线程的读缺页「已在路上」
-                if (g_hook && g_hook(big + (size_t)i * pg + 8, 0, NULL) == 1) handled++; else if (first_bad < 0) first_bad = i;
+                if (g_hook && g_hook(g_big_a + (size_t)i * pg + 8, 0, NULL) == 1) handled++; else if (first_bad < 0) first_bad = i;
             }
             CK(armed == np, "逐页武装 %d / %d", armed, np);
             CK(handled == np, "刚解除的页上的宿主读缺页：%d / %d 次当过期缺页重执行（第一次没认出在第 %d 页，期望全认出）", handled, np, first_bad);
-            uint8_t *never = big + (size_t)np * pg;   // 范围最后一页：从没武装过
+            uint8_t *never = g_big_a + (size_t)np * pg;   // 范围最后一页：从没武装过
             mprotect(never, pg, PROT_NONE);
             CK(g_hook && g_hook(never, 0, NULL) == 0, "从没武装过的不可访问页：缺页处理返回 0（交原路径）");
             mprotect(never, pg, PROT_READ | PROT_WRITE);
             uint8_t *outside = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);   // 可读、但不在任何跟踪范围：不是我们的缺页
             CK(g_hook && g_hook(outside, 0, NULL) == 0, "跟踪范围外的地址：缺页处理返回 0（不吞别处的缺页）");
             munmap(outside, pg);
+            g_guest = 1;
         }
     }
+    munmap(g_a, n); munmap(g_b, n);
     if (fails) { printf("✗ t_dirty_readwait：%d 处不符\n", fails); return 1; }
-    printf("✓ t_dirty_readwait：5 类路径全符（游戏代码缺页里等落地读到新值；宿主只解除；超时报红继续等；落地 / 宿主写前解除；武装过 5000 页后刚解除的页仍认作过期缺页）\n");
+    printf("✓ t_dirty_readwait：同页保护、宿主读写、别名回收，正常路径 RW_LOCKED_FAULT=0，误读负对照 1；武装过 5000 页后刚解除的页仍认作过期缺页\n");
     return 0;
 }

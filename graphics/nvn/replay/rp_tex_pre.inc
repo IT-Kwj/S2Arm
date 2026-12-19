@@ -551,16 +551,16 @@ static uint64_t tp_est_mem_bytes(const tex_t *t, uint64_t rd_bytes) {
 }
 
 static int tp_has_serial(uint64_t serial) {
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     int has = nvn_hm_get(&g_by_serial, &serial) != NULL;
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
     return has;
 }
 
 // 失败的 post-commit 预上传段回滚：标记所有在该段上传的贴图重新上传，保证零脏语义漂移
 static void tp_abort_pre_sub(uint64_t sub) {
     rp_res_xfer_aborted(sub);
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {
         struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i);
         if (!x || x->up_sub != sub || x->gpu_written) continue;
@@ -572,27 +572,27 @@ static void tp_abort_pre_sub(uint64_t sub) {
         tex_bytes_drop(x);
         rev_uid(x->uid);
     }
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
 }
 
 // 在 g_rmu 锁内原子校验存活 + 池有效 + 纯 CPU 贴图 + 无已有 GPU 别名后，走既有 tex_resolve_locked 路径预上传
 static int tp_resolve_pre(const tex_t *t, const pool_t *snap, uint64_t wlo, uint64_t whi,
                           uint64_t fp, nvn_gpu_cmd pre_c, uint64_t pre_sub) {
-    res_lock();
+    res_mu_lock();
     if (!tp_storage_ok_snap(t, snap, wlo, whi) || by_serial_fast(res_tls(), t->serial)) {
-        pthread_mutex_unlock(&g_rmu);
+        res_unlock();
         return 0;
     }
     int sp = 0;
     if (!cpu_content(t, &sp) || sp) {
-        pthread_mutex_unlock(&g_rmu);
+        res_unlock();
         return 0;
     }
     alias_key ak;
     alias_key_of(&ak, t);
     struct rp_tex *retained = t->pool ? nvn_hm_get(&g_alias, &ak) : NULL;
     if (retained && gpu_content_kept(retained, t)) {
-        pthread_mutex_unlock(&g_rmu);
+        res_unlock();
         return 0;
     }
     g_tp_active = 1;
@@ -608,7 +608,7 @@ static int tp_resolve_pre(const tex_t *t, const pool_t *snap, uint64_t wlo, uint
         x->pre_fp = fp;
         ok = 1;
     }
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
     return ok;
 }
 

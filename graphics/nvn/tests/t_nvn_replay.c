@@ -30,6 +30,8 @@ static int g_flag_pipe_memo;   // --pipe-memo 档设 1：回放私有管线备�
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <signal.h>
+#include <unistd.h>
 #include <time.h>
 
 
@@ -206,6 +208,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_tex_budget_permille")) return g_flag_budget_pm < 0 ? dflt : g_flag_budget_pm;
     if (!strcmp(name, "nvk_pool_read_build")) return g_flag_pool_rb < 0 ? dflt : g_flag_pool_rb;
     if (!strcmp(name, "nvk_tex_gpu_land")) { g_gland_dflt = dflt; return g_flag_gland; }
+    if (!strcmp(name, "nvk_gland_unlock")) { const char *e = getenv("T_GLAND_UNLOCK"); return e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_gland_eager")) { g_gland_eager_dflt = dflt; return g_flag_gland_eager; }
     if (!strcmp(name, "nvk_gland_skip_same")) return g_flag_gland_skip_same < 0 ? dflt : g_flag_gland_skip_same;
     if (!strcmp(name, "nvk_linear_wb")) { g_lwb_dflt = dflt; return g_flag_linear_wb < 0 ? dflt : g_flag_linear_wb; }
@@ -490,10 +493,49 @@ int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) { (void)addr; 
 
 // 回写读时等（rp_exec.c lrw_release / fx_need_wait）的 nvn_dirty 替身：本文件不链 nvn_dirty.c（上面已有一整套 nvn_dirty_* 桩）。
 //   武装成败由用例设；调用次数与参数记下来给用例核（缺页里真等的行为在 t_dirty_readwait 里真缺页测）。
+#ifdef S2A_TEST_LRW
+// 用真实 gland_ready 和两个共享映射。模拟同页第二笔尚未落地，
+// 此时第一笔完成回调若从客体 VA 读就会等待本线程的下一笔，alarm 截住死锁。
+static _Thread_local int g_scope;
+static uint8_t *g_defer_guest, *g_defer_alias;
+static size_t g_defer_size;
+static volatile sig_atomic_t g_defer_fault;
+static int g_defer_stamp, g_defer_callback;
+void nvn_dirty_rw_nowait(int delta) { g_scope += delta; }
+void *nvn_dirty_rw_alias(const void *addr, size_t len) {
+    uintptr_t off = (uintptr_t)addr - (uintptr_t)g_defer_guest;
+    if (!g_defer_guest || !g_scope || off >= g_defer_size || len > g_defer_size - off) return (void *)addr;
+    return g_defer_alias + off;
+}
+void nvn_dirty_rw_written(const void *addr, size_t len) {
+    CHECK(g_scope && (uintptr_t)addr - (uintptr_t)g_defer_guest < g_defer_size && len);
+    ++g_defer_stamp;
+}
+static void defer_fault(int sig) {
+    (void)sig;
+    if (!g_scope) for (;;) pause();
+    g_defer_fault++;
+    mprotect(g_defer_guest, g_defer_size, PROT_READ | PROT_WRITE);
+}
+static void defer_probe(void *arg, int ok) {
+    CHECK(ok && g_scope > 0);
+    volatile uint8_t *p = nvn_dirty_rw_alias(arg, 1);
+    g_defer_callback = *p + 1;
+}
+#endif
 static int g_lrw_arm_ok = 1, g_lrw_arm_n, g_lrw_land_n;
 static const void *g_lrw_arm_addr; static size_t g_lrw_arm_len; static uint64_t g_lrw_arm_fence;
 int nvn_dirty_rw_arm(const void *a, size_t l, uint64_t f) { g_lrw_arm_n++; g_lrw_arm_addr = a; g_lrw_arm_len = l; g_lrw_arm_fence = f; return g_lrw_arm_ok; }
-void nvn_dirty_rw_land(uint64_t f) { (void)f; g_lrw_land_n++; }
+static volatile uint32_t *g_lrw_event;
+static uint32_t g_lrw_at_land;
+static uint64_t g_last_land;
+void nvn_dirty_rw_land(uint64_t f) {
+    g_last_land = f; g_lrw_land_n++;
+#ifdef S2A_TEST_LRW
+    if (g_defer_guest) CHECK(g_defer_callback && rp_fence_done(f) && !g_scope);
+#endif
+    if (g_lrw_event) g_lrw_at_land = *g_lrw_event;
+}
 void nvn_dirty_rw_enable(int (*d)(uint64_t)) { (void)d; }
 void nvn_dirty_rw_stats(uint64_t *o) { memset(o, 0, sizeof(uint64_t) * NVN_DIRTY_RW_ST_N); }
 
@@ -3320,6 +3362,50 @@ static void t_linear_rt_video_pool_upload(void) {
 // 主动落回（nvk_gland_eager）：GPU 写过、没人读的项提交末尾主动暂存，完成回调里当场落回游戏内存（游戏 CPU 直接读就能读到 GPU 内容）；
 //   每项最多每 30 帧主动一次；开关关掉时照旧不动游戏内存。期望值同 t_tex_gpu_land：gpu_byte 线性内容经 nvn_swizzle 排进空白存储，不经被测实现
 uint64_t rp_tex_gland_eager(void); void nvn_be_set_frame(uint64_t f);
+#ifdef S2A_TEST_LRW
+static void t_lrw_defer(void) {
+    res_fresh(); g_flag_sync_lag = 6; g_buf_cpu_auto = g_tb_fill = g_flag_gland = g_flag_gland_eager = 1;
+    g_caps_readback[2] = NVN_FORMAT_RG8; nvn_be_set_frame(1000);
+    tex_t a = mk_tex(9401, 0, NVN_FORMAT_RG8, 64, 64, 1, 0);
+    g_defer_size = 65536;
+    FILE *f = tmpfile();
+    if (!f || ftruncate(fileno(f), (off_t)g_defer_size)) { CHECK(0); return; }
+    g_defer_guest = mmap(NULL, g_defer_size, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(f), 0);
+    g_defer_alias = mmap(NULL, g_defer_size, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(f), 0);
+    fclose(f);
+    if (g_defer_guest == MAP_FAILED || g_defer_alias == MAP_FAILED) { CHECK(0); return; }
+    a.mem = g_defer_guest; g_tp.mem = a.mem; g_tp.size = g_defer_size;
+    nvn_be_pool_add(a.mem, g_defer_size);
+    nvn_be_sub_begin(); nvn_be_tex_cpu_written(&a);
+    CHECK(rp_tex_resolve(&a, &g_fake_cmd) != NULL); rp_tex_mark_gpu_written(&a);
+    // 同池三笔缓冲写，前两笔相交，第三笔与它们同页但中间有空隙。
+    const uint64_t pos = 32768, addr = (uintptr_t)a.mem + pos;
+    nvn_gpu_buf buf = NULL; uint64_t off = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, addr, 64, &buf, &off) && buf && buf->cpu);
+    if (!buf || !buf->cpu) return;
+    CHECK(rp_post_gpu_write(addr, 16) && rp_post_gpu_write(addr + 8, 16) && rp_post_gpu_write(addr + 48, 8));
+    memset(buf->cpu + off, 0xCA, 64);
+    CHECK(rp_sub_defer(defer_probe, a.mem) != 0);
+    nvn_be_sub_commit();
+    uint64_t n1 = nvn_be_last_fence(), n2 = n1 + 64;
+    CHECK(nvn_dirty_rw_arm(a.mem, 1, n1) && nvn_dirty_rw_arm(a.mem + 1, 1, n2));
+    signal(SIGSEGV, defer_fault); signal(SIGBUS, defer_fault);
+    CHECK(!mprotect(a.mem, g_defer_size, PROT_NONE));
+    alarm(3);
+    fake_complete(NVN_GPU_DONE_OK);
+    alarm(0);
+    signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL);
+    CHECK(g_last_land == n1);
+    CHECK(g_lrw_arm_fence == n2 && !g_scope && !g_defer_fault && g_defer_callback);
+    CHECK(g_defer_stamp > 0 && !all_zero(g_defer_alias, a.L.size));
+    for (int i = 0; i < 64; i++)
+        CHECK(g_defer_alias[pos + i] == (i < 24 || (i >= 48 && i < 56) ? 0xCA : 0));
+    CHECK(!mprotect(a.mem, g_defer_size, PROT_READ | PROT_WRITE));
+    nvn_be_pool_del(a.mem); res_fresh();
+    munmap(g_defer_guest, g_defer_size); munmap(g_defer_alias, g_defer_size);
+    g_defer_guest = g_defer_alias = NULL;
+}
+#endif
 static void t_tex_gpu_land_eager(void) {
     res_fresh(); nvn_unimpl_reset();
     const int cpu_auto = g_buf_cpu_auto, tb = g_tb_fill, rb2 = g_caps_readback[2]; g_buf_cpu_auto = 1; g_tb_fill = 1; g_flag_gland = 1; g_flag_gland_eager = 1;
@@ -14999,6 +15085,7 @@ static void t_wait_failure(int lag) {
     CHECK(nvn_be_wait(f, UINT64_MAX) == -1);
     g_fake_failed = f;
     fake_complete(NVN_GPU_DONE_FAILED);
+    CHECK(g_last_land == f);
     CHECK(!rp_fence_done(f) && nvn_be_wait(f, 0) == -1);
     CHECK(nvn_be_wait(prev, 0) == 1 && !ev);
     CHECK(rp_buf_epoch() == ep && rp_test_lag6_release() == released);
@@ -15062,7 +15149,10 @@ static void t_lrw_readwait(void) {
     CHECK(f4 == 320);
     g_rp_present_prev_fence = f3; g_rp_present_fence = f4;
     CHECK(!nvn_be_wait(f4, 0) && rp_test_fx_wait_n() == 1 && !ev);
+    g_lrw_event = &ev;
     fake_complete(NVN_GPU_DONE_OK); CHECK(nvn_be_wait(f4, 0) == 1 && ev == 7);
+    CHECK(g_lrw_at_land == 7);  // 解除时事件已落地
+    g_lrw_event = NULL;
     // ⑤ 只有时间戳：按同一口径（测量值）不等
     uint64_t ts[2] = {0, 0}; stream t = {0}; g_tick = 4242;
     q_counter(&t, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, ts); end(&t);
@@ -16667,6 +16757,7 @@ int main(int argc, char **argv) {
         printf("sync wait %s: %d checks, %d failures\n", argv[2], g_checks, g_fail);
         return g_fail != 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "--lrw-defer")) { t_lrw_defer(); printf("lrw deferred: %d checks, %d failures, RW_LOCKED_FAULT=%d\n", g_checks, g_fail, (int)g_defer_fault); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--lrw-readwait")) { t_lrw_readwait(); printf("lrw readwait: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--sync-reuse")) { t_sync_reuse_after_gpu_write(); printf("sync reuse: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }

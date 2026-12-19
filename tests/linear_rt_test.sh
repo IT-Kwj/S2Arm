@@ -57,7 +57,7 @@ MUT = [# ① 回写
        ('登记 GPU 写时没有 g_sub', EXEC, FLUSH, '    { __typeof__(g_sub) s_ = g_sub; g_sub = NULL; rp_tex_flush_linear_writes(g_cmd); g_sub = s_; }'),   # 合并后回写时 g_sub 本来就在：变异改成回写期间临时置空
        ('行间填充也写回', RES, 'rp_post_gpu_write_rows(q->addr, q->bytes, q->row, q->size, q->h, 1)', 'rp_post_gpu_write(q->addr, q->size)'),
        ('游戏 CPU 写不取消待回写项', RES, '    linear_wb_cancel(t);   // 线性目标回写：游戏 CPU 写了这段', '    (void)0;   //'),
-       ('做不了直接丢（不重试）', RES, '                else { q->tries++; retry[i] = 1; nretry++; pthread_mutex_unlock(&g_rmu); continue; }', '                else lwb_say(q, LWB_NOCMD);'),
+       ('做不了直接丢（不重试）', RES, '                else { q->tries++; retry[i] = 1; nretry++; res_unlock(); continue; }', '                else lwb_say(q, LWB_NOCMD);'),
        ('试满不报红', RES, '                if (q->tries + 1 >= LINEAR_WB_TRIES) lwb_say(q, LWB_GAVE_UP);', '                if (q->tries + 1 >= LINEAR_WB_TRIES) ;'),
        ('无限重试', RES, '                if (q->tries + 1 >= LINEAR_WB_TRIES) lwb_say(q, LWB_GAVE_UP);', '                if (0) ;'),
        ('放回的项不进表', RES, '            else { keep[nk++] = *q; continue; }', '            else { continue; }'),

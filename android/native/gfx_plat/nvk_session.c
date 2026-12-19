@@ -2,6 +2,9 @@
 #include "nvn_backend.h"
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
+#include "nvk_sync_lag.h"
+#include "nvn_dirty.h"
+#include "s2a_direct_host.h"
 #include "nvn_longframe.h"
 #include "rp_exec.h"
 #include "direct/vk_device.h"
@@ -116,7 +119,16 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
     //   16 页       207 次、12 毫秒、37 毫秒，10.9 帧
     //   64 页       54 次、2 毫秒、34 毫秒，11.1 帧
     // 块越大一次缺页后要重传的字节越多，但一次缺页加两次改保护的代价抵得上拷两百多 KB。debug.s2a.nvk_chunk_pages 可改（0 = 逐页）。
-    { extern void nvn_dirty_set_chunk_pages(uint32_t); extern void nvn_dirty_set_rearm_max_chunks(uint32_t); extern int nvn_dirty_log_configure(int); extern int nvn_plat_flag(const char *, int);
+    // 弱符号：诊断 Gradle 缺省配置不链入服务层 backing.c，游戏与全链配置提供强符号。
+    if (nvk_sync_lag() == 6 && nvn_plat_flag("nvk_lwb_readwait", NVK_LWB_READWAIT_DEFAULT) > 0) {
+        extern void *plat_backing_dirty_alias(void *addr, size_t size) __attribute__((weak));
+        extern void plat_backing_dirty_unmap(void *alias, size_t size, uintptr_t base) __attribute__((weak));
+        if (plat_backing_dirty_alias && plat_backing_dirty_unmap) {
+            nvn_dirty_rw_configure(plat_backing_dirty_alias, plat_backing_dirty_unmap);
+            s2a_guest_read_prep_register(nvn_dirty_rw_prep);
+        }
+    }
+    {
       int cp = nvn_plat_flag("nvk_chunk_pages", 64);
       nvn_dirty_set_chunk_pages(cp > 0 ? (uint32_t)cp : 0); __android_log_print(ANDROID_LOG_INFO, TAG, "nvk session: 写跟踪保护分块 %d 页", cp);
       // 冷池加保护自适应前瞻窗（Step 2D8-C2，缺省 1 = 32 块即 8 MiB，0 关，>=2 按块数夹紧到 [2, 64]）
