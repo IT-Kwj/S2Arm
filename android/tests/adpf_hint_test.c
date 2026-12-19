@@ -1,5 +1,5 @@
 // Host contract: only Android's ADPF API, thread identity, and monotonic clock are faked.
-// 生产的 system_tuning.c（本局最短周期）原样链入；/proc/self/task 读数、可选 API 能力位、日志由下面的替身给。
+// 生产的 system_tuning.c（已接受帧的目标周期）原样链入；/proc/self/task 读数、可选 API 能力位、日志由下面的替身给。
 #include "adpf_hint.h"
 #include "system_tuning.h"
 #include "capacity_affinity.h"
@@ -9,8 +9,8 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
-static int failed;
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); failed++; } } while (0)
+static int failed, checks;
+#define CHECK(x) do { checks++; if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); failed++; } } while (0)
 static int64_t clock_ns;
 static int32_t thread_id;
 static uint64_t presenter_cpu_ns, recorder_cpu_ns, completion_cpu_ns;
@@ -376,21 +376,49 @@ static void test_pipeline_limit(void) {
 
 static void set_tasks(const struct s2a_adpf_task *t, int n) { memcpy(tasks, t, sizeof t[0] * (size_t)n); ntasks = n; }
 
-// 本局最短周期与 ADPF 目标（手算）：16,666,667 × 3/4 = 12,500,000；33,333,334 × 3/4 = 25,000,000；8,333,333 封到 16,666,667
+// 本局最短周期（期望手算）：按接受帧登记，只降不升；30 帧档跑再久（满档 30 FPS 也好、落后到 21 FPS 也好）都不升回；
+//   先 30 帧开局再切 60 帧：第一帧就降到 60 帧；退后台 / 回前台（pause）不改目标；reset 清零。
+static void test_confirm_period(void) {
+    const uint64_t sec = 1000000000, p30 = 33333333, p60 = 16666667;
+    s2a_android_session_period_reset();
+    s2a_android_session_frame(p60, sec);
+    CHECK(s2a_android_session_period_ns() == p60);
+    for (unsigned i = 1; i <= 315; ++i) s2a_android_session_frame(p30, sec + i * sec / 21);
+    CHECK(s2a_android_session_period_ns() == p60);
+    for (unsigned i = 1; i <= 900; ++i) s2a_android_session_frame(p30, 16 * sec + i * sec / 30);   // 满档 30 帧 30 秒：仍不升
+    CHECK(s2a_android_session_period_ns() == p60);
+    const uint64_t c0 = s2a_android_session_progress().changes;
+    s2a_android_session_frame(p60, 47 * sec);
+    CHECK(s2a_android_session_progress().changes == c0 + 1);   // 请求档变了：计数 +1
+    s2a_android_session_period_pause();
+    for (unsigned i = 1; i <= 240; ++i) s2a_android_session_frame(p30, 50 * sec + i * sec / 30);
+    CHECK(s2a_android_session_period_ns() == p60);
+    s2a_android_session_period_reset();
+    CHECK(!s2a_android_session_progress().frames && !s2a_android_session_period_ns());
+    s2a_android_session_frame(p30, sec);                       // 30 帧开局
+    CHECK(s2a_android_session_period_ns() == p30);
+    s2a_android_session_frame(p60, sec + sec / 30);            // 切 60 帧：第一帧就降
+    CHECK(s2a_android_session_period_ns() == p60);
+    s2a_android_session_period_reset();
+}
+
 static void test_target(void) {
     CHECK(s2a_adpf_target_ns(33333334) == 25000000);
     CHECK(s2a_adpf_target_ns(16666667) == 12500000);
     CHECK(s2a_adpf_target_ns(0) == 0);
     s2a_android_session_period_reset();
     CHECK(s2a_android_session_period_ns() == 0);
-    s2a_android_present_note(16666667); s2a_android_present_note(33333334);
-    CHECK(s2a_android_session_period_ns() == 16666667 && s2a_android_present_ns() == 33333334);
-    s2a_android_present_note(0);                                   // 0 = 无上限路径：没有判据（同原先），但最短值留着
-    CHECK(s2a_android_session_period_ns() == 0);
+    s2a_android_present_note(16666667);   // 首帧前取图只给显示投票
+    CHECK(s2a_android_session_period_ns() == 0 && s2a_android_present_ns() == 16666667);
     s2a_android_present_note(33333334);
-    CHECK(s2a_android_session_period_ns() == 16666667);
+    s2a_android_session_frame(33333334, 1000000000);
+    CHECK(s2a_android_session_period_ns() == 33333334);
+    s2a_android_session_frame(0, 1033333334);    // 无上限暂停判定
+    CHECK(s2a_android_session_period_ns() == 0);
+    s2a_android_session_frame(50000000, 1066666668);
+    CHECK(s2a_android_session_period_ns() == 33333334);
     s2a_android_session_period_reset();
-    s2a_android_present_note(8333333); s2a_android_present_note(33333334);   // 120 帧周期：封到 60 帧
+    s2a_android_session_frame(8333333, 2000000000);   // 120 帧周期封到 60 帧
     CHECK(s2a_android_session_period_ns() == 16666667);
     s2a_android_set_battery_limit(1);                              // 省电档：按 30 帧判
     CHECK(s2a_android_session_period_ns() == 33333334);
@@ -398,7 +426,9 @@ static void test_target(void) {
     // 接线：本局最短 16.7 ms（菜单跑过 60 帧）、当前周期 33.3 ms → 会话目标跟当前周期 = 25,000,000，不是 12,500,000
     s2a_adpf_test_reset(); caps = 0;
     s2a_adpf_set_foreground(1); s2a_adpf_set_surface(1); thread_id = 42;
-    s2a_android_session_period_reset(); s2a_android_present_note(16666667); s2a_android_present_note(33333334);
+    s2a_android_session_period_reset(); s2a_android_session_frame(16666667, 1000000000);
+    s2a_android_session_frame(33333334, 1033333334);
+    CHECK(s2a_android_session_period_ns() == 16666667);
     const int c0 = creates;
     frame(10000, 20, 33333334);
     CHECK(creates == c0 + 1 && created_target == 25000000);
@@ -834,6 +864,7 @@ int main(void) {
     test_pipeline_step_down();
     test_pipeline_all_refused();
     test_pipeline_limit();
+    test_confirm_period();
     test_target();
     test_pick();
     test_full();
@@ -849,5 +880,5 @@ int main(void) {
     test_adaptive_60fps_headroom();
     CHECK(capacity_notes > 0);   // 报过工作时长的帧都告诉了容量调度
     if (failed) { fprintf(stderr, "adpf: %d checks failed\n", failed); return 1; }
-    printf("adpf host lifecycle: passed\n"); return 0;
+    printf("adpf host lifecycle: passed (%d assertions)\n", checks); return 0;
 }
