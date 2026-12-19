@@ -24,6 +24,8 @@ class ProfileTest(unittest.TestCase):
             if 'clang' not in subprocess.check_output([cmd[0], '--version'], text=True).lower():
                 cmd += ['-Wno-format-truncation']  # Existing profiler snprintf, unrelated to this test.
             subprocess.run(cmd + [str(ROOT / 'android/tests/nvk_game_profile_test.c'), '-ldl', '-o', str(exe)], check=True)
+            mode = subprocess.run([str(exe), '', 'console-mode'], capture_output=True, text=True)
+            self.assertEqual((mode.returncode, mode.stdout.strip()), (0, 'console-mode 4/4'), mode.stderr)
             host_log = temp / 'host.log'
             with host_log.open('ab') as sink:
                 subprocess.run([str(exe), '', 'host-log'], stderr=sink, check=True)

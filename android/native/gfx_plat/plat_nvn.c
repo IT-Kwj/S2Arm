@@ -90,7 +90,15 @@ const char *nvn_plat_dir(int which) {
 
 // 前端还直接按名字要的两个宿主入口（hle_nvn.c / nvn2.c）
 const char *nvn_diag_path(const char *p, char *buf, size_t n) { (void)buf; (void)n; return p; }   // 诊断输出路径：原样返回，同非 iOS 的苹果宿主
-int dm_opmode(void) { const char *d = getenv("S2A_DOCKED"); return d && d[0] == '1' && !d[1]; }   // 主机 / 掌机档：S2A_DOCKED=1 主机，其余掌机
+// 主机 / 掌机档（同苹果 host_adapt.m、鸿蒙）：平台壳运行中切过（MainActivity → s2a_console_mode_set）就按切后的，否则按起局值
+//   S2A_DOCKED=1 主机、其余掌机。原先只读环境变量：局中切了主机，服务层已发模式变更，游戏查显示最大分辨率
+//   （nvn2.c vi_max_res）仍得到起局档。s2a_console_mode 在 runtime/src/os.c（同库）；弱引用：只编图形件的夹具没有 os.c 时按起局值。
+extern int s2a_console_mode(void) __attribute__((weak));
+int dm_opmode(void) {
+    const int m = s2a_console_mode ? s2a_console_mode() : -1;
+    if (m >= 0) return m;
+    const char *d = getenv("S2A_DOCKED"); return d && d[0] == '1' && !d[1];
+}
 
 // ---------- 每款参数 ----------
 // 共用前端按 DM_GAME_* 读每款参数（graphics/nvn/host/game_profile.h）。没有随包档 / 没写的键按 Switch 真实语义的缺省

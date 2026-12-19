@@ -27,9 +27,25 @@ int __android_log_print(int priority, const char *tag, const char *format, ...) 
 }
 int __system_property_get(const char *name, char *value) { (void)name; value[0] = 0; return 0; }
 const char *nvk_session_cache_dir(void) { return NULL; }
+// 服务层的运行中档位（runtime/src/os.c 的替身：-1 没设过、0 掌机、1 主机）
+static int t_console_mode = -1;
+int s2a_console_mode(void) { return t_console_mode; }
 static void *read_profile(void *unused) { (void)unused; return (void *)s2a_nvn_prof(); }
 int main(int argc, char **argv) {
     assert(argc == 3);
+    if (!strcmp(argv[2], "console-mode")) {
+        // dm_opmode：运行中切过按切后的，没切过按起局 S2A_DOCKED
+        setenv("S2A_DOCKED", "1", 1); t_console_mode = -1;
+        if (dm_opmode() != 1) { fprintf(stderr, "没切过、起局主机：期望 1 → %d\n", dm_opmode()); return 1; }
+        setenv("S2A_DOCKED", "0", 1);
+        if (dm_opmode() != 0) { fprintf(stderr, "没切过、起局掌机：期望 0 → %d\n", dm_opmode()); return 1; }
+        t_console_mode = 1;
+        if (dm_opmode() != 1) { fprintf(stderr, "起局掌机、局中切主机：期望 1 → %d\n", dm_opmode()); return 1; }
+        setenv("S2A_DOCKED", "1", 1); t_console_mode = 0;
+        if (dm_opmode() != 0) { fprintf(stderr, "起局主机、局中切掌机：期望 0 → %d\n", dm_opmode()); return 1; }
+        puts("console-mode 4/4");
+        return 0;
+    }
     if (!strcmp(argv[2], "host-log")) {
         // A C stream may split long lines. The owner writes to fd 2 independently
         // of stdio, so a FILE lock cannot keep those pieces together.
