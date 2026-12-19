@@ -459,13 +459,45 @@ def key_of(n):
     return hashlib.sha256(n.toc_sha + me + (b'romfs-image' if image_mode() else b'')).hexdigest()   # 两种形态展开的东西不同，不能互相复用
 
 
+def repoint_nupmaps(out, nup):
+    """复用时把镜像形态清单（romfs.nupmap 第 3 列：容器绝对路径）指回这次的容器，返回改了几份。
+    键只认容器内容（目录表 SHA-256），同一份 NUP 换了位置（出包机每单一个 work 目录、旧单清掉）复用会命中，
+    清单里却还是旧路径——建镜像时报「找不到源文件」（12-19 出包机上一款大型游戏：上午那单的 work 已删，午后一单复用后 source_missing）。
+    内容相同只是位置变了：改完把修改时间设回原值，pack/ns2_dump.py 按（大小 修改时间）算的键不变，已建好的 romfs.std 照旧复用"""
+    n_re = 0
+    ups = os.path.join(out, 'updates')
+    for d in [os.path.join(out, 'base')] + ([os.path.join(ups, v) for v in sorted(os.listdir(ups))] if os.path.isdir(ups) else []):
+        m = os.path.join(d, 'romfs.nupmap')   # 清单只写在 base/ 与 updates/<版本>/（convert / write_nupmap）
+        if not os.path.isfile(m):
+            continue
+        with open(m, encoding='utf-8', newline='\n') as f:
+            rows = f.read().split('\n')
+        new = []
+        for r in rows:
+            c = r.split('\t')
+            if len(c) >= 3:
+                c[2] = nup
+            new.append('\t'.join(c))
+        if new == rows:
+            continue
+        st = os.stat(m)
+        tmp = m + '.tmp'
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+            f.write('\n'.join(new))
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.replace(tmp, m)
+        n_re += 1
+    return n_re
+
+
 def convert(src, out, say=print):
     with Nup(src) as n:
         app, base, vers, dlc = scan(n)
         key = key_of(n)
         kf = os.path.join(out, '.ns2_nup_key')
         if os.path.isfile(kf) and open(kf).read().strip() == key:
-            say(f'🟢 NUP 没变（键 {key[:16]}），复用 {out}')
+            n_re = repoint_nupmaps(out, os.path.abspath(n.path))
+            say(f'🟢 NUP 没变（键 {key[:16]}），复用 {out}' + (f'；清单指回当前容器（{n_re} 份）' if n_re else ''))
             return app
         ver = max(vers, default=0)
         if base is not None and not vers and base.exefs != NO_DIR and (mi := n.child(base.exefs, b'main')) is not None:

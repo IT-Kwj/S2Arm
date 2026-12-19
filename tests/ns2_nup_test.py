@@ -419,6 +419,24 @@ else:
         r = subprocess.run([PY, NUP, src, dump], capture_output=True, text=True, env=env)
         chk('⑪ 展开：只有 romfs.nupmap、没有 romfs/ 目录', (r.returncode, sorted(p for p in tree(dump, '.') if 'romfs' in p and not p.startswith('dlc'))),
             (0, ['base/romfs.nupmap', 'updates/131072/romfs.nupmap']))
+        # 同一份 NUP 挪了位置（每单一个 work 目录，旧单的已删）再展开到同一输出 →
+        #   复用（键只认内容），但清单第 3 列要指回新位置；清单修改时间不变（ns2_dump 的键按大小 + 修改时间，已建好的镜像照旧复用）；
+        #   随后整理成解包目录能建出镜像。负对照：改前复用后清单仍指旧路径，整理报「找不到源文件」
+        mv1, mv2 = os.path.join(t, 'job1'), os.path.join(t, 'job2')
+        os.makedirs(mv1); os.makedirs(mv2)
+        shutil.copyfile(src, os.path.join(mv1, 'x.nup'))
+        dmv = os.path.join(t, 'dump-mv')
+        r1 = subprocess.run([PY, NUP, os.path.join(mv1, 'x.nup'), dmv], capture_output=True, text=True, env=env)
+        mts = {p: os.stat(os.path.join(dmv, p)).st_mtime_ns for p in ('base/romfs.nupmap', 'updates/131072/romfs.nupmap')}
+        shutil.move(os.path.join(mv1, 'x.nup'), os.path.join(mv2, 'x.nup')); shutil.rmtree(mv1)
+        r2 = subprocess.run([PY, NUP, os.path.join(mv2, 'x.nup'), dmv], capture_output=True, text=True, env=env)
+        cols = {l.split('\t')[2] for p in mts for l in open(os.path.join(dmv, p), encoding='utf-8') if l.strip()}
+        chk('⑪ 容器挪了位置再展开：复用、清单指回新位置、清单修改时间不变',
+            (r1.returncode, r2.returncode, 'NUP 没变' in r2.stdout, cols, {p: os.stat(os.path.join(dmv, p)).st_mtime_ns for p in mts}),
+            (0, 0, True, {os.path.join(os.path.abspath(mv2), 'x.nup')}, mts))
+        xmv = os.path.join(t, 'extract-mv')
+        r3 = subprocess.run([PY, DUMP, dmv, xmv], capture_output=True, text=True, env=dict(env, S2A_NX_UNPACK=NXU))
+        chk('⑪ 容器挪了位置：整理成解包目录建出镜像', (r3.returncode, os.path.isfile(os.path.join(xmv, 'romfs.std'))), (0, True))
         # 容器里更新的 romfs 文件 a.bin（原样存，内容 upd-a）坏一个字节：镜像形态照常出（维护者 11-17）
         bad_src = os.path.join(t, 'bad-img.nup')
         body = bytearray(rd(src))
