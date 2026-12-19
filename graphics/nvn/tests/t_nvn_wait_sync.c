@@ -8,7 +8,7 @@
 #undef main
 
 static int wait_calls;
-static uint64_t fail_on_wait, first_failed;
+static uint64_t fail_on_wait;
 static int wait_error = NVN_GPU_E_FAILED;
 static int stage_readback;
 int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) { (void)c; return stage_readback; }
@@ -23,11 +23,11 @@ nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t ns, nvn_gpu_err *err) {
     if (v <= g_fdone) return (nvn_gpu_rc){NVN_GPU_OK};
     if (ns && fail_on_wait == v) {
         // 后端先发布失败值，再执行一次失败回调，最后唤醒正在等的调用者。
-        first_failed = v;
+        g_fake_failed = v;
         fail_on_wait = 0;
         fake_complete(NVN_GPU_DONE_FAILED);
     }
-    if (first_failed && v >= first_failed) return (nvn_gpu_rc){wait_error};
+    if (g_fake_failed && v >= g_fake_failed) return (nvn_gpu_rc){wait_error};
     return fixture_fence_wait(v, ns, err);
 }
 static void put_sync(stream *s, uint32_t op, const sync_t *sync) {
@@ -99,12 +99,13 @@ static void wait_failed_submission(void) {
     CHECK(sync_published(&sync, &f) && f > completed);
     fail_on_wait = f;
     CHECK(nvn_be_wait(f, 0) == 0);
-    CHECK(nvn_be_wait(f, 1000) == 1);
-    CHECK(first_failed == f && event == 19);
-    CHECK(nvn_be_wait(f, 0) == 1);
-    CHECK(rp_fence_done(f));
+    // 失败回调完成了清理，等待仍然失败；此前成功的栅栏不受影响。
+    CHECK(!nvn_be_wait(f, UINT64_MAX));
+    CHECK(g_fake_failed == f && event == 19);
+    CHECK(!nvn_be_wait(f, 0));
+    CHECK(!rp_fence_done(f));
     CHECK(nvn_be_wait(completed, 0) == 1);
-    first_failed = 0;
+    g_fake_failed = 0;
 }
 static void wait_incomplete_readback(void) {
     const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
@@ -122,7 +123,7 @@ static void wait_incomplete_readback(void) {
     const int before = g_red_lines;
     fake_complete(NVN_GPU_DONE_OK);  // record 承诺 4 字节，回调故意不交付。
     CHECK(g_red_lines == before + 1 && strstr(g_last_red, "回写暂存"));
-    CHECK(rp_fence_done(fence) && nvn_be_wait(fence, 0) == 1);
+    CHECK(!rp_fence_done(fence) && !nvn_be_wait(fence, 0));
     CHECK(g_pmem[0] == 0x11 && rp_buf_gpu_write_pending(base, 4) == 0);
 
     volatile uint32_t event = 19;
@@ -134,12 +135,13 @@ static void wait_incomplete_readback(void) {
     memcpy(op + 12, &value, sizeof value);
     end(&later); submit1(&later); fake_complete(NVN_GPU_DONE_OK);
     CHECK(event == 19 && g_red_lines == before + 1);
-    CHECK(nvn_be_wait(nvn_be_last_fence(), 0) == 1);
+    CHECK(!rp_fence_done(nvn_be_last_fence()) && !nvn_be_wait(nvn_be_last_fence(), 0));
     nvn_be_pool_del(g_pmem);
     nvn_be_shutdown_session();
     stage_readback = 0;
     submit1(&later); fake_complete(NVN_GPU_DONE_OK);
     CHECK(event == 20 && g_red_lines == before + 1);
+    CHECK(rp_fence_done(nvn_be_last_fence()) && nvn_be_wait(nvn_be_last_fence(), 0));
 }
 int main(void) {
     wait_prior_submission(); wait_same_submission(); wait_invalid_or_external();
