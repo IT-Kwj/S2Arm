@@ -8,6 +8,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = ROOT / 'app/src/main/java'
+# 探针进程只防挂死：判红靠探针自己的有界等待（导入收尾每步 120 秒、回报 10 秒），给出具名原因。
+# 原先外层 20 秒比探针内部的等待还短，门禁机四槽并跑时 51 项那支被外层先掐断，只剩 TimeoutExpired（12-19 main 8d07bb8b8 先红后绿）。
+PROBE_HANG_GUARD = 600
 GAME_LIBRARY = JAVA / 'org/s2arm/android/GameLibrary.java'
 LIBRARY_ACTIVITY = JAVA / 'org/s2arm/android/LibraryActivity.java'
 
@@ -717,7 +720,7 @@ class GameLibraryImportTest(unittest.TestCase):
             return subprocess.run(
                 ['java', '-Djava.io.tmpdir=' + str(base), '-cp', str(base / 'classes'),
                  probe or ('org.s2arm.android.W2ImportProbe' if w2 else 'org.s2arm.android.ImportProbe'), str(base / 'data')],
-                capture_output=True, text=True, timeout=20)
+                capture_output=True, text=True, timeout=PROBE_HANG_GUARD)
 
     def test_player_launch_requests_notification_permission_once(self):
         result = self.run_contract(probe='org.s2arm.android.NotificationLaunchProbe')

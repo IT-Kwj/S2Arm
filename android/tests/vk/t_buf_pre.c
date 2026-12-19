@@ -226,12 +226,19 @@ static void tick(void) {
     nanosleep(&delay, NULL);
 }
 
+// 等后台线程的事件：到了立即返回，缺省最多等 30 秒。原先固定 200 × 10 毫秒 = 2 秒，门禁机四槽并跑时
+// 后台写清单会超过 2 秒，断言红在这里而不是负对照预期的那一条（12-19 main 5bfe35815 先红后绿）。
+// 正常路径不变慢；只有靠「等不到」判红的负对照会多等。
 static int wait_for(const _Atomic unsigned *value, unsigned count) {
-    for (int n = 0; n < 200; n++) {
+    struct timespec now, end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += 30;
+    for (;;) {
         if (atomic_load(value) >= count) return 1;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec)) return 0;
         tick();
     }
-    return 0;
 }
 
 static void readback(nvn_gpu_buf mirror) {
