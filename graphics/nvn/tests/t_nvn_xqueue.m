@@ -10,6 +10,8 @@
 //   ⑥ 保险：等一个永远没人发的信号 → 别的队列再提交 256 次后强制放行，停住的拷贝落地
 //   ⑦ 停住时的回放状态带到接着回放的那段：等待之前 BindProgram / SetRenderTargets 记下的 S / R 在接着回放时原样恢复（不被中间别的队列的提交改掉）
 //   ⑧ 状态里的顶点缓冲是已提交但停住的命令依赖：停住期间来宾 Finalize 内存池，接着回放仍能解析当时的缓冲；没在快照里的地址仍取不到
+//   ⑨ CPU 写的事件（马车世界）：A 等 C，B 后提交；CPU 等到 B 的栅栏才写 C → B 不排在 A 的等待后面（超时放行 0 次），A 在 CPU 写之后拷到 B 的值
+//   ⑩ 停在 CPU 写的事件上时被上屏 / QueueFinish 放行：GPU 上仍等这个事件（不抢跑），CPU 写后完成
 #include <stddef.h>
 #include <stdint.h>
 // 本夹具直接包含 nvn_mtl.m，不链宿主 dsh_miss.inc；#871 的网格源码缓存不在这些场景里，给可被真实现覆盖的弱桩。
@@ -155,7 +157,39 @@ int main(void) { @autoreleasepool {
     VERIFY(!holds_left && g_deferred.count == deferred0 + 1,
            "⑧ 生命周期收尾：暂停持有剩 %d（期望 0），池缓冲在最后一次回放之后进入延后释放 %ld 次（期望 1）",
            holds_left, (long)(g_deferred.count - deferred0));
+    // ⑨ CPU 写的事件（12-18 马车世界 D-MN9Q / D-V4D3）：游戏 CPU 清零事件 C；队列 A 提交「等 C=1 → 拷 D→Y」，队列 B 随后提交「填 D=0x66」并拿栅栏 fB；
+    //    CPU 先等 fB 完成再写 C=1（游戏看到别的队列的工作做完才写事件）。NVN 语义：两条队列并行，B 不排在 A 的等待后面，fB 自己完成；CPU 写 C 后 A 接着跑，拷到 B 填的值。
+    //    判据按计数和数据：超时放行 0 次、Y = 0x66（改前 A 在唯一的 Metal 队列上等票号，B 排在它后面：CPU 等 fB 一直等到超时放行，放行 1 次，A 先拷走旧值 Y = 0x55）
+    g_evw_timeout_ms = 3000;
+    uint8_t *Y = pool + 24576, *Y2 = pool + 28672; memset(D, 0x55, 4096); memset(Y, 0, 4096); memset(Y2, 0, 4096);
+    static volatile uint32_t C; C = 0; nvn_be_event_written(&C);   // 游戏 CPU 写过这个事件（nvnEventSignal 清零的后端路径）
+    static stream a9, b9; a9.n = b9.n = 0;
+    wait_eq(&a9, &C, 1); copy(&a9, D, Y, 4096); end(&a9);
+    fill(&b9, D, 4096, 0x66666666u); end(&b9);
+    uint64_t fo9 = g_evw_forced;
+    stream *va9[] = {&a9}, *vb9[] = {&b9};
+    submit(&QA, va9, 1); const uint64_t fB = submit(&QB, vb9, 1);
+    const int gotB = nvn_be_wait(fB, 5000000000ull);
+    const uint64_t forced_at_b = g_evw_forced - fo9;
+    C = 1; nvn_be_event_written(&C); if (nvn_be_xq_any()) nvn_be_xq_resume_ready();   // hle ev_signal 的写后两步（单线程，不取提交锁）
+    int ok9 = settle();
+    VERIFY(gotB && forced_at_b == 0, "⑨ CPU 写的事件：B 的栅栏不排在 A 的等待后面，完成 %d、CPU 等到它之前超时放行 %llu 次（期望 0，改前 1）", gotB, (unsigned long long)forced_at_b);
+    VERIFY(ok9 && Y[0] == 0x66 && Y[4095] == 0x66 && g_evw_forced == fo9, "⑨ CPU 写 C 之后 A 接着跑：Y = %#x（期望 0x66，改前 0x55），完成 %d，超时放行共 %llu 次（期望 0）", Y[0], ok9, (unsigned long long)(g_evw_forced - fo9));
+    // ⑩ 停在 CPU 写的事件上时 CPU 要这条队列的工作（上屏 / QueueFinish：nvn_be_xq_flush）：放行回放，但等待仍在 GPU 上守着（同改前），不让 A 抢在 CPU 写之前拷走
+    //    负对照窗口 300 ms 内 Y2 仍是 0；CPU 写 C2 后完成、Y2 = 0x77，超时放行 0 次
+    memset(D, 0x77, 4096);
+    static volatile uint32_t C2; C2 = 0; nvn_be_event_written(&C2);
+    static stream a10; a10.n = 0; wait_eq(&a10, &C2, 1); copy(&a10, D, Y2, 4096); end(&a10);
+    uint64_t fo10 = g_evw_forced;
+    stream *va10[] = {&a10}; submit(&QA, va10, 1);
+    nvn_be_xq_flush(&QA, "test ⑩ present");
+    const uint64_t f10 = nvn_be_last_fence(); const int early = nvn_be_wait(f10, 300000000ull);
+    const uint8_t y2_early = Y2[0];
+    C2 = 1; nvn_be_event_written(&C2); if (nvn_be_xq_any()) nvn_be_xq_resume_ready();
+    int ok10 = settle();
+    VERIFY(!early && y2_early == 0, "⑩ 放行回放后 GPU 仍守着 CPU 写的事件：300 ms 内完成 %d（期望 0）、Y2 = %#x（期望 0）", early, y2_early);
+    VERIFY(ok10 && Y2[0] == 0x77 && g_evw_forced == fo10, "⑩ CPU 写 C2 后完成 %d、Y2 = %#x（期望 0x77）、超时放行 %llu 次（期望 0）", ok10, Y2[0], (unsigned long long)(g_evw_forced - fo10));
     if (failures) { printf("✗ t_nvn_xqueue：%u 项里 %u 项不符\n", checks, failures); return 1; }
-    printf("✓ t_nvn_xqueue：%u 项全过（跨队列事件顺序：等待之后的命令排在满足它的信号之后；同队列后续提交排队；子列表 / 多句柄接着回放；欠着的栅栏；互等报红不死锁；保险放行；状态带过停住点及顶点缓冲寿命）\n", checks);
+    printf("✓ t_nvn_xqueue：%u 项全过（跨队列事件顺序：等待之后的命令排在满足它的信号之后；同队列后续提交排队；子列表 / 多句柄接着回放；欠着的栅栏；互等报红不死锁；保险放行；状态带过停住点及顶点缓冲寿命；CPU 写的事件也停队列、不让别的队列排在 GPU 等待后面）\n", checks);
     return 0;
 } }

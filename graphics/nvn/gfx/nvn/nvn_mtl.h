@@ -60,6 +60,8 @@ int nvn_be_xq_fence(void *q, void *sync);                       // QueueFenceSyn
 int nvn_be_xq_owed(const void *sync, void **q);                 // 这个同步对象的栅栏是否欠着（q = 欠它的队列）
 int nvn_be_xq_owed_wait(const void *sync, uint64_t ns);         // 等欠着的栅栏发布，最多 ns 纳秒；1 = 已发布
 void nvn_be_xq_wait_queue(void *q, void *owner);                // QueueWaitSync(q, 欠在 owner 上的栅栏)：q 之后的提交排在 owner 停住的工作后面
+int nvn_be_xq_any(void);                                        // 有没有停住 / 排着的队列（任意线程；nvnEventSignal 先看它，免得每次都取提交锁）
+void nvn_be_xq_resume_ready(void);                              // nvnEventSignal 之后（调用方持提交锁）：停在 CPU 写的事件上、现在满足了的队列接着回放
 
 #define NVN_FENCE_SOLO (1ull << 62)   // XQ2: a sync fence taken on an NVN queue that replays onto the second Metal queue; reached when that queue's work is (not everything before it)
 uint64_t nvn_be_queue_fence(void *q);                   // QueueFenceSync's value for queue q: the last fence, NVN_FENCE_SOLO-tagged when q's work is on the second Metal queue
