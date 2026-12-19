@@ -375,9 +375,10 @@ for t in t_lit.c t_wa.c t_inc.c t_man.c fixtures/data.c; do ck "⑯ graphics/m/t
 for t in graphics/m/tests/t_orphan.c graphics/n/tests/t_unreach.c graphics/m/tests/u_test.c; do ck "⑯ $t 报没接上" 'grep -Fq "$t 是 tests 目录下的 C" <<< "$o"'; done
 ck "⑯ 汇总行：扫 7 支、编到 3、声明 1、没接上 3" 'grep -Fq "扫 7 支，门禁走得到的构建编到 3、文件头声明 1、没接上 3" <<< "$o"'
 echo "【负对照开始】改前的扫描器（不看 C 源）跑同一个临时仓库：看不见没接上的 C 源"
-git -C "$H" show origin/main:tools/test_wired_lint.py > "$C/tools/test_wired_lint.py" 2> /dev/null && {
+# 改前的扫描器钉死在 C 源规则合入前的 main 提交（bfbd65c9e）：原先取 origin/main，规则合入后 origin/main 就是新扫描器、负对照必红
+git -C "$H" show bfbd65c9e05881f8ca74f85c8bc344059e793c30:tools/test_wired_lint.py > "$C/tools/test_wired_lint.py" 2> /dev/null && {
   o=$(fixture_lint "$C/tools/test_wired_lint.py" "$C" 2>&1)
-  ck "⑯ 负对照：改前的扫描器不报 t_orphan.c（说明新规则才拦得住）" '! grep -Fq "t_orphan.c" <<< "$o"'; } || echo "（取不到 origin/main 的旧扫描器，跳过负对照）"
+  ck "⑯ 负对照：改前的扫描器不报 t_orphan.c（说明新规则才拦得住）" '! grep -Fq "t_orphan.c" <<< "$o"'; } || echo "（取不到 bfbd65c9e 的旧扫描器（浅克隆），跳过负对照）"
 echo "【负对照结束】"
 
 [ $bad = 0 ] && echo "test_wired 单测全过" || { echo "$o" | head -20; echo "test_wired 单测有不通"; }
