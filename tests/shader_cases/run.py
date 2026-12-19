@@ -60,6 +60,9 @@ def float_b(s):
     if v&0xfff: raise ValueError('20-bit float immediate needs the low 12 bits zero: '+s)
     return 'i',(((v>>12)&0x7ffff)<<20)|((v>>31)<<56)
 
+RED_SIZE={'U32':0,'S32':1,'U64':2,'S64':5}
+RED_OP={'ADD':0,'MIN':1,'MAX':2,'INC':3,'DEC':4,'AND':5,'OR':6,'XOR':7}
+
 def encode(line):
     a=line.replace(',',' ').split(); op=a.pop(0)
     if op=='EXIT' and not a: return EXIT
@@ -222,6 +225,12 @@ def encode(line):
     if op in ('LDG32','STG32') and len(a)==3:
         off=int(a[2],0); assert 0<=off<1<<24
         return (0xeed4200000000000 if op=='LDG32' else 0xeedc200000000000)|(off<<20)|(7<<16)|(register(a[1])<<8)|register(a[0])
+    m=op.split('.')
+    if m[0]=='RED' and len(m)==4 and m[1]=='E' and m[2] in RED_OP and m[3] in RED_SIZE and len(a)==3:
+        # Maxwell RED (InstRed): Rb 7:0, Ra 15:8, size 22:20, op 25:23, imm20 47:28 (byte offset), .E bit 48. No destination.
+        srca=register(a[0]);imm=int(a[1],0);srcb=register(a[2])
+        assert 0<=imm<(1<<20),'RED imm20 out of range'
+        return 0xebf8000000000000|(1<<48)|(imm<<28)|(RED_OP[m[2]]<<23)|(RED_SIZE[m[3]]<<20)|(7<<16)|(srca<<8)|srcb
     raise ValueError('unsupported instruction: '+line)
 
 def compare(case_id, expected, actual):

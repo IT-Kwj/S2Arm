@@ -37,6 +37,8 @@ native-test-nvn_replay:
 	timeout 30 $(BUILD)/tests/t_nvn_replay --sync-reuse
 	timeout 30 $(BUILD)/tests/t_nvn_replay --sync-mid
 	timeout 30 $(BUILD)/tests/t_nvn_replay --lrw-readwait
+	@for mode in budget missing gland0 gland1 gland6 failed0 failed1 failed6; do timeout 30 $(BUILD)/tests/t_nvn_replay --sync-wait $$mode || exit 1; done
+	python3 graphics/nvn/tests/sync_wait_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
 	T_SYNC_MID=0 timeout 30 $(BUILD)/tests/t_nvn_replay --sync-mid
 	timeout 30 $(BUILD)/tests/t_nvn_replay --land-missing-write
 	T_VIEW_MEMO=0 timeout 30 $(BUILD)/tests/t_nvn_replay --ubo-dirty-split   # 数的是每笔绘制向后端取视图 / 采样器的次数：固定备忘关档（缺省开后备忘会接住一部分取用，次数不再是脏位拆分本身的读数）；备忘对不对由下面 T_VIEW_REUSE=2 整套逐次比对管
@@ -276,6 +278,12 @@ native-test-rp_state:
 	timeout 30 $(BUILD)/tests/t_rp_state
 	@echo '✓ t_rp_state：长期回放状态跨线程延续（换线程接手续提交仍见前一线程的绑定与计数）'
 TEST_TARGETS += native-test-rp_state
+
+# 默认档校验顶点属性与页界，并验证两处错误变异能命中各自的断言。
+.PHONY: native-test-replay_ranges
+native-test-replay_ranges:
+	python3 graphics/nvn/tests/replay_ranges_test.py
+TEST_TARGETS += native-test-replay_ranges
 
 # native-test-gw_cover：写回覆盖游标与整表扫描逐查询等价（rp_gw_cover.h）。单独一个目标：runtime/gate.sh 按 graphics/nvn/tests/t_*.c 认构建目标
 .PHONY: native-test-gw_cover

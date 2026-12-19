@@ -27,6 +27,7 @@ iOS 全量编译	Xcode
 单测 direct_resolution_assets_test	.NET 10 SDK,Xcode
 单测 maxwell_prmt_ir_test	.NET 10 SDK
 单测 maxwell_atomcas_ir_test	.NET 10 SDK
+单测 u64_atomic_ir_test	.NET 10 SDK
 单测 macos_native_input_test	Xcode
 单测 macos_web_page_test	Xcode
 单测 macos_pro_motion_test	Xcode

@@ -1585,10 +1585,13 @@ public class MainActivity extends Activity
             TouchLayout saved = touchLayouts.load();
             touchPad.setLayout(saved);
             if (saved != null) Log.i("S2Arm", "Touch layout: " + (touchLayouts.file().isFile()
-                ? touchLayouts.file().getName() : "preset " + saved.identifier));
+                ? touchLayouts.file().getName()
+                : touchLayouts.usesGlobalDefault() ? "default for all games " + saved.identifier
+                : "preset " + saved.identifier));
         } catch (java.io.IOException | IllegalArgumentException error) {
             // A damaged file must not take the pad away: built-in layout, and say so once.
-            Log.e("S2Arm", "Touch layout ignored (" + touchLayouts.file().getName() + "): " + error.getMessage());
+            Log.e("S2Arm", "Touch layout ignored (" + (touchLayouts.usesGlobalDefault()
+                ? touchLayouts.globalFile().getName() : touchLayouts.file().getName()) + "): " + error.getMessage());
             android.widget.Toast.makeText(this, R.string.touch_layout_load_failed,
                 android.widget.Toast.LENGTH_LONG).show();
             touchPad.setLayout(null);
@@ -1663,6 +1666,11 @@ public class MainActivity extends Activity
         actions.add(() -> { touchMode = padShown ? "off" : "on"; updateTouchPad(); });
         labels.add(getString(R.string.touch_menu_import)); actions.add(() -> pickTouchLayout(true));
         labels.add(getString(R.string.touch_menu_export)); actions.add(() -> pickTouchLayout(false));
+        if (touchLayouts.canFollowGlobal()) {
+            boolean follows = touchLayouts.followsGlobal();
+            labels.add(getString(follows ? R.string.touch_global_following : R.string.touch_global_own)); actions.add(null);
+            if (!follows) { labels.add(getString(R.string.touch_global_make)); actions.add(this::makeGlobalTouchDefault); }
+        }
         if (touchLayouts.file().isFile()) {
             labels.add(getString(R.string.touch_menu_restore_default)); actions.add(this::resetTouchLayout);
         }
@@ -2066,7 +2074,19 @@ public class MainActivity extends Activity
         } catch (java.io.IOException error) {
             Log.e("S2Arm", "Touch layout reset failed: " + error.getMessage());
         }
-        loadTouchLayout();   // the game's preset if it has one, else the built-in layout
+        loadTouchLayout();   // the shared default for all games, else the game's preset, else the built-in layout
+    }
+
+    /** 本款这份设为全部游戏的默认（#3252，同 iOS makeGlobalDefault）：本款随即改为跟随新的默认。 */
+    private void makeGlobalTouchDefault() {
+        try {
+            touchLayouts.makeGlobalDefault();
+            Log.i("S2Arm", "Touch layout made default for all games");
+            loadTouchLayout();
+        } catch (java.io.IOException | IllegalArgumentException error) {
+            Log.e("S2Arm", "Touch default not saved: " + error.getMessage());
+            android.widget.Toast.makeText(this, R.string.touch_global_not_saved, android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     private void updateTouchPad() {

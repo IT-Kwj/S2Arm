@@ -95,6 +95,12 @@ static int detect(char *why, size_t why_n) {
     return s2a_loader_source_guest_gl(&src, names, 4, w, why ? why_n : sizeof why_buf);
 }
 
+static int detect_vk(unsigned *skip, char *why, size_t why_n) {
+    static const char *const names[] = {"main", "subsdk0", "subsdk1", "sdk"};
+    struct s2a_loader_source src = {.context = NULL, .read = NULL, .release = NULL, .read_at = fake_read_at, .size = fake_size};
+    return s2a_loader_source_guest_vk(&src, names, 4, skip, why, why_n);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     char why[192];
@@ -184,7 +190,56 @@ int main(void) {
       free(body); }
     assert(detect(why, sizeof why) == 1); printf("ok chunk-carry (%s)\n", why);
 
+    // ---- Vulkan 客体判定（s2a_loader_source_guest_vk，#3328）：期望照 android/tools/vulkan_modules.py replaced_modules 手写 ----
+    unsigned skip;
+    // V1. 旧包典型：main 导入 vk*，subsdk1 是驱动（导出 vkGetInstanceProcAddr）→ Vulkan 款，跳过位图 = 1<<1
     reset();
-    puts("PASS guest_gl: 10 cases");
+    { add_module("main", (const char *const[]){"vkCreateInstance", "vkQueuePresentKHR"}, 2, NULL, 0, NULL, 0);
+      add_module("subsdk0", NULL, 0, (const char *const[]){"lua_pcall"}, 1, NULL, 0);
+      add_module("subsdk1", NULL, 0, (const char *const[]){"vkGetInstanceProcAddr", "vkCreateInstance"}, 2, NULL, 0);
+      add_module("sdk", NULL, 0, (const char *const[]){"nnMain"}, 1, NULL, 0); }
+    assert(detect_vk(&skip, why, sizeof why) == 1 && skip == 0x2u && strstr(why, "subsdk1")); printf("ok vk old pack (%s)\n", why);
+    // V2. ICD 名导出也算驱动
+    reset();
+    { add_module("main", (const char *const[]){"vkCreateDevice"}, 1, NULL, 0, NULL, 0);
+      add_module("subsdk0", NULL, 0, (const char *const[]){"vk_icdGetInstanceProcAddr"}, 1, NULL, 0);
+      add_module("subsdk1", NULL, 0, NULL, 0, NULL, 0); add_module("sdk", NULL, 0, NULL, 0, NULL, 0); }
+    assert(detect_vk(&skip, why, sizeof why) == 1 && skip == 0x1u); printf("ok vk icd (%s)\n", why);
+    // V3. main 同时导入 nvn → 不是 Vulkan 款
+    reset();
+    { add_module("main", (const char *const[]){"vkCreateInstance", "nvnBootstrapLoader"}, 2, NULL, 0, NULL, 0);
+      add_module("subsdk0", NULL, 0, NULL, 0, NULL, 0);
+      add_module("subsdk1", NULL, 0, (const char *const[]){"vkGetInstanceProcAddr"}, 1, NULL, 0);
+      add_module("sdk", NULL, 0, NULL, 0, NULL, 0); }
+    assert(detect_vk(&skip, why, sizeof why) == 0 && skip == 0); puts("ok vk+nvn rejected");
+    // V4. main 导入 egl → 不是
+    reset();
+    { add_module("main", (const char *const[]){"vkCreateInstance", "eglGetDisplay"}, 2, NULL, 0, NULL, 0);
+      add_module("subsdk0", NULL, 0, NULL, 0, NULL, 0); add_module("subsdk1", NULL, 0, NULL, 0, NULL, 0);
+      add_module("sdk", NULL, 0, NULL, 0, NULL, 0); }
+    assert(detect_vk(&skip, why, sizeof why) == 0); puts("ok vk+egl rejected");
+    // V5. 纯 NVN 款（main 不导入 vk*）→ 不是
+    reset();
+    { add_module("main", (const char *const[]){"nvnBootstrapLoader"}, 1, NULL, 0, NULL, 0);
+      add_module("subsdk0", NULL, 0, NULL, 0, NULL, 0); add_module("subsdk1", NULL, 0, NULL, 0, NULL, 0);
+      add_module("sdk", NULL, 0, (const char *const[]){"nvnBootstrapLoader"}, 1, NULL, 0); }
+    assert(detect_vk(&skip, why, sizeof why) == 0); puts("ok nvn not vk");
+    // V6. 驱动兼带非图形功能：sdk 导入 drv_helper、只有驱动导出 → 不成立（不能整块换掉），原因点名
+    reset();
+    { add_module("main", (const char *const[]){"vkCreateInstance"}, 1, NULL, 0, NULL, 0);
+      add_module("subsdk0", NULL, 0, NULL, 0, NULL, 0);
+      add_module("subsdk1", NULL, 0, (const char *const[]){"vkGetInstanceProcAddr", "drv_helper"}, 2, NULL, 0);
+      add_module("sdk", (const char *const[]){"drv_helper"}, 1, NULL, 0, NULL, 0); }
+    assert(detect_vk(&skip, why, sizeof why) == 0 && strstr(why, "drv_helper")); printf("ok vk driver closure (%s)\n", why);
+    // V7. 同一 helper 留下的模块也导出 → 仍成立
+    reset();
+    { add_module("main", (const char *const[]){"vkCreateInstance"}, 1, NULL, 0, NULL, 0);
+      add_module("subsdk0", NULL, 0, (const char *const[]){"drv_helper"}, 1, NULL, 0);
+      add_module("subsdk1", NULL, 0, (const char *const[]){"vkGetInstanceProcAddr", "drv_helper"}, 2, NULL, 0);
+      add_module("sdk", (const char *const[]){"drv_helper"}, 1, NULL, 0, NULL, 0); }
+    assert(detect_vk(&skip, why, sizeof why) == 1 && skip == 0x2u); printf("ok vk helper kept (%s)\n", why);
+
+    reset();
+    puts("PASS guest_gl: 10 cases + guest_vk: 7 cases");
     return 0;
 }

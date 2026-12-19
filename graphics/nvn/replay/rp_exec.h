@@ -262,6 +262,8 @@ void rp_exec_dump_ops(char *b, size_t n);   // 逐命令类型耗时前几名（
 void rp_lrw_note(uint64_t addr, uint64_t len);   // 回写读时等（开关 nvk_lwb_readwait，缺省关）：线性回写已编进这次提交时调（提交线程，rp_res.c）
 void rp_lrw_present(void);   // 回写读时等：上屏之后调，每 600 帧一行读数（开关关时直接返回）
 #ifdef S2A_TEST_LRW
+extern uint64_t rp_test_wait_now;   // 非零时用虚拟时钟校验各次等待的剩余预算
+uint64_t rp_test_lag6_release(void);
 uint64_t rp_test_lrw_wait_n(void);   // 放行前因线性回写落地等的次数（不保护的那几类）
 uint64_t rp_test_fx_wait_n(void);    // 放行前因事件 / 计数器 / 遮挡 / 显卡写缓冲等的次数
 uint64_t rp_test_fx_ring_ovf_n(void);// 环溢出保守等的次数

@@ -318,6 +318,8 @@ void s2a_frame_log_present_timed(uint64_t acquire_ns, uint64_t present_ns) __att
 //   上一次出图返回标记生产起点。这次出图前更新目标，接受呈现后按同一帧号登记 CPU 工作。
 //   图形会话等对应呈现段 GPU 完成才上报端到端工作。没有显示面时关会话。
 //   序号独立计（不借票号：票号在出图锁里发，ADPF 不该在出图锁里调）。弱引用：回放核心宿主单测与鸿蒙不链 ADPF，地址为空就不调。
+// 弱链接[replay]：s2a_gpu_turbo_present
+void s2a_gpu_turbo_present(uint64_t period_ns) __attribute__((weak));
 // 弱链接[replay]：s2a_adpf_work_begin
 void s2a_adpf_work_begin(uint64_t seq) __attribute__((weak));
 // 弱链接[replay]：s2a_adpf_frame_end
@@ -500,6 +502,11 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
     nvn_gpu_view_release(v);   // 录完就放：后端段按引用保活到段完成
     if (nvn_gpu_ok(r)) {
         *accepted = 1;
+        // 主呈现每次成功只登记一次。首帧没有 ADPF 序号，诊断复制帧不计。
+        if (s2a_gpu_turbo_present) {
+            double ns = period_s * 1e9;
+            s2a_gpu_turbo_present(ns > 0 && ns < 9.0e18 ? (uint64_t)(ns + 0.5) : 0);
+        }
         if (s2a_direct_diag_frame) s2a_direct_diag_frame();
         if (s2a_frame_log_present_timed) s2a_frame_log_present_timed(acquire_ns, present_ns);
         if (rp_shader_live_compile_take) {

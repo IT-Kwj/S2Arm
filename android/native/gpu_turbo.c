@@ -80,20 +80,15 @@ static pthread_cond_t cv;
 static int cv_ready, started, joining, exited, cv_clock;
 static pthread_t thr;
 static _Atomic int g_fg, g_surface, g_stop, g_kick;
-static _Atomic uint64_t g_frames;
 #ifdef S2A_GPU_TURBO_TEST
-static _Atomic uint64_t g_ticks;
-static _Atomic uint64_t g_last_tick_ns;
+static _Atomic uint64_t g_ticks, g_last_tick_ns;
 #endif
-static _Atomic uint64_t g_last_frame_ns;                 // 上一帧的时刻；0 = 没有（起局 / 前后台切换后第一帧不计间隔）
 static _Atomic unsigned g_hist[S2A_TURBO_NBUCKET];       // 帧间隔直方图，监控线程每 5 秒取走
 
-// 每帧一次（present 线程）：帧计数 + 与上一帧的间隔进直方图。零间隔（同一纳秒）不计。
-void s2a_android_frame_note(void) {
-    atomic_fetch_add_explicit(&g_frames, 1, memory_order_relaxed);
-    const uint64_t now = now_ns();
-    const uint64_t prev = atomic_exchange_explicit(&g_last_frame_ns, now, memory_order_relaxed);
-    if (prev && now > prev) atomic_fetch_add_explicit(&g_hist[s2a_turbo_bucket(now - prev)], 1, memory_order_relaxed);
+void s2a_gpu_turbo_present(uint64_t period_ns) {
+    if (atomic_load(&g_stop) || !atomic_load(&g_fg) || !atomic_load(&g_surface)) return;
+    uint64_t dt = s2a_android_session_frame(period_ns, now_ns());
+    if (dt) atomic_fetch_add_explicit(&g_hist[s2a_turbo_bucket(dt)], 1, memory_order_relaxed);
 }
 
 static const char *mode_name(int m) { return m == S2A_TURBO_OFF ? "off" : m == S2A_TURBO_ALWAYS ? "always" : "auto"; }
@@ -101,6 +96,8 @@ static const char *why_text(int why) {
     switch (why) {
     case S2A_TURBO_WHY_GATE: return "门关了";
     case S2A_TURBO_WHY_MODE: return "开关改了";
+    case S2A_TURBO_WHY_CALM: return "收益确认后稳态10s自动节能释放";
+    case S2A_TURBO_WHY_PERIOD: return "目标周期变化";
     case S2A_TURBO_WHY_DONE: return "帧率到了目标";
     case S2A_TURBO_WHY_IDLE: return "没在出图";
     case S2A_TURBO_WHY_CAP_DROP: return "系统在压上限";
@@ -249,7 +246,7 @@ static void *gpu_turbo_main(void *arg) {
     struct s2a_turbo_state state;
     s2a_turbo_reset_all(&state);
     struct gq_src gq = {0};
-    int active = 0, unavailable = 0, calm_wins = 0, kick = atomic_load(&g_kick);
+    int active = 0, unavailable = 0, kick = atomic_load(&g_kick);
     uint64_t next_tick = 0, next_stat = 0, stat_ns = 0;
     uint64_t stat_proc = 0, stat_thread = 0, stat_fw = 0, stat_ft = 0;
     while (!atomic_load(&g_stop)) {
@@ -259,12 +256,13 @@ static void *gpu_turbo_main(void *arg) {
         if (now >= next_tick) {
             gq_poll(&gq, now);
             const int idle_now = s2a_idle_is_active();
+            const struct s2a_present_progress p = s2a_android_session_progress();
             const struct s2a_turbo_in in = {
                 .now_ns = now,
-                .frames = atomic_load_explicit(&g_frames, memory_order_relaxed),
-                .period_ns = idle_now ? 33333333ULL : s2a_android_session_period_ns(),
-                .mode = (unavailable || idle_now) ? S2A_TURBO_OFF : read_gpu_mode(),
-                .foreground = atomic_load(&g_fg), .surface = atomic_load(&g_surface), .stopped = atomic_load(&g_stop),
+                .frames = p.frames, .changes = p.changes,
+                .period_ns = p.period_ns,
+                .mode = unavailable ? S2A_TURBO_OFF : read_gpu_mode(),
+                .foreground = !idle_now && atomic_load(&g_fg), .surface = atomic_load(&g_surface), .stopped = atomic_load(&g_stop),
                 .fq_work = gq.work, .fq_time = gq.time, .max_khz = gq.max_khz,
             };
             const int want = s2a_turbo_step(&state, &in);
@@ -305,23 +303,6 @@ static void *gpu_turbo_main(void *arg) {
                     if (gq.time > stat_ft && gq.work >= stat_fw)
                         win.avg_khz = (uint32_t)((gq.work - stat_fw) / (gq.time - stat_ft));
                     log_window(&win);
-                    unsigned slow_cnt = hist[2] + hist[3] + hist[4] + hist[5] + hist[6] + hist[7];
-                    if (active && in.mode == S2A_TURBO_AUTO) {
-                        if (slow_cnt == 0) {
-                            if (++calm_wins >= 2) {
-                                if (!gpu_turbo_set(0)) {
-                                    active = 0;
-                                    calm_wins = 0;
-                                    s2a_turbo_reset_all(&state);
-                                    turbo_log("GPU 锁频关 原因=稳态0慢帧10s自动节能释放");
-                                }
-                            }
-                        } else {
-                            calm_wins = 0;
-                        }
-                    } else {
-                        calm_wins = 0;
-                    }
                 }
                 stat_ns = now;
                 next_stat = now + S2A_TURBO_STAT_NS;
@@ -353,8 +334,8 @@ static void ensure_cv_locked(void) {
 
 static void lifecycle_changed_locked(void) {
     atomic_fetch_add_explicit(&g_kick, 1, memory_order_relaxed);
-    atomic_store_explicit(&g_last_frame_ns, 0, memory_order_relaxed);   // 前后台 / 显示面变化后的第一帧不计间隔（那一段不是游戏在出图）
-    s2a_present_fps_reset();                                            // 上屏帧率行同理：没满的窗口丢掉（present_fps.c）
+    s2a_android_session_period_pause();
+    s2a_present_fps_reset();   // 前后台或显示面变化时丢掉未满的上屏帧率窗口。
     if (!started && !atomic_load(&g_stop) && atomic_load(&g_fg) && atomic_load(&g_surface)) {
         if (pthread_create(&thr, NULL, gpu_turbo_main, NULL) == 0) started = 1;
         else turbo_log("监控线程起不来，本局不锁频");
@@ -364,12 +345,12 @@ static void lifecycle_changed_locked(void) {
 
 void s2a_gpu_turbo_set_foreground(int foreground) {
     pthread_mutex_lock(&mu); ensure_cv_locked();
-    atomic_store(&g_fg, !!foreground); lifecycle_changed_locked();
+    if (atomic_exchange(&g_fg, !!foreground) != !!foreground) lifecycle_changed_locked();
     pthread_mutex_unlock(&mu);
 }
 void s2a_gpu_turbo_set_surface(int present) {
     pthread_mutex_lock(&mu); ensure_cv_locked();
-    atomic_store(&g_surface, !!present); lifecycle_changed_locked();
+    if (atomic_exchange(&g_surface, !!present) != !!present) lifecycle_changed_locked();
     pthread_mutex_unlock(&mu);
 }
 // 停局：收线程并等它退出。并发的多个调用者都阻塞到线程真的退出为止（只有一个去 join）。
@@ -400,8 +381,8 @@ void s2a_gpu_turbo_test_reset(void) {
     pthread_mutex_lock(&mu);
     started = joining = exited = 0;
     atomic_store(&g_fg, 0); atomic_store(&g_surface, 0); atomic_store(&g_stop, 0);
-    atomic_store(&g_kick, 0); atomic_store(&g_frames, 0); atomic_store(&g_ticks, 0);
-    atomic_store(&g_last_frame_ns, 0); atomic_store(&g_last_tick_ns, 0);
+    atomic_store(&g_kick, 0); atomic_store(&g_ticks, 0);
+    atomic_store(&g_last_tick_ns, 0);
     for (int i = 0; i < S2A_TURBO_NBUCKET; i++) atomic_store(&g_hist[i], 0);
     pthread_mutex_unlock(&mu);
 }

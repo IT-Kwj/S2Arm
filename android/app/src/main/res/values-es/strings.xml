@@ -171,6 +171,10 @@
     <string name="warm_first">\u0020+ %d de primer uso</string>
     <string name="touch_menu_edit_positions">Editar posición de los botones</string>
     <string name="touch_menu_restore_default">Restaurar disposición predeterminada</string>
+    <string name="touch_global_following">Este juego: usa el diseño predeterminado de todos los juegos</string>
+    <string name="touch_global_own">Este juego: su propio diseño</string>
+    <string name="touch_global_make">Predeterminado para todos los juegos</string>
+    <string name="touch_global_not_saved">No se guardó el diseño predeterminado</string>
     <string name="touch_menu_show_pad">Mostrar botones en pantalla</string>
     <string name="touch_menu_hide_pad">Ocultar botones en pantalla</string>
     <string name="touch_passthrough_on">Toque directo al juego: activado (toca para desactivar)</string>

@@ -171,10 +171,7 @@ int s2a_gfx_mode(void) {
 }
 // The selection is frozen before relocation; until then the mode is not settled (direct_prompt.c waits on it).
 int s2a_gfx_mode_settled(void) { return s2a_direct_selection_current() != NULL; }
-// hle_nvn.c reports each present to Android's GPU-turbo controller (android/native/gpu_turbo.c); OHOS has no
-// KGSL turbo, the system schedules from QoS / Game Service Kit hints (host/performance_ohos.cpp).
-void s2a_android_frame_note(void) {}
-// hle_nvn.c 的上屏帧率行（android/native/present_fps.c）：鸿蒙读数走回放层分时行，这里空桩
+// rp_present.c 的上屏帧率行（android/native/present_fps.c）：鸿蒙读数走回放层分时行，这里空桩
 void s2a_present_fps_note(int path) { (void)path; }
 
 // The shared NVN frontend's bootstrap (hle_nvn.c HLE_FORCE); NULL when the frontend is not linked.

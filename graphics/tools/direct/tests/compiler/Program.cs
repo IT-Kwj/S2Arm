@@ -1127,6 +1127,29 @@ internal static unsafe class Program
                   "real compile: FMNMX emits GLSL NMin / NMax, no FMin / FMax (GLSL ops " + string.Join(",", ops) + ")");
         }
 
+        // #2750：Maxwell 64 位归约 RED.E.ADD.U64 不再拒编。LDC.64 R0:R1 = c0[0x510]（片元存储缓冲 0 地址）、
+        //   RED.E.ADD.U64 [R0:R1], R2:R3，两字落到存储缓冲的两个 32 位 OpAtomicIAdd。
+        {
+            ulong ldc64 = 0xEF9500000007FF00UL | (0x510UL << 20);
+            ulong red64 = 0xEBF8000000000000UL | (7UL << 16) | (2UL << 20) | 2UL | (1UL << 48);
+            byte[] fsRed64 = Guest(true, new[] { ldc64, red64, Fadd32i(0, 1f), Fadd32i(1, 0f), Fadd32i(2, 0f), Fadd32i(3, 1f) });
+            try
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "red-u64",
+                    Guest(false, new[] { Ald4(0), Ast4Pos(0) }), fsRed64, fsCbUse: 1)));
+                byte[] spv = doc.RootElement.GetProperty("content").GetProperty("stages")[1].GetProperty("spirv").GetBytesFromBase64();
+                uint[] words = MemoryMarshal.Cast<byte, uint>(spv).ToArray();
+                int addAtomics = 0;
+                for (int i = 5; i < words.Length && (words[i] >> 16) != 0; i += (int)(words[i] >> 16))
+                    if ((words[i] & 0xffff) == 234) addAtomics++;   // OpAtomicIAdd
+                Check(addAtomics == 2, "real compile: Maxwell RED.E.ADD.U64 emits two OpAtomicIAdd, got " + addAtomics);
+            }
+            catch (Exception e)
+            {
+                Check(false, "real compile: Maxwell RED.E.ADD.U64 rejected: " + e.Message);
+            }
+        }
+
         // Switch 2（NVN2）程序：控制段是 NVN2 的（魔数 0x98761234、版本 0xc9、0xd8 字节）时现编器开 Ampere 前端，答三个 Ampere 查询、计算阶段按 NVN2 控制段核线程组。
         //   机器码按公开编码手写（同 tests/ampere_isa/cases.py：NAK sm70_encode.rs 字段，128 位指令），期望值不跑被测实现就能写出：
         //   片元四条 MOV 立即数写出的位型必须作为常量出现在片元 SPIR-V 里；计算阶段读 c[0] 驱动常量时 c0 布局按控制段字节逐项手算。

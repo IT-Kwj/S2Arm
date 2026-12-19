@@ -14,12 +14,13 @@ enum { S2A_TURBO_OFF = 0, S2A_TURBO_ALWAYS = 1, S2A_TURBO_AUTO = 2 };
 #define S2A_TURBO_WINDOW_NS     1000000000ull    // 量帧窗口
 #define S2A_TURBO_ENTER_WINDOWS  3               // 连续几个慢窗口才锁频（也是「近几个窗口」的窗口数）
 #define S2A_TURBO_IDLE_WINDOWS   5               // 锁频中连续几个空窗口（一帧未出）就松开
-#define S2A_TURBO_HOLD_MIN_NS   60000000000ull   // 锁频至少保持多久才允许按「不慢了」松开
+#define S2A_TURBO_HOLD_MIN_NS   60000000000ull   // 未达稳态提前释放条件时的最短保持时长
 #define S2A_TURBO_HOLD_MAX_NS  600000000000ull   // 反复被打回时保持时间翻倍的封顶
 #define S2A_TURBO_REARM_NS     120000000000ull   // 松开后多久之内再慢回来算「反复」
 // 慢 = 窗口内实际帧率 < 目标帧率的 9/10
 #define S2A_TURBO_LATE_NUM 9
 #define S2A_TURBO_LATE_DEN 10
+#define S2A_TURBO_CALM_NS 10000000000ull       // 收益确认后连续达标 10 秒
 #define S2A_TURBO_CEIL_PERMILLE      950         // 均频 ≥ 上限的 95% = 已顶在上限
 #define S2A_TURBO_CAP_DROP_PERMILLE  950         // 上限 < 锁频前的 95% = 系统在压上限
 #define S2A_TURBO_CAP_DROP_WINDOWS   2           // 连续几个窗口都被压才算（单窗口抖动不算）
@@ -30,14 +31,16 @@ enum { S2A_TURBO_OFF = 0, S2A_TURBO_ALWAYS = 1, S2A_TURBO_AUTO = 2 };
 #define S2A_TURBO_NOGAIN_BACKOFF_MAX_NS 600000000000ull    // 连着没有收益：每次翻倍，封顶
 
 enum { S2A_TURBO_WHY_NONE = 0, S2A_TURBO_WHY_GATE, S2A_TURBO_WHY_MODE, S2A_TURBO_WHY_DONE,
-       S2A_TURBO_WHY_IDLE, S2A_TURBO_WHY_CAP_DROP, S2A_TURBO_WHY_NO_GAIN };
+       S2A_TURBO_WHY_IDLE, S2A_TURBO_WHY_CAP_DROP, S2A_TURBO_WHY_NO_GAIN,
+       S2A_TURBO_WHY_PERIOD, S2A_TURBO_WHY_CALM };
 enum { S2A_TURBO_BLOCK_NONE = 0, S2A_TURBO_BLOCK_CEILING, S2A_TURBO_BLOCK_LATCHED, S2A_TURBO_BLOCK_BACKOFF };
 enum { S2A_TURBO_BENCH_OFF = 0, S2A_TURBO_BENCH_SETTLE, S2A_TURBO_BENCH_MEASURE, S2A_TURBO_BENCH_DONE };
 
 struct s2a_turbo_in {
     uint64_t now_ns;       // 单调时钟
     uint64_t frames;       // 累计上屏帧数（只增；无符号回绕按差值算）
-    uint64_t period_ns;    // 游戏登记的目标出图周期，0 = 还没登记
+    uint64_t period_ns;    // 确认的目标出图周期，0 = 还没登记或无限制
+    uint64_t changes;      // 已接受的请求档变化计数，识别同一窗口内的往返切档
     int mode;              // S2A_TURBO_*
     int foreground, surface, stopped;
     // GPU的实际频率：「频率(kHz) × 时间」与「时间」两个累计量（只增，时间单位任意但两者一致）；
@@ -57,6 +60,7 @@ struct s2a_turbo_state {
     int active;
     int forced;                        // 当前的「锁频」来自常开模式
     int win_valid;
+    uint64_t target_ns, win_changes, calm_ns;
     int late_run, idle_run;            // 连续慢窗口数 / 锁频中连续空窗口数
     uint64_t win_ns, win_frames;       // 当前窗口的起点时刻与起点处的累计帧数
     uint64_t win_fw, win_ft;           // 当前窗口起点处的累计频率时间 / 时间
@@ -84,8 +88,10 @@ static inline void s2a_turbo_reset_all(struct s2a_turbo_state *st) { memset(st, 
 // 一段判定 / 一次锁频的状态清零，「本局不再出手」与暂缓留着（门开关、前后台切换不洗掉它们）
 static inline void s2a_turbo_reset_run(struct s2a_turbo_state *st) {
     const int latched = st->latched;
+    const uint64_t target = st->target_ns;
     const uint64_t until = st->nogain_until_ns, backoff = st->nogain_backoff_ns;
     memset(st, 0, sizeof *st);
+    st->target_ns = target;
     st->latched = latched; st->nogain_until_ns = until; st->nogain_backoff_ns = backoff;
 }
 
@@ -94,6 +100,7 @@ static inline int s2a_turbo_gate_ok(const struct s2a_turbo_in *in) {
 }
 
 static inline void s2a_turbo_open_window(struct s2a_turbo_state *st, const struct s2a_turbo_in *in) {
+    st->win_changes = in->changes;
     st->win_ns = in->now_ns; st->win_frames = in->frames; st->win_valid = 1;
     st->win_fw = in->fq_work; st->win_ft = in->fq_time;
 }
@@ -134,6 +141,7 @@ static inline uint64_t s2a_turbo_mfps(uint64_t df, uint64_t dt_ns) { return dt_n
 
 // 松开一次锁频（不洗掉窗口 / 环 / 本局的「不再出手」）
 static inline void s2a_turbo_release(struct s2a_turbo_state *st, int why) {
+    st->calm_ns = 0;
     st->active = 0; st->late_run = st->idle_run = 0; st->bench = S2A_TURBO_BENCH_OFF; st->drop_run = 0; st->why = why;
 }
 
@@ -155,7 +163,20 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         return 1;
     }
     if (st->forced) s2a_turbo_reset_run(st);                            // 从常开切回自适应：从零开始
+    // 没有目标就暂停，恢复原档时仍尊重退避。只有确认换了目标才丢弃旧档收益账。
+    if (!in->period_ns || (st->target_ns && st->target_ns != in->period_ns)) {
+        const int was = st->active;
+        s2a_turbo_reset_run(st);    // 保留系统压频保护
+        if (was) st->why = S2A_TURBO_WHY_PERIOD;
+        if (!in->period_ns) {
+            s2a_turbo_open_window(st, in);   // 首帧到来前只更新计数基线
+            return 0;
+        }
+        st->nogain_backoff_ns = st->nogain_until_ns = 0;
+    }
+    st->target_ns = in->period_ns;
     if (!st->win_valid || in->now_ns < st->win_ns) {   // 第一次，或时钟倒退：重开窗口，连续数不带过去
+        st->calm_ns = 0;
         st->late_run = st->idle_run = 0;               // （窗口环不用清：出手要连着 3 个新的慢窗口，环会被新窗口填满）
         if (st->active) st->since_ns = in->now_ns;
         // 暂缓到点的时刻是按旧时钟记的：时钟倒退后最多再等一个暂缓长度，不会被倒退的那一段拖长
@@ -177,6 +198,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         w.fw = in->fq_work - st->win_fw; w.ft = in->fq_time - st->win_ft;
     }
     w.cap = in->max_khz;
+    const int same_request = st->win_changes == in->changes;
     s2a_turbo_ring_push(st, &w);
     s2a_turbo_open_window(st, in);
 
@@ -235,6 +257,16 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
             }
             st->bench = S2A_TURBO_BENCH_DONE;
             st->nogain_backoff_ns = st->nogain_until_ns = 0;   // 量出收益了：之前攒的暂缓清零
+        }
+    } else if (st->bench == S2A_TURBO_BENCH_DONE) {
+        // 不复用日志的固定毫秒桶。超出一拍的监控空隙不补算成连续的完整窗口。
+        if (same_request && !idle && dt <= S2A_TURBO_WINDOW_NS + S2A_TURBO_TICK_NS &&
+            df * in->period_ns * 100 >= dt * 98)
+            st->calm_ns += dt;
+        else st->calm_ns = 0;
+        if (st->calm_ns >= S2A_TURBO_CALM_NS) {
+            s2a_turbo_release(st, S2A_TURBO_WHY_CALM);
+            return 0;
         }
     }
     if (in->now_ns - st->since_ns >= st->hold_ns) {

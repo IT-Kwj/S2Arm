@@ -1848,12 +1848,8 @@ static inline int nvk_gpl_eds_on(void) {
 }
 static _Atomic uint64_t g_lp_link_padded;
 static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接口对不上退回现编的份数（本局）
-// v26 的 64 位程序对象为 12560 字节。新增的普通程序固定开销只包括指针和阶段元数据。
-// 回放核心与 S2Harmony 合成一份后 13432 字节（原 12656）：内部分辨率的片元取图证明 rs_norm / rs_si 各 [3][128]（768）、
-//   选层折叠 layer_sel、顶点存储拆分 vac 指针。rs 两表按内联阶段数（3）开，细分阶段不占（读处只看片元阶段）。
-//   读扫描位图 5×2 的 64 位（80 字节）再加 88 字节：注册时一次算好，热路径只走置位项。
-//   存储访问预计算字段（sbo_ssbo_mask / sbo_ssbo_prew / 阶段与写标记）再加 24 字节，共 13544 字节。
-//   C1 落位零表（#2830）再加 296 字节，共 13840 字节。
+// 64 位程序对象的上限包含 C1 落位表、读扫描和存储访问事实。取图倍率证明只留片元阶段，
+//   省出的 512 字节容纳布局分组位图，不增加每份程序的内联开销。
 _Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13840, "rp_prog inline layout grew");
 static int lp_fixed_binding(const nvn_gpu_layout_ent *ent, const struct fd_stage *stage, int v2) {
     if (ent->count != 1) return 0;
@@ -2050,8 +2046,8 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
                     if (atomic_fetch_add(&said, 1) < 32) { char m[160]; snprintf(m, sizeof m, "内部分辨率 片元程序倍率表：%s（%d 项）", fs_exact ? "精确" : "不精确", fs_n); nvn_plat_log(NVN_PLAT_LOG_INFO, "rscale", m); }
                 }
                 static _Atomic int rs_lit = -1; if (rs_lit < 0) rs_lit = nvn_plat_flag("nvk_rs_lit", 0) != 0;   // 字面量不当结果号（spirv_sampler_use.h s2a_spirv_lit_word；缺省关）
-                if (s2a_spirv_sample_only_ex((const uint32_t *)fp.stage[st].spirv, fp.stage[st].spirv_bytes, (unsigned)b->set, (unsigned)b->binding, rs_lit)) e->prog.rs_norm[st][ni] = 1;
-                else if (fs_exact) for (int k = 0; k < fs_n; k++) if (fs_tab[k].set == b->set && fs_tab[k].binding == b->binding) { e->prog.rs_norm[st][ni] = 2; e->prog.rs_si[st][ni] = (uint8_t)fs_tab[k].index; break; }
+                if (s2a_spirv_sample_only_ex((const uint32_t *)fp.stage[st].spirv, fp.stage[st].spirv_bytes, (unsigned)b->set, (unsigned)b->binding, rs_lit)) e->prog.rs_norm[ni] = 1;
+                else if (fs_exact) for (int k = 0; k < fs_n; k++) if (fs_tab[k].set == b->set && fs_tab[k].binding == b->binding) { e->prog.rs_norm[ni] = 2; e->prog.rs_si[ni] = (uint8_t)fs_tab[k].index; break; }
             }
             // 图形阶段的存储图像（含 imageBuffer）：回放按着色器声明的目标 / 数值类 / 格式选视图（image_resolve / image_tbuf_resolve，同计算阶段 build_compute）；
             //   声明没解析出来（目标记录为 0）时回放照旧用贴图自己的格式

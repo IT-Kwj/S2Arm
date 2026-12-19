@@ -52,11 +52,18 @@ static int allocation_find(void *p,struct vk_allocation *out,int remove){
     }
     pthread_mutex_unlock(&allocation_mutex);return found;
 }
+// 本地分配（terminal=1：终止清场或宿主侧撤销窗口时驱动要的块）。客体线程上释放 / 重分配到它时同样本地处理。
+static _Atomic size_t local_live;   // 还没释放的本地块数：平时为 0，客体释放路径不必多查一遍出处
+static int allocation_is_local(void *p){
+    if(!p||!atomic_load_explicit(&local_live,memory_order_acquire))return 0;
+    struct vk_allocation record;
+    return allocation_find(p,&record,0) && record.terminal;
+}
 static void *terminal_allocate(size_t size,size_t alignment){
     if(alignment<sizeof(void *))alignment=sizeof(void *);
     if(alignment&(alignment-1))return NULL;
     void *p=NULL;if(posix_memalign(&p,alignment,size?size:1))return NULL;
-    allocation_remember(p,size,1);return p;
+    allocation_remember(p,size,1);atomic_fetch_add_explicit(&local_live,1,memory_order_acq_rel);return p;
 }
 static void terminal_free(void *p){
     if(!p)return;
@@ -66,7 +73,7 @@ static void terminal_free(void *p){
         fprintf(stderr,"[vk-direct] 终止清场：未知来源释放 %p\n",p);
         fatal("Vulkan terminal free has unknown provenance");
     }
-    if(record.terminal)free(p);
+    if(record.terminal){free(p);atomic_fetch_sub_explicit(&local_live,1,memory_order_acq_rel);}
     else atomic_fetch_add(&quarantined_frees,1); // guest heap stays mapped until _exit
 }
 static void *terminal_reallocate(void *p,size_t size,size_t alignment){

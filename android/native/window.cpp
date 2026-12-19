@@ -131,6 +131,9 @@ void AndroidWindow::set_foreground(bool foreground) {
 extern "C" void s2a_direct_vk_release_window(void) __attribute__((weak));
 // 后端保留窗口租约（呈现退休没有证明）时的具体原因；用于 surfaceDestroyed 的 tombstone。
 extern "C" const char *s2a_direct_vk_window_error(void) __attribute__((weak));
+// Vulkan 客体直连（direct_vk.c）：客体自己的 surface / 交换链不会因切后台销毁，客机此时也已冻结，
+// 由桥接层在这里拆宿主交换链并归还窗口；回前台客体下一次 acquire 时重建。返回 NULL = 已归还 / 没拿着窗口，否则是原因。
+extern "C" const char *s2a_android_vk_window_revoked(void) __attribute__((weak));
 
 
 std::string AndroidWindow::release() {
@@ -140,12 +143,14 @@ std::string AndroidWindow::release() {
     auto start = std::chrono::steady_clock::now();
     surface_offered_ = false;
     if (s2a_direct_vk_release_window) s2a_direct_vk_release_window();
+    const char *vk_guest_why = s2a_android_vk_window_revoked ? s2a_android_vk_window_revoked() : nullptr;
     int rc = s2a_wsi_revoke(lease_, kDeadlineMs);
     long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
     if (rc) {
         std::string why = "surfaceDestroyed: render thread still on the surface after " + std::to_string(ms) + " ms";
         if (s2a_direct_vk_window_error && s2a_direct_vk_window_error()[0])
             why += std::string(" (") + s2a_direct_vk_window_error() + ")";
+        if (vk_guest_why) why += std::string(" (") + vk_guest_why + ")";
         give_up(why);
     }
     return "Surface generation " + std::to_string(generation_) + " detached in " + std::to_string(ms) + " ms";

@@ -1,5 +1,5 @@
 // 首遇推演（12-04，开关 nvk_fu_peek，鸿蒙缺省 1）：rp_draw.c 末尾收进来编——配方推导要和真绘制用同一批函数
-//   （prim_shape / zero_attr_stream / draw_color_mask / draw_uses_ds / replay_pipe_desc / 失败表），不另抄一份。
+//   （prim_shape / vertex_plan_get / draw_color_mask / draw_uses_ds / replay_pipe_desc / 失败表），不另抄一份。
 // 问题：不可跳的首遇管线由回放线程当场建（rp_draw_pipe_async 的接手），一条 45–57 毫秒；驱动对混合 / 深度 / 顶点输入的变化整条重编，
 //   一帧里带新管线的往往一来好几条（真机三局：一帧 2–3 条 70 帧、4–8 条 67 帧、≥ 9 条 43 帧），逐条串行建，卡顿按条数叠加。
 // 做法：一帧第一次接手当场建之前，从回放此刻的这一条起往后走命令流（OP_CALL 的父列表 → 本次提交剩下的列表 → 队列里排着的提交），
@@ -147,11 +147,9 @@ static void pk_fetch_done(void *ctx, const struct rp_prog *pg) {   // [后台]�
     if (pg && !pg->layer_sel && !pg->is_compute) for (int i = 0; i < 32 && !have_id; i++) have_id = pg->identity[i] != 0;
     if (!pg) __atomic_fetch_add(&g_pkf_null, 1, __ATOMIC_RELAXED);
     if (have_id) {
-        uint32_t streams = 0, zattr = 0;
-        const int zs = zero_attr_stream(&j->S, pg, &streams, &zattr);
-        struct rp_vertex_decode dec;   // CPU 解码属性的合成流：同真绘制（cpu_decode_streams），管线键才一致
-        if (zs != -2 && cpu_decode_streams(&j->S, pg, zs, &dec) != UINT32_MAX) {
-            const nvn_gpu_pipe_desc pd = replay_pipe_desc(&j->S, pg, &j->rt, j->prim, j->quads, (int)zattr, zs, &dec, j->clip_neg1, draw_color_mask(&j->S, pg), j->colors, j->ds_att, 0, 1, NULL);
+        struct vertex_plan vp;
+        if (!vertex_plan_get(&j->S, pg, &vp)) {
+            const nvn_gpu_pipe_desc pd = replay_pipe_desc(&j->S, pg, &j->rt, j->prim, j->quads, (int)vp.zattr, vp.zstream, &vp.decoded, j->clip_neg1, draw_color_mask(&j->S, pg), j->colors, j->ds_att, 0, 1, NULL);
             nvn_gpu_pipe cached = NULL; int fresh = 0;
             if (nvn_vk_pipe_demand_kick_urgent(&pd, pg->identity, &cached, &fresh) == RP_FU_DEMAND_PENDING && fresh) {
                 __atomic_fetch_add(&g_pkf_kicked, 1, __ATOMIC_RELAXED);
@@ -216,15 +214,12 @@ static void pk_draw(struct pk_walk *k, const uint8_t *rec, op_hdr hd) {
         if (want_fetch && (pipe || (pr0 & RP_PEEK_SHAPE)) && k->fetches < PK_FETCH_MAX && rp_shader_peek_fetch) pk_fetch(k, &q, rt, p2, quads, colors, ds_att);
         return;
     }
-    uint32_t streams = 0, zattr = 0;
-    const int zs = zero_attr_stream(S, pg, &streams, &zattr);
     const uint32_t cwm = draw_color_mask(S, pg);
     const int pr = rp_pass_peek_draw(&k->pass, cwm, draw_uses_ds(S), rec, S->chmask.mask, &colors, &ds_att);
     if (!pipe && !((pr & RP_PEEK_OPENED) && (pr & RP_PEEK_SHAPE))) return;   // 回放这一笔不重取管线
-    if (zs == -2) return;
-    struct rp_vertex_decode dec;   // CPU 解码属性的合成流：同真绘制（cpu_decode_streams），管线键才一致
-    if (cpu_decode_streams(S, pg, zs, &dec) == UINT32_MAX) return;
-    const nvn_gpu_pipe_desc pd = replay_pipe_desc(S, pg, rt, p2, quads, (int)zattr, zs, &dec, !rp_depth_zero(), cwm, colors, ds_att, 0, 1, rec);
+    struct vertex_plan vp;
+    if (vertex_plan_get(S, pg, &vp)) return;
+    const nvn_gpu_pipe_desc pd = replay_pipe_desc(S, pg, rt, p2, quads, (int)vp.zattr, vp.zstream, &vp.decoded, !rp_depth_zero(), cwm, colors, ds_att, 0, 1, rec);
     if (rp_pfail_may_hit(&pd)) {   // 失败表里的 / 还在退避的：真绘制也不交后端，不推（只读，不记挡下）
         const rp_pfail_k fk = rp_pfail_key(&pd);
         if (nvn_hm_get(&g_pipe_bad, &fk) || nvn_hm_get(&g_pipe_retry, &fk)) return;

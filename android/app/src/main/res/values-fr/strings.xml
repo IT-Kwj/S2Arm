@@ -171,6 +171,10 @@
     <string name="warm_first">\u0020+ %d à la première utilisation</string>
     <string name="touch_menu_edit_positions">Modifier la position des boutons</string>
     <string name="touch_menu_restore_default">Rétablir la disposition par défaut</string>
+    <string name="touch_global_following">Ce jeu : disposition par défaut de tous les jeux</string>
+    <string name="touch_global_own">Ce jeu : sa propre disposition</string>
+    <string name="touch_global_make">Par défaut pour tous les jeux</string>
+    <string name="touch_global_not_saved">La disposition par défaut n\'a pas été enregistrée</string>
     <string name="touch_menu_show_pad">Afficher les boutons à l\'écran</string>
     <string name="touch_menu_hide_pad">Masquer les boutons à l\'écran</string>
     <string name="touch_passthrough_on">Toucher transmis au jeu : activé (touchez pour désactiver)</string>

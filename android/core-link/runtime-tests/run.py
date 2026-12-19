@@ -29,7 +29,7 @@ cases = ["invalid", "long-path", "window", "selfcheck", "signals", "writers-init
          "v2-invalid", "v2-generic", "v2-direct", "v2-direct-manual", "v2-leftover",
          "v2-frontend-missing", "v2-manual-direct-no-descriptor", "v2-bad-descriptor", "v2-manual-bad-descriptor",
          "v2-title-mismatch", "v2-manual-title-mismatch", "v2-closure-stale", "v2-closure-same", "v2-program",
-         "v2-source-gl", "v2-source-gl-direct"]
+         "v2-source-gl", "v2-source-gl-direct", "v2-source-vk-old", "v2-source-vk-old-direct"]
 results = []
 for case in cases:
     r = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=10)
@@ -67,6 +67,11 @@ for item in results:
     if item["case"] in ("v2-closure-same", "v2-closure-nostub") and "【红】graphics descriptor closure" in item["stderr"]:
         item["returncode"] = 1
         print(f"{item['case']}: FAIL (unexpected red line)")
+    # #3328：旧包按模块符号表认出 Vulkan 款要有一行具名日志写明改选原因（期望串手写）；其余例不许有
+    VK_LINE = "[s2a] graphics selection: 包里没有 direct-vulkan.txt（旧包），按模块符号表认出 Vulkan 款，改走 Vulkan 直连（fixture Vulkan guest: subsdk1）"
+    if (item["case"] in ("v2-source-vk-old", "v2-source-vk-old-direct")) != (VK_LINE in item["stderr"]):
+        item["returncode"] = 1
+        print(f"{item['case']}: FAIL (Vulkan-by-imports log line {'missing' if 'vk-old' in item['case'] else 'unexpected'})")
 (out / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
 if any(r["returncode"] for r in results):
     raise SystemExit(1)

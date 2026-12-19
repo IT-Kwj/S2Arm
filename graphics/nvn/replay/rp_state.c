@@ -186,6 +186,20 @@ static inline int state_copy_changed(void *dst, const void *src, size_t n) {
     return 1;
 }
 
+// 已经存的是规范格式。原字相同即可跳过；不同时 RGBX 和 RGB 仍可能等价。
+// 完整组一次比较 16 字节，尾部逐项读。数量已变或前面已有实变时，余下只转换和写入，
+// 不再比较旧状态（数量增加时新增项也没有有效的旧值）。
+static inline int attr_group(va_st *dst, const uint32_t *src, unsigned n, int changed) {
+    va_st at[4];
+    const size_t bytes = n * sizeof *at;
+    if (!changed && !memcmp(dst, src, bytes)) return 0;
+    memcpy(at, src, bytes);
+    for (unsigned i = 0; i < n; i++) at[i].fmt = nvn_vattr_fmt_canon(at[i].fmt);
+    changed = changed || memcmp(dst, at, bytes);
+    memcpy(dst, at, bytes);
+    return changed;
+}
+
 static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_t *chg, uint32_t op, const void *a, uint32_t size) {
     switch (op) {
         case OP_SCISSOR: if (!R->has_sc || memcmp(&R->sc, a, sizeof R->sc)) VERL(dyn);
@@ -222,9 +236,12 @@ static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_
             }
             return 1; }
         case OP_BIND_VATTR: {
-            const p_bind_vattr *b = a; va_st at[NVN_VATTR_MAX]; if (b->n < 0 || b->n > NVN_VATTR_MAX) return 1;
-            memcpy(at, b->st, 4 * (size_t)b->n); for (int i = 0; i < b->n; i++) at[i].fmt = nvn_vattr_fmt_canon(at[i].fmt);
-            if (S->nattr != b->n || memcmp(S->attr, at, 4 * (size_t)b->n)) { memcpy(S->attr, at, 4 * (size_t)b->n); S->nattr = b->n; PSO_DIRTY(); VERL(vbuf); }
+            const p_bind_vattr *b = a;
+            if ((unsigned)b->n > NVN_VATTR_MAX) return 1;
+            int changed = S->nattr != b->n, i = 0;
+            for (; i + 4 <= b->n; i += 4) changed = attr_group(&S->attr[i], &b->st[i], 4, changed);
+            for (; i < b->n; i++) changed = attr_group(&S->attr[i], &b->st[i], 1, changed);
+            if (changed) { S->nattr = b->n; PSO_DIRTY(); VERL(vbuf); }
             return 1; }
         case OP_BIND_VSTREAM: {
             const p_bind_vstream *b = a;

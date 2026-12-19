@@ -4,7 +4,8 @@
 # 门禁间接：android/tests/vk/run.sh 默认按 standalone/*.sh 通配执行，单跑用 --bc-desc-pool。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
-out="$repo/build/vk-bc-desc-pool"
+# 带参数的跑法（别的夹具 exec 进来）各用自己的输出目录：run.sh 并行跑夹具，同一目录里的 test / 着色器 / 日志会被另一跑法覆盖
+out="$repo/build/vk-bc-desc-pool${1:+-${1#--}}"
 mkdir -p "$out"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
 [ -f "$repo/build/c883-ndk/vulkan/vulkan_core.h" ] || { echo 'NDK 29 headers missing' >&2; exit 2; }

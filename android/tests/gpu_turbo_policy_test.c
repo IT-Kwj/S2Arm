@@ -7,8 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
-static int failed;
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); failed++; } } while (0)
+static int failed, checks;
+#define CHECK(x) do { checks++; if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); failed++; } } while (0)
 
 #define MS 1000000ull
 #define SEC 1000000000ull
@@ -123,38 +123,38 @@ static void test_auto_enter(void) {
 static void test_auto_release(void) {
     struct sim s; sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
     unsigned on = sim_first_on(&s, 17.0, 40); CHECK(on == 13);
-    // 锁频后帧率恢复到目标：保持满 60 秒才允许松开（60 秒 = 240 拍，从触发那拍算起；按窗口边界检查）
+    // 锁频后帧率恢复到 29（未达 98%）：保持满 60 秒才允许松开（60 秒 = 240 拍，从触发那拍算起；按窗口边界检查）
     unsigned held = 0;
-    while (sim_tick(&s, 30.0)) { held++; if (held > 400) break; }
+    while (sim_tick(&s, 29.0)) { held++; if (held > 400) break; }
     CHECK(held >= 236 && held <= 244);   // 约 60 s
     CHECK(s.st.why == S2A_TURBO_WHY_DONE && !s.st.latched);   // 按「帧率到了」松开，不是自检
     // 松开后立即回到慢：2 分钟内再触发 = 反复，保持时间翻倍（120 s）
     CHECK(sim_first_on(&s, 17.0, 40) == 12);   // 松开那拍窗口刚收完：再数 3 个慢窗口 = 12 拍
     CHECK(s.st.active == 1);
-    held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 800) break; }
+    held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 800) break; }
     CHECK(held >= 476 && held <= 484);   // 约 120 s
     // 再反复：240 s
     CHECK(sim_first_on(&s, 17.0, 40) == 12);
-    held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 1500) break; }
+    held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 1500) break; }
     CHECK(held >= 956 && held <= 964);
     // 再反复：480 s；之后一直反复：封顶 600 s
     CHECK(sim_first_on(&s, 17.0, 40) == 12);
-    held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 4000) break; }
+    held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 4000) break; }
     CHECK(held >= 1916 && held <= 1924);
     for (int i = 0; i < 3; i++) {
         CHECK(sim_first_on(&s, 17.0, 40) == 12);
-        held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 4000) break; }
+        held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 4000) break; }
         CHECK(held >= 2396 && held <= 2404);   // 封顶 600 s，不再翻倍
     }
     // 松开后安静超过 2 分钟再慢：保持时间回到 60 s
-    CHECK(sim_run(&s, 30.0, 4 * 130) == 0);   // 130 s 正常
+    CHECK(sim_run(&s, 29.0, 4 * 130) == 0);   // 130 s 正常
     CHECK(sim_first_on(&s, 17.0, 40) != 0);
-    held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 800) break; }
+    held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 800) break; }
     CHECK(held >= 236 && held <= 244);
     // 松开后 100 s（还没到 2 分钟）再慢：仍算反复，保持时间翻倍（120 s）
-    CHECK(sim_run(&s, 30.0, 4 * 97) == 0);
+    CHECK(sim_run(&s, 29.0, 4 * 97) == 0);
     CHECK(sim_first_on(&s, 17.0, 40) != 0);
-    held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 800) break; }
+    held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 800) break; }
     CHECK(held >= 476 && held <= 484);
 }
 
@@ -182,7 +182,7 @@ static void test_auto_idle(void) {
     CHECK(sim_run(&s, 0.0, 4 * 2) == 0);
     // 空闲松开不算「反复」：慢了重新来，保持时间仍是 60 s
     CHECK(sim_first_on(&s, 17.0, 60) != 0);
-    unsigned held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 800) break; }
+    unsigned held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 800) break; }
     CHECK(held >= 236 && held <= 244);
 }
 
@@ -376,8 +376,8 @@ static void test_no_gain(void) {
     // 这次量出收益（17 → 24）：之前攒的暂缓清零
     CHECK(sim_run(&s, 24.0, 60) == 1 && s.st.bench == S2A_TURBO_BENCH_DONE);
     CHECK(s.st.nogain_backoff_ns == 0 && s.st.nogain_until_ns == 0);
-    // 带着锁频帧率回到 30，保持满 60 s 后松开；之后再慢、再没有收益：又从 60 s 数起，不沿用以前的翻倍
-    unsigned held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 400) break; }
+    // 带着锁频帧率回到 29（低于稳态线），保持满 60 s 后松开；之后再慢、再没有收益：又从 60 s 数起，不沿用以前的翻倍
+    unsigned held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 400) break; }
     CHECK(held >= 176 && held <= 184 && s.st.why == S2A_TURBO_WHY_DONE);   // 锁频已经开了 60 拍（判决那一刻），保持期共 240 拍
     CHECK(sim_first_on(&s, 17.0, 40) == 12);
     CHECK(sim_run(&s, 17.0, 60) == 0 && s.st.why == S2A_TURBO_WHY_NO_GAIN && s.st.nogain_backoff_ns == 60 * SEC);
@@ -415,8 +415,8 @@ static void test_no_gain(void) {
     CHECK(sim_run(&s, 17.0, 239) == 0 && s.st.block == S2A_TURBO_BLOCK_BACKOFF);
     CHECK(sim_tick(&s, 17.0) == 1);
     CHECK(sim_run(&s, 19.8, 60) == 1 && s.st.bench == S2A_TURBO_BENCH_DONE && s.st.nogain_backoff_ns == 0);
-    // 帧率到了目标再松开：保持期仍是 60 s（没有收益的那次松开不算「反复」，不会让这次的保持时间翻倍）
-    held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 800) break; }
+    // 帧率恢复到 29（未达 98%）再松开：保持期仍是 60 s（没有收益的那次松开不算「反复」，不会让这次的保持时间翻倍）
+    held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 800) break; }
     CHECK(held >= 176 && held <= 184 && s.st.why == S2A_TURBO_WHY_DONE);
     // 收益边界：目标 10 帧（周期 100 ms）、锁频前 8 帧；锁频后 8.4 帧（恰好高 5%）算有收益，8.3 帧不算
     // （帧累计器预置 0.05，避免累计值正好落在整数上被浮点误差带偏一帧）
@@ -471,7 +471,51 @@ static void test_no_gain(void) {
     CHECK(sim_run(&s, 24.0, 200) == 1);
 }
 
+static void test_retarget_and_calm(void) {
+    struct sim s;
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_first_on(&s, 21, 16) == 13);
+    CHECK(sim_run(&s, 30, 60) && s.st.bench == S2A_TURBO_BENCH_DONE);
+    s.st.latched = 1;   // 防止释放路径用 reset_all 抹掉保护
+    CHECK(sim_run(&s, 30, 36));
+    CHECK(sim_run(&s, 0, 4));  // 空窗口打断连续 9 秒
+    CHECK(sim_run(&s, 30, 39));
+    CHECK(!sim_tick(&s, 30) && s.st.latched && !s.st.active && s.st.why == S2A_TURBO_WHY_CALM);
+
+    // 50 帧档 49/50 恰好达线，48/50 及请求往返都打断连续窗口。
+    sim_init(&s, S2A_TURBO_AUTO, 20 * MS);
+    CHECK(sim_first_on(&s, 35, 16) == 13);
+    CHECK(sim_run(&s, 49, 60) && s.st.calm_ns == 0);
+    CHECK(sim_run(&s, 49, 36) && s.st.calm_ns == 9 * SEC);
+    CHECK(sim_run(&s, 48, 4) && s.st.calm_ns == 0);
+    CHECK(sim_run(&s, 49, 36));
+    s.in.changes += 2;
+    CHECK(sim_run(&s, 49, 4) && s.st.calm_ns == 0);
+    CHECK(sim_run(&s, 49, 36));
+    s.in.foreground = 0;
+    CHECK(!sim_tick(&s, 49) && !s.st.calm_ns);
+
+
+    sim_init(&s, S2A_TURBO_AUTO, 16666667);
+    CHECK(sim_first_on(&s, 30, 16) == 13);
+    CHECK(sim_run(&s, 30, 60) == 0 && s.st.nogain_backoff_ns == 60 * SEC);
+    s.in.foreground = 0;
+    CHECK(!sim_tick(&s, 0));
+    s.in.foreground = 1;
+    CHECK(!sim_tick(&s, 30) && s.st.nogain_backoff_ns == 60 * SEC);
+    s.in.period_ns = 0;
+    CHECK(!sim_tick(&s, 30) && s.st.nogain_backoff_ns == 60 * SEC);
+    s.in.period_ns = PERIOD30;
+    CHECK(!sim_tick(&s, 30) && !s.st.nogain_until_ns && !s.st.nogain_backoff_ns);
+    CHECK(sim_run(&s, 21, 12));
+    s.st.latched = 1;
+    s.in.period_ns = 16666667;
+    CHECK(!sim_tick(&s, 30) && !s.st.pre_df && !s.st.post_df && s.st.latched);
+    CHECK(!sim_run(&s, 20, 20) && s.st.latched);
+}
+
 int main(void) {
+    test_retarget_and_calm();
     test_hist();
     test_gates();
     test_always();
@@ -484,6 +528,6 @@ int main(void) {
     test_cap_drop();
     test_no_gain();
     if (failed) { fprintf(stderr, "gpu turbo policy: %d checks failed\n", failed); return 1; }
-    printf("gpu turbo policy: passed\n");
+    printf("gpu turbo policy: passed (%d assertions)\n", checks);
     return 0;
 }

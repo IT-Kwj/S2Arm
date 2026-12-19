@@ -72,7 +72,7 @@ struct mirror { nvn_gpu_buf buf; struct buf_limbo *lnode; /* 放 buf 时进待�
 struct land_rng { uint64_t off, len; };
 struct shadow { const uint8_t *mem; uint64_t size; struct mirror m[2]; uint64_t npages; uintptr_t page0; struct gpu_write *gw; int ngw, cgw; int landing;
                 uint64_t chosen_sub;
-                uint8_t chosen;
+                uint8_t chosen, page_shift;
                 int log_on;
                 int untracked;      // 整个池不在写跟踪里（nvn_dirty_span 取不到）：没有页代号可比，页新旧靠「本次提交里同步过」加「回放自己登记的写」判，见 page_fresh
                 const void *span;   // log_on 时：整个池在写跟踪里的范围句柄（日志按它读）
@@ -434,6 +434,8 @@ static __attribute__((noinline)) struct shadow *shadow_make(const uint8_t *mem, 
     if (!s) { nvn_unimpl("gpu", "pool_mirror_alloc_failed", mem); return NULL; }
     s->mem = mem; s->size = size;
     if (g_land_chk < 0) g_land_chk = nvn_plat_flag("nvk_land_check", 0);   // 在建池镜像时读（不在上屏路径上第一次读新开关，见测试方法坑 4）
+    // 页表和 page0 在这份镜像的整个生命期内使用相同的宿主页粒度（2 的幂）。
+    s->page_shift = (uint8_t)__builtin_ctzll(ps);
     s->page0 = (uintptr_t)mem & ~(uintptr_t)(ps - 1);
     s->npages = ((uintptr_t)mem + size - s->page0 + ps - 1) / ps;
     s->untracked = nvn_dirty_span(mem, (size_t)size) == NULL;   // 池登记时就定了（写跟踪在登记池的同一刻起区间），之后不变
@@ -1099,6 +1101,11 @@ static void mirror_note_read(struct mirror *m, uint64_t lo, uint64_t hi) {
     struct read_set *x = &m->reads; const uint64_t sub = rp_sub_serial();
     if (x->sub != sub) { x->sub = sub; x->n = 0; x->all = 0; }
     if (x->all) return;
+    // 连续绑定常重复读最后一段，或向右扩展。起点在末段内就不会改变更早的间隙。
+    if (x->n && lo >= x->r[x->n - 1].lo && lo <= x->r[x->n - 1].hi + 1) {
+        if (hi > x->r[x->n - 1].hi) x->r[x->n - 1].hi = hi;
+        return;
+    }
     uint32_t a = 0, b = x->n;   // a：第一个 hi + 1 >= lo 的区间（与 [lo, hi] 重叠或相邻的最左一个）
     while (a < b) { const uint32_t c = (a + b) / 2; if (x->r[c].hi + 1 < lo) a = c + 1; else b = c; }
     uint32_t e = a;             // [a, e)：要并进来的区间
@@ -1276,7 +1283,6 @@ static inline int sync_run(struct gw_cursor *cursor, struct shadow *s, struct mi
     if (skipped) rp_perf_add(RP_PERF_BUF_SYNC_GW_KB, skipped / 1024);
     return all_armed;
 }
-static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m, int count_resolve);
 // 收日志事件和重建只在序号缓存未命中时发生；回放的旧页位图独立于日志游标。
 static _Atomic uint64_t g_lser_env_moved;   // rp_lser_env_moved（rp_res.h）的缓冲镜像计数
 static __attribute__((noinline)) int log_read_events(struct shadow *s, struct mirror *m, uint64_t prev_ser, uint64_t prev_k) {
@@ -1314,19 +1320,18 @@ static void resolve_log_flush_run(struct gw_cursor *cursor, struct shadow *s, st
     }
 }
 // 脏页追加日志这条路的解析（见 log_arm 一节）：不逐页比代号，只灌新事件、在旧页位图里求交。
-static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m) {
-    rp_perf_add(RP_PERF_RES_N, 1);
+// 返回 0 时日志已失效，调用方用同一份镜像、同一个页范围逐页复核。
+static int resolve_log(struct shadow *s, struct mirror *m, const uint8_t *mem, uint64_t size,
+                       size_t ps, uint64_t p, uint64_t q) {
     const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(NULL) : 0;
     const uint64_t prev_ser = m->rd_ser, prev_k = m->rd_k;
     m->rd_ser = rser; m->rd_k = ++g_rdk;
     // 缓存的号已发布，之后若有未发布的写者，也会先推进 ser。
     if (!(m->rd_clean_ok && rser == m->rd_clean_ser && !rp_lser_env_moved(m->rd_clean_map, &g_lser_env_moved, "缓冲镜像")) && !log_read_events(s, m, prev_ser, prev_k)) {
         log_drop(m);
-        return resolve_part_locked(addr, len, mem, size, s, m, 0);
+        return 0;
     }
     // 此次范围外的旧位仍然有效，即使日志的游标已经赶上。
-    const size_t ps = nvn_dirty_page_size();
-    const uint64_t p = ((uintptr_t)addr - s->page0) / ps, q = ((uintptr_t)addr + len - 1 - s->page0) / ps;
     const uint64_t w_lo = p >> 6, w_hi = q >> 6;
     struct gw_cursor cursor = {0};
     uint64_t words = 0, pages = 0;
@@ -1407,22 +1412,17 @@ static int mirror_has_alias(const struct shadow *s) {
     return 0;
 }
 
-static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size,
-                               struct shadow *s, struct mirror *m, int count_resolve) {
+static void resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size,
+                                struct shadow *s, struct mirror *m, uint64_t p, uint64_t q) {
     const uint64_t q0 = res_tm_on() ? res_now() : 0;
-    if (count_resolve) rp_perf_add(RP_PERF_RES_N, 1);
-    if (!s) s = shadow_get(mem, size);
-    if (!s) return 0;
-    if (!m) m = mirror_pick(s, addr - (uint64_t)(uintptr_t)mem, len, 1, NULL);
-    size_t ps = nvn_dirty_page_size();
-    uint64_t p = ((uintptr_t)addr - s->page0) / ps, q = ((uintptr_t)addr + len - 1 - s->page0) / ps, n = q - p + 1;
+    const uint64_t n = q - p + 1;
     uint64_t now0 = nvn_dirty_now();
     uint64_t map0 = nvn_dirty_mapping_generation();   // 跟踪的区间有增减 / 换底：代际变，快路径作废
     if (m->seen_ok && m->seen_map == map0 && !nvn_dirty_tracking_unreliable()) {
         // 快路径：要用的每一页都在「全局写代号 = 现在这个值」时核对过（核对过 = 当时是干净的或当场同步了），之后没有任何写。
         // 必须按页记：只记「镜像上次核对时的代号」不够——上次核对的是别的页，这几页可能在那之前就脏了（11-11 真机：镜头一动几何全碎）
         int all = 1; for (uint64_t i = p; i <= q; i++) if (!m->synced[i] || m->checked[i] != now0) { all = 0; break; }
-        if (all) { rp_perf_add(RP_PERF_BUF_FAST_N, 1); if (q0) rp_perf_add(RP_PERF_RES_FIND_NS, res_now() - q0); return 1; }
+        if (all) { rp_perf_add(RP_PERF_BUF_FAST_N, 1); if (q0) rp_perf_add(RP_PERF_RES_FIND_NS, res_now() - q0); return; }
     }
     uint64_t stack[256], *gens = n <= 256 ? stack : malloc((size_t)n * sizeof *gens);
     long got = gens ? nvn_dirty_page_gens(nvn_dirty_span((const void *)(uintptr_t)addr, (size_t)len), (const void *)(uintptr_t)addr, (size_t)len, gens, (size_t)n) : -1;
@@ -1443,11 +1443,6 @@ static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, 
     m->seen_ok = (uint8_t)tracked; m->seen_map = map0;
     for (uint64_t i = p; i <= q; i++) m->checked[i] = now0;   // now0 取在读各页代号之前：这之后才写的页，代号已经不等于 now0
     if (q0) rp_perf_add(RP_PERF_RES_LA_NS, res_now() - q0);
-    return 1;
-}
-static int resolve_inner(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m) {
-    if (m->path == MP_LOG) return resolve_log(addr, len, mem, size, s, m);
-    return resolve_part_locked(addr, len, mem, size, s, m, 1);   // 日志不可用（不受写跟踪 / 重叠池 / 跟踪不可靠 / 开关关）
 }
 // 返回这一段用的镜像（就是刚同步过的那一份），解析不出来返回 NULL。调用方直接用它，不再各查一次池镜像表、各挑一次镜像。
 static struct mirror *resolve_shadow_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size,
@@ -1468,18 +1463,20 @@ static struct mirror *resolve_shadow_locked(uint64_t addr, uint64_t len, const u
         }
         m->alias_sub = rp_sub_serial();
     }
-    { const size_t ps0 = nvn_dirty_page_size(); rec_page(m->path == MP_LOG ? "解析·日志路" : "解析·逐页路", s, m, ((uintptr_t)addr - s->page0) / ps0, ((uintptr_t)addr + len - 1 - s->page0) / ps0, (int)(len > 0xffffff ? 0xffffff : len)); }
-    int ok = resolve_inner(addr, len, mem, size, s, m);
-    if (ok) {
-        const size_t ps = nvn_dirty_page_size();
-        uint64_t lo = ((uintptr_t)addr - s->page0) / ps, hi = ((uintptr_t)addr + len - 1 - s->page0) / ps;
-        mirror_note_read(m, lo, hi);
-        // 按整个绑定范围记读，着色器实际用了其中哪些字节不用猜。
-        const uint64_t off = addr - (uintptr_t)mem;
-        mirror_touch(m, off, off + len);
-        xo_resolve(s, m, addr, len);   // 同一批字节在别的对象上有没落地的写：按 GPU 顺序拷进这份
-    } else g_exact_unknown = 1;
-    return ok ? m : NULL;
+    // 同一笔解析里的页界只由宿主页大小和镜像基址决定；写代号、映射和日志仍逐笔复核。
+    const size_t ps = (size_t)1 << s->page_shift;
+    const uint64_t lo = ((uintptr_t)addr - s->page0) >> s->page_shift;
+    const uint64_t hi = ((uintptr_t)addr + len - 1 - s->page0) >> s->page_shift;
+    rec_page(m->path == MP_LOG ? "解析·日志路" : "解析·逐页路", s, m, lo, hi, (int)(len > 0xffffff ? 0xffffff : len));
+    rp_perf_add(RP_PERF_RES_N, 1);
+    if (m->path != MP_LOG || !resolve_log(s, m, mem, size, ps, lo, hi))
+        resolve_part_locked(addr, len, mem, size, s, m, lo, hi);
+    mirror_note_read(m, lo, hi);
+    // 按整个绑定范围记读，着色器实际用了其中哪些字节不用猜。
+    const uint64_t off = addr - (uintptr_t)mem;
+    mirror_touch(m, off, off + len);
+    xo_resolve(s, m, addr, len);   // 同一批字节在别的对象上有没落地的写：按 GPU 顺序拷进这份
+    return m;
 }
 // 池第一次被解析（没有镜像）：建首份镜像，建成且这一段用的就是它时把预分配票号报回去，作跨局清单的证据（nvn_vk_buf_pre_used）
 static __attribute__((noinline)) struct mirror *resolve_cold_locked(uint64_t addr, uint64_t len,

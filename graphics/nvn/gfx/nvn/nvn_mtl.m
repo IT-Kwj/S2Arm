@@ -7600,12 +7600,16 @@ enum { EAGER_EVERY = 30, EAGER_PRUNE = 600 };
 // 改成：写完只给那段页设读陷阱（nvn_dirty_lw_arm），武装着就一直不落，GPU 再写多少遍都不用管；有人读到（含游戏拿指针直接读，靠缺页认，不靠接口计数）
 //   → 落回线程当场落完再放行；被读过的贴图（g_lazy_rd）从此回到上面的主动落回。武装不上的（不在写跟踪里、游戏改过权限、跨两个池）照旧主动落。
 //   DM_NVN_LAND_LAZY=0 关（只做对照：回到全部主动落回）
-typedef struct { uint64_t id; pool_t *pool; uint64_t lo, hi; int served, tries; } lazy_win;   // 窗口 [lo, hi) = 池内偏移
+typedef struct { uint64_t id; pool_t *pool; uint64_t lo, hi; int served, tries, wo; } lazy_win;   // 窗口 [lo, hi) = 池内偏移；wo = 只拦写（读过的贴图，见 GPW-PAGE）
 static lazy_win *g_lzw; static uint32_t g_lzw_n, g_lzw_cap; static pthread_mutex_t g_lzw_mu = PTHREAD_MUTEX_INITIALIZER;   // 锁序：g_wb_mu -> g_smu -> g_lzw_mu
 static nvn_hmap g_lazy_rd = {.klen = sizeof(alias_key)};   // 有人读过的贴图（under g_smu）
 static nvn_hmap g_lazy_wn = {.klen = sizeof(alias_key)};   // 只被写碰过的贴图：碰了几次（under g_smu）
-enum { LAZY_WRITES = 2 };   // 写过、GPU 又重画了、又来写：是反复写，不是一次性的初始化
-static uint64_t g_lzt_ns, g_lzt_max, g_lzt_n;   // 设 / 查陷阱自己的开销：累计、最长一帧、帧数（提交线程上）
+// 读过的贴图（g_lazy_rd）照旧每 30 帧主动落一轮；两轮之间游戏写进它所在的页，原先那页上的陈旧 GOB 记成 GPW_CPU、以后都不落（宁可不落、不盖游戏数据），
+//   同页没被游戏碰过的字节就一直留着 GPU 写之前的旧内容。Switch 上是 GPU 先写完、游戏后写：游戏写的字节是游戏的，其余是 GPU 的。
+//   所以 GPU 每写完一次，给它挂一个只拦写的陷阱（nvn_dirty_lw_arm_wo，页保持可读）：游戏 / 宿主写进来先落完整张再放行。g_eager_wo = 为哪次 GPU 写挂过（under g_smu）
+static nvn_hmap g_eager_wo = {.klen = sizeof(alias_key)};
+enum { LAZY_WRITES = 2, LW_WO_CAP = 48 };   // LW_WO_CAP：写陷阱同时武装的上限（nvn_dirty 陷阱槽共 96）   // 写过、GPU 又重画了、又来写：是反复写，不是一次性的初始化
+static uint64_t g_lzt_ns, g_lzt_max, g_lzt_n, g_wo_n, g_wo_fail;   // g_wo_*：挂上 / 挂不上的写陷阱（提交线程上）   // 设 / 查陷阱自己的开销：累计、最长一帧、帧数（提交线程上）
 static int g_lazy_off = -1; static uint64_t g_lazy_id; static semaphore_t g_lazy_sem;
 static void lazy_poke(void) { semaphore_signal(g_lazy_sem); }   // 缺页里调：mach 陷入，信号安全
 static int lazy_backend(void) { return t_lw_back || (atomic_load(&g_sub_thread_set) && on_sub_thread()); }
@@ -7661,20 +7665,20 @@ static int lazy_on(void) {
     return up > 0;
 }
 static void (*g_lazy_gap)(void);   // 单测停顿点：新窗口已登记、旧窗口还武装着、新陷阱还没设
-static int lazy_try(uint64_t pool, uint64_t lo, uint64_t hi, int tries) {   // 给 [lo, hi) 设陷阱，碰到的旧窗口并进来。1 = 已盖住 0 = 不行（旧窗口原样留着）
+static int lazy_try(uint64_t pool, uint64_t lo, uint64_t hi, int tries, int wo) {   // 给 [lo, hi) 设陷阱，碰到的旧窗口并进来。1 = 已盖住 0 = 不行（旧窗口原样留着）。wo：只拦写；并进读陷阱就整段拦读写
     pool_t *p = (pool_t *)(uintptr_t)pool; uint64_t pg = nvn_dirty_page_size(), base = (uint64_t)(uintptr_t)p->mem, sw[16]; int n = 0, again;
     pthread_mutex_lock(&g_lzw_mu);
     do { again = 0; uint64_t pl = (base + lo) & ~(pg - 1), ph = (base + hi + pg - 1) & ~(pg - 1);   // 按整页算碰没碰到：陷阱以页为单位
         for (uint32_t i = 0; i < g_lzw_n; i++) { lazy_win *w = &g_lzw[i]; if (w->pool != p || w->served || ((base + w->hi + pg - 1) & ~(pg - 1)) <= pl || ((base + w->lo) & ~(pg - 1)) >= ph) continue;
             int in = 0; for (int k = 0; k < n; k++) in |= sw[k] == w->id; if (in) continue;
-            if (w->lo <= lo && w->hi >= hi && nvn_dirty_lw_armed(w->id)) { pthread_mutex_unlock(&g_lzw_mu); return 1; }
+            if (w->lo <= lo && w->hi >= hi && (wo || !w->wo) && nvn_dirty_lw_armed(w->id)) { pthread_mutex_unlock(&g_lzw_mu); return 1; }   // 只拦写的盖不住要拦读的
             if (n == 16) { pthread_mutex_unlock(&g_lzw_mu); return 0; }
-            sw[n++] = w->id; lo = MIN(lo, w->lo); hi = MAX(hi, w->hi); tries = MAX(tries, w->tries); again = 1; break; } } while (again);
+            sw[n++] = w->id; lo = MIN(lo, w->lo); hi = MAX(hi, w->hi); tries = MAX(tries, w->tries); wo &= w->wo; again = 1; break; } } while (again);
     uint64_t id = ++g_lazy_id; if (g_lzw_n == g_lzw_cap) { g_lzw_cap = g_lzw_cap ? 2 * g_lzw_cap : 64; if (!(g_lzw = realloc(g_lzw, g_lzw_cap * sizeof *g_lzw))) MDIE("landing window table allocation failed"); }
-    g_lzw[g_lzw_n++] = (lazy_win){id, p, lo, hi, 0, tries};   // 先登记再武装：一武装就可能有人读
+    g_lzw[g_lzw_n++] = (lazy_win){id, p, lo, hi, 0, tries, wo};   // 先登记再武装：一武装就可能有人读
     pthread_mutex_unlock(&g_lzw_mu);
     if (g_lazy_gap) g_lazy_gap();
-    int ok = nvn_dirty_lw_arm(p->mem + lo, hi - lo, id);
+    int ok = wo ? nvn_dirty_lw_arm_wo(p->mem + lo, hi - lo, id) : nvn_dirty_lw_arm(p->mem + lo, hi - lo, id);
     pthread_mutex_lock(&g_lzw_mu);   // 旧窗口要到这时才摘：新陷阱设好之前它还武装着，有人读到它，落回线程得查得到它才会先落再放行（早摘 = 直接放行旧内容）
     for (uint32_t i = 0; i < g_lzw_n; ) { int del = !ok && g_lzw[i].id == id; for (int k = 0; k < n && ok; k++) del |= sw[k] == g_lzw[i].id; if (del) g_lzw[i] = g_lzw[--g_lzw_n]; else i++; }
     pthread_mutex_unlock(&g_lzw_mu);
@@ -7684,9 +7688,12 @@ static void lazy_tick(void) {   // 每帧一次：被放开（宿主写、权限
     nvn_dirty_lw_reap();
     for (uint32_t i = 0; ; i++) { lazy_win w; pthread_mutex_lock(&g_lzw_mu); if (i >= g_lzw_n) { pthread_mutex_unlock(&g_lzw_mu); break; }
         w = g_lzw[i]; int gone = !nvn_dirty_lw_armed(w.id); if (gone) { g_lzw[i] = g_lzw[--g_lzw_n]; i--; } pthread_mutex_unlock(&g_lzw_mu);
+        if (!gone && w.wo && !w.served && w.pool->mem) {   // 写陷阱：按轮主动落回已把内容落好（经别名写、陷阱留着），没有要等的了：摘掉，让出槽
+            uint64_t *r = NULL, b = 0; int ns = gpw_stale(w.pool->mem + w.lo, w.hi - w.lo, &r, &b); free(r); if (!ns) nvn_dirty_lw_release(w.id); continue; }
         if (!gone || w.served || !w.pool->mem) continue;
         uint64_t *r = NULL, b = 0; int ns = gpw_stale(w.pool->mem + w.lo, w.hi - w.lo, &r, &b); free(r); if (!ns) continue;
-        if (w.tries < 4 && lazy_try((uint64_t)(uintptr_t)w.pool, w.lo, w.hi, w.tries + 1)) continue;
+        if (w.tries < 4 && lazy_try((uint64_t)(uintptr_t)w.pool, w.lo, w.hi, w.tries + 1, w.wo)) continue;
+        if (w.wo) continue;   // 只拦写的挂不上：照旧按轮主动落（它本来就读过）
         uintptr_t ta, te; uint64_t tl = w.lo, th = w.hi; if (nvn_dirty_lw_touched(w.id, &ta, &te)) lazy_rel(w.pool, ta, te, &tl, &th);
         lazy_mark(w.pool, tl, th, 0); lazy_again(w.pool, w.lo, w.hi); }
 }
@@ -7706,7 +7713,7 @@ static void gpu_land_eager(void) {
     pthread_mutex_lock(&g_mu); uint64_t done = g_done; pthread_mutex_unlock(&g_mu);
     const int lazy = lazy_on(); uint64_t lt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), lt = 0; if (lazy) lazy_tick();
     lt += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lt0;
-    alias_key *ks = NULL, *zs = NULL; uint32_t n = 0, cap = 0, zn = 0, zc = 0;
+    alias_key *ks = NULL, *zs = NULL, *ws = NULL; uint32_t n = 0, cap = 0, zn = 0, zc = 0, wn = 0, wc = 0;
     pthread_mutex_lock(&g_smu);
     for (uint32_t i = 0; i < g_alias_wrote.cap; i++) {
         void *v = nvn_hm_val_at(&g_alias_wrote, i); uint64_t wf = (uint64_t)(uintptr_t)v;
@@ -7718,7 +7725,11 @@ static void gpu_land_eager(void) {
             if (zn == zc) { uint32_t nc = zc ? 2 * zc : 64; alias_key *q = realloc(zs, nc * sizeof *q); if (!q) break; zs = q; zc = nc; }
             zs[zn++] = *k; nvn_hm_put(&g_eager_wf, k, (void *)(uintptr_t)wf); continue; }
         uint64_t at = (uint64_t)(uintptr_t)nvn_hm_get(&g_eager_at, k);
-        if (at && f + 1 - at < EAGER_EVERY) continue;
+        if (at && f + 1 - at < EAGER_EVERY) {   // 这帧不落（两轮之间）：读过的这次 GPU 写挂一次写陷阱（下面挂）；这帧就落的不挂
+            if (lazy && (uint64_t)(uintptr_t)nvn_hm_get(&g_eager_wo, k) < wf) {
+                if (wn == wc) { uint32_t nc = wc ? 2 * wc : 64; alias_key *q = realloc(ws, nc * sizeof *q); if (!q) break; ws = q; wc = nc; }
+                ws[wn++] = *k; nvn_hm_put(&g_eager_wo, k, (void *)(uintptr_t)wf); }
+            continue; }
         if (n == cap) { uint32_t nc = cap ? 2 * cap : 64; alias_key *q = realloc(ks, nc * sizeof *q); if (!q) break; ks = q; cap = nc; }
         ks[n++] = *k; nvn_hm_put(&g_eager_at, k, (void *)(uintptr_t)(f + 1)); nvn_hm_put(&g_eager_wf, k, (void *)(uintptr_t)wf);
     }
@@ -7728,7 +7739,7 @@ static void gpu_land_eager(void) {
             if (nvn_hm_get(&g_alias_wrote, k)) continue;
             if (dn == dc) { uint32_t nc = dc ? 2 * dc : 64; alias_key *q = realloc(dk, nc * sizeof *q); if (!q) break; dk = q; dc = nc; }
             dk[dn++] = *k; }
-        for (uint32_t i = 0; i < dn; i++) { nvn_hm_del(&g_eager_at, &dk[i]); nvn_hm_del(&g_eager_wf, &dk[i]); }
+        for (uint32_t i = 0; i < dn; i++) { nvn_hm_del(&g_eager_at, &dk[i]); nvn_hm_del(&g_eager_wf, &dk[i]); nvn_hm_del(&g_eager_wo, &dk[i]); }
         free(dk);
     }
     pthread_mutex_unlock(&g_smu);
@@ -7740,11 +7751,19 @@ static void gpu_land_eager(void) {
         pthread_mutex_lock(&g_lzw_mu); int in = 0; for (uint32_t q = 0; q < g_lzw_n && !in; q++) in = g_lzw[q].pool == p && !g_lzw[q].served && g_lzw[q].lo <= (uint64_t)zs[i].off && g_lzw[q].hi >= (uint64_t)zs[i].off + TL.size && nvn_dirty_lw_armed(g_lzw[q].id); pthread_mutex_unlock(&g_lzw_mu);
         if (in) continue;   // 已经盖住：GPU 再写多少遍都不用管
         uint64_t *r = NULL, b = 0; int ns = gpw_stale(p->mem + zs[i].off, TL.size, &r, &b); free(r); if (!ns) continue;
-        if (!lazy_try(zs[i].pool, (uint64_t)zs[i].off, (uint64_t)zs[i].off + TL.size, 0)) {   // 盖不住：这张照旧主动落，本帧就落
+        if (!lazy_try(zs[i].pool, (uint64_t)zs[i].off, (uint64_t)zs[i].off + TL.size, 0, 0)) {   // 盖不住：这张照旧主动落，本帧就落
             if (n == cap) { uint32_t nc = cap ? 2 * cap : 64; alias_key *q = realloc(ks, nc * sizeof *q); if (!q) break; ks = q; cap = nc; }
             ks[n++] = zs[i]; pthread_mutex_lock(&g_smu); nvn_hm_put(&g_lazy_rd, &zs[i], (void *)1); nvn_hm_put(&g_eager_at, &zs[i], (void *)(uintptr_t)(f + 1)); pthread_mutex_unlock(&g_smu); }
     }
-    free(zs); lt += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lt0; if (lazy) { g_lzt_ns += lt; g_lzt_max = MAX(g_lzt_max, lt); g_lzt_n++; }
+    uint64_t lv[NVN_LW_ST_N]; if (wn) nvn_dirty_lw_stats(lv); uint64_t live = wn ? lv[NVN_LW_ARMED] : 0;
+    for (uint32_t i = 0; i < wn; i++) {   // 读过的贴图：只拦写的陷阱。挂不上就照旧（按轮主动落）。最多占一半陷阱槽：没人读的贴图（上面）挂不上会永久转主动落回，它们优先
+        if (live >= LW_WO_CAP) { g_wo_fail++; continue; }
+        pool_t *p = (pool_t *)(uintptr_t)ws[i].pool; nvn_texlayout TL; nvn_tex_layout(&ws[i].d, &TL);
+        if (!p || !p->mem || !TL.size || ws[i].off < 0 || (uint64_t)ws[i].off + TL.size > p->size || (p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) || nvn_sparse_pool(p)) continue;
+        uint64_t *r = NULL, b = 0; int ns = gpw_stale(p->mem + ws[i].off, TL.size, &r, &b); free(r); if (!ns) continue;
+        if (lazy_try(ws[i].pool, (uint64_t)ws[i].off, (uint64_t)ws[i].off + TL.size, 0, 1)) { g_wo_n++; live++; } else g_wo_fail++;
+    }
+    free(ws); free(zs); lt += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lt0; if (lazy) { g_lzt_ns += lt; g_lzt_max = MAX(g_lzt_max, lt); g_lzt_n++; }
     uint64_t b0 = g_land_b; g_land_why = "after its writes completed";
     for (uint32_t i = 0; i < n; i++) {
         pool_t *p = (pool_t *)(uintptr_t)ks[i].pool; if (!p || !p->mem) continue;
@@ -7759,7 +7778,11 @@ static void gpu_land_eager(void) {
     if (lazy && (g_eager_frames <= 4 || !(g_eager_frames & (g_eager_frames - 1)) || !(g_eager_frames % 1800))) { uint64_t v[NVN_LW_ST_N]; nvn_dirty_lw_stats(v); pthread_mutex_lock(&g_smu); uint32_t rd = g_lazy_rd.n; pthread_mutex_unlock(&g_smu);
         MLOG("landing on read: frame %llu, %llu window(s) held back now (%llu set, %llu could not be), %u texture(s) read so far; read by the game %llu, written over %llu, taken by a service %llu, host code %llu (last at %#llx), lifted by the graphics layer itself %llu; landed on read %llu times %llu MB, waited %.1f ms in all, longest %.2f ms, %llu over 100 ms; %llu dropped as the game changed the mapping; landed ahead of reads since start %llu MB; keeping the windows cost %.3f ms a frame, longest %.2f ms, %.3f set a frame",
             (unsigned long long)f, (unsigned long long)v[NVN_LW_ARMED], (unsigned long long)v[NVN_LW_ARM], (unsigned long long)v[NVN_LW_SKIP], rd, (unsigned long long)v[NVN_LW_READ], (unsigned long long)v[NVN_LW_WRITE], (unsigned long long)v[NVN_LW_SYS], (unsigned long long)v[NVN_LW_HOST], (unsigned long long)v[NVN_LW_HOST_PC], (unsigned long long)v[NVN_LW_SELF],
-            (unsigned long long)g_lazy_n, (unsigned long long)(g_lazy_b >> 20), v[NVN_LW_WAIT_US] / 1e3, v[NVN_LW_WAIT_MAX] / 1e3, (unsigned long long)v[NVN_LW_TIMEOUT], (unsigned long long)v[NVN_LW_FORGET], (unsigned long long)((g_land_b - g_lazy_b) >> 20), g_lzt_n ? g_lzt_ns / 1e6 / (double)g_lzt_n : 0.0, g_lzt_max / 1e6, g_lzt_n ? (double)v[NVN_LW_ARM] / (double)g_lzt_n : 0.0); }
+            (unsigned long long)g_lazy_n, (unsigned long long)(g_lazy_b >> 20), v[NVN_LW_WAIT_US] / 1e3, v[NVN_LW_WAIT_MAX] / 1e3, (unsigned long long)v[NVN_LW_TIMEOUT], (unsigned long long)v[NVN_LW_FORGET], (unsigned long long)((g_land_b - g_lazy_b) >> 20), g_lzt_n ? g_lzt_ns / 1e6 / (double)g_lzt_n : 0.0, g_lzt_max / 1e6, g_lzt_n ? (double)v[NVN_LW_ARM] / (double)g_lzt_n : 0.0);
+        uint64_t h[NVN_LW_WO_HN], hn = 0, acc = 0; int p95 = -1; nvn_dirty_lw_wo_hist(h); for (int i = 0; i < NVN_LW_WO_HN; i++) hn += h[i];
+        for (int i = 0; i < NVN_LW_WO_HN && hn; i++) { acc += h[i]; if (acc * 100 >= hn * 95) { p95 = i; break; } }
+        MLOG("write trap before the eager landing: frame %llu, %llu set (%llu by the submit thread, %llu could not be), %llu write(s) waited for the landing, p95 under %llu us",
+            (unsigned long long)f, (unsigned long long)v[NVN_LW_WO_ARM], (unsigned long long)g_wo_n, (unsigned long long)g_wo_fail, (unsigned long long)v[NVN_LW_WO_WAIT], p95 < 0 ? 0ull : 2ull << p95); }
 }
 static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
     if (!t->mem || !t->pool || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->has_layout) return 0;

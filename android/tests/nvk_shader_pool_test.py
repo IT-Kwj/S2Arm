@@ -449,12 +449,12 @@ void main() {{
             sys.stdout.write(r.stdout)
             assert r.returncode == 0, (name, scale, want, r.stdout, r.stderr)
         shader_src = original.read_text()
-        old = 'e->prog.rs_norm[st][ni] = 1;'
+        old = 'e->prog.rs_norm[ni] = 1;'
         assert shader_src.count(old) == 1, 'rs_norm write anchor'
         mut = out/'nvk_shader_rs_unwired.c'
         mut.write_text(shader_src.replace(old, '(void)0;'))
         r = subprocess.run([str(build_exe('unwired', mut)), '--rs-frag', encoded['sample'], '50', '1'], capture_output=True, text=True, timeout=30)
-        assert r.returncode != 0 and 'FAIL: rs_norm[1][0] = 0 (want 1' in r.stderr, (r.returncode, r.stdout, r.stderr)
+        assert r.returncode != 0 and 'FAIL: rs_norm[0] = 0 (want 1' in r.stderr, (r.returncode, r.stdout, r.stderr)
         print('NEGATIVE CONTROL PASS: rs_norm write removed -> normalized-only fragment texture reads 0')
         return 0
 

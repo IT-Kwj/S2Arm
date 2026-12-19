@@ -171,6 +171,10 @@
     <string name="warm_first">\u0020+ 初回使用 %d</string>
     <string name="touch_menu_edit_positions">ボタン位置を編集</string>
     <string name="touch_menu_restore_default">デフォルトレイアウトに戻す</string>
+    <string name="touch_global_following">このゲーム：全ゲーム共通の既定レイアウト</string>
+    <string name="touch_global_own">このゲーム：個別のレイアウト</string>
+    <string name="touch_global_make">全ゲームの既定にする</string>
+    <string name="touch_global_not_saved">既定レイアウトを保存できませんでした</string>
     <string name="touch_menu_show_pad">画面上のボタンを表示</string>
     <string name="touch_menu_hide_pad">画面上のボタンを非表示</string>
     <string name="touch_passthrough_on">タッチをゲームへ直接送る：オン（タップでオフ）</string>
