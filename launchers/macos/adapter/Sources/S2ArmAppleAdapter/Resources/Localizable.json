@@ -11698,5 +11698,17 @@
  {
   "source": "没找到 darling-run（bin/darling-run + libexec/darling）；缺它出的 iPhone 包不带离线着色器",
   "en": "darling-run not found (bin/darling-run + libexec/darling); iPhone packages built without it won't include offline shaders"
+ },
+ {
+  "source": "Impactor 签名要用的第三方登录辅助服务器现在出故障了：S2Arm 刚探过，这台电脑能连上苹果的服务器，那台服务器却回错误或不回应。不是你的网络或设置的问题，换网络、换 DNS、开关代理都没用。等它恢复后再点一次「推到 iPhone」。手机、已装的 App 和存档都没动。",
+  "en": "The third-party sign-in helper server that Impactor needs for signing is down right now: S2Arm just checked, and this computer can reach Apple's servers, but that server answers with an error or not at all. This is not your network or settings, so switching networks, changing DNS or toggling a proxy will not help. Once it is back, click \"Push to iPhone\" again. Your phone, installed apps and saves were not touched."
+ },
+ {
+  "source": "签名用的第三方服务器暂时故障",
+  "en": "The third-party signing server is down"
+ },
+ {
+  "source": "Impactor 签名前要连的第三方登录辅助服务器回错误或不回应，而这台电脑能连上苹果的服务器：是那台服务器的故障，不是这台电脑的网络。",
+  "en": "The third-party sign-in helper server Impactor contacts before signing answers with an error or not at all, while this computer can reach Apple's servers: the fault is on that server, not this computer's network."
  }
 ]

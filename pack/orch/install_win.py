@@ -389,7 +389,7 @@ def _list_certs(exe, team, log=None, run=subprocess.run):
 
 
 # 列证书失败但说不准「账号在不在这个团队里」的：网络 / 会话 / 登录辅助服务器，和苹果 4550（在这个团队里、要账户持有人同意新协议才给用）
-TEAM_UNSURE = ('signing_server_unreachable', 'apple_server_unreachable', 'apple_login_refused', 'apple_session_expired', 'apple_not_signed_in', 'login_identity_rejected')
+TEAM_UNSURE = ('signing_server_unreachable', 'signing_server_down', 'apple_server_unreachable', 'apple_login_refused', 'apple_session_expired', 'apple_not_signed_in', 'login_identity_rejected')
 
 
 def team_reachable(exe, team, log=None, run=subprocess.run):
@@ -627,6 +627,8 @@ def install_app(a, say=lambda m: print(m, flush=True)):
                         #   第二次认不出就按第一次认出的报：连不上签名服务器
                         #   新版 impactor.explain 也认得出这个 panic（#1947，同样归 signing_server_unreachable）：两次同因时也报第一次的原话，不把 panic 那行上屏
                         if again.err not in ('device_install_failed', 'signing_server_unreachable'): raise
+                        # 重试也没成：探一次是服务器坏了还是这台电脑的网络（impactor.refine_server，D-BA48），服务器坏了不叫玩家查网络
+                        e.err = impactor.refine_server(e.err, first)
                         raise e from again
                     finally:
                         Path(log).write_text(first + '\n--- 连不上签名服务器：重试 ---\n' + Path(log).read_text(encoding='utf-8', errors='replace'), encoding='utf-8')

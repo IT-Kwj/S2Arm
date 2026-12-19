@@ -251,6 +251,46 @@ def explain(text):
     return 'device_install_failed'
 
 
+# 签名辅助（anisette）服务器坏了还是这台电脑的网络不通（12-19 D-BA48：mac-ani.jkcoxson.com 对所有人回 502，提示却叫玩家查网络）。
+#   Impactor 的原话分不清这两种（DNS 失败、超时、回来的不是 JSON 都有），所以失败后探一次：服务器回了正常的 client_info → 只是一时没连上（照旧说查网络、再试）；
+#   回错误 / 不是 JSON / 不回应、而苹果的服务器能连上 → 服务器故障（signing_server_down，不叫玩家查网络）；两头都连不上 → 这台电脑的网络（照旧）
+ANISETTE_V3 = 'https://mac-ani.jkcoxson.com'   # 随包 Impactor 的缺省服务器（omnisette DEFAULT_ANISETTE_URL_V3）；补丁 0001 换过备用服务器的，以报错原文里的地址为准
+NET_CONTROL = 'https://www.apple.com/library/test/success.html'   # 对照：苹果自家的连通性探测页，签名本来也要连苹果
+
+
+def _reach(url, timeout):
+    """→ (HTTP 状态码, 正文前 64 KB)；连不上 / 超时 → None"""
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'S2Arm'}), timeout=timeout) as r:
+            return r.status, r.read(65536)
+    except urllib.error.HTTPError as e:
+        return e.code, b''
+    except (OSError, ValueError):
+        return None
+
+
+def anisette_probe(text='', timeout=8, reach=_reach):
+    """→ 'ok'（服务器回了正常的 client_info）/ 'down'（回错误、不是 JSON，或不回应而苹果能连上）/ 'network'（两头都连不上）"""
+    m = re.search(r'(https://[a-z0-9.-]+)/v3/', text or '', re.I)
+    got = reach((m.group(1) if m else ANISETTE_V3) + '/v3/client_info', timeout)
+    if got is None:
+        return 'down' if reach(NET_CONTROL, timeout) is not None else 'network'
+    status, body = got
+    try:
+        ok = status == 200 and isinstance(json.loads(body), dict)
+    except ValueError:
+        ok = False
+    return 'ok' if ok else 'down'
+
+
+def refine_server(code, text='', probe=None):
+    """连不上签名辅助服务器（signing_server_unreachable）时探一次，服务器故障改报 signing_server_down；别的码原样（不探）。
+    probe 缺省在调用时取模块里的 anisette_probe（测试替换它就生效）"""
+    return 'signing_server_down' if code == 'signing_server_unreachable' and (probe or anisette_probe)(text) == 'down' else code
+
+
 def exe_version(path):
     """→ (产品名, 版本)；读不了 → (None, None)。Windows 读 PE 版本资源；其它平台不读。"""
     if os.name != 'nt' or not os.path.isfile(path): return None, None

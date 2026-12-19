@@ -455,6 +455,29 @@ class FreeAccountLimits(unittest.TestCase):
         self.assertIn("mac-ani.jkcoxson.com", RECOVERY["signing_server_unreachable"]); self.assertIn("DNS", RECOVERY["signing_server_unreachable"])
         self.assertTrue(loc.get(RECOVERY["signing_server_unreachable"]) and spec["signing_server_unreachable"]["title"]["en"] and "signing_server_unreachable" in guide)
         self.assertEqual(ctl.AI_NEXT["signing_server_unreachable"][0], "human")
+        # signing_server_down（D-BA48，12-19 mac-ani.jkcoxson.com 对所有人回 502）：探过是服务器坏了就不叫玩家查网络；各处都登记
+        self.assertTrue(loc.get(RECOVERY["signing_server_down"]) and spec["signing_server_down"]["title"]["en"] and "signing_server_down" in guide)
+        self.assertEqual(ctl.AI_NEXT["signing_server_down"][0], "human")
+        for word in ("DNS", "检查这台电脑的网络"):
+            self.assertNotIn(word + "后", RECOVERY["signing_server_down"])
+        self.assertIn("不是你的网络", RECOVERY["signing_server_down"])
+        # 探测：期望按 (服务器回应, 对照回应) 手写——服务器回正常 JSON = ok；5xx / 4xx / 200 但不是 JSON = down；
+        #   服务器不回应而苹果回了（哪怕 404）= down；两头都不回应 = network。地址按报错原文里的取（补丁 0001 的备用服务器），没有就用缺省
+        J, H = (200, b'{"client_info": "<MacBookPro13,3>"}'), (200, b"<html>Bad Gateway</html>")
+        for srv, ctrl, want in ((J, None, "ok"), ((502, b""), (200, b""), "down"), ((404, b""), (200, b""), "down"), (H, (200, b""), "down"),
+                                (None, (200, b"Success"), "down"), (None, (404, b""), "down"), (None, None, "network")):
+            with self.subTest(srv=srv, ctrl=ctrl):
+                seen = []
+                def reach(url, timeout, srv=srv, ctrl=ctrl, seen=seen):
+                    seen.append(url); return ctrl if url == impactor.NET_CONTROL else srv
+                self.assertEqual(impactor.anisette_probe("", reach=reach), want)
+                self.assertEqual(seen[0], impactor.ANISETTE_V3 + "/v3/client_info")
+        seen = []
+        impactor.anisette_probe("error sending request for url (https://ani.sidestore.io/v3/client_info)", reach=lambda u, t: seen.append(u) or J)
+        self.assertEqual(seen, ["https://ani.sidestore.io/v3/client_info"])
+        for probed, want in (("down", "signing_server_down"), ("network", "signing_server_unreachable"), ("ok", "signing_server_unreachable")):
+            self.assertEqual(impactor.refine_server("signing_server_unreachable", "", probe=lambda t, p=probed: p), want)
+        self.assertEqual(impactor.refine_server("apple_server_unreachable", "", probe=lambda t: "down"), "apple_server_unreachable")   # 别的码不探、不改
         # 远程 Anisette 异常响应在旧版 plumesign 中会表现为 Rust panic；不能把 RUST_BACKTRACE 提示直接上屏。
         panic = ("thread 'main' panicked at 3rdparty/omnisette/src/remote_anisette_v3.rs:448:54:\n"
                  "called `Option::unwrap()` on a `None` value\n"

@@ -110,8 +110,8 @@ def _cool_wait(c):
 def _classify(text):
     """plumesign 登录输出 → 失败码（impactor.explain 同一份原文对照）"""
     import impactor
-    code = impactor.explain(text)
-    return code if code in ("apple_id_wrong", "two_factor_wrong", "signing_server_unreachable", "apple_server_unreachable", "apple_login_refused", "login_identity_rejected") else "job_failed"
+    code = impactor.refine_server(impactor.explain(text), text)   # 连不上签名辅助服务器：探一次，服务器坏了改报 signing_server_down（D-BA48）
+    return code if code in ("apple_id_wrong", "two_factor_wrong", "signing_server_unreachable", "signing_server_down", "apple_server_unreachable", "apple_login_refused", "login_identity_rejected") else "job_failed"
 
 
 def _account_result(c, W):
