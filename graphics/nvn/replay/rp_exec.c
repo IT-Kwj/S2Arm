@@ -57,8 +57,6 @@ struct occ_ev { uint32_t pos; uint32_t report; uint64_t addr; };   // 遮挡计�
 struct gw_ev { uint64_t pool_key, id, readback_plus_one; };   // 本段里 GPU 写进池的一段（rp_buf_gpu_write_note 的登记）
 struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制者/末段回调持一引用，每个 mid 回调另持一引用。 */
              struct post *p; int n, cap, nfx; /* nfx：p 里时间戳报告以外的条数 */ uint64_t t_commit, frame; struct occ_ev *oe; int noe, oecap; uint64_t fence; struct gw_ev *gw; int ngw, gwcap; uint64_t readback_bytes;
-    unsigned jit_slot, jit_bad, jit_kicked, jit_held;   // 槽号从 1 开始，0 表示这次提交不参与预测
-    uint64_t jit_base, jit_draws, jit_limit, jit_rec, jit_gpu, jit_kick_ns;
     unsigned idle_cuts;   // 本次客体提交已用的空闲早交次数，随 sub 分配清零
     uint64_t *oc; uint32_t noc, occ_base; int gw_incomplete;   // oc：中途交过段的提交，各段的遮挡槽结果按整次提交的槽号攒在这里（没拆过为 NULL）；occ_base：最后一段的第一个槽号
     struct sub_cb { void (*fn)(void *arg, int ok); void *arg; } *cb; int ncb, cbcap; int cb_ok, executed; };   // cb：整次提交做完后要跑的回调（rp_sub_defer）；cb_ok：提交成功（sub_done 记）
@@ -288,62 +286,6 @@ static void red(const char *fmt, const char *why) { char b[512]; snprintf(b, siz
 // 显卡是不是空着：最近交出去的段的栅栏值 vs 已完成（含失败）的最大栅栏值。交段只在回放线程上，完成在回调线程上记。
 // 用栅栏值而不是计数：丢掉未完成段的用例（只清待完成表、不回调）之后，下一段做完就自然恢复。
 static uint64_t g_commit_sig, g_done_sig, g_last_done_ns, g_sub_begin_ns;   // g_last_done_ns：最近一段完成的时刻；g_sub_begin_ns：这次提交开始回放的时刻
-// 每帧前四次客体提交各自预测，后续提交不借槽。槽号和阈值跟随提交，回调不读下一次录制的状态。
-enum { JIT_SUBS = 4 };
-static struct jit_slot { uint64_t rec, gpu, draws; unsigned misses; } jit_slots[JIT_SUBS];
-static pthread_mutex_t jit_mu = PTHREAD_MUTEX_INITIALIZER;
-static unsigned jit_next;
-#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
-static uint64_t jit_frame;
-static void jit_begin(struct sub *s, uint64_t base) {
-    const uint64_t frame = rp_frame();
-    if (frame != jit_frame) { jit_frame = frame; jit_next = 0; }
-    if (jit_next >= JIT_SUBS) return;
-    s->jit_slot = ++jit_next; s->jit_base = base;
-    pthread_mutex_lock(&jit_mu);
-    const struct jit_slot prev = jit_slots[s->jit_slot - 1];
-    pthread_mutex_unlock(&jit_mu);
-    if (prev.rec > prev.gpu) {
-        // 录制慢于执行时，推迟首个常规切点，留 2 毫秒余量。笔数超过上次的 1.5 倍便放行。
-        s->jit_kick_ns = prev.rec - prev.gpu + 2000000ull;
-        s->jit_limit = prev.draws + prev.draws / 2;
-        pf_add(RP_PERF_JIT_ARM, 1);
-    }
-}
-#endif
-static int jit_hold(struct sub *s, uint64_t nd) {
-    if (!s->jit_kick_ns || s->jit_kicked) return 0;
-    if (nd - s->jit_base <= s->jit_limit && now_ns() - g_sub_begin_ns < s->jit_kick_ns) {
-        if (!s->jit_held) { s->jit_held = 1; pf_add(RP_PERF_JIT_HELD, 1); }
-        return 1;
-    }
-    s->jit_kicked = 1;
-    return 0;
-}
-// 段按提交顺序完成。任一段缺时长就整次丢弃，不能把缺失的段当成零耗时。
-static void jit_done(struct sub *s, const nvn_gpu_done *d, int last) {
-    if (!s->jit_slot) return;
-    if (d->status == NVN_GPU_DONE_FAILED || d->time_kind == NVN_GPU_TIME_NONE) s->jit_bad = 1;
-    const uint64_t max_ns = 200000000ull;
-    if (!s->jit_bad && s->jit_gpu <= max_ns)
-        s->jit_gpu = d->gpu_dur_ns > max_ns ? max_ns + 1 : s->jit_gpu + d->gpu_dur_ns;
-    if (!last) return;
-
-    // 按整次提交记缺样，避免一个多段提交连扣多次。加载尖刺不参与平滑。
-    pthread_mutex_lock(&jit_mu);
-    struct jit_slot *v = &jit_slots[s->jit_slot - 1];
-    if (s->jit_bad) {
-        if (++v->misses >= 3) *v = (struct jit_slot){0};
-    } else {
-        v->misses = 0;
-        if (s->jit_rec <= max_ns && s->jit_gpu <= max_ns) {
-            v->gpu = v->rec ? (3 * v->gpu + s->jit_gpu) / 4 : s->jit_gpu;
-            v->rec = v->rec ? (3 * v->rec + s->jit_rec) / 4 : s->jit_rec;
-            v->draws = s->jit_draws;
-        }
-    }
-    pthread_mutex_unlock(&jit_mu);
-}
 static inline void seg_commit_note(uint64_t sig) { g_commit_sig = sig; }
 static inline void seg_done_note(const nvn_gpu_done *d) {
     __atomic_store_n(&g_last_done_ns, now_ns(), __ATOMIC_RELAXED);
@@ -564,7 +506,6 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
         failure = (nvn_gpu_done){.status = NVN_GPU_DONE_FAILED, .why = "回写暂存缺少完整的 CPU 可见数据"};
         d = &failure;
     }
-    jit_done(s, d, 1);
     ts_capture(s->ts_current, d, s->frame);
     uint64_t t_done = now_ns();
     if (s->t_commit) { pf_add(RP_PERF_DONE_NS, t_done - s->t_commit); pf_add(RP_PERF_DONE_N, 1); }
@@ -804,10 +745,6 @@ int rp_cold_submit_scope(nvn_gpu_cmd cmd, nvn_gpu_cmd *pre) {
 }
 
 void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账清掉
-    jit_next = 0;
-    pthread_mutex_lock(&jit_mu);
-    memset(jit_slots, 0, sizeof jit_slots);
-    pthread_mutex_unlock(&jit_mu);
     memset(&g_gap, 0, sizeof g_gap);
     for (int i = 0; i < RP_GT_FRAMES; ++i) atomic_store(&g_rp_gt_frames[i].untagged, 0);
     memset(g_ts_published, 0, sizeof g_ts_published);
@@ -839,7 +776,6 @@ void nvn_be_sub_begin(void) {
     g_split_idle_pass_thr = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
     g_split_pass_occ = nvn_plat_flag("nvk_split_pass_occ", 1) == 1;
-    if (g_sub && nvn_plat_flag("nvk_jit_kick", NVK_JIT_KICK_DEFAULT) == 1) jit_begin(g_sub, g_split_base);
 #endif
     rp_dirty_all();   // 新段：已发给后端的状态全部重发；rp_S / rp_R 不动
 }
@@ -848,7 +784,7 @@ struct mid { struct ts_segment *ts; struct sub *s; uint32_t base; uint8_t counte
 static void mid_done(void *user, const nvn_gpu_done *d) {   // 中途交的段完成：遮挡槽的结果先攒进所属提交（它的最后一段还没完成：段按提交顺序完成）
     seg_done_note(d);
     struct mid *m = user;
-    if (m) { jit_done(m->s, d, 0); ts_capture(m->ts, d, m->frame); }
+    if (m) ts_capture(m->ts, d, m->frame);
     if (d->status == NVN_GPU_DONE_FAILED) {
         if (rp_res_byte_upload_failed) rp_res_byte_upload_failed();
         red("中途交的段失败：%s", d->why ? d->why : "?");
@@ -889,7 +825,6 @@ static void sub_split(void) {
         return;
     }
     if (early && g_sub->idle_cuts >= 8) return;
-    if (jit_hold(g_sub, nd)) return;
     if (early) { ++g_sub->idle_cuts; pf_add(RP_PERF_SPLIT_IDLE, 1); }
     g_split_base = nd;
     pf_add(RP_PERF_SEG_CUT_DRAWS, 1);
@@ -919,7 +854,6 @@ static int occ_cannot_resume(void) {
 }
 static void sub_split_pass(void) {
     struct rp_rec *const R = rp_rec_cur;
-    if (g_sub && g_sub->jit_kick_ns) return;
     const int thr = rp_split_idle_pass_draws >= 0 ? rp_split_idle_pass_draws : g_split_idle_pass_thr;
     if (thr <= 0 || rp_split_draws <= 0 || !g_cmd || !g_sub || !rp_pass_is_open()) return;
     uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
@@ -962,10 +896,6 @@ static void pass_split(void) {
     if (thr <= 0 || rp_pass_draws() < thr || !rp_pass_split_ok()) return;
     if (split_reserved(R) || occ_cannot_resume()) return;
     if (g_split_pass_occ && pass_cut_blocked(g_cmd)) return;
-    if (g_sub->jit_kick_ns) {
-        uint64_t nd, ns; rp_draw_stats(&nd, &ns);
-        if (jit_hold(g_sub, nd)) return;
-    }
     rp_pass_end(g_cmd);
     pf_add(RP_PERF_P_CUT_LONG, 1); g_pass_cuts++;
     { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
@@ -1091,11 +1021,6 @@ static uint64_t sub_commit_body(int *committed_ok) {
     if (s && (s->nfx || s->noe || s->ngw || s->ncb)) g_effect_fence = f;   // 这次提交做完时有东西要写回游戏内存（事件、时间戳以外的计数器报告、遮挡结果、GPU 写的缓冲、延迟回调）
     rc_commit(f);
     sub_record_readback(s, c);
-    if (s && s->jit_slot) {
-        uint64_t nd, ns; rp_draw_stats(&nd, &ns);
-        s->jit_draws = nd - s->jit_base;
-        s->jit_rec = now_ns() - g_sub_begin_ns;
-    }
     seg_commit_note(f); RP_TC("s2a.inflight", __atomic_add_fetch(&g_tr_inflight, 1, __ATOMIC_RELAXED)); if (!nvn_gpu_ok(rp_gt_commit(c, f, sub_done, s, s ? s->frame : rp_frame(), &err))) red("提交失败：%s", err.why);
     pf_add(RP_PERF_SEG_MAIN, 1);
     idle_account(was_idle, t_call);
