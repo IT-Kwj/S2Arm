@@ -45,6 +45,50 @@ namespace Ryujinx.HLE.FileSystem
             _baseDir = baseDir;
         }
 
+        // 起服前删掉孤儿存档元数据：bis/<分区>/saveMeta/<存档号> 在、bis/<分区>/save/<存档号> 不在。
+        //   LibHac 删存档时元数据一起删（DeleteSaveDataFileSystemCore → DeleteAllSaveDataMetas），两者只会被宿主侧整树替换拆开：
+        //   存档恢复 / 导入（SaveTransfer 只换 save 树与索引，saveMeta 留着）、手动拷存档目录。索引回到旧版后发号会重用这些号，
+        //   新存档建元数据撞上旧文件回 PathAlreadyExists → LibHac 撤掉刚发的索引项，而上层 EnsureApplicationSaveData 把 PathAlreadyExists
+        //   当「已存在」报成功：游戏随后按程序号挂存档拿到 2002-1002（ResultFsTargetNotFound）退出（12-18 安卓起局复现，D-4FA9 同签名）。
+        //   元数据只经存档号找到，存档不在它就再也用不上，删掉不丢任何可达数据。返回删掉的个数
+        internal static int SweepOrphanSaveMeta(string baseDir)
+        {
+            int removed = 0;
+
+            foreach (string partition in new[] { "user", "system" })
+            {
+                string metaRoot = System.IO.Path.Combine(baseDir, "bis", partition, "saveMeta"), saveRoot = System.IO.Path.Combine(baseDir, "bis", partition, "save");
+
+                if (!Directory.Exists(metaRoot))
+                {
+                    continue;
+                }
+
+                foreach (string meta in Directory.EnumerateDirectories(metaRoot))
+                {
+                    string id = System.IO.Path.GetFileName(meta);
+
+                    if (id.Length != 16 || !ulong.TryParse(id, System.Globalization.NumberStyles.AllowHexSpecifier, null, out _) || Directory.Exists(System.IO.Path.Combine(saveRoot, id)))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        Directory.Delete(meta, true);
+                        removed++;
+                        Logger.Warning?.Print(LogClass.ServiceFs, $"存档元数据：bis/{partition}/saveMeta/{id} 没有对应存档（恢复 / 导入存档时留下的），已删，免得新存档重用这个号时建不出");
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        S2ASaveTransaction.Red($"存档元数据：删孤儿 bis/{partition}/saveMeta/{id} 失败（{e.Message}），重用这个号的新存档会建不出");
+                    }
+                }
+            }
+
+            return removed;
+        }
+
         // Host directory of a save, as LibHac's emulated built-in storage lays it out (<base>/bis/<partition>/save/<id>); null when not a host directory
         internal static string HostDir(string baseDir, SaveDataSpaceId spaceId, ulong saveDataId)
         {

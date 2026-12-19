@@ -206,6 +206,9 @@ namespace Ryujinx.HLE.FileSystem
                 throw new HorizonResultException(result, "Error creating LocalFileSystem.");
             }
 
+            // S2Arm: orphan save metadata left by a host-side save restore would make a new save reusing its id fail silently (S2ASaveCommit.cs)
+            S2ASaveDataFileSystemCreator.SweepOrphanSaveMeta(AppDataManager.BaseDirPath);
+
             fsServerClient = horizon.CreatePrivilegedHorizonClient();
             FileSystemServer fsServer = _fsServer = new(fsServerClient);
 
