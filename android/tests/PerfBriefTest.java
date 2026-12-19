@@ -103,6 +103,23 @@ public final class PerfBriefTest {
         eq(PerfBrief.line(en, 59.6, 1572864), "60 FPS · 1.5 GB", "en full line");
         eq(PerfBrief.line(en, Double.NaN, -1), "— FPS · —", "en line with nothing read yet");
 
+        // 分项开关（#3252）：帧数 / 内存 / 温度各自开关，全关隐藏；温度项用整个第二行
+        String zhFps = xml(res, "values-zh", "fps_overlay_fps"), enFps = xml(res, "values", "fps_overlay_fps");
+        String zhThermal = xml(res, "values-zh", "fps_overlay_thermal"), enThermal = xml(res, "values", "fps_overlay_thermal");
+        String[] testLevels = {"L0", "L1", "L2", "L3", "L4", "L5", "L6"};
+        eq(PerfBrief.overlayText(zh, zhFps, zhThermal, testLevels, 59.6, 1572864, 412, 2, true, true, true),
+            "60 帧 · 1.5 GB\n电池 41.2℃ · 发热 L2", "zh all items");
+        eq(PerfBrief.overlayText(en, enFps, enThermal, testLevels, 59.6, 1572864, 412, 2, true, false, true),
+            "60 FPS\nBattery 41.2℃ · Heat L2", "en frames + temperature");
+        eq(PerfBrief.overlayText(zh, zhFps, zhThermal, testLevels, 59.6, 1572864, 412, 2, false, true, true),
+            "1.5 GB\n电池 41.2℃ · 发热 L2", "zh memory + temperature");
+        eq(PerfBrief.overlayText(en, enFps, enThermal, testLevels, 59.6, 1572864, 412, 2, false, false, true),
+            "Battery 41.2℃ · Heat L2", "en temperature only");
+        eq(PerfBrief.overlayText(en, enFps, enThermal, testLevels, 59.6, 1572864, 412, 2, true, true, false),
+            "60 FPS · 1.5 GB", "en frames + memory");
+        eq(PerfBrief.overlayText(en, enFps, enThermal, testLevels, 59.6, 1572864, 412, 2, false, false, false),
+            "", "all items off hides the overlay");
+
         // 第二行：电池温度与发热档（#2993）
         eq(PerfBrief.tempText(365), "36.5℃", "battery temperature is tenths of a degree");
         eq(PerfBrief.tempText(-52), "-5.2℃", "below zero is a reading");
@@ -118,6 +135,9 @@ public final class PerfBriefTest {
         for (String dir : dirs) {
             String f = xml(res, dir, "fps_overlay_thermal");
             demand(f.contains("%1$s") && f.contains("%2$s"), dir + " fps_overlay_thermal has both fields");
+            demand(xml(res, dir, "fps_overlay_fps").contains("%1$s"), dir + " fps_overlay_fps has the frame field");
+            demand(!xml(res, dir, "fps_overlay_item_fps").isEmpty() && !xml(res, dir, "fps_overlay_item_memory").isEmpty()
+                && !xml(res, dir, "fps_overlay_item_temperature").isEmpty(), dir + " has all three item labels");
             eq(items(res, dir, "thermal_levels"), 7, dir + " thermal_levels covers THERMAL_STATUS_NONE..SHUTDOWN");
             eq(items(res, dir, "fps_overlay_positions"), 5, dir + " fps_overlay_positions = top center + four corners");
         }

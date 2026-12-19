@@ -10,6 +10,8 @@ import java.util.Locale;
  */
 final class PerfBrief {
     static final String NONE = "—";
+    /** 浮层分项开关的偏好键（display 偏好；缺省都开，老用户保持原样）。 */
+    static final String PREF_FPS = "fps_frames", PREF_MEMORY = "fps_memory", PREF_TEMPERATURE = "fps_temperature";
     private PerfBrief() {}
 
     /** Linux status reports RssAnon in KiB, independently of the host page size. */
@@ -63,5 +65,21 @@ final class PerfBrief {
     /** 整行。format 是资源 fps_overlay_brief：中文「%1$s 帧 · %2$s」、英文「%1$s FPS · %2$s」，逐字对 s2a_ui_text.h 的 S2A_UI_HUD_BRIEF(_EN)。 */
     static String line(String format, double fps, long memoryKb) {
         return String.format(Locale.ROOT, format, fpsText(fps), memText(memoryKb));
+    }
+
+    /** 第一行按分项开关拼：两项都要用 fps_overlay_brief；只要帧数用 fps_overlay_fps（如「%1$s 帧」）；只要内存只显示内存；都不要返回空串。 */
+    static String lineFor(boolean showFps, boolean showMemory, String briefFormat, String fpsFormat, double fps, long memoryKb) {
+        if (showFps && showMemory) return line(briefFormat, fps, memoryKb);
+        if (showFps) return String.format(Locale.ROOT, fpsFormat, fpsText(fps));
+        return showMemory ? memText(memoryKb) : "";
+    }
+
+    /** 整个浮层文字（#3252）：帧数 / 内存 / 温度三项可分别开关；为空时浮层隐藏。 */
+    static String overlayText(String briefFormat, String fpsFormat, String thermalFormat, String[] thermalLevels,
+                              double fps, long memoryKb, int tempTenths, int thermalStatus,
+                              boolean showFps, boolean showMemory, boolean showTemperature) {
+        String first = lineFor(showFps, showMemory, briefFormat, fpsFormat, fps, memoryKb);
+        String second = showTemperature ? thermalLine(thermalFormat, thermalLevels, tempTenths, thermalStatus) : "";
+        return first.isEmpty() ? second : second.isEmpty() ? first : first + "\n" + second;
     }
 }

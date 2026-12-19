@@ -212,7 +212,7 @@ STUBS = {
  library_stale_text=9202,
  import_games=204, import_refresh=205, import_how=206, import_how_title=207, import_how_text=208, import_dismiss=209, import_running=210, import_opening=211,
  import_missing_img=212, import_missing_s2arm=213, import_pair_mismatch=214, import_format_unsupported=215, import_abi_mismatch=216, import_app_too_old=217,
- import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231, fps_overlay_position=9301; }
+ import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231, fps_overlay_position=9301, fps_overlay_item_fps=9303, fps_overlay_item_memory=9304, fps_overlay_item_temperature=9305, fps_overlay_fps=9306; }
  public static class array { public static final int fps_overlay_positions=9302; } }''',
 'org/s2arm/android/NativeBridge.java': '''package org.s2arm.android; final class NativeBridge {
  static final int LIBRARY_STALE=2; static int libraryState(String revisionRoot){return 0;}
