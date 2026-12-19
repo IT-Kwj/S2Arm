@@ -3204,7 +3204,8 @@ static void post(post_op o) {
 #define EVW_MAX 64
 #define EVS_MAX 512
 static int g_evw_timeout_ms = 1000;
-typedef struct { volatile uint32_t *val; uint32_t mode, v; uint64_t ticket; } evw_t;
+typedef struct { volatile uint32_t *val; uint32_t mode, v; uint64_t ticket, sub_fence; } evw_t;   // sub_fence：这笔等待所在提交的栅栏号（录时 g_fence + 1），超时行比 CPU 在等的栅栏
+static _Atomic int g_be_wait_blocked; static _Atomic uint64_t g_be_wait_last_fence;   // 此刻阻塞在 nvn_be_wait 里的线程数 / 最近一个阻塞者等的栅栏号（只读诊断，见 nvn_be_wait_ex）
 typedef struct { volatile uint32_t *val; uint32_t mode, v; } evs_t;
 static pthread_mutex_t g_evw_mu = PTHREAD_MUTEX_INITIALIZER;
 static evw_t g_evw[EVW_MAX]; static int g_nevw;
@@ -3268,14 +3269,14 @@ static int ev_wait(volatile uint32_t *val, uint32_t mode, uint32_t v, const uint
     if (!val) return 0;
     pthread_mutex_lock(&g_evw_mu);
     uint32_t cur = ev_now_locked(val);
-    uint64_t ticket = 0;
+    uint64_t ticket = 0, sub_fence = g_fence + 1;   // g_fence 只由提交线程写，这里就在提交线程上
     int a = eva_at(val);
     if (!g_evs_over && !ev_cond(cur, mode, v) && a >= 0 && g_eva[a].gpu && !g_eva[a].cpu) {   // ④ 只由 GPU 侧信号写的事件：写它的信号还在后面的提交里，不在 GPU 上等
         if (xq_may_park(next, val, mode, v)) { g_xq_pval = val; g_xq_pmode = mode; g_xq_pv = v; g_xq_unwind = 1; pthread_mutex_unlock(&g_evw_mu); return 1; }   // 停住这条队列，等那笔信号回放后再接着回放（nvn_xqueue.inc）
         g_evw_xq_skip++; static int n; if (!n++) MLOG("GPU event waits: event %p is written only by GPU-side signals recorded after its waits (another queue); these waits do not stall the queue", val);
     } else if (!g_evs_over && !ev_cond(cur, mode, v)) {
         if (!g_evw_ev) g_evw_ev = [g_dev newSharedEvent];
-        if (g_nevw < EVW_MAX) { ticket = ++g_evw_next; g_evw[g_nevw++] = (evw_t){val, mode, v, ticket}; g_evw_waits++; }
+        if (g_nevw < EVW_MAX) { ticket = ++g_evw_next; g_evw[g_nevw++] = (evw_t){val, mode, v, ticket, sub_fence}; g_evw_waits++; }
         else { static int n; if (!n++) MLOG("【红】 GPU event waits: more than %d pending at once; this one does not wait", EVW_MAX); }
     }
     pthread_mutex_unlock(&g_evw_mu);
@@ -3288,9 +3289,11 @@ static int ev_wait(volatile uint32_t *val, uint32_t mode, uint32_t v, const uint
         //   CPU 写次数 / 最后一次 CPU 写后的值一并打，分清「游戏 CPU 清零后各队列加」还是别的；在途 GPU 写溢出（g_evs_over）也打，它同样让 ④ 不生效
         if (g_evw_released < ticket) { g_evw_forced++; static int n; int a = eva_at(val);
             if (n++ < 4) MLOG("【红】 GPU event wait ticket %llu (event %p, mode %u, value %u, now %u): not satisfied after %d ms; released so the GPU does not hang"
-                              " (event seen: GPU-side signal recorded %d, CPU writes %u, value after the last CPU write %u; pending GPU writes overflowed %d)",
+                              " (event seen: GPU-side signal recorded %d, CPU writes %u, value after the last CPU write %u; pending GPU writes overflowed %d)"
+                              " (CPU threads blocked on a fence now %d, the last one waits for fence %llu; this wait's submission fence %llu, completed fence %llu: a blocked fence at or past the submission fence waits behind this wait)",
                               (unsigned long long)ticket, val, mode, v, *val, g_evw_timeout_ms,
-                              a >= 0 ? g_eva[a].gpu : -1, a >= 0 ? g_eva[a].ncpu : 0u, a >= 0 ? g_eva[a].cval : 0u, g_evs_over);
+                              a >= 0 ? g_eva[a].gpu : -1, a >= 0 ? g_eva[a].ncpu : 0u, a >= 0 ? g_eva[a].cval : 0u, g_evs_over,
+                              atomic_load(&g_be_wait_blocked), (unsigned long long)atomic_load(&g_be_wait_last_fence), (unsigned long long)sub_fence, (unsigned long long)g_done);
             else if (!(g_evw_forced & (g_evw_forced - 1))) MLOG("【红】 GPU event waits released by the %d ms timeout: %llu so far (event %p this time)", g_evw_timeout_ms, (unsigned long long)g_evw_forced, val);
             evw_release_locked(ticket); evw_check_locked(); }
         pthread_mutex_unlock(&g_evw_mu);
@@ -3720,8 +3723,7 @@ uint64_t nvn_be_sub_commit(void) {
 uint64_t nvn_be_last_fence(void) { return g_fence; }
 int mtl_last_commit_error(void) { return atomic_load(&g_last_commit_error); }
 
-// 只读计数（单测按事件判、不量墙钟，t_nvn_nvrm）：此刻阻塞在 nvn_be_wait 里的线程数。不改行为
-static _Atomic int g_be_wait_blocked;
+// 只读计数（单测按事件判、不量墙钟，t_nvn_nvrm）：此刻阻塞在 nvn_be_wait 里的线程数。不改行为（g_be_wait_blocked 定义在 ev_wait 前）
 int nvn_be_wait_blocked(void) { return atomic_load(&g_be_wait_blocked); }
 // XQ2: a second-queue fence may complete while an earlier main fence still stands (that main submission waits on a CPU-written event the game writes
 //   only after it saw this fence: the in-order g_done made both wait for the 1 s release). A sync the second-queue NVN queue fenced (NVN_FENCE_SOLO) is reached with its own
@@ -3738,7 +3740,7 @@ static int nvn_be_wait_ex(uint64_t fence, uint64_t timeout_ns, int strict) {
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
     dl.tv_sec += ns / 1000000000ull; dl.tv_nsec = ns % 1000000000ull;
     pthread_mutex_lock(&g_mu);
-    int r = 0, blk = !fence_reached_locked(fence, strict); if (blk) { pthread_mutex_unlock(&g_mu); DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_be_wait_blocked, 1); }
+    int r = 0, blk = !fence_reached_locked(fence, strict); if (blk) { pthread_mutex_unlock(&g_mu); DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_be_wait_blocked, 1); atomic_store(&g_be_wait_last_fence, fence); }
     while (!fence_reached_locked(fence, strict) && !dm_gfx_session_stopping()) if ((r = pthread_cond_timedwait(&g_cv, &g_mu, &dl))) break;
     int ok = fence_reached_locked(fence, strict);
     if (blk) atomic_fetch_sub(&g_be_wait_blocked, 1);
