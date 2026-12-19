@@ -780,6 +780,30 @@ int main(void) {
                 p.bindings[0].tex_ubo == 1 && p.bindings[0].samp_src == FD_SAMP_UBO && p.bindings[0].tex_u.slot == 2 &&
                 p.bindings[0].tex_u.offset == 160 && p.bindings[0].count == 1 && p.bindings[0].tex_slot == -1, why);
         nvn_vk_program_free_compute(&p);
+        // 实际编译器（D-H78E）给分离句柄写成对象：uboHandle（带 pair）+ sampler{source:"ubo",handle}；计算侧同图形同一份，解析成 TEXU + SAMPU。
+        //   期望：tex_u / samp_u 都取 uboHandle 的 {slot 2,+160, pair 3,+164}，tex_ubo=1、samp_src=FD_SAMP_UBO、没有 NVN 单贴图槽。
+        rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":1,"
+                "\"uboHandle\":{\"slot\":2,\"offset\":160,\"pair\":{\"slot\":3,\"offset\":164,\"sid\":false}},"
+                "\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":2,\"offset\":160,\"pair\":{\"slot\":3,\"offset\":164,\"sid\":false}}}}", &p, why, sizeof why);
+        ck_true("compute v2 uboHandle+sampler UBO object accepted", rc == 0 && p.binding_count == 1 && p.bindings[0].kind == 2 &&
+                p.bindings[0].tex_ubo == 1 && p.bindings[0].tex_slot == -1 && p.bindings[0].slot == -1 &&
+                p.bindings[0].tex_u.slot == 2 && p.bindings[0].tex_u.offset == 160 && p.bindings[0].tex_u.pair == 1 &&
+                p.bindings[0].tex_u.pair_slot == 3 && p.bindings[0].tex_u.pair_offset == 164 && !p.bindings[0].tex_u.pair_sid &&
+                p.bindings[0].samp_src == FD_SAMP_UBO && p.bindings[0].samp_u.slot == 2 && p.bindings[0].samp_u.offset == 160 &&
+                p.bindings[0].samp_u.pair == 1 && p.bindings[0].samp_u.pair_slot == 3 && p.bindings[0].samp_u.pair_offset == 164, why);
+        nvn_vk_program_free_compute(&p);
+        rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":1,"
+                "\"uboHandle\":{\"slot\":2,\"offset\":160,\"pair\":{\"slot\":16,\"offset\":164}},"
+                "\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":2,\"offset\":160}}}", &p, why, sizeof why);
+        ck_true("compute v2 uboHandle bad pair slot rejected", rc != 0 && strstr(why, "compute texture ubo source is invalid"), why);
+        nvn_vk_program_free_compute(&p);
+        // poolMark（kind 5）：编译器插的整池贴图已读标记缓冲，没有客体槽；单个绑定放行（回放按自持缓冲绑），count 不为 1 拒。
+        rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"poolMark\",\"set\":1,\"binding\":0,\"count\":1}", &p, why, sizeof why);
+        ck_true("compute v2 poolMark binding accepted without guest slot", rc == 0 && p.binding_count == 1 && p.bindings[0].kind == 5 && p.bindings[0].count == 1, why);
+        nvn_vk_program_free_compute(&p);
+        rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"poolMark\",\"set\":1,\"binding\":0,\"count\":2}", &p, why, sizeof why);
+        ck_true("compute v2 poolMark binding count != 1 rejected", rc != 0 && strstr(why, "descriptor arrays"), why);
+        nvn_vk_program_free_compute(&p);
         // 数组：老的「描述符数组」拒绝在前面（本片不放开）
         rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":257,\"count\":2}", &p, why, sizeof why);
         ck_true("compute v2 constant sampler array is still rejected", rc != 0 && strstr(why, "array"), why);
