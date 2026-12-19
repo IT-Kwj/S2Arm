@@ -384,6 +384,8 @@ static _Atomic int g_up_pending;
 
 static pthread_mutex_t g_res_mu = PTHREAD_MUTEX_INITIALIZER;   // Dedicated lock for the residency set: res_add is called on paths that hold g_mu (arena_new), so it cannot share g_mu
 #include "../../../../runtime/include/s2a_qos.h"   // 全进程线程调度档一张表（11-06 Switch2 线 71）
+// 弱链接[nvntest]：s2a_wg_member_tick（帧间隔工作组成员进 / 退组，runtime/src/thread.c；NVN 单测与工具不链原生层，链接行按这行放行未定义）
+// 弱链接[nvntest]：s2a_wg_member_leave（同上，退出的成员线程离组）
 __attribute__((weak)) void s2a_wg_member_tick(const char *who);   // runtime/src/thread.c 帧间隔工作组：本线程按需进 / 退组（安卓 / 鸿蒙 / 单测没有，弱引用为空）
 __attribute__((weak)) void s2a_wg_member_leave(void);   // 退出的成员线程退出前离组
 #include "../../../../runtime/include/s2a_docs.h"  // 文档根唯一取法（S2A_DOCS，否则 $HOME/Documents）
