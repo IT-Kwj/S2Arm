@@ -35,6 +35,7 @@ static int ubc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv
 static inline void ubc_kick(void) {
     if (atomic_load(&g_ubc_sleeping)) { atomic_fetch_add_explicit(&g_ubc_wakes, 1, memory_order_relaxed); addr_wake_one64((void *)&g_ubc_head); }
 }
+__attribute__((weak)) void s2a_wg_member_tick(const char *who);   // runtime/src/thread.c 帧间隔工作组：本线程按需进 / 退组（安卓 / 鸿蒙 / 单测没有，弱引用为空）
 static void *ubc_thread(void *arg) {
     (void)arg; pthread_setname_np("dm-ub-copy"); s2a_qos_set_self(S2A_QOS_UB_COPY);
     for (uint64_t t = 0;;) {
@@ -49,6 +50,7 @@ static void *ubc_thread(void *arg) {
             h = atomic_load(&g_ubc_head);
         }
         atomic_store_explicit(&g_ubc_sleeping, 0, memory_order_relaxed);   // also when the look found a push
+        if (s2a_wg_member_tick) s2a_wg_member_tick("dm-ub-copy");
         for (; t < h; t++) { const ubc_op *o = &g_ubc[t % UBC_N]; memcpy(o->d, o->s, o->n); }
         atomic_store(&g_ubc_done, t);
         if (atomic_load(&g_ubc_waiting)) { atomic_fetch_add_explicit(&g_ubc_wakes, 1, memory_order_relaxed); addr_wake_all64((void *)&g_ubc_done); }
@@ -266,6 +268,7 @@ static void *rec_thread(void *arg) {
         while (!g_rb_head) { g_rb_sleeping = 1; pthread_cond_wait(&g_rb_work, &g_rb_mu); g_rb_sleeping = 0; }
         rec_blk *b = g_rb_head; g_rb_head = b->next; if (!g_rb_head) g_rb_tail = NULL; g_rb_busy = 1;
         pthread_mutex_unlock(&g_rb_mu);
+        if (s2a_wg_member_tick) s2a_wg_member_tick("dm-encode");
         uint64_t lv0[2][4], lv1[2][4]; thr_lv_take(lv0);
         @autoreleasepool { for (int i = 0; i < b->n; i++) rec_exec(&b->r[i]); }
         thr_lv_take(lv1); thr_lv_add(0, lv0, lv1);

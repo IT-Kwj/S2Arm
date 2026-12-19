@@ -25,6 +25,7 @@
 #include <mach/mach.h>
 #include <pthread/qos.h>
 #include "s2a_qos.h"   // 全进程线程调度档一张表
+#include "s2a_wg_guard.h"   // 帧间隔工作组按读数进 / 退组的判定
 #include <os/workgroup.h>
 #endif
 #include <dlfcn.h>
@@ -1295,7 +1296,10 @@ static void stop_tramp(void) { thread_exit(cur()); __builtin_unreachable(); }
 void sw_thread_returned(void) { die("游戏线程入口函数返回（Horizon 要求 ExitThread）"); }
 #endif
 
-// ---------- 帧间隔工作组（缺省关；S2A_WORKGROUP=1/render/all 可开）：iOS 游戏把每帧开始 / 截止交给系统 ----------
+// ---------- 帧间隔工作组（缺省按读数进组：S2A_WORKGROUP 不设；=0 关；=1/render/all 常开对照）：iOS 游戏把每帧开始 / 截止交给系统 ----------
+// 按读数（12-19 #3041）：每个 10 秒能耗窗（energy.c → s2a_wg_window）按 s2a_wg_guard.h 判，帧赶不上 + 进程被挪下性能核 + 瓶颈在 CPU 才进组，
+//   帧稳住连续 3 窗退组。成员 = s2a_qos.h 里 USER_INTERACTIVE 角色：出图线程、游戏主线程、提交线程，以及直连层编码 dm-encode / 统一缓冲拷贝 dm-ub-copy /
+//   上屏 nvn-present(-link)——它们各自在循环里调 s2a_wg_member_tick（os_workgroup_join / leave 只能本线程调），所以进 / 退组要到成员下次醒来才生效。
 // 渲染线程（S2A.GPU，s2a_frame_presented 首次调时）与游戏线程加入同一个 os_workgroup_interval；渲染线程每次出图结束上一帧间隔、开始下一帧，
 // 截止 = 现在 + 帧周期：缺省每帧取标称帧率（ap_host.c s2a_ap_nominal_fps，出图实际跟的节拍，60 帧表 / 帧步进 / 过热封顶切换都跟着变；还没报过按 30），
 //   S2A_WG_PERIOD_MS 设了就固定用它（A/B 用）。系统性能控制器知道截止后可按时用低频 / 能效核做完。
@@ -1308,14 +1312,17 @@ static __thread int t_wg_joined;
 // 10-30 帧率能耗线分档（维护者 A/B）：S2A_WORKGROUP=1 出图线程 + 游戏主线程（原样）；=render 只有出图线程；=all 再加每条游戏线程
 //   （它第一次进线程类系统调用时在自己线程上加入：os_workgroup_join 只能本线程调）。丝之歌：工作组开 P 核 1.9 → 3.5 GHz、慢帧仍 2.6%，
 //   留在能效核约 1.4 GHz 的是没进组的 Unity 工作线程（nx-86/87/88），要看它们进组后慢帧动不动
-static int g_wg_mode;   // 1 出图 + 主线程，2 只有出图，3 全部游戏线程
+static int g_wg_mode;   // 1 USER_INTERACTIVE 角色常在组（12-19 前只有出图 + 主线程），2 只有出图，3 再加全部游戏线程，4 按读数（缺省）
+static _Atomic int g_wg_want;   // 成员该不该在组里：1–3 档恒 1，4 档由 s2a_wg_window 按读数改
+static _Atomic uint32_t g_wg_frames, g_wg_slow;   // 本窗上屏帧数 / 其中慢帧（> 1.5 个帧周期），s2a_wg_frame 记、s2a_wg_window 取走清零
 static int wg_on(void) {
     if (g_wg_state) return g_wg_state > 0;
     g_wg_state = -1;
     // 缺省关（10-30 丝之歌三条路线干净读数：只开短睡退避 1.69 W；再开工作组 all 2.47 W；工作组 + 退避压到 20 µs 4.83 W，都 60 帧、慢帧 0%）：
     //   工作组把线程钉在性能核高频，功耗只升不降；退避才是省电的那一半。S2A_WORKGROUP=1 / render / all 仍可开（对照用）
-    const char *e = getenv("S2A_WORKGROUP"); if (!e || !*e) e = "0";
-    g_wg_mode = !strcmp(e, "1") ? 1 : !strcmp(e, "render") ? 2 : !strcmp(e, "all") ? 3 : 0;
+    //   12-19 起缺省改按读数（4 档）：只在被挪下性能核、帧赶不上时进组，平时不在组里、功耗同关着
+    const char *e = getenv("S2A_WORKGROUP"); if (!e || !*e) e = "auto";
+    g_wg_mode = !strcmp(e, "1") ? 1 : !strcmp(e, "render") ? 2 : !strcmp(e, "all") ? 3 : !strcmp(e, "auto") ? 4 : 0;
     if (!g_wg_mode) { LOG("帧间隔工作组：关（S2A_WORKGROUP=%s）", e); return 0; }
     const char *pm = getenv("S2A_WG_PERIOD_MS"); double ms = pm ? atof(pm) : 0;
     mach_timebase_info(&g_wg_tb); g_wg_period = ms > 0 ? (uint64_t)(ms * 1e6 * g_wg_tb.denom / g_wg_tb.numer) : 0;
@@ -1324,31 +1331,66 @@ static int wg_on(void) {
     mk_t mk = h ? (mk_t)dlsym(h, "AudioWorkIntervalCreate") : NULL;
     g_wg = mk ? mk("s2a.frame", OS_CLOCK_MACH_ABSOLUTE_TIME, NULL) : NULL;
     if (!g_wg) { LOG("【红】帧间隔工作组：AudioWorkIntervalCreate %s，本功能关", mk ? "返回空" : "找不到"); return 0; }
-    g_wg_state = 1; LOG("帧间隔工作组：开（%s：%s，帧周期 %s）", e, g_wg_mode == 1 ? "出图线程 + 游戏主线程" : g_wg_mode == 2 ? "只有出图线程" : "出图线程 + 全部游戏线程", g_wg_period ? pm : "跟标称帧率"); return 1;
+    atomic_store(&g_wg_want, g_wg_mode != 4);
+    g_wg_state = 1; LOG("帧间隔工作组：开（%s：%s，帧周期 %s）", e, g_wg_mode == 1 ? "出图 / 主线程 / 提交 / 编码 / 拷贝 / 上屏常在组" : g_wg_mode == 2 ? "只有出图线程" : g_wg_mode == 3 ? "出图 / 编码 / 拷贝 / 上屏 + 全部游戏线程常在组" :
+        "按读数进组：出图 / 主线程 / 提交 / 编码 / 拷贝 / 上屏，被挪下性能核且帧赶不上时进、帧稳住 3 窗退", g_wg_period ? pm : "跟标称帧率"); return 1;
 }
 static __thread os_workgroup_join_token_s t_wg_tok;   // 本线程加入时拿的令牌：离开必须由同一线程用同一令牌（os_workgroup_leave）
 static void wg_join_self(const char *who) {
     if (t_wg_joined || !wg_on()) return;
     int rc = os_workgroup_join((os_workgroup_t)g_wg, &t_wg_tok);
     t_wg_joined = rc == 0 ? 1 : -1;
-    if (rc) LOG("【红】帧间隔工作组：%s 加入失败 rc=%d", who, rc); else LOG("帧间隔工作组：%s 已加入", who);
+    if (rc) LOG("【红】帧间隔工作组：%s 加入失败 rc=%d", who, rc); else if (g_wg_mode != 4) LOG("帧间隔工作组：%s 已加入", who);   // 4 档进退组由 s2a_wg_window 打一行汇总
 }
 static void wg_leave_self(void) {
-    if (t_wg_joined != 1) return;
+    if (t_wg_joined != 1) { t_wg_joined = -1; return; }
     os_workgroup_leave((os_workgroup_t)g_wg, &t_wg_tok); t_wg_joined = -1;   // -1：不再重新加入（线程正在退出）
 }
+static void wg_leave_live(void) { if (t_wg_joined == 1) { os_workgroup_leave((os_workgroup_t)g_wg, &t_wg_tok); t_wg_joined = 0; } }   // 退组、之后还能再进（4 档）
+// 成员线程在自己的循环里调（直连层编码 / 拷贝 / 上屏 / 提交线程，游戏主线程在线程类系统调用入口）：按 g_wg_want 进 / 退组。快路径只读两个变量
+void s2a_wg_member_tick(const char *who) {
+    if (g_wg_state < 0 || t_wg_joined < 0) return;
+    int want = atomic_load_explicit(&g_wg_want, memory_order_relaxed);
+    if (g_wg_state > 0 && want == (t_wg_joined == 1)) return;
+    if (!wg_on() || g_wg_mode == 2) return;
+    if (atomic_load(&g_wg_want)) wg_join_self(who); else wg_leave_live();
+}
+void s2a_wg_member_leave(void) { if (g_wg_state > 0) wg_leave_self(); }   // 会退出的成员线程（上屏链接线程）退出前调：带着工作组退出会被系统库中止进程
 // 每上屏一帧（ap_host.c s2a_frame_presented，渲染线程）：首次在本线程加入；结束上一帧间隔、开始下一帧。fps = 当前标称帧率（0 = 还没报过，按 30）
 void s2a_wg_frame(int fps) {
     if (!wg_on()) return;
-    if (!t_wg_joined) wg_join_self("渲染线程");
-    if (t_wg_joined < 0) return;
-    static int started;
-    if (started) { int frc = os_workgroup_interval_finish(g_wg, NULL); if (frc) { static int n; if (!n++) LOG("【红】帧间隔工作组：interval_finish rc=%d", frc); } }
     uint64_t now = thread_clock(), per = g_wg_period;
     if (!per) { per = (uint64_t)(1e9 / (fps > 0 ? fps : 30) * g_wg_tb.denom / g_wg_tb.numer); }
+    static uint64_t last; if (last) { atomic_fetch_add_explicit(&g_wg_frames, 1, memory_order_relaxed); if ((now - last) * 2 > per * 3) atomic_fetch_add_explicit(&g_wg_slow, 1, memory_order_relaxed); } last = now;
+    static int started;
+    if (!atomic_load_explicit(&g_wg_want, memory_order_relaxed)) {   // 4 档不在组里：收掉在跑的间隔再退组
+        if (t_wg_joined == 1) { if (started) os_workgroup_interval_finish(g_wg, NULL); started = 0; wg_leave_live(); }
+        return; }
+    if (!t_wg_joined) wg_join_self("渲染线程");
+    if (t_wg_joined < 0) return;
+    if (started) { int frc = os_workgroup_interval_finish(g_wg, NULL); if (frc) { static int n; if (!n++) LOG("【红】帧间隔工作组：interval_finish rc=%d", frc); } }
     int rc = os_workgroup_interval_start(g_wg, now, now + per, NULL);
     if (rc) { LOG("【红】帧间隔工作组：interval_start rc=%d，本功能关", rc); g_wg_state = -1; return; }
     started = 1;
+}
+// 每个 10 秒能耗窗（energy.c s2a_energy_capture）调一次：pshare = 进程 CPU 时间里性能核占比（< 0 = 读不到），gpu = GPU 忙 / 墙钟（< 0 = 读不到），sec = 窗口秒数。
+// 4 档按 s2a_wg_guard.h 进 / 退组；变化时打一行：这一窗与上一窗的帧率、慢帧、性能核占比、GPU 忙，以及变化后第一窗的同样读数（诊断库验效果用）
+void s2a_wg_window(double pshare, double gpu, double sec) {
+    uint32_t fr = atomic_exchange(&g_wg_frames, 0), sl = atomic_exchange(&g_wg_slow, 0);
+    if (g_wg_state <= 0 || g_wg_mode != 4 || pshare < 0 || sec <= 0) return;
+    static s2a_wg_guard g; static struct { uint32_t fr, sl; double ps, gp, sec; } prev; static int after;   // after：刚变过，下一窗打「变化后首窗」
+    #define WG_W(f, s, p, q, t) ((t) > 0 ? (f) / (t) : 0.0), (f) ? 100.0 * (s) / (f) : 0.0, 100.0 * (p), (q) < 0 ? -1.0 : 100.0 * (q)
+    if (after) { LOG("帧间隔工作组：%s后首窗 %.1f 帧/秒、慢帧 %.0f%%、性能核占比 %.0f%%、GPU 忙 %.0f%%", after > 0 ? "进组" : "退组", WG_W(fr, sl, pshare, gpu, sec)); after = 0; }
+    int a = s2a_wg_guard_step(&g, (int)fr, (int)sl, pshare, gpu);
+    if (a) {
+        atomic_store(&g_wg_want, a > 0);
+        LOG("帧间隔工作组：%s（本窗 %.1f 帧/秒、慢帧 %.0f%%、性能核占比 %.0f%%、GPU 忙 %.0f%%；上一窗 %.1f 帧/秒、慢帧 %.0f%%、性能核占比 %.0f%%、GPU 忙 %.0f%%）",
+            a > 0 ? "进组（帧赶不上、进程被挪下性能核、瓶颈在 CPU）" : "退组（连续 3 窗慢帧 < 2%）", WG_W(fr, sl, pshare, gpu, sec),
+            WG_W(prev.fr, prev.sl, prev.ps, prev.gp, prev.sec));
+        after = a;
+    }
+    #undef WG_W
+    prev.fr = fr; prev.sl = sl; prev.ps = pshare; prev.gp = gpu; prev.sec = sec;
 }
 
 #else
@@ -1381,7 +1423,7 @@ uint32_t s2a_thread_main_init(void) {
 #if defined(__APPLE__)
     set_qos(guest_qos(1, 7));
     atomic_store(&g_main_mach, pthread_mach_thread_np(pthread_self()));   // 心跳读它的调度档 / 当前优先级（s2a_guest_main_sched）
-    if (wg_on() && g_wg_mode != 2) wg_join_self("游戏主线程");
+    if (wg_on() && g_wg_mode != 2) s2a_wg_member_tick("游戏主线程");   // 1 / 3 档当场进组；4 档按读数（线程类系统调用入口再看）
 #elif defined(__ANDROID__)
     if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
 #endif
@@ -3556,7 +3598,9 @@ static int wl_enabled(void) { return !s2a_det_mode(); }   // 确定性档由调�
 #endif
 int svc_thread(int num, uint64_t *regs) {
 #if defined(__APPLE__)
-    if (__builtin_expect(g_wg_state > 0 && g_wg_mode == 3 && !t_wg_joined, 0)) { thr_t *w = thread_current_or_null(); if (w) { char nm[48]; snprintf(nm, sizeof nm, "游戏线程 %llu（优先级 %d）", (unsigned long long)w->id, w->prio); wg_join_self(nm); } }
+    if (__builtin_expect(g_wg_state > 0 && t_wg_joined >= 0 && atomic_load_explicit(&g_wg_want, memory_order_relaxed) != (t_wg_joined == 1), 0)) {   // 3 档全部游戏线程、1 / 4 档游戏主线程
+        thr_t *w = thread_current_or_null();
+        if (w && (g_wg_mode == 3 || (w->is_main && (g_wg_mode == 1 || g_wg_mode == 4)))) { char nm[48]; snprintf(nm, sizeof nm, "游戏线程 %llu（优先级 %d）", (unsigned long long)w->id, w->prio); s2a_wg_member_tick(nm); } }
 #endif
     { thr_t *s = thread_current_or_null(); if (s) { atomic_fetch_add_explicit(&s->nsvc_all, 1, memory_order_relaxed);
         if (hz_pin() && !s->pinned && s->tlr && *(volatile uint16_t *)((uint8_t *)s->tlr + 0x100)) { glock(); pin_set(s, 1); pthread_mutex_unlock(&G); } } }

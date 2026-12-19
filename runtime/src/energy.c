@@ -127,6 +127,7 @@ int s2a_spin_step(const uint64_t *tid, const char *const *name, const double *co
 }
 void s2a_spin_test_reset(void) { memset(g_sp, 0, sizeof g_sp); g_sp_dumps = 0; }
 
+__attribute__((weak)) void s2a_wg_window(double pshare, double gpu, double sec);   // thread.c 帧间隔工作组：每窗按读数进 / 退组（单测里没有 thread.c）
 static s2a_esnap g_last; static int g_have;
 // 「上次调用以来」一行写进 out；第一次调用只记起点（写起点说明，返回 0），之后返回 1
 int s2a_energy_capture(char *out, size_t n) {
@@ -146,6 +147,7 @@ int s2a_energy_capture(char *out, size_t n) {
         dt / 1e9, (pnj + enj) / dt, pnj / dt, enj / dt, pcpu / dt, pcpu ? pcyc / pcpu : 0.0, ecpu / dt, ecpu ? ecyc / ecpu : 0.0, gl,
         (double)(s.intr - g_last.intr) * 1e9 / dt, (double)(s.idle - g_last.idle) * 1e9 / dt, nt, tl);
     g_last = s;
+    if (s2a_wg_window) s2a_wg_window(cpu > 0 ? pcpu / cpu : -1.0, gr >= 0 ? gr / 1000.0 : -1.0, dt / 1e9);   // 进程 CPU 里性能核占比、GPU 忙 / 墙钟
     if (spin_s() > 0) {
         uint64_t tid[6]; const char *nm[6]; double co[6]; for (int i = 0; i < nt; i++) { tid[i] = top[i].tid; nm[i] = top[i].name; co[i] = top[i].dt / dt; }
         int h = s2a_spin_step(tid, nm, co, nt, dt / 1e9, spin_s());

@@ -16,7 +16,7 @@ static int g_stall_started;
 static _Atomic int g_short_stop; static pthread_t g_short_thread; static int g_short_started;   // 短停顿现场线程（见 short_watch）
 static int g_stall_rescue_only;   // 看门线程只做停帧救场（玩家包：开发设施关）——见 s2a_ap_stall_mode
 static _Atomic int g_nominal_fps, g_nominal_n;   // 标称帧率（见 s2a_nominal_fps_set）；上屏时给帧间隔工作组定截止
-void s2a_wg_frame(int fps);   // thread.c 帧间隔工作组（缺省关，S2A_WORKGROUP=1/render/all 可开）；fps = 标称帧率定本帧截止
+void s2a_wg_frame(int fps);   // thread.c 帧间隔工作组（缺省按读数进组；S2A_WORKGROUP=0 关、1/render/all 常开对照）；fps = 标称帧率定本帧截止
 // 开发浮层（runtime/src/hud.c，S2A_HUD=1）：开着时每上屏一帧记一个单调时间戳进环（容量够 120 帧/秒 × 10 秒），浮层据此算帧率与慢帧；关着时只读缓存的开关
 static _Atomic int g_hud_on = -1;
 int s2a_hud_on(void) { int v = atomic_load(&g_hud_on); if (v < 0) { const char *e = getenv("S2A_HUD"); v = e && !strcmp(e, "1"); atomic_store(&g_hud_on, v); } return v; }
