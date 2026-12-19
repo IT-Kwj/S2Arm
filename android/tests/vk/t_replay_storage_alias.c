@@ -5,17 +5,13 @@
 #include "rp_exec.h"
 #include "rp_res.h"
 #include "replay_pre_cmd_fixture.h"
-void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
 
 void nvn_be_tex_cpu_inferred(const tex_t *t);
 int rp_tm_on;
 static nvn_gpu_cmd active;
 static uint64_t fixture_fence_value;
-void rp_perf_add(int i, uint64_t n) { (void)i; (void)n; }
 uint64_t rp_sub_serial(void) { return fixture_fence_value + 1; }
 uint64_t rp_seg_serial(void) { return fixture_fence_value + 1; }
-uint64_t rp_frame(void) { return 0; }   // rp_entry.c 的当前帧号（rp_res.c 贴图 GPU 落回记帧）；本夹具不链 rp_entry.c
-int rp_buf_gpu_pending(uint64_t addr, uint64_t n) { (void)addr; (void)n; return 0; }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *sub) { *sub = rp_sub_serial(); return active; }
 
 // 此夹具只有计算和传输命令，始终处在渲染通道外。

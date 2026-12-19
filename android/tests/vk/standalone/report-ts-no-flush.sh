@@ -5,6 +5,7 @@
 # 模拟档不适用 no_calibrated_timestamps：测的就是时间戳能力开着时报告时间戳不切段；没有校准时间戳，引擎不报这项能力
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+. "$repo/android/tests/vk/fixture_cc.sh"
 out="${S2A_REPORT_TS_NO_FLUSH_OUT:-$repo/build/vk-report-ts-no-flush}"
 mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}"
@@ -40,7 +41,8 @@ src=(
     "$repo/android/native/nvn/nvn_vk_driver_cache.c"
     "$repo/runtime/src/s2a_sha256.c"
 )
-cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+src+=("$repo/android/tests/vk/rp_stubs.c")   # 回放层共用替身（弱定义），见文件头
+fixture_cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
     "${inc[@]}" "${src[@]}" \
     -Wl,--wrap=vkCreateQueryPool \

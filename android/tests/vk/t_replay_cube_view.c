@@ -11,7 +11,6 @@
 #include "host/dm.h"
 #include <sys/mman.h>
 #include <unistd.h>
-void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
 
 static void (*prepare_write)(void *, size_t);
 void dm_fault_hook_register(int (*fn)(void *, int, void *)) { CHECK(fn != NULL, "dirty fault hook"); }
@@ -19,11 +18,6 @@ void dm_guest_write_prep_register(void (*fn)(void *, size_t)) { prepare_write = 
 
 int rp_tm_on;
 static nvn_gpu_cmd active;
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
-uint64_t rp_seg_serial(void) { return 1; }
-uint64_t rp_sub_serial(void) { return 1; }
-uint64_t rp_frame(void) { return 0; }   // rp_entry.c 的当前帧号（rp_res.c 贴图 GPU 落回记帧）；本夹具不链 rp_entry.c
-int rp_buf_gpu_pending(uint64_t addr, uint64_t size) { (void)addr; (void)size; return 0; }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
     *last_sub = rp_sub_serial();
     return active;

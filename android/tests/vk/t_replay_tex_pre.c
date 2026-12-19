@@ -61,13 +61,10 @@ const char *nvn_plat_dir(int which) {
     return (which == NVN_PLAT_DIR_CACHE && g_cache_dir[0]) ? g_cache_dir : NULL;
 }
 
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_seg_serial(void) { return g_seg_ser; }
 uint64_t rp_sub_serial(void) { return g_sub_ser; }
 int rp_hot_own(void) { return 0; }
 int rp_in_submit(void) { return 0; }
-void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }
-int rp_buf_gpu_pending(uint64_t addr, uint64_t size) { (void)addr; (void)size; return 0; }
 void rp_buf_pool_gone(const void *mem) { (void)mem; }
 void rp_exec_reset(void) {}
 void rp_draw_reset(void) {}

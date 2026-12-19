@@ -4,6 +4,7 @@
 # run.sh --replay-storage-alias：跨提交核对同池别名的计算写入与采样结果。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+. "$repo/android/tests/vk/fixture_cc.sh"
 out="$repo/build/vk-replay-storage-alias"
 mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
@@ -25,7 +26,8 @@ for f in graphics/nvn/replay/rp_res.c graphics/nvn/replay/rp_state.c graphics/nv
          runtime/src/s2a_sha256.c graphics/nvn/gfx/nvn/nvn_tex.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c graphics/nvn/gfx/tex/nvn_deswizzle.c; do
     src+=("$repo/$f")
 done
-cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+src+=("$repo/android/tests/vk/rp_stubs.c")   # 回放层共用替身（弱定义），见文件头
+fixture_cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
     -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
