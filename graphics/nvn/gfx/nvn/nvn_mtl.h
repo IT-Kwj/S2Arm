@@ -65,7 +65,7 @@ void nvn_be_xq_wait_queue(void *q, void *owner);                // QueueWaitSync
 uint64_t nvn_be_queue_fence(void *q);                   // QueueFenceSync's value for queue q: the last fence, NVN_FENCE_SOLO-tagged when q's work is on the second Metal queue
 void nvn_be_xq2_queue_wait_sync(void *q, uint64_t fence);   // QueueWaitSync: queue q's later work waits for that fence on the GPU (XQ2: only the second Metal queue needs it)
 uint64_t nvn_be_last_fence(void);                       // Fence value of the most recent submit (0 = never submitted)
-int nvn_be_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout
+int nvn_be_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout, -1 when it never will (the replay backend's timeline failed: callers must not treat it as done or loop on it)
 void nvn_be_finish(void);                               // Wait for all submitted commands to complete
 uint64_t nvn_be_finish_publish(void);                   // nvnQueueFinish under the submit lock: flush this thread's upload batch, return the fence to wait for
 void nvn_be_finish_wait(uint64_t fence);                // ... then, without the lock: wait for that fence and the pending uploads

@@ -14783,7 +14783,7 @@ static void t_wait_gland(int lag) {
     CHECK(!nvn_be_wait(f, 0));
     sw_step = 2; pthread_cond_broadcast(&sw_cv); pthread_mutex_unlock(&sw_mu);
     pthread_join(th, NULL); g_wait_buf_hook = NULL;
-    CHECK(nvn_be_wait(f, 0) && rp_fence_done(f) && rp_tex_gland_count() == count + 1);
+    CHECK(nvn_be_wait(f, 0) == 1 && rp_fence_done(f) && rp_tex_gland_count() == count + 1);
     CHECK(!all_zero(a.mem, a.L.size));
     nvn_be_shutdown_session();
 }
@@ -14814,14 +14814,14 @@ static void t_wait_budget(void) {
     CHECK(g_wait_budget[0] == ns && g_wait_budget[1] == 400 && g_wait_budget[2] == 0);
     CHECK(ev == 7 && rp_buf_epoch() == ep && rp_test_lag6_release() == released);
     g_wait_calls = 0; g_wait_advance = 1;
-    CHECK(nvn_be_wait(f, UINT64_MAX) && g_wait_calls == 1 && g_wait_budget[0] == UINT64_MAX);
+    CHECK(nvn_be_wait(f, UINT64_MAX) == 1 && g_wait_calls == 1 && g_wait_budget[0] == UINT64_MAX);
     CHECK(rp_fence_done(f) && !g_npend);
     // 成功时事件已经可见。游戏可立即复用该地址，旧的完成回调不得再写。
     ev = 0; sw_event(&ev);
     const uint64_t event = nvn_be_last_fence();
     g_rp_present_prev_fence = f; g_rp_present_fence = event;
     g_wait_advance = 1;
-    CHECK(nvn_be_wait(event, ns) && ev == 7);
+    CHECK(nvn_be_wait(event, ns) == 1 && ev == 7);
     ev = 99; fake_complete(NVN_GPU_DONE_OK);
     CHECK(ev == 99);
     sw_event(&ev);
@@ -14831,7 +14831,7 @@ static void t_wait_budget(void) {
     if (early) ev = 123;
     fake_complete(NVN_GPU_DONE_OK);
     CHECK(!early || ev == 123);
-    CHECK(nvn_be_wait(pending, 0) && ev == 7);
+    CHECK(nvn_be_wait(pending, 0) == 1 && ev == 7);
     // 同一上屏只翻一次，后返回的较旧请求不得把进度倒退。
     nvn_be_sub_begin(); nvn_be_sub_commit();
     const uint64_t first = nvn_be_last_fence();
@@ -14839,9 +14839,9 @@ static void t_wait_budget(void) {
     const uint64_t last = nvn_be_last_fence();
     g_rp_present_prev_fence = pending; g_rp_present_fence = last;
     const uint64_t before = rp_buf_epoch();
-    CHECK(nvn_be_wait(last, 0) && nvn_be_wait(last, 0));
+    CHECK(nvn_be_wait(last, 0) == 1 && nvn_be_wait(last, 0) == 1);
     g_rp_present_fence = first;
-    CHECK(nvn_be_wait(first, 0));
+    CHECK(nvn_be_wait(first, 0) == 1);
     CHECK(rp_buf_epoch() == before + 1 && rp_test_lag6_release() == last);
     rp_test_wait_now = 0;
     // 两笔无写回提交倒序通知，迟到的小栅栏不得令完成值回退。
@@ -14866,7 +14866,7 @@ static void t_wait_budget(void) {
     nvn_be_sub_begin(); nvn_be_sub_commit();
     g_rp_present_prev_fence = mid;
     g_rp_present_fence = g_fake_failed = nvn_be_last_fence();
-    CHECK(!nvn_be_wait(g_fake_failed, 0));
+    CHECK(nvn_be_wait(g_fake_failed, 0) == -1);
     CHECK(rp_buf_epoch() == before + 1 && rp_test_lag6_release() == last);
     fake_complete(NVN_GPU_DONE_FAILED);
 }
@@ -14887,12 +14887,12 @@ static void t_wait_missing_readback(void) {
     g_fake_missing_readback = 0;
     const uint64_t bad = nvn_be_last_fence();
     fake_complete(NVN_GPU_DONE_OK);
-    CHECK(callback == 1 && !rp_fence_done(bad) && !nvn_be_wait(bad, 0));
+    CHECK(callback == 1 && !rp_fence_done(bad) && nvn_be_wait(bad, 0) == -1);
     const uint64_t side = rp_side_commit(rp_side_begin("readback"));
     CHECK(side > bad);
     fake_complete(NVN_GPU_DONE_OK);
     CHECK(!rp_fence_done(bad) && !rp_fence_done(side));
-    CHECK(!nvn_be_wait(bad, 0) && !nvn_be_wait(side, 0));
+    CHECK(nvn_be_wait(bad, 0) == -1 && nvn_be_wait(side, 0) == -1);
     nvn_be_pool_del(g_pmem);
     nvn_be_shutdown_session();
 }
@@ -14907,18 +14907,18 @@ static void t_wait_failure(int lag) {
     g_rp_present_prev_fence = prev; g_rp_present_fence = f;
     const uint64_t ep = rp_buf_epoch(), released = rp_test_lag6_release();
     g_wait_error = NVN_GPU_E_DEVICE;
-    CHECK(!nvn_be_wait(f, 0));
+    CHECK(nvn_be_wait(f, 0) == -1);
     g_wait_error = NVN_GPU_E_FAILED;
-    CHECK(!nvn_be_wait(f, UINT64_MAX));
+    CHECK(nvn_be_wait(f, UINT64_MAX) == -1);
     g_fake_failed = f;
     fake_complete(NVN_GPU_DONE_FAILED);
-    CHECK(!rp_fence_done(f) && !nvn_be_wait(f, 0));
-    CHECK(nvn_be_wait(prev, 0) && !ev);
+    CHECK(!rp_fence_done(f) && nvn_be_wait(f, 0) == -1);
+    CHECK(nvn_be_wait(prev, 0) == 1 && !ev);
     CHECK(rp_buf_epoch() == ep && rp_test_lag6_release() == released);
     nvn_be_sub_begin(); nvn_be_sub_commit();
     const uint64_t later = nvn_be_last_fence();
     g_rp_present_fence = later;
-    CHECK(!nvn_be_wait(later, 0));
+    CHECK(nvn_be_wait(later, 0) == -1);
     fake_complete(NVN_GPU_DONE_FAILED);
 }
 
@@ -14975,7 +14975,7 @@ static void t_lrw_readwait(void) {
     CHECK(f4 == 320);
     g_rp_present_prev_fence = f3; g_rp_present_fence = f4;
     CHECK(!nvn_be_wait(f4, 0) && rp_test_fx_wait_n() == 1 && !ev);
-    fake_complete(NVN_GPU_DONE_OK); CHECK(nvn_be_wait(f4, 0) && ev == 7);
+    fake_complete(NVN_GPU_DONE_OK); CHECK(nvn_be_wait(f4, 0) == 1 && ev == 7);
     // ⑤ 只有时间戳：按同一口径（测量值）不等
     uint64_t ts[2] = {0, 0}; stream t = {0}; g_tick = 4242;
     q_counter(&t, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, ts); end(&t);

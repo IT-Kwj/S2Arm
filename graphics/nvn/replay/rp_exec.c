@@ -1309,10 +1309,12 @@ static int wait_failed(uint64_t fence) {
     const uint64_t failed = nvn_gpu_fence_failed ? nvn_gpu_fence_failed() : 0;
     return (bad && fence >= bad) || (failed && fence >= failed);
 }
+// 1 = 到了，0 = 预算内没到（超时），-1 = 永远到不了（后端报设备丢失 / 时间线失败，或回写违约）
 static int lag6_wait_until(uint64_t fence, uint64_t start, uint64_t timeout_ns) {
     if (rp_fence_done(fence)) return 1;
-    if (!nvn_gpu_ok(nvn_gpu_fence_wait(fence, wait_left(start, timeout_ns), NULL))) return 0;
-    return !wait_failed(fence);
+    const nvn_gpu_rc r = nvn_gpu_fence_wait(fence, wait_left(start, timeout_ns), NULL);
+    if (r.code == NVN_GPU_E_FAILED || r.code == NVN_GPU_E_DEVICE || wait_failed(fence)) return -1;
+    return nvn_gpu_ok(r) ? 1 : 0;
 }
 static int lrw_release(uint64_t prev, uint64_t fence, uint64_t start, uint64_t timeout_ns) {
     const int cap = lrw_cap();
@@ -1387,6 +1389,7 @@ int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
     if (!fence) return 1;
     if (fence >= nvn_be_last_fence()) pf_add(RP_PERF_WAIT_LATEST_N, 1);   // 异步回放估算：等的是最近一次提交的栅栏，异步后这一等要把回放队列整条跑空
     uint64_t t0 = wait_now();
+    int term = 1;   // 放行前各段等待的结果（lag6_wait_until 口径）：<= 0 跳 unsatisfied，-1 = 终态失败
     if (rp_fence_done(fence)) {
         uint64_t w = wait_now() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_ALREADY_N, 1); fl_fence(w);
         if (&nvn_vk_diag_hooks && nvn_vk_diag_hooks.guest_fast) nvn_vk_diag_hooks.guest_fast(fence, t0, w, 0);
@@ -1406,15 +1409,15 @@ int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
             if (prev && fence > prev && fence <= cur) {   // 等的是刚上屏的这一帧：只等到上一帧做完
                 if (!rp_fence_done(prev)) {
                     __atomic_fetch_add(&g_lag6_real_n, 1, __ATOMIC_RELAXED);
-                    if (!lag6_wait_until(prev, t0, timeout_ns)) goto unsatisfied;
+                    if ((term = lag6_wait_until(prev, t0, timeout_ns)) <= 0) goto unsatisfied;
                 }
                 // 放行区间里没有读保护、会写游戏内存的副作用（事件 / 计数器 / 遮挡 / 显卡写缓冲）：放行前只等到最后一笔这样的提交落地
                 uint64_t fxw = 0;
                 if (fx_need_wait(prev, fence, &fxw) && fxw && !rp_fence_done(fxw)) {
                     __atomic_fetch_add(&g_fx_wait_n, 1, __ATOMIC_RELAXED);
-                    if (!lag6_wait_until(fxw, t0, timeout_ns)) goto unsatisfied;
+                    if ((term = lag6_wait_until(fxw, t0, timeout_ns)) <= 0) goto unsatisfied;
                 }
-                if (!lrw_release(prev, fence, t0, timeout_ns) || wait_failed(fence)) goto unsatisfied;
+                if ((term = lrw_release(prev, fence, t0, timeout_ns)) <= 0 || wait_failed(fence)) goto unsatisfied;
                 if (!lag6_publish(fence, cur)) goto real_wait;
                 const uint64_t k = __atomic_add_fetch(&g_lag6_n, 1, __ATOMIC_RELAXED);
                 if (!(k % 600)) { char b[460]; snprintf(b, sizeof b, "跨帧重叠（nvk_sync_lag=6）：近 600 次放行里真等上一帧 %llu 次；同期本帧中间放行 %llu 次；放行前因事件 / 计数器 / 遮挡 / 显卡写缓冲等 %llu 次（环溢出保守等 %llu 次）、因线性回写等 %llu 次；晚落地的提交 %llu 次（显卡写的缓冲 %llu 段、计数器 / 事件 %llu 条、遮挡 %llu 条）",
@@ -1426,7 +1429,7 @@ int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
             }
             const uint64_t done = __atomic_load_n(&g_done_fence, __ATOMIC_ACQUIRE);
             if (sync_mid_on() && fence > cur && fence <= nvn_be_last_fence() && mid_only_ts(done, fence)) {   // 本帧中间的等待（见 sync_mid_on）
-                if (!lrw_release(done, fence, t0, timeout_ns) || wait_failed(fence)) goto unsatisfied;
+                if ((term = lrw_release(done, fence, t0, timeout_ns)) <= 0 || wait_failed(fence)) goto unsatisfied;
                 if (!lag6_publish(fence, 0)) goto real_wait;
                 __atomic_fetch_add(&g_mid_n, 1, __ATOMIC_RELAXED);
                 uint64_t w = wait_now() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); pf_add(RP_PERF_WAIT_FAKED_N, 1); fl_fence(w); return 1;
@@ -1477,11 +1480,13 @@ real_wait:;
     if (ok) __atomic_store_n(&g_wrote_since_wait, 0, __ATOMIC_RELEASE);
     if (tw0) wait_log(fence, now_ns() - tw0, eff_blocked);
     { uint64_t w = wait_now() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); fl_fence(w); }
-    return ok;
+    if (ok) return 1;
+    return r.code == NVN_GPU_E_FAILED || r.code == NVN_GPU_E_DEVICE || wait_failed(fence) ? -1 : 0;
 unsatisfied:
-    // 超时和终态失败都不能变成等待成功，亦不以另一次等待掩盖失败。
+    // 超时和终态失败都不能变成等待成功，亦不以另一次等待掩盖失败。终态失败回 -1（不是超时）：
+    //   时间线失败 / 回写违约之后这个栅栏永远到不了，按超时回游戏会在「等到为止」的循环里空转；真机驱动此时回 SyncWait FAILED
     { uint64_t w = wait_now() - t0; pf_add(RP_PERF_WAIT_NS, w); pf_add(RP_PERF_WAIT_N, 1); fl_fence(w); }
-    return 0;
+    return term < 0 || wait_failed(fence) ? -1 : 0;
 }
 
 static uint64_t g_fx_types;

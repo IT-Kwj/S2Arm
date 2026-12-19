@@ -100,9 +100,9 @@ static void wait_failed_submission(void) {
     fail_on_wait = f;
     CHECK(nvn_be_wait(f, 0) == 0);
     // 失败回调完成了清理，等待仍然失败；此前成功的栅栏不受影响。
-    CHECK(!nvn_be_wait(f, UINT64_MAX));
+    CHECK(nvn_be_wait(f, UINT64_MAX) == -1);
     CHECK(g_fake_failed == f && event == 19);
-    CHECK(!nvn_be_wait(f, 0));
+    CHECK(nvn_be_wait(f, 0) == -1);
     CHECK(!rp_fence_done(f));
     CHECK(nvn_be_wait(completed, 0) == 1);
     g_fake_failed = 0;
@@ -123,7 +123,7 @@ static void wait_incomplete_readback(void) {
     const int before = g_red_lines;
     fake_complete(NVN_GPU_DONE_OK);  // record 承诺 4 字节，回调故意不交付。
     CHECK(g_red_lines == before + 1 && strstr(g_last_red, "回写暂存"));
-    CHECK(!rp_fence_done(fence) && !nvn_be_wait(fence, 0));
+    CHECK(!rp_fence_done(fence) && nvn_be_wait(fence, 0) == -1);
     CHECK(g_pmem[0] == 0x11 && rp_buf_gpu_write_pending(base, 4) == 0);
 
     volatile uint32_t event = 19;
@@ -135,13 +135,13 @@ static void wait_incomplete_readback(void) {
     memcpy(op + 12, &value, sizeof value);
     end(&later); submit1(&later); fake_complete(NVN_GPU_DONE_OK);
     CHECK(event == 19 && g_red_lines == before + 1);
-    CHECK(!rp_fence_done(nvn_be_last_fence()) && !nvn_be_wait(nvn_be_last_fence(), 0));
+    CHECK(!rp_fence_done(nvn_be_last_fence()) && nvn_be_wait(nvn_be_last_fence(), 0) == -1);
     nvn_be_pool_del(g_pmem);
     nvn_be_shutdown_session();
     stage_readback = 0;
     submit1(&later); fake_complete(NVN_GPU_DONE_OK);
     CHECK(event == 20 && g_red_lines == before + 1);
-    CHECK(rp_fence_done(nvn_be_last_fence()) && nvn_be_wait(nvn_be_last_fence(), 0));
+    CHECK(rp_fence_done(nvn_be_last_fence()) && nvn_be_wait(nvn_be_last_fence(), 0) == 1);
 }
 int main(void) {
     wait_prior_submission(); wait_same_submission(); wait_invalid_or_external();
