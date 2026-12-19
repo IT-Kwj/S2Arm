@@ -285,6 +285,8 @@ static std::atomic<uint64_t> g_cap_last_present_ns{0};
 // 只有 4 档 / 6+2 两档计划的调度节拍会写这两个量；其他设备上必须保持 false，否则放置核对永远跳过、采样一直 350 ms 快轮询
 static std::atomic<bool> g_cap_wide_active{false};
 static std::atomic<bool> g_cap_fast_poll{false};
+// 6+2 加载期（起局 / 上屏停顿）：所有重线程沿用旧摆位 cpu2-7，新建游戏线程也入这组；稳态才分顶核主热点 / 录制。
+static std::atomic<bool> g_cap_load_phase{false};
 
 // 6+2 的普通线程和已注册角色需要相同的所有权规则。角色的原值与当前目标
 // 仍以 Slot 为准，避免调度改过的掩码在退后台时被误判为外部改动。
@@ -353,6 +355,7 @@ void release_placements() {
     if (dual_active) {
         g_cap_wide_active.store(false, std::memory_order_relaxed);
         g_cap_fast_poll.store(false, std::memory_order_relaxed);
+        g_cap_load_phase.store(false, std::memory_order_relaxed);
     }
 }
 
@@ -500,7 +503,7 @@ struct ClusterPlan {
     std::vector<unsigned> little_cpus;
     std::vector<unsigned> mid_a_cpus;
     std::vector<unsigned> mid_all_cpus;
-    std::vector<unsigned> primary, record;
+    std::vector<unsigned> primary, record, load_cpus;   // load_cpus：加载期所有重线程（中档 + 顶核，cpu2-7）
 };
 const ClusterPlan &cluster_plan() {
     static ClusterPlan plan;
@@ -542,9 +545,11 @@ const ClusterPlan &cluster_plan() {
             plan.little_cpus.assign(groups.second.begin(), groups.second.begin() + 2);
             plan.mid_a_cpus.assign(groups.second.begin() + 2, groups.second.end());
             plan.guest_cpus = groups.second;
-            placement_log("[s2a-capacity] 2-tier fg=%s little=%s primary=%u record=%u",
+            plan.load_cpus = plan.mid_a_cpus;
+            for (unsigned id : groups.first) plan.load_cpus.push_back(id);
+            placement_log("[s2a-capacity] 2-tier fg=%s little=%s primary=%u record=%u load=%s",
                           ids_string(plan.mid_a_cpus).c_str(), ids_string(plan.little_cpus).c_str(),
-                          plan.primary.front(), plan.record.front());
+                          plan.primary.front(), plan.record.front(), ids_string(plan.load_cpus).c_str());
         }
         plan.ready = true;
     });
@@ -614,7 +619,8 @@ bool inherited_allowed(pid_t tid, const cpu_set_t &cur, cpu_set_t &allowed) {
 }
 
 // mu 保护角色注册、生命周期和实际写入。
-bool place_thread(pid_t tid, uint64_t start, const std::vector<unsigned> &target) {
+// register_only：只登记新线程的原允许集（含继承识别），不改掩码。
+bool place_thread(pid_t tid, uint64_t start, const std::vector<unsigned> &target, bool register_only = false) {
     const int role = tid == slots[0].tid ? 0 : tid == slots[1].tid ? 1 : -1;
     Slot *slot = role < 0 ? nullptr : &slots[role];
     if (slot && (!slot->applied || slot->external)) return true;
@@ -654,6 +660,7 @@ bool place_thread(pid_t tid, uint64_t start, const std::vector<unsigned> &target
             placements[tid] = Placement{cur, cur, start};
         }
     }
+    if (register_only) return true;
     Placement *saved = slot ? nullptr : &placements.at(tid);
     auto *original = slot ? slot->original : &saved->original;
     auto *preferred = slot ? slot->preferred : &saved->preferred;
@@ -718,7 +725,7 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
     static unsigned last_epoch = 0;
     static uint32_t call_cnt = 0;
     static uint64_t last_tick_ns = 0;
-    static int last_heavy = -1, last_light = -1, last_wide = -1;
+    static int last_heavy = -1, last_light = -1, last_wide = -1, last_load = -1;
     static bool wide_active = true;   // Start in boot turbo so cold boot uses full 4.61 GHz Prime!
     static int wide_cool = 0;
     static WideBackoff backoff;
@@ -907,6 +914,9 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
     }
     g_cap_wide_active.store(wide_active, std::memory_order_relaxed);
     g_cap_fast_poll.store(in_boot || present_stalled || wide_active, std::memory_order_relaxed);
+    // 加载期整组重线程上 cpu2-7（维护者定：加载期间保留旧摆位，加载时间不退）；负载触发的宽档才走顶核分工。
+    const bool load_phase = p.active_2tier_oryon && wide_active && (in_boot || present_stalled);
+    g_cap_load_phase.store(load_phase, std::memory_order_relaxed);
 
     if (p.active_2tier_oryon) {
         cpu_set_t scratch{};
@@ -927,14 +937,20 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
             placement_log("[s2a-capacity] wide=%d primary_tid=%d record_tid=%d",
                           wide_active, leader.tid, recording ? slots[1].tid : 0);
     }
+    if (p.active_2tier_oryon) {
+        // 先登记本拍新见到的线程再挪任何线程：继承识别拿子线程掩码比父线程当前的目标，
+        // 父线程同一拍先被挪走（如起局进加载期）就认不出继承，退后台会恢复成错的允许集。
+        for (pid_t tid : heavy_tids) if (!place_thread(tid, tracked[tid].start, p.mid_a_cpus, true)) return;
+        for (pid_t tid : light_tids) if (!place_thread(tid, tracked[tid].start, p.little_cpus, true)) return;
+    }
     const auto &heavy_cpus = wide_active && !p.active_2tier_oryon ? p.mid_all_cpus : p.mid_a_cpus;
     const int heavy_tier = wide_active ? 2 : 1;
     for (pid_t tid : heavy_tids) {
         auto &tr = tracked[tid];
         if (p.active_2tier_oryon) {
-            const int tier = tid == leader.tid ? 2 : recording && tid == slots[1].tid ? 3 : 1;
-            const auto &target = tier == 2 ? p.primary : tier == 3 ? p.record : p.mid_a_cpus;
-            if ((tier != tr.tier || tier > 1) && !place_thread(tid, tr.start, target)) return;
+            const int tier = load_phase ? 4 : tid == leader.tid ? 2 : recording && tid == slots[1].tid ? 3 : 1;
+            const auto &target = tier == 4 ? p.load_cpus : tier == 2 ? p.primary : tier == 3 ? p.record : p.mid_a_cpus;
+            if ((tier != tr.tier || tier == 2 || tier == 3) && !place_thread(tid, tr.start, target)) return;
             tr.tier = tier;
         } else if (tr.tier != heavy_tier) {
             apply_cpu_list_tid(tid, heavy_cpus, false);
@@ -951,12 +967,14 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
             tr.tier = 0;
         }
     }
-    if ((int)heavy_tids.size() != last_heavy || (int)light_tids.size() != last_light || (int)wide_active != last_wide) {
+    if ((int)heavy_tids.size() != last_heavy || (int)light_tids.size() != last_light || (int)wide_active != last_wide ||
+        (int)load_phase != last_load) {
         last_heavy = (int)heavy_tids.size(); last_light = (int)light_tids.size(); last_wide = (int)wide_active;
+        last_load = (int)load_phase;
         placement_log("[s2a-capacity] %s: heavy=%d (%llu%% max1=%llu%%) on %s, light=%d on %s (boot=%d stall=%d burst=%s prime=%s)",
                       p.active_2tier_oryon ? "dual-prime" : "sd8g3-v4",
                       last_heavy, (unsigned long long)total_heavy_pct, (unsigned long long)max_single_pct,
-                      ids_string(heavy_cpus).c_str(),
+                      ids_string(load_phase ? p.load_cpus : heavy_cpus).c_str(),
                       last_light, ids_string(p.little_cpus).c_str(),
                       (int)in_boot, (int)present_stalled,
                       wide_active ? "active" : "parked",
@@ -972,7 +990,8 @@ extern "C" void s2a_capacity_pin_guest_cluster(void) {
         if (!foreground || stopping || topology_failed || !enabled()) return;
         const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
         TaskStat task;
-        if (read_task(tid, task)) place_thread(tid, task.start, p.mid_a_cpus);
+        if (read_task(tid, task))
+            place_thread(tid, task.start, g_cap_load_phase.load(std::memory_order_relaxed) ? p.load_cpus : p.mid_a_cpus);
         return;
     }
     if (g_cap_wide_active.load(std::memory_order_relaxed) && !p.mid_all_cpus.empty()) {

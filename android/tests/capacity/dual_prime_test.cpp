@@ -207,7 +207,7 @@ int main(int argc, char **argv) {
         if (mode == "late") {
             // 主线程已被调到中档，不能把它此刻的掩码当作进程初始上限。
             step(0, 0, 0, 0);
-            assert(tasks.at(app).mask == 0x3c);
+            assert(tasks.at(app).mask == 0xfc);   // 起局加载期：主线程在 cpu2-7，仍不是进程初始上限
             ++hot.born;
             hot.mask = 3;
         }
@@ -279,6 +279,32 @@ int main(int argc, char **argv) {
         return 0;
     }
     register_role(1, recorder);
+    if (argc == 2 && !std::strcmp(argv[1], "load")) {
+        // 加载期（起局前 120 帧 / 上屏停顿）整组重线程沿用旧摆位 cpu2-7（0xfc），新进的游戏线程也入这组；
+        // 负载触发的稳态宽档才分顶核主热点 / 录制（维护者定：加载时间不退）。
+        auto load_wide = [] {
+            for (int id : {main_role, recorder, submit, helper, render, duplicate, app}) assert(tasks.at(id).mask == 0xfc);
+        };
+        repeat(3, 64, 60);   // 30 / 60 / 90 帧：仍在起局
+        assert(g_cap_wide_active);
+        load_wide();
+        tasks.at(duplicate).born++;   // 同 TID 新线程在加载期入场
+        tasks.at(duplicate).mask = 255;
+        self = duplicate;
+        s2a_capacity_pin_guest_cluster();
+        self = 0;
+        assert(tasks.at(duplicate).mask == 0xfc);
+        repeat(2, 64, 60);   // 过 120 帧：稳态，负载仍高 → 顶核分工
+        assert(g_cap_wide_active);
+        expect_split();
+        now_ms += 1000;      // 上屏停 1 秒 = 加载卡顿
+        s2a_sd8g3_rebalance_tick();
+        load_wide();
+        repeat(2, 64, 60);
+        expect_split();
+        s2a_capacity_stop();
+        return 0;
+    }
     repeat(5, 64, 60);
     if (argc == 2 && !std::strcmp(argv[1], "loop")) {
         closed_loop();

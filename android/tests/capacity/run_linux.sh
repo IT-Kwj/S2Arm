@@ -35,6 +35,7 @@ grep -Eq 'actual=0,1 .*original=0,1,2 .*result=external-drift' "$O/drift.log"
 "$O/dual-prime" limits
 "$O/dual-prime" loop
 "$O/dual-prime" backoff
+"$O/dual-prime" load
 for mask in scan mid early entry little primary record cpuset restricted custom startup late drift; do
     "$O/dual-prime" "inherit-$mask"
 done
