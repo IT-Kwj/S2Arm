@@ -52,7 +52,10 @@ static void logger(uint32_t type, uintptr_t a1, uintptr_t a2, uintptr_t a3, uint
     if ((type & T_ALLOC) && (type & T_DEALLOC)) { freed = a2; sz = a3; got = res; }   // realloc：旧地址 a2、新大小 a3
     else if (type & T_DEALLOC) freed = a2;
     else if (type & T_ALLOC) { sz = a2; got = res; }
-    if (freed && freed != got) { os_unfair_lock_lock(&g_mu); live_del(freed); os_unfair_lock_unlock(&g_mu); }
+    // realloc 等于「释放旧块 + 申请新块」：旧块抽中的那份一律减掉，原地扩（新地址 = 旧地址）也减，新块按新大小另抽。
+    //   原先原地扩不减：旧那份留在表里、新块又按整块大小加一份。12-18 一款大型 3D 游戏的贴图登记表按 1024 项一步扩、几乎每次原地，
+    //   这张表历次的大小全累加成「在用」：它的调用点合计估 2.3 GB，全局估在用 5.1 GB，宿主 malloc 实占才 1.1 GB
+    if (freed) { os_unfair_lock_lock(&g_mu); live_del(freed); os_unfair_lock_unlock(&g_mu); }
     if (!got || !sz) return;
     uint64_t before = atomic_fetch_add_explicit(&g_acc, sz, memory_order_relaxed);
     uint64_t cross = (before + sz) / g_step - before / g_step;
