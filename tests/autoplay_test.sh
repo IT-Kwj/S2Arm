@@ -202,6 +202,9 @@ def fake_open(self, req, data=None, timeout=None):
     if "openrouter" in url and body.get("model", "").startswith("anthropic/"): raise urllib.error.HTTPError(url, 403, "forbidden", {}, io.BytesIO(b""))
     auth = (req.headers.get("Authorization") or "") if hasattr(req, "headers") else ""
     if "relay.test" in url: open(os.environ["VO_LOG"], "a").write(f"钥匙对 {auth == 'Bearer rk'}\n")
+    if "relay.test" in url and os.environ.get("VO_FAIL1"):   # 第一次请求连接层出错（同实测 Broken pipe），之后正常
+        c = os.environ["VO_LOG"] + ".n"; n = int(open(c).read()) if os.path.exists(c) else 0; open(c, "w").write(str(n + 1))
+        if n == 0: raise urllib.error.URLError(BrokenPipeError(32, "Broken pipe"))
     u = {"prompt_tokens": int(os.environ.get("VO_PT", "5000"))} if "relay.test" in url else {}   # 中转站：输入 token 少于带图估计 = 丢图
     return io.BytesIO(json.dumps({"choices": [{"message": {"content": '{"keys":["A"],"playable":false,"why":"x"}'}}], "usage": u}).encode())
 urllib.request.OpenerDirector.open = fake_open
@@ -219,6 +222,10 @@ mkdir -p $T/vr/home/.s2arm/.secrets $T/vr/nourl/.s2arm/.secrets $T/vr/nokey; ech
 q1=$(VOB=relay vo q1 $T/vr/home); q2=$(VOB=relay VO_PT=10 vo q2 $T/vr/home); q3=$(VOB=relay vo q3 $T/vr/nokey); q4=$(VOB=relay vo q4 $T/vr/nourl)
 ck "㉔r 中转站后端：答出（$(tr '\n' ' ' < $T/vo/q1.log)）、退出 0（${q1}）；丢图 2 次 → 退出 1（${q2}；请求 $(grep -c relay.test $T/vo/q2.log) 次）；没钥匙 → 退出 3（${q3}）；没地址 → 退出 3（${q4}）、都不发请求" \
   '[ "$q1" = 0 ] && grep -q "\"A\"" $T/vo/q1.out && [ "$(tr "\n" " " < $T/vo/q1.log)" = "relay.test claude-sonnet-5 钥匙对 True " ] && grep -q "模型 中转站/claude-sonnet-5" $T/vo/q1.err && [ "$q2" = 1 ] && [ "$(grep -c relay.test $T/vo/q2.log)" = 2 ] && grep -q "判丢图" $T/vo/q2.err && [ "$q3" = 3 ] && grep -q "中转站后端不可用：没有钥匙" $T/vo/q3.err && [ ! -s $T/vo/q3.log ] && [ "$q4" = 3 ] && grep -q "中转站后端不可用：没有地址" $T/vo/q4.err && [ ! -s $T/vo/q4.log ]'
+# ㉔p 中转站第一份直接失败（连接层 Broken pipe）→ 立刻同题再发一份、答出、退出 0（修前：一次失败就退出 1、局末截图判成「判官不可用」）
+q5=$(VOB=relay VO_FAIL1=1 vo q5 $T/vr/home)
+ck "㉔p 中转站第一份 Broken pipe → 再发一份答出、退出 0（${q5}；请求 $(grep -c relay.test $T/vo/q5.log) 次）" \
+  '[ "$q5" = 0 ] && grep -q "\"A\"" $T/vo/q5.out && [ "$(grep -c relay.test $T/vo/q5.log)" = 2 ] && grep -q "这一份失败" $T/vo/q5.err'
 # ㉔c vision.sh：402 标记在 → 显式 Jev 后端也跳过 Jev；问 CLI，假 CLI 超时退出 124 → 日志记「超时」与 rc=124（修前管道末段 python 吞成 rc=0）、退出 1（偶发失败，不是不可用）
 mkdir -p $T/vc/bin; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $T/vc/; printf 'import sys; open(sys.argv[0] + ".called", "w").close(); sys.exit(1)\n' > $T/vc/vision_or.py; printf 'import sys; open(sys.argv[2] + ".jev", "w").close(); sys.exit(1)\n' > $T/vc/vision_jev.py
 printf '#!/bin/sh\ncat > /dev/null; exit 124\n' > $T/vc/bin/claude; chmod +x $T/vc/bin/claude; cp $H/autoplay/or402.py $T/vc/

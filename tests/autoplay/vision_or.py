@@ -43,7 +43,7 @@ def post(url, rk, m, text):
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Authorization": "Bearer " + rk, "Content-Type": "application/json"})
     return json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=TO))
 # 中转站长尾（11-03 普查读数：中位 7 秒，但一段时间里 13% 的问 ≥ 30 秒、最长 67 秒，单次调用本身慢）：
-#   发出 S2A_VISION_RELAY_HEDGE 秒（缺省 15，约中位 2 倍）还没回，同题再发一份，谁先回用谁；两份都失败才算失败。守护线程：先回的那份用完就退出，不等慢的那份
+#   发出 S2A_VISION_RELAY_HEDGE 秒（缺省 15，约中位 2 倍）还没回、或第一份直接失败，同题再发一份，谁先回用谁；两份都失败才算失败。守护线程：先回的那份用完就退出，不等慢的那份
 def hedged(call, text):
     import queue, threading
     q = queue.Queue(); hedge = float(os.environ.get("S2A_VISION_RELAY_HEDGE", 15))
@@ -59,6 +59,9 @@ def hedged(call, text):
             raise TimeoutError(f"中转站 {TO:g} 秒没回")
         if ok: return v
         live -= 1
+        if not sent2:   # 第一份直接失败（连接被断等，实测 Broken pipe）：立刻同题再发一份，不等满对冲秒数，也不只凭一次失败就判没答出
+            print(f"中转站这一份失败（{type(v).__name__}: {v}），同题再发一份", file=sys.stderr)
+            threading.Thread(target=run, args=(f"{text}\n（并发请求 {os.getpid()}-r）",), daemon=True).start(); sent2 = True; live += 1; continue
         if live == 0: raise v
 # 中转站（自建 OpenAI 兼容接口）：钥匙 ~/.s2arm/.secrets/relay.key（S2A_VISION_RELAY_KEY 只给单测），只进请求头，不打印、不写日志；
 #   地址 S2A_VISION_RELAY_URL，没设就读仓库外 ~/.s2arm/.secrets/relay.url 第一行（第三方地址不进公开仓）
