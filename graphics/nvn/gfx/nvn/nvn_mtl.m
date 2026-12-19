@@ -6630,6 +6630,28 @@ static uint64_t gpw_land_ok(const uint8_t *p, uint64_t n) {
     pthread_mutex_unlock(&g_gpw_mu);
     return MIN(e, MAX(a, g << 9)) - a;
 }
+// 落回写进 / 跳过的客体内存范围各记一行（常开）：同一范围同一种只记一次，全局最多 LAND_RANGE_LINES 行。每次落回本身是毫秒级，这里只多一次加锁查表，开销可忽略。
+//   玩家日志里宿主崩溃给的是坏地址；有了这几行，就能直接对上坏地址是不是落在某次落回写过的那片里（#3266：偏移表被写坏，
+//   落回行只有字节总数、没有地址，对不上是不是落回盖的）。种类：landed / skipped（戳后被 CPU 写过、没落）/ orphan landed / orphan skipped
+//   行数有上限，次数另计总数（g_lr_n / g_lr_b，按种类），随每 3000 帧的显存工作集那行打出（12-18 #3266：一局踩到几次跳过，要看总数，不只看前 200 行）
+enum { LR_LANDED, LR_SKIPPED, LR_ORPH_LANDED, LR_ORPH_SKIPPED, LR_N };
+static _Atomic uint64_t g_lr_n[LR_N], g_lr_b[LR_N];
+static void land_range_note(const char *kind, uint64_t lo, uint64_t hi, uint64_t bytes) {
+    enum { LAND_RANGE_LINES = 200 };
+    if (lo < hi) { const int k = !strcmp(kind, "landed") ? LR_LANDED : !strcmp(kind, "skipped") ? LR_SKIPPED : !strcmp(kind, "orphan landed") ? LR_ORPH_LANDED : LR_ORPH_SKIPPED;
+        atomic_fetch_add(&g_lr_n[k], 1); atomic_fetch_add(&g_lr_b[k], bytes); }
+    static _Atomic int nlog; static uint64_t seen[4096]; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (lo >= hi || atomic_load(&nlog) >= LAND_RANGE_LINES) return;
+    uint64_t k = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t)(uintptr_t)kind; if (!k) k = 1;
+    pthread_mutex_lock(&mu);
+    unsigned h = (unsigned)(k >> 52), probe = 0; int fresh = 0;
+    for (; probe < 4096; probe++, h = (h + 1) & 4095) { if (seen[h] == k) break; if (!seen[h]) { seen[h] = k; fresh = 1; break; } }
+    pthread_mutex_unlock(&mu);
+    if (!fresh) return;   // seen before, or the table is full (4096 distinct ranges: past that only the cap matters)
+    if (atomic_fetch_add(&nlog, 1) >= LAND_RANGE_LINES) return;
+    MLOG("land range %s: %#llx..%#llx (%llu KB span, %llu bytes of it), frame %llu", kind, (unsigned long long)lo, (unsigned long long)hi,
+         (unsigned long long)((hi - lo) >> 10), (unsigned long long)bytes, (unsigned long long)atomic_load(&g_cur_frame));
+}
 // 宿主写 / 解保护 [p, p + n) 所在的页：之前（begin）先把这些页上已被 CPU 写过的陈旧 GOB 记成 GPW_CPU，之后（end）给其余仍陈旧的重上保护、重取戳。
 //   begin 与宿主写之间、宿主写与 end 之间游戏若写了同页，查不出（微秒级）
 static void gpw_host_pages(const void *p, uint64_t n, int end) {
@@ -7118,7 +7140,9 @@ static void alias_wb_drain(int wait) {
                 uint8_t *dst = p->mem + k.off;
                 uint64_t *runs = NULL, sb = 0; int nr = gpw_stale_land(dst, L.size, &runs, &sb); free(runs);
                 if (nr > 0 && sb == L.size) gpw_host_write_begin(dst, L.size);
-                if (nr > 0 && sb == L.size && gpw_land_ok(dst, L.size) == L.size) {   // entire texture is still GPU-written and untouched by CPU: write back without clobbering any CPU writes
+                const int wb_ok = nr > 0 && sb == L.size && gpw_land_ok(dst, L.size) == L.size;
+                if (nr > 0 && sb == L.size && !wb_ok) land_range_note("orphan skipped", (uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)dst + L.size, L.size);
+                if (wb_ok) {   // entire texture is still GPU-written and untouched by CPU: write back without clobbering any CPU writes
                     size_t o2 = off; int swz_ok = 1;
                     for (unsigned ly = 0; ly < layers && swz_ok; ly++) for (unsigned lv = 0; lv < nl && swz_ok; lv++) {
                         uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
@@ -7126,7 +7150,7 @@ static void alias_wb_drain(int wait) {
                         if (nvn_swizzle(&k.d, lv, ly, (const uint8_t *)buf.contents + o2, rb, dst)) swz_ok = 0;
                         o2 += (size_t)rb * (size_t)rows * (size_t)slices;
                     }
-                    if (swz_ok) { gpw_clear((uint64_t)(uintptr_t)dst, L.size); g_alias_orph_wb_ok++; g_alias_orph_wb_b += L.size; }
+                    if (swz_ok) { gpw_clear((uint64_t)(uintptr_t)dst, L.size); g_alias_orph_wb_ok++; g_alias_orph_wb_b += L.size; land_range_note("orphan landed", (uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)dst + L.size, L.size); }
                     gpw_host_write_end(dst, L.size);
                 }
             }
@@ -7244,6 +7268,7 @@ static void land_finish(land_job *j, int ok) {
     land_e *L = j->L; uint32_t n = j->n; id<MTLBuffer> buf = j->buf ? CFBridgingRelease(j->buf) : nil; uint64_t gen0 = j->gen0, t0 = j->t0, t1 = j->t1;
     uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     size_t o2 = 0; uint64_t landed = 0, skipped = 0;
+    uint64_t rg_lo = UINT64_MAX, rg_hi = 0, sk_lo = UINT64_MAX, sk_hi = 0, sk_b = 0;   // land_range_note：这次落回写进 / 跳过的地址范围（外包）
     uint64_t w_rd = 0, w_swz = 0, w_chk = 0, w_prep = 0, w_cpy = 0, w_clr = 0, w_runs = 0;   // 写段分步（#2583）：读游戏内存 / 重排 / 可读判定 / 写跟踪准备 / 拷贝 / 清过期标记，过期段数
     for (uint32_t i = 0; i < n; i++) {
         alias_key k = L[i].k; __attribute__((objc_precise_lifetime)) id mt = CFBridgingRelease(L[i].o); (void)mt;
@@ -7326,6 +7351,7 @@ static void land_finish(land_job *j, int ok) {
                                 conflicted = 1;
                                 if (!ok) {
                                     if (j->async) pthread_mutex_unlock(&g_smu);
+                                    { uint64_t g0 = (uint64_t)(uintptr_t)(dst + a), g1 = g0 + MIN(e - a, 512 - (g0 & 511)); sk_lo = MIN(sk_lo, g0); sk_hi = MAX(sk_hi, g1); sk_b += g1 - g0; }
                                     a += MIN(e - a, 512 - ((uint64_t)(uintptr_t)(dst + a) & 511));
                                     continue;
                                 }
@@ -7344,6 +7370,7 @@ static void land_finish(land_job *j, int ok) {
                             if (j->async) pthread_mutex_unlock(&g_smu);
                             uint64_t q7 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                             w_prep += q5 - q4; w_cpy += q6 - q5; w_clr += q7 - q6;
+                            rg_lo = MIN(rg_lo, (uint64_t)(uintptr_t)(dst + a)); rg_hi = MAX(rg_hi, (uint64_t)(uintptr_t)(dst + a) + nbytes);
                             landed += nbytes; a += nbytes; q4 = q7;
                         }
                         free(pages);
@@ -7360,6 +7387,7 @@ static void land_finish(land_job *j, int ok) {
     free(L);
     if (landed) { __atomic_fetch_add(&g_land_tex, 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_land_b, landed, __ATOMIC_RELAXED); }
     if (skipped) __atomic_fetch_add(&g_land_stale_skip, skipped, __ATOMIC_RELAXED);
+    land_range_note("landed", rg_lo, rg_hi, landed); land_range_note("skipped", sk_lo, sk_hi, sk_b);
     uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (j->async) { __atomic_fetch_add(&g_land_async_n, 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_land_async_ns, t3 - t0, __ATOMIC_RELAXED); }
     else __atomic_fetch_add(&g_land_ns, t3 - t0, __ATOMIC_RELAXED);   // 提交线程上花的时间只算同步那一路
@@ -8786,6 +8814,9 @@ void nvn_be_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     //   诊断里只有分配量、没有上限，判不了离上限多远
     {   uint64_t ws = (uint64_t)g_dev.recommendedMaxWorkingSetSize, cur = (uint64_t)g_dev.currentAllocatedSize;
         MLOG("GPU working set up to frame %llu: allocated %llu MB of the device's recommended maximum %llu MB (%.0f%%)", frame, (unsigned long long)(cur >> 20), (unsigned long long)(ws >> 20), ws ? 100.0 * (double)cur / (double)ws : 0.0); }
+    MLOG("landing up to frame %llu: landed %llu times (%llu KB), skipped %llu times (%llu KB) as written by the game after the GPU write; orphan write-backs landed %llu (%llu KB), skipped %llu (%llu KB)", frame,
+         (unsigned long long)atomic_load(&g_lr_n[LR_LANDED]), (unsigned long long)(atomic_load(&g_lr_b[LR_LANDED]) >> 10), (unsigned long long)atomic_load(&g_lr_n[LR_SKIPPED]), (unsigned long long)(atomic_load(&g_lr_b[LR_SKIPPED]) >> 10),
+         (unsigned long long)atomic_load(&g_lr_n[LR_ORPH_LANDED]), (unsigned long long)(atomic_load(&g_lr_b[LR_ORPH_LANDED]) >> 10), (unsigned long long)atomic_load(&g_lr_n[LR_ORPH_SKIPPED]), (unsigned long long)(atomic_load(&g_lr_b[LR_ORPH_SKIPPED]) >> 10));
     { os_unfair_lock_lock(&g_rh_lk); unsigned rn = g_rh_n; uint64_t rb = g_rh_bytes; os_unfair_lock_unlock(&g_rh_lk);   // 回收贴图堆（rh_*）
       MLOG("recycled texture heaps up to frame %llu: made %llu, reused %llu, trimmed %llu in total; waiting %u, %llu MB%s", frame, (unsigned long long)g_rh_made, (unsigned long long)g_rh_reused, (unsigned long long)g_rh_trimmed, rn, (unsigned long long)(rb >> 20), rh_on() ? "" : " (off)"); }
     {   uint64_t k[8]; nvn_res_by_kind(k);
