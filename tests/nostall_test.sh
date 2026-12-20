@@ -175,6 +175,8 @@ def append(path):
     def w(k):
         with open(path, 'a') as f: f.write(f'{k}\n')
     return w
+def _thrash_line():
+    with open(os.environ['S2A_PROGRESS'], 'a') as f: f.write('30\t抽取·S2Arm\t146\t147\n')
 def own_line(k, total=99):   # 子进程按出包进度协议写一行：写进它看到的 S2A_PROGRESS（看门狗给它的那份自己的文件，main() 起子进程前设好）
     with open(os.environ['S2A_PROGRESS'], 'a') as f: f.write(f'{k}\tx\t{k}\t{total}\n')
 
@@ -243,6 +245,16 @@ finally: del os.environ['S2A_PROGRESS']
 ck(f'⑮ 报过进度后进度不动、进程一直忙（假时钟）→ rc={rc}（124）、假时刻 {p.term_at} 发 TERM（2.5）、红行写停在「x 3/9」',
    rc == 124 and p.term_at == 2.5 and '停在「x 3/9」' in err)
 ck(f'⑮b 自己那份的进度行转抄进调用方的进度文件：调用方文件 {up!r}（应正好一行 3\tx\t3\t9）', up == '3\tx\t3\t9\n')
+# ⑮e 出包链真口径（窗口 600 秒、每 30 秒看一次）模拟换页空转：第 1 格（假时刻 30）报一行「抽取·S2Arm 146/147」，之后 CPU 每秒涨 0.9 秒、
+#   读盘字节一直涨、被盯目录 / 日志不动，跑 30 分钟。期望（按规则手写）：30 + 600 = 630 发 TERM、rc=124、红行停在「抽取·S2Arm 146/147」。
+#   负对照（旧判据：CPU / 读盘在涨就算进展，只剩 600 × 6 = 3600 秒产出上限）：30 分钟内不发停，命令跑完退 0
+os.environ['S2A_NOSTALL_POLL'] = '30'; os.environ['S2A_PROGRESS'] = prog15
+try:
+    rc, p, err = run(['--watch', os.path.join(T, 'out'), '600'], 1800.0, work=lambda k: k == 1 and _thrash_line(),
+                     cpu=lambda t: t * 0.9, io=lambda t: int(t * 50e6), stdout_log=log6)
+finally: os.environ['S2A_NOSTALL_POLL'] = '0.5'; del os.environ['S2A_PROGRESS']
+ck(f'⑮e 换页空转（窗口 600、每 30 秒看、跑 30 分钟，假时钟）：CPU / 读盘一直涨、进度停在 146/147 → rc={rc}（124）、假时刻 {p.term_at} 发 TERM（630）、红行停在「抽取·S2Arm 146/147」',
+   rc == 124 and p.term_at == 630.0 and '停在「抽取·S2Arm 146/147」' in err)
 # ⑮c 转抄只抄整行：写到一半的行（没有换行）不抄，补完换行后下一次才抄；调用方文件不出现半行
 R = os.path.join(T, 'r15'); os.mkdir(R); o15, u15 = os.path.join(R, 'own'), os.path.join(R, 'up'); open(o15, 'w').close(); open(u15, 'w').close()
 rl = N.Relay(o15, u15)
