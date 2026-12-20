@@ -30,16 +30,25 @@ static uint64_t now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC
 static void ms(int n) { struct timespec t = {n / 1000, (n % 1000) * 1000000L}; nanosleep(&t, NULL); }
 static uint8_t *g_m; static size_t pg;
 static volatile int g_poke, g_stop, g_served, g_hold, g_delay = 20, g_last_ev; static uintptr_t g_tlo, g_thi; static struct { uint64_t id; size_t off, len; uint8_t v; } g_win[16];
-static __thread int t_backend; static int g_held;
+static __thread int t_backend; static int g_held; static volatile int g_busy;
 static void poke(void) { __atomic_store_n(&g_poke, 1, __ATOMIC_RELEASE); }
 static int backend(void) { return t_backend; }
 static void *lander(void *u) { (void)u; t_backend = 1;
     while (!g_stop) { uint64_t id; int ev; if (g_hold || !__atomic_exchange_n(&g_poke, 0, __ATOMIC_ACQ_REL)) { ms(1); continue; }
+        g_busy = 1;
         while (nvn_dirty_lw_take(&id, &ev, &g_tlo, &g_thi)) { g_last_ev = ev; ms(g_delay);
             for (int i = 0; i < 16; i++) if (g_win[i].id == id) for (size_t o = 0; o < g_win[i].len; o += pg) { uint8_t *h = (uint8_t *)nvn_dirty_lw_host(g_m + g_win[i].off + o); if (h) memset(h, g_win[i].v, pg); }
-            g_served++; nvn_dirty_lw_release(id); } }
+            g_served++; nvn_dirty_lw_release(id); }
+        g_busy = 0; }
     return NULL; }
 static uint64_t st(int i) { uint64_t v[NVN_LW_ST_N]; nvn_dirty_lw_stats(v); return v[i]; }
+// 宿主代码等落回有上限（nvn_dirty.c LW_HOST_CAP_US = 100 毫秒），到点按设计放行、解除。本文件扮演的落回线程每毫秒轮询一次、每次落要睡 g_delay，
+//   整机忙时可能超过上限（整机约 10 核忙时 ⑧ 红过一次：读到 0x11 0x11，强制落回 150 毫秒可复现）——那不是被测代码错，是走了另一支设计内的路。
+//   宿主路径的判据因此分两支：没放行 → 原判据；放行了 → 核放行的行为，并等迟到的那次落完（不让它算进下一条）。lg0 = 进这条前的放行次数
+static int let_go(uint64_t lg0) {
+    if (st(NVN_LW_LETGO) == lg0) return 0;
+    for (int i = 0; i < 5000 && (g_busy || __atomic_load_n(&g_poke, __ATOMIC_ACQUIRE)); i++) ms(1);
+    printf("（整机忙：落回线程超过宿主上限 100 毫秒，这一条走放行分支）\n"); fflush(stdout); return 1; }
 static void arm(int w, uint64_t id, size_t off, size_t len, uint8_t v) { g_win[w].id = id; g_win[w].off = off; g_win[w].len = len; g_win[w].v = v; }
 int main(void) {
     struct sigaction sa = {0}; sa.sa_sigaction = on_sig; sa.sa_flags = SA_SIGINFO; sigaction(SIGBUS, &sa, NULL); sigaction(SIGSEGV, &sa, NULL);
@@ -86,8 +95,10 @@ int main(void) {
       int n0 = nvn_dirty_lw_arm(pp, pg, 44); __atomic_store_n(&g_held, 2, __ATOMIC_RELEASE); pthread_join(t2, NULL); arm(0, 44, 19 * pg, pg, 0xD8); int n1 = nvn_dirty_lw_arm(pp, pg, 44); volatile uint8_t v = *pp;
       CK(!n0 && n1 == 1 && v == 0xD8, "④'' 别的线程拿着 %d（期望 0）、它退出后 %d（期望 1）、读到 %#x（期望 0xd8）", n0, n1, v); }
     // ⑤ 宿主代码直接碰：落得完就等到新内容；落回线程卡住（拿着锁的宿主线程）→ 到上限 100 毫秒放行、记一次超时
-    { g_guest = 0; uint64_t to0 = st(NVN_LW_TIMEOUT); arm(0, 50, 20 * pg, pg, 0xE5); CK(nvn_dirty_lw_arm(g_m + 20 * pg, pg, 50) == 1, "⑤ 武装"); volatile uint8_t v = g_m[20 * pg]; CK(v == 0xE5, "⑤ 宿主碰：等到新内容 %#x（期望 0xe5）", v);
-      g_hold = 1; ms(5); arm(0, 51, 21 * pg, pg, 0xE6); CK(nvn_dirty_lw_arm(g_m + 21 * pg, pg, 51) == 1, "⑤ 武装（落回线程卡住）"); uint64_t t0 = now_us(); v = g_m[21 * pg]; uint64_t us = now_us() - t0;
+    { g_guest = 0; uint64_t lg0 = st(NVN_LW_LETGO); arm(0, 50, 20 * pg, pg, 0xE5); CK(nvn_dirty_lw_arm(g_m + 20 * pg, pg, 50) == 1, "⑤ 武装"); volatile uint8_t v = g_m[20 * pg];
+      if (!let_go(lg0)) CK(v == 0xE5, "⑤ 宿主碰：等到新内容 %#x（期望 0xe5）", v);
+      else CK((v == 0x11 || v == 0xE5) && !nvn_dirty_lw_armed(50), "⑤ 宿主碰、超上限放行：读到 %#x（旧 0x11 或新 0xe5）、已解除", v);
+      uint64_t to0 = st(NVN_LW_TIMEOUT); g_hold = 1; ms(5); arm(0, 51, 21 * pg, pg, 0xE6); CK(nvn_dirty_lw_arm(g_m + 21 * pg, pg, 51) == 1, "⑤ 武装（落回线程卡住）"); uint64_t t0 = now_us(); v = g_m[21 * pg]; uint64_t us = now_us() - t0;
       CK(v == 0x11 && us >= 95000 && us < 1000000 && st(NVN_LW_TIMEOUT) - to0 == 1, "⑤ 到上限放行：%#x、%llu 微秒、超时 %llu 次", v, (unsigned long long)us, (unsigned long long)(st(NVN_LW_TIMEOUT) - to0));
       g_hold = 0; g_guest = 1; ms(30); }
     // ⑥ 直连层自己查内容：走别名，读到的是现在内存里的旧内容、不触发落回
@@ -101,7 +112,9 @@ int main(void) {
     { CK(nvn_dirty_lw_arm(g_m + 25 * pg, 2 * pg, 70) == 0, "⑦ 部分重叠：拒绝"); arm(0, 71, 23 * pg, 5 * pg, 0x77); CK(nvn_dirty_lw_arm(g_m + 23 * pg, 5 * pg, 71) == 1 && !nvn_dirty_lw_armed(60), "⑦ 大段并入小段");
       volatile uint8_t v = g_m[24 * pg]; CK(v == 0x77, "⑦ 读并入的部分：%#x（期望 0x77）", v); }
     // ⑧ 宿主写前通知（别的线程、只写一部分）：先落完，没写到的部分是 GPU 的内容；直连层自己写前只解除、不等
-    { arm(0, 80, 30 * pg, 2 * pg, 0x88); CK(nvn_dirty_lw_arm(g_m + 30 * pg, 2 * pg, 80) == 1, "⑧ 武装"); int s0 = g_served; g_prep(g_m + 30 * pg, 4); g_m[30 * pg] = 9; CK(g_m[30 * pg] == 9 && g_m[30 * pg + 4] == 0x88 && g_m[31 * pg] == 0x88 && g_served == s0 + 1, "⑧ 写前先落：%#x %#x（期望 0x88）", g_m[30 * pg + 4], g_m[31 * pg]);
+    { arm(0, 80, 30 * pg, 2 * pg, 0x88); CK(nvn_dirty_lw_arm(g_m + 30 * pg, 2 * pg, 80) == 1, "⑧ 武装"); int s0 = g_served; uint64_t lg0 = st(NVN_LW_LETGO); g_prep(g_m + 30 * pg, 4); g_m[30 * pg] = 9;
+      if (!let_go(lg0)) CK(g_m[30 * pg] == 9 && g_m[30 * pg + 4] == 0x88 && g_m[31 * pg] == 0x88 && g_served == s0 + 1, "⑧ 写前先落：%#x %#x（期望 0x88）", g_m[30 * pg + 4], g_m[31 * pg]);
+      else CK(g_m[30 * pg] == 9 && !nvn_dirty_lw_armed(80), "⑧ 写前超上限放行：已解除，宿主写的字节 %#x（期望 9，迟到的落回不得盖掉）", g_m[30 * pg]);
       CK(nvn_dirty_lw_arm(g_m + 30 * pg, 2 * pg, 81) == 1, "⑧ 再武装"); s0 = g_served; t_backend = 1; g_prep(g_m + 30 * pg, 4); t_backend = 0; ms(30); CK(!nvn_dirty_lw_armed(81) && g_served == s0, "⑧ 直连层自己写前：只解除、不落"); }
     // ⑨ 映射 / 权限被改掉：段内的保护不碰（游戏设成不可访问的仍不可访问），段外恢复可读；游戏改过权限的段不武装
     { CK(nvn_dirty_lw_arm(g_m + 40 * pg, 4 * pg, 90) == 1, "⑨ 武装"); mprotect(g_m + 41 * pg, pg, PROT_NONE); nvn_dirty_lw_forget(g_m + 41 * pg, pg); CK(!nvn_dirty_lw_armed(90) && g_m[40 * pg] == 0x11 && g_m[43 * pg] == 0x11, "⑨ 段外恢复可读");
@@ -111,12 +124,15 @@ int main(void) {
     // ⑫ 写陷阱（GPW-PAGE）：读不拦、照读游戏内存现有字节、不落；写 1 字节先落完整段再放行——其余字节是 GPU 的内容，写的那个字节是游戏的
     { arm(0, 120, 54 * pg, 2 * pg, 0x6B); CK(nvn_dirty_lw_arm_wo(g_m + 54 * pg, 2 * pg, 120) == 1, "⑫ 武装写陷阱"); int s0 = g_served; uint64_t w0 = st(NVN_LW_WO_WAIT);
       volatile uint8_t v = g_m[54 * pg + 3]; ms(40); CK(v == 0x11 && g_served == s0 && nvn_dirty_lw_armed(120), "⑫ 读不拦：读到 %#x（期望 0x11）、落 %d 次（期望 0）、仍武装", v, g_served - s0);
-      g_m[55 * pg + 7] = 9;
+      uint64_t t0 = now_us(); g_m[55 * pg + 7] = 9; uint64_t us = now_us() - t0;
       CK(g_m[55 * pg + 7] == 9 && g_m[55 * pg] == 0x6B && g_m[54 * pg] == 0x6B && g_m[55 * pg + 8] == 0x6B, "⑫ 写一个字节：该字节 %#x（期望 9）、同页旁边 %#x 与另一页 %#x（期望 0x6b）", g_m[55 * pg + 7], g_m[55 * pg], g_m[54 * pg]);
       CK(g_served == s0 + 1 && g_last_ev == NVN_LW_EV_WRITE && !nvn_dirty_lw_armed(120), "⑫ 落 1 次、来由 = 写（得 %d 次、%d）、已解除", g_served - s0, g_last_ev);
       uint64_t h[NVN_LW_WO_HN], hs = 0; nvn_dirty_lw_wo_hist(h); for (int i = 0; i < NVN_LW_WO_HN; i++) hs += h[i];
-      CK(st(NVN_LW_WO_WAIT) == w0 + 1 && hs == 1 && h[14] == 1, "⑫ 写陷阱等待记 1 次、落在 [16384, 32768) 微秒桶（落回线程睡 20 毫秒）：次数 %llu、桶和 %llu、第 14 桶 %llu",
-         (unsigned long long)(st(NVN_LW_WO_WAIT) - w0), (unsigned long long)hs, (unsigned long long)h[14]);
+      // 记的那一桶要和真等的时长对得上：真等的时长在 [落回线程睡的 20 毫秒, 本线程量到的 us] 里（上界随负载，所以不写死第 14 桶）
+      int b = -1; for (int i = 0; i < NVN_LW_WO_HN; i++) if (h[i]) b = i;
+      const uint64_t blo = b > 0 ? 1ull << b : 0, bhi = b >= 0 ? 2ull << b : 0;
+      CK(st(NVN_LW_WO_WAIT) == w0 + 1 && hs == 1 && b >= 0 && blo <= us && bhi > 20000, "⑫ 写陷阱等待记 1 次、桶 [%llu, %llu) 微秒与真等的 [20000, %llu] 有交：次数 %llu、桶和 %llu",
+         (unsigned long long)blo, (unsigned long long)bhi, (unsigned long long)us, (unsigned long long)(st(NVN_LW_WO_WAIT) - w0), (unsigned long long)hs);
       CK(nvn_dirty_lw_arm(g_m + 54 * pg, pg, 121) == 1 && nvn_dirty_lw_arm_wo(g_m + 54 * pg, 2 * pg, 122) == 0 && nvn_dirty_lw_armed(121), "⑫ 写陷阱不并掉里面的读陷阱（会把读放开）");
       nvn_dirty_lw_release(121); }
     // ⑬ 读 / 写陷阱各占一半槽、互不挤占（GPW-PAGE 真机局：读陷阱常驻 92 个时写陷阱一个都挂不上）：读陷阱挂满 96 个后第 97 个拒；写陷阱照样挂得上 96 个、第 97 个拒
