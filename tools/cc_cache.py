@@ -15,6 +15,7 @@ S2A_CC_CACHE_OFF=1 关闭（原样 subprocess.run，对照用）。别的命令�
 """
 import json
 import atexit
+import contextlib
 import hashlib
 import os
 import re
@@ -183,6 +184,27 @@ def _shared_put(kdir, ent):
             os.replace(tmp, os.path.join(kdir, name + suf))
     except OSError:
         pass
+
+
+@contextlib.contextmanager
+def fixed_src_dir(name):
+    """变异源文件放的固定目录（12-20 门禁提速），代替 tempfile.TemporaryDirectory。
+    编译缓存（ccache）的键含源文件路径：临时目录名每次随机，同一份变异源文件每轮都算新的，次次真编
+    （runtime 门禁同一棵树连跑两轮，第二轮 53 次没命中全是临时目录里的变异源文件）。
+    固定放仓库 build/tests/mutants/<name>：在 CCACHE_BASEDIR 下按相对路径进键，各门禁树、各轮共用；
+    同名并发（同一棵树两处同时跑同一个脚本）按文件锁排队；进出都清空，用法与 TemporaryDirectory 相同"""
+    import fcntl   # 只在这里用（模块别处也要能在没有 fcntl 的平台上导入）
+    root = Path(__file__).resolve().parents[1] / 'build' / 'tests' / 'mutants'
+    root.mkdir(parents=True, exist_ok=True)
+    d = root / name
+    with open(root / f'{name}.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir()
+        try:
+            yield str(d)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def _split_c(cmd):

@@ -5,7 +5,6 @@
 import pathlib
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "tools"))
 import cc_cache  # noqa: E402
@@ -56,7 +55,7 @@ def main(compiler):
     if compiler.count(EXEC) != 1:
         raise ValueError("编译命令必须恰含一份 rp_exec.c")
     source = pathlib.Path(EXEC).read_text(encoding="utf-8")
-    with tempfile.TemporaryDirectory(prefix="sync-wait-") as root:
+    with cc_cache.fixed_src_dir('sync-wait') as root:
         for i, (name, old, new, mode, expected) in enumerate(CASES):
             if source.count(old) != 1:
                 raise ValueError(f"变异锚点不唯一：{old}")

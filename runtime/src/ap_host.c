@@ -5,9 +5,11 @@
 #include "../include/s2a_hud.h"
 #include "../include/s2a_ui_text.h"   // 停住提示文字：中文原宏 + _EN，S2A_UI 按界面语言取（#316）
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 #include "../../graphics/track/s2a_track.h"
 static _Atomic uint64_t g_frames;
 static _Atomic int g_stall_stop;
@@ -154,6 +156,37 @@ int s2a_ap_stall_external(int frozen, int focused, int sleeping, int applet) { r
 static _Atomic uint64_t g_stall_ticks;
 uint64_t s2a_ap_stall_ticks(void);
 uint64_t s2a_ap_stall_ticks(void) { return atomic_load(&g_stall_ticks); }
+// 看门一圈的等待。产品：睡 250 ms。单测构建可切成步进（12-20 门禁提速）：每圈等单测放一格再走，单测按格放、按格判，
+//   不再按墙钟睡（t_ap_host 原 144 格 × 250 ms = 36 秒纯睡），也不随机器负载变；判据本来就全按格数，步进不改判据
+#ifdef S2A_UNIT_TEST
+static pthread_mutex_t g_step_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_step_cv = PTHREAD_COND_INITIALIZER;
+static int g_step_on, g_step_idle, g_step_gone; static uint64_t g_step_grant;
+void s2a_ap_test_step_mode(int on);
+void s2a_ap_test_step_mode(int on) { pthread_mutex_lock(&g_step_mu); g_step_on = on; pthread_mutex_unlock(&g_step_mu); }
+// 放 k 格，等看门走完这 k 圈、回到圈首等下一格（或线程已退出）；timeout_ms 内没等到回 0（线程没起来 / 卡在圈里）
+int s2a_ap_test_step(uint64_t k, int timeout_ms);
+int s2a_ap_test_step(uint64_t k, int timeout_ms) {
+    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += timeout_ms / 1000; dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L; if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&g_step_mu); g_step_grant += k; pthread_cond_broadcast(&g_step_cv);
+    int ok = 1;
+    while (!g_step_gone && !(g_step_grant == 0 && g_step_idle))
+        if (pthread_cond_timedwait(&g_step_cv, &g_step_mu, &dl) == ETIMEDOUT) { ok = 0; break; }
+    pthread_mutex_unlock(&g_step_mu); return ok;
+}
+static void tick_wait(void) {
+    pthread_mutex_lock(&g_step_mu);
+    if (!g_step_on) { pthread_mutex_unlock(&g_step_mu); usleep(250000); return; }
+    g_step_idle = 1; pthread_cond_broadcast(&g_step_cv);
+    while (!g_step_grant && !atomic_load(&g_stall_stop)) pthread_cond_wait(&g_step_cv, &g_step_mu);
+    if (g_step_grant) g_step_grant--;
+    g_step_idle = 0; pthread_mutex_unlock(&g_step_mu);
+}
+static void tick_wake(int gone) { pthread_mutex_lock(&g_step_mu); g_step_gone |= gone; pthread_cond_broadcast(&g_step_cv); pthread_mutex_unlock(&g_step_mu); }
+#else
+static void tick_wait(void) { usleep(250000); }
+static void tick_wake(int gone) { (void)gone; }
+#endif
 // 现场标题：停在第几帧、停了几秒，加进程实占 / 离上限、热状态、宿主焦点（前后台）、客机冻结（12-10 #2988：判是系统压着还是引擎自己卡，要同一刻的这几项）。
 //   都按 dlsym 取，缺符号记 -1（同外因四态）
 static void stall_tag(char *w, size_t n, uint64_t f, int sec, int foc, int frz) {
@@ -185,7 +218,7 @@ static void *stall_watch(void *a) { s2a_thread_name("s2a-ap-stall");
     uint64_t ring[30]; int rn = 0, rt = 0, crawled = 0;   // 停帧救场的 30 秒窗口：每秒记一次上屏帧数（客机冻结时清空重来）
     while (!atomic_load(&g_stall_stop)) {
         atomic_fetch_add(&g_stall_ticks, 1);   // 圈首计：读到 t 之后再涨 k+1，就有 k 整圈是在读 t 之后开始的
-        usleep(250000); uint64_t f = s2a_ap_frames();
+        tick_wait(); uint64_t f = s2a_ap_frames();
         if (atomic_load(&g_stall_stop)) break;
         if (++rt % 4 == 0) {
             if (s2a_ap_stall_external(frozen ? frozen() : -1, focused ? focused() : -1, sleeping ? sleeping() : -1, applet ? applet() : -1)) rn = 0;
@@ -243,6 +276,7 @@ static void *stall_watch(void *a) { s2a_thread_name("s2a-ap-stall");
             _exit(86);   // 钩子返回也不许再转：卡住的局宁可多退一次，也不能让看门线程继续空转
         }
     }
+    tick_wake(1);
     return NULL;
 }
 // 短停顿现场（11-25 #1842：旷野之息 iPad / iPhone 局内 0.3–0.9 秒的停顿，宿主提交 / GPU 都闲、游戏线程自己卡；常规停住看门 ≥ 1 秒、
@@ -274,7 +308,7 @@ static void *short_watch(void *a) {
 // 收局打全量与 MARK 后增量折每秒——真机正式局 / Mac 局都自带，不另起局
 static s2a_track_stat g_ts_mark; static uint64_t g_ts_mark_ns;
 int s2a_ap_session_stop(void) {
-    atomic_store(&g_stall_stop, 1); atomic_store(&g_short_stop, 1);
+    atomic_store(&g_stall_stop, 1); atomic_store(&g_short_stop, 1); tick_wake(0);
     if (g_short_started) { int error = pthread_join(g_short_thread, NULL); if (error) { LOG("【红】短停顿现场线程 join 失败：%d", error); return -1; } g_short_started = 0; }
     if (g_stall_started) {
         int error = pthread_join(g_stall_thread, NULL);

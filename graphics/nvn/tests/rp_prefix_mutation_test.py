@@ -6,7 +6,6 @@ import pathlib
 import shutil
 import subprocess
 import sys
-import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'tools'))
 import cc_cache  # noqa: E402
 
@@ -42,7 +41,7 @@ def build(work: pathlib.Path, exec_src: pathlib.Path, out: pathlib.Path, werror:
 
 def main() -> int:
     fails = []
-    with tempfile.TemporaryDirectory(prefix='rp_prefix_mut_') as td:
+    with cc_cache.fixed_src_dir('rp_prefix_mut') as td:
         work = pathlib.Path(td)
         base = work / 'rp_exec_base.c'
         shutil.copy(REPO / 'graphics/nvn/replay/rp_exec.c', base)

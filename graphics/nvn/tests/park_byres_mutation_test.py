@@ -4,7 +4,6 @@
 import pathlib
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "tools"))
 import cc_cache  # noqa: E402
@@ -63,7 +62,7 @@ def main(compiler):
         if compiler.count(rel) != 1:
             raise ValueError(f"编译参数应恰含一处 {rel}")
     sources = {rel: pathlib.Path(rel).read_text(encoding="utf-8") for rel in (PASS, DRAW)}
-    with tempfile.TemporaryDirectory(prefix="park-byres-") as directory:
+    with cc_cache.fixed_src_dir('park-byres') as directory:
         work = pathlib.Path(directory)
         for i, (name, rel, old, new, required, allowed) in enumerate(CASES):
             src = work / f"m{i}_{pathlib.Path(rel).name}"

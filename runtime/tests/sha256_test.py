@@ -9,8 +9,9 @@ import platform
 import random
 import subprocess
 import sys
-import tempfile
 import time
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import cc_cache  # noqa: E402  变异源文件固定目录（cc_cache.fixed_src_dir：编译缓存的键含源文件路径，临时目录次次不命中）
 
 root = Path(__file__).resolve().parents[2]
 out = root / 'build/runtime-sha256-test'
@@ -25,7 +26,7 @@ vectors = [
     (b'a' * 1000000, 'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0'),
 ]
 
-with tempfile.TemporaryDirectory(dir=out) as work:
+with cc_cache.fixed_src_dir('sha256-test') as work:
     d = Path(work)
     obj = d / 'sha.o'
     interpose = ['-Dsysctlbyname=sha_test_sysctlbyname'] if sys.platform == 'darwin' else ['-Dgetauxval=sha_test_getauxval']

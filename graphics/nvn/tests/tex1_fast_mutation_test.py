@@ -6,7 +6,6 @@
 import pathlib
 import subprocess
 import sys
-import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'tools'))
 import cc_cache  # noqa: E402
 
@@ -58,7 +57,7 @@ def build(state_src, out):
 
 def main() -> int:
     base = (REPO / 'graphics/nvn/replay/rp_state.c').read_text(encoding='utf-8')
-    with tempfile.TemporaryDirectory(prefix='tex1_fast_mut_') as td:
+    with cc_cache.fixed_src_dir('tex1_fast_mut') as td:
         work = pathlib.Path(td)
         r = build(REPO / 'graphics/nvn/replay/rp_state.c', work / 't_base')
         if r.returncode:

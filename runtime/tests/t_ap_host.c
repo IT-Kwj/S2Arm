@@ -65,9 +65,12 @@ static _Atomic int g_nshort;   // ⑨：只数短停顿现场打的份数（原 
 int s2a_dump_threads(const char *why) { if (why && strstr(why, "短停顿现场")) g_nshort++; g_nhost++; LOG("宿主栈桩：%s", why ? why : ""); return 0; }   // 桩：宿主线程栈（④b′ 按日志里它与标题行的先后判顺序）
 // 等看门线程在「现在」之后再走满 k 格（s2a_ap_stall_ticks 圈首计）：按看门自己的格数同步，不按墙钟睡（11-19：负载高时固定睡 1.6 秒格数不够，
 //   ④ ⑦ 份数对不上、测的是机器负载）。期望格数按看门规则手算：看到帧变 1 格 + 停满 lim=4 格打现场 → 取 7 格。60 秒兜底只防线程没起来，到了判红
+//   12-20 起看门在单测里步进（s2a_ap_test_step_mode，main 开头开）：不再等墙钟走格，直接放 k 格（现在之后整走 k 圈）、等它走完回到圈首。
+//   原 144 格 × 250 ms = 36 秒纯睡；份数只看格数，负载再高也不差格。原按墙钟等时，看门已在跑的那几处实际多走一圈（读 t0 时正睡着的那圈），
+//   步进一律 k 圈，只会更紧、不会更松（阈值 +4 格新旧都红；+3 格旧版那几处绿、步进红）
 static int wait_ticks(int k) {
-    uint64_t s2a_ap_stall_ticks(void); uint64_t t0 = s2a_ap_stall_ticks();
-    for (int i = 0; i < 6000; i++) { if (s2a_ap_stall_ticks() >= t0 + (uint64_t)k + 1) return 1; usleep(10000); }
+    int s2a_ap_test_step(uint64_t k, int timeout_ms);
+    if (s2a_ap_test_step((uint64_t)k, 60000)) return 1;
     printf("✗ 看门线程 60 秒没走满 %d 格（线程没起来 / 卡住）\n", k); return 0;
 }
 static int capture(void (*fn)(void), char *out, size_t n) {
@@ -89,6 +92,7 @@ static int nominal_case(int arg, int want, int want_log, const char *sub) {
 }
 int main(void) {
     int bad = 0;
+    void s2a_ap_test_step_mode(int on); s2a_ap_test_step_mode(1);   // 看门步进：见 wait_ticks
     extern _Atomic uint64_t g_s2a_hud_ft[2048], g_s2a_hud_fn;
     uint64_t before = now_ns(); s2a_hud_frame(); uint64_t after = now_ns();
     uint64_t stamp = atomic_load(&g_s2a_hud_ft[0]);

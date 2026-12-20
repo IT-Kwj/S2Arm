@@ -1081,6 +1081,8 @@ static int src_state_note_locked(uint64_t dst, uint64_t src, uint64_t size, char
 void s2a_mem_test_map_diag_reset(void) { atomic_flag_clear(&g_map_failure_seen); }
 void s2a_mem_test_src_state_reset(void) { atomic_flag_clear(&g_src_state_seen); }
 void s2a_mem_test_stack(uint64_t base, uint64_t size) { L.stack_base = base; L.stack_size = size; }
+// 此刻 g_mu 有没有被持着（单测从另一条线程调：同线程 trylock 自己持着的普通锁各平台口径不一，不用）
+int s2a_mem_test_mu_busy(void) { if (pthread_mutex_trylock(&g_mu)) return 1; pthread_mutex_unlock(&g_mu); return 0; }
 #endif
 
 // [addr, addr + size) 是否全已映射（与「逐段 QueryMemory、遇权限 0 即否」同判）：只看区间涉及的堆 / 映射表 / 模块 / 别名子页，不并段。
