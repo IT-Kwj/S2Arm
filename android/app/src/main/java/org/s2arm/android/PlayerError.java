@@ -47,11 +47,19 @@ final class PlayerError {
     /** 原生原因串的开头（android/native/direct/vk_device.c 的 fail 文本；android/tests/vk_api_floor_test.sh 核两边一致）。 */
     static final String VK_GPU_10 = "GPU supports only Vulkan 1.0", VK_LOADER_BELOW_11 = "Vulkan loader below 1.1";
 
+    /** 起局自检按 NPDM 停的 32 位款（android/native/runtime/platform/selfcheck_android.inc 的 S2A_NPDM_*_WHY；
+     *  android/tests/npdm_selfcheck_test.sh 核两边一致）：AArch32 程序、32 位地址空间（类型 0 / 2）都按「32 位游戏」一句告诉玩家。 */
+    static final String NPDM_AARCH32 = "unsupported game: 32-bit (AArch32) program", NPDM_AS32 = "unsupported game: 32-bit address space";
+
     /** 运行时停局（HostApi stop 的细节串）里认得出的原因换成玩家看得懂的话；认不出返回 null，调用方照旧显示原始串。
      *  只解释已经发生的失败，不在启动前拦；细节串由调用方记日志。 */
     static String stopText(Context context, String detail) {
-        if (detail == null || !(detail.contains(VK_GPU_10) || detail.contains(VK_LOADER_BELOW_11))) return null;
+        if (detail == null) return null;
+        int cause, next;
+        if (detail.contains(VK_GPU_10) || detail.contains(VK_LOADER_BELOW_11)) { cause = R.string.player_err_vulkan10; next = R.string.player_err_vulkan10_next; }
+        else if (detail.contains(NPDM_AARCH32) || detail.contains(NPDM_AS32)) { cause = R.string.player_err_32bit; next = R.string.player_err_32bit_next; }
+        else return null;
         return context.getString(R.string.player_err_fmt, context.getString(R.string.player_err_start),
-            context.getString(R.string.player_err_vulkan10), context.getString(R.string.player_err_vulkan10_next));
+            context.getString(cause), context.getString(next));
     }
 }

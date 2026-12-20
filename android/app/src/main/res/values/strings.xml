@@ -237,6 +237,8 @@
     <string name="player_err_other_next">Tap \"Report a Problem…\" in the library to upload diagnostics, then send us the code you get.</string>
     <string name="player_err_vulkan10">This device\'s GPU only supports Vulkan 1.0, which is outside the range S2Arm for Android supports.</string>
     <string name="player_err_vulkan10_next">Supported: Snapdragon 8 Gen 2 or Dimensity 9000 and newer on Android 14+ (Vulkan 1.1+); Adreno 6xx–7xx, Dimensity 8000 series, Turnip and Samsung Xclipse are best effort.</string>
+    <string name="player_err_32bit">This is a 32-bit game, which isn\'t supported yet.</string>
+    <string name="player_err_32bit_next">Reinstalling or switching phones won\'t help.</string>
     <string name="library_game_starting">The game is still starting; it opens in a moment…</string>
     <string name="library_current_game">the game that is running</string>
     <string name="library_switch_title">Switch game</string>

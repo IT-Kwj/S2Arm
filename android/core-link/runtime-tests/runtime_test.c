@@ -73,6 +73,7 @@ int s2a_android_host_try_enter_guest(void) { if (stop_calls || guest_entered) re
 int s2a_window_ok(void) { record("window"); return !is("window"); }
 int s2a_selfcheck(void) { record("selfcheck"); return !is("selfcheck"); }
 const char *s2a_selfcheck_hint(void) { return "fixture selfcheck rejection"; }
+int s2a_selfcheck_npdm(const char *npdm) { (void)npdm; return 1; }   // 起局按 NPDM 停 32 位款（#3323）：替身一律放行，判定本身由 android/tests/npdm_selfcheck_test 单测
 int s2a_android_guest_writers_init(void) { record("writers-init"); return is("writers-init"); }
 int s2a_track_runtime_prepare(void) { record("track-prepare"); return is("track-prepare"); }
 int s2a_android_tracking_vm_prepare(void) { record("vm-prepare"); return is("vm-prepare"); }
