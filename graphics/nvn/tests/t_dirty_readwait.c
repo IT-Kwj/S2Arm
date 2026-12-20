@@ -105,7 +105,36 @@ int main(void) {
     if (g_prep) g_prep(g_a + 256, 64);
     g_a[256] = 0x99;
     CK(g_a[256] == 0x99, "宿主写前解除后写入不等、落地");
+    // ⑦ #3348：一局武装过的不同页超过 4096 之后，宿主线程读到「刚被别人解除」的页（缺页已在路上、查槽表时槽已空）仍要重执行，不能崩。
+    //   模拟：新开一段 5000 页的跟踪范围，逐页武装再落地解除；每次解除后立刻按「缺页已在路上」直接调缺页处理（宿主代码），期望每次都返回 1（已处理）。
+    //   期望值按规则手写：5000 次全是 1。改前：过期页登记表 4096 页、只增不减，第 4097 个起登不进 → 返回 0（进程按真非法访问崩掉）
+    //   另核：从没武装过、被别的机制设成不可访问的跟踪页 → 返回 0（当下不可读，交原路径，不吞真崩溃）；跟踪范围外的可读地址 → 返回 0
+    {
+        const int np = 5000; uint8_t *big = mmap(NULL, (size_t)np * pg + pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CK(big != MAP_FAILED, "5000 页跟踪范围");
+        if (big != MAP_FAILED) {
+            nvn_dirty_add_range(big, (size_t)np * pg + pg);
+            g_guest = 0; int handled = 0, armed = 0; int first_bad = -1;
+            for (int i = 0; i < np; i++) {
+                __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
+                const uint64_t f = 100000u + (uint64_t)i;
+                if (nvn_dirty_rw_arm(big + (size_t)i * pg, 64, f) != 1) continue;
+                armed++;
+                nvn_dirty_rw_land(f);   // 别的线程解除了；本线程的读缺页「已在路上」
+                if (g_hook && g_hook(big + (size_t)i * pg + 8, 0, NULL) == 1) handled++; else if (first_bad < 0) first_bad = i;
+            }
+            CK(armed == np, "逐页武装 %d / %d", armed, np);
+            CK(handled == np, "刚解除的页上的宿主读缺页：%d / %d 次当过期缺页重执行（第一次没认出在第 %d 页，期望全认出）", handled, np, first_bad);
+            uint8_t *never = big + (size_t)np * pg;   // 范围最后一页：从没武装过
+            mprotect(never, pg, PROT_NONE);
+            CK(g_hook && g_hook(never, 0, NULL) == 0, "从没武装过的不可访问页：缺页处理返回 0（交原路径）");
+            mprotect(never, pg, PROT_READ | PROT_WRITE);
+            uint8_t *outside = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);   // 可读、但不在任何跟踪范围：不是我们的缺页
+            CK(g_hook && g_hook(outside, 0, NULL) == 0, "跟踪范围外的地址：缺页处理返回 0（不吞别处的缺页）");
+            munmap(outside, pg);
+        }
+    }
     if (fails) { printf("✗ t_dirty_readwait：%d 处不符\n", fails); return 1; }
-    printf("✓ t_dirty_readwait：4 类路径全符（游戏代码缺页里等落地读到新值；宿主只解除；超时报红继续等；落地 / 宿主写前解除）\n");
+    printf("✓ t_dirty_readwait：5 类路径全符（游戏代码缺页里等落地读到新值；宿主只解除；超时报红继续等；落地 / 宿主写前解除；武装过 5000 页后刚解除的页仍认作过期缺页）\n");
     return 0;
 }
