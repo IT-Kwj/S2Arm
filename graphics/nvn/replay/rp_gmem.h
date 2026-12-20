@@ -25,6 +25,19 @@ static struct gm_slot gm_slots[GM_SLOTS], *gm_current;
 static struct gm_piece *gm_history;
 static int gm_count;
 static uint64_t gm_serial;
+// 每次池表同步都要的两块临时内存（池范围清单 192 KB、按段取游戏内存的中转），跨调用复用：
+// 这么大的块 malloc / free 每次都直接 mmap / prctl / munmap（Android scudo 大块分配），回放线程上剖面约占 9%。
+static struct rp_pool_range *gm_ranges;
+static void *gm_tmp;
+static size_t gm_tmp_cap;
+static void *gm_scratch(size_t n) {
+    if (n > gm_tmp_cap) {
+        void *p = realloc(gm_tmp, n);
+        if (!p) return NULL;
+        gm_tmp = p; gm_tmp_cap = n;
+    }
+    return gm_tmp;
+}
 
 static void gm_reset(void) {
     for (int i = 0; i < GM_SLOTS; i++) {
@@ -33,6 +46,8 @@ static void gm_reset(void) {
     }
     memset(gm_slots, 0, sizeof gm_slots);
     free(gm_history); gm_history = NULL; gm_count = 0; gm_current = NULL; gm_serial = 0;
+    free(gm_ranges); gm_ranges = NULL;
+    free(gm_tmp); gm_tmp = NULL; gm_tmp_cap = 0;
 }
 
 static int gm_order(const void *a, const void *b) {
@@ -165,11 +180,10 @@ static int gm_page_dirty(uint64_t lo, uint64_t n, const void *ctx) {
 // 把游戏内存 [lo, hi)（在片 v 内）安全取快照，录成对本片表内偏移的有序更新。
 static const char *gm_copy_run(nvn_gpu_cmd c, struct gm_slot *s, const struct gm_piece *v, uint64_t lo, uint64_t hi, int *flushed) {
     const uint64_t n = hi - lo;
-    void *tmp = malloc((size_t)n);
-    if (!tmp || !rp_cpu_peek((const void *)(uintptr_t)lo, tmp, (size_t)n)) { free(tmp); return "pool_map_cpu_unreadable"; }
+    void *tmp = gm_scratch((size_t)n);
+    if (!tmp || !rp_cpu_peek((const void *)(uintptr_t)lo, tmp, (size_t)n)) return "pool_map_cpu_unreadable";
     if (!*flushed) { rp_pass_flush(c); *flushed = 1; }
     nvn_gpu_buf_write(c, s->buf, v->offset + (lo - v->r.cpu), tmp, n);
-    free(tmp);
     return NULL;
 }
 
@@ -290,11 +304,11 @@ static const char *gm_prepare(nvn_gpu_cmd c, unsigned st) {
     if (!s) return "pool_map_in_flight";
     if (!s->pieces) s->pieces = calloc(GM_ENTRIES, sizeof *s->pieces);
     if (!gm_history) gm_history = calloc(GM_ENTRIES, sizeof *gm_history);
-    struct rp_pool_range *ranges = malloc(GM_ENTRIES * sizeof *ranges);
-    if (!ranges || !s->pieces || !gm_history) { free(ranges); return "pool_map_alloc"; }
+    if (!gm_ranges) gm_ranges = malloc(GM_ENTRIES * sizeof *gm_ranges);
+    struct rp_pool_range *const ranges = gm_ranges;
+    if (!ranges || !s->pieces || !gm_history) return "pool_map_alloc";
     int n = rp_pool_ranges(ranges, GM_ENTRIES-1, &s->epoch);
     int ok = n >= 0 && gm_plan(s, ranges, n, caps->max_ssbo_range);
-    free(ranges);
     if (!ok) return n < 0 ? "pool_map_snapshot" : "pool_map_size_or_alignment";
     if (s->capacity < s->used) {
         if (s->buf) nvn_gpu_buf_release(s->buf, NULL, NULL);
