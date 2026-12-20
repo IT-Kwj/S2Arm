@@ -2517,7 +2517,7 @@
   "未打包": "Non compilé",
   "读不出这个游戏：你的 prod.keys 解不开它。多半是密钥太旧（导出密钥的 Switch 系统版本比游戏要求的低），请把 Switch 更新到最新系统后重新导出 prod.keys，到「设置 → 玩家密钥」重新导入，再放一次游戏。如果密钥是新的，可能是游戏文件不完整，请重新复制或下载后再试。": "Impossible de lire ce jeu : vos prod.keys ne peuvent pas le déchiffrer. Le plus probable est que les clés sont trop anciennes (extraites d'une Switch sur une version système inférieure à celle requise par le jeu). Mettez à jour votre Switch vers le dernier système, extrayez à nouveau les prod.keys, réimportez-les dans Réglages → Clés du joueur, puis ajoutez le jeu à nouveau. Si vos clés sont récentes, le fichier du jeu est peut-être incomplet ; copiez-le ou téléchargez-le à nouveau.",
   "缺游戏本体：只放了更新或 DLC，把本体的 NSP / XCI 也放进来": "Jeu de base manquant : seule une mise à jour ou un DLC a été ajouté. Ajoutez aussi le NSP / XCI du jeu de base.",
-  "这款游戏是 32 位程序，S2Arm 暂时只支持 64 位游戏，打不了包": "Ce jeu est un programme 32 bits. S2Arm ne prend en charge que les jeux 64 bits pour le moment, il ne peut donc pas être compilé.",
+  "这款是 32 位游戏，目前不支持": "C’est un jeu 32 bits, qui n’est pas pris en charge pour le moment.",
   "拉回 iPhone 诊断": "Récupérer les diagnostics de l'iPhone",
   "拉回 iPhone 诊断…": "Récupérer les diagnostics de l'iPhone…",
   "用数据线连上 iPhone / iPad 并解锁，S2Arm 会把手机上各游戏的诊断包和运行日志拉回这台 Mac（不拉存档和游戏文件）。": "Connectez votre iPhone / iPad avec un câble et déverrouillez-le. S2Arm récupère les diagnostics et journaux d'exécution de chaque jeu sur ce Mac (jamais les sauvegardes ou fichiers de jeu).",

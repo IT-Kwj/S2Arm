@@ -176,7 +176,8 @@ def pick_why(files):
     if len(bases) > 1:
         return f"一次只能出一款，选的文件里有 {len(bases)} 款游戏的本体，重新只选要出的那款。{each}"
     b = next(iter(bases.values()))
-    return f"{b.get('name') or b['baseId']} 是 32 位程序，S2Arm 只支持 64 位的" if b.get("guestIsa") not in (None, "aarch64") else f"认不出这款游戏，原因见出包日志。{each}"
+    t = b.get("guestAddressSpace", -1)
+    return f"{b.get('name') or b['baseId']}：这款是 32 位游戏，目前不支持" if b.get("guestIsa") not in (None, "aarch64") or (t >= 0 and t not in (1, 3)) else f"认不出这款游戏，原因见出包日志。{each}"
 
 
 def _v(items, zero_why="", flags=()):

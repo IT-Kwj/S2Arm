@@ -207,6 +207,26 @@ raise SystemExit(main.main())
         game["packages"][0].update(type="base", guestIsa="aarch32")
         self.assertEqual(library.requirement_errors(self.c, game)[0].code, "guest_isa_unsupported")
 
+    def test_32bit_game_refused_by_isa_or_address_space(self):
+        # 32 位游戏 = 指令集 AArch32，或 NPDM 地址空间类型不是 1 / 3（运行时只有这两种布局，#3323 类型 2 的款出完包起局闪退）；玩家句只有一句。
+        #   期望按规则手写：更新读得出以更新为准、读不出看本体；地址空间读不出（-1 / 旧缓存没字段）不拦
+        def game(*pkgs):
+            return dict(id="0100000000000000", name="fixture", packages=[dict(titleId="0100000000000000" if t == "base" else "0100000000000800",
+                        version=0 if t == "base" else 65536, path="sources/missing.nsp", sha256="0" * 64, type=t, guestIsa=isa,
+                        **({} if gas is None else dict(guestAddressSpace=gas))) for t, isa, gas in pkgs])
+        def said(g):
+            return [str(e) for e in library.requirement_errors(self.c, g) if e.code == "guest_isa_unsupported"]
+        S = ["这款是 32 位游戏，目前不支持"]
+        for t in (0, 2, 5):
+            self.assertEqual(said(game(("base", "aarch64", t))), S, t)
+        self.assertEqual(said(game(("base", "aarch32", 3))), S)
+        for t in (1, 3):
+            self.assertEqual(said(game(("base", "aarch64", t))), [], t)
+        self.assertEqual(said(game(("base", "aarch64", 2), ("update", "aarch64", 3))), [])          # 真正跑的是更新
+        self.assertEqual(said(game(("base", "aarch64", 2), ("update", "unknown", -1))), S)          # 更新读不出：看本体
+        self.assertEqual(said(game(("base", "aarch64", None))), [])                                 # 旧缓存没字段：不拦
+        self.assertEqual(said(game(("base", "aarch32", 2))), S)                                     # 两条都中也只报一句
+
     def test_os_failures_use_errno_not_message_guessing(self):
         for number, code in ((errno.ENOSPC, "disk_full"), (errno.EDQUOT, "disk_full")):
             with self.subTest(errno=number):
