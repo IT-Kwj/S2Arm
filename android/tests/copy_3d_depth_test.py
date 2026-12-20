@@ -303,7 +303,7 @@ static int check_xfer_dispatch(int store, int xfb) {
         seen_src!=src || seen_from!=access ||
         seen_dst!=(g.barrier_opt ? BAR_DISPATCH : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) ||
         seen_access!=(VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT) ||
-        pending!=(g.barrier_opt?PD_ALL:0) || frag_pending!=pending ||
+        pending!=(int)(g.barrier_opt?PD_ALL:0u) || frag_pending!=pending ||
         c.prefrag_war_owed!=g.barrier_opt || c.cold_barriers!=!g.barrier_opt) {
         fprintf(stderr,"FAIL transfer dispatch opt=%d store=%d xfb=%d stages=%#x->%#x pd=%d/%d\n",
                 g.barrier_opt,store,xfb,seen_src,seen_dst,pending,frag_pending);
