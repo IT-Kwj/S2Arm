@@ -1341,9 +1341,22 @@ def describe_pack(pack_root, descriptor_path, identity, byte_check=True):
     if package.get('indexSha256') != sha256_bytes(raw): _fail('pack artifact package index mismatch')
     if 'ctl/control.nacp' not in row_map: _fail('pack control.nacp is not indexed')
     nacp = _read_file(os.path.join(pack_root, 'ctl/control.nacp'), 'pack control', 1 << 20)
-    # 程序号 = 应用号（control.nacp 0x3038），或多程序合集的子程序号 = 应用号 + 序号 1..15（各支共用应用的 control，
-    #   make_pack.program_title 同一口径；#3254 真文件序号 1 是 …C001、control …C000）
-    if len(nacp) < 0x3040 or not 0 <= int(title, 16) - struct.unpack_from("<Q", nacp, 0x3038)[0] < 16:
+    # 程序号 = 程序本体 exefs/main.npdm 的 ACI0（make_pack.program_title 同一口径，取号和苹果端一致 #3306）；
+    #   读不出 NPDM 的旧合成夹具才退回应用号 / 多程序合集子程序号（control 0x3038 + 0..15）
+    npdm_rel = artifact.get('npdm')
+    npdm_id = None
+    if isinstance(npdm_rel, str) and npdm_rel in row_map:
+        npdm = _read_file(os.path.join(pack_root, npdm_rel), 'pack npdm', 1 << 20)
+        try:
+            aci = struct.unpack_from('<I', npdm, 0x70)[0]
+            if npdm[:4] == b'META' and aci + 0x18 <= len(npdm) and npdm[aci:aci + 4] == b'ACI0':
+                npdm_id = struct.unpack_from('<Q', npdm, aci + 0x10)[0]
+        except struct.error:
+            pass
+    if npdm_id is not None:
+        if int(title, 16) != npdm_id:
+            _fail('pack title does not match exefs/main.npdm')
+    elif len(nacp) < 0x3040 or not 0 <= int(title, 16) - struct.unpack_from("<Q", nacp, 0x3038)[0] < 16:
         _fail('pack title does not match control.nacp')
     _reject_linked_path(pack_root, DIRECT_PREFIX, 'pack direct library')
     library = os.path.join(pack_root, DIRECT_PREFIX)

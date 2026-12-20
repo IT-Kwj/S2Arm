@@ -79,6 +79,19 @@ def read_index(pack):
     return rows
 
 
+def npdm_program_id(pack, fallback):
+    """程序本体 exefs/main.npdm 的 ACI0 程序号；包身份和 make_pack / 苹果端一致（#3306），读不出退回 NACP 应用号。"""
+    try:
+        with open(os.path.join(pack, 'exefs', 'main.npdm'), 'rb') as stream:
+            npdm = stream.read()
+        aci = struct.unpack_from('<I', npdm, 0x70)[0]
+        if npdm[:4] != b'META' or aci + 0x18 > len(npdm) or npdm[aci:aci + 4] != b'ACI0':
+            return fallback
+        return f'{struct.unpack_from("<Q", npdm, aci + 0x10)[0]:016X}'
+    except (OSError, struct.error):
+        return fallback
+
+
 def nacp_info(path):
     """Title id, name and display version from a legacy or compressed NACP."""
     with open(path, 'rb') as f:
@@ -330,6 +343,7 @@ def resources(pack, apk, out, refresh_existing=False, reuse_from=None):
     if nacp not in rows or os.path.getsize(os.path.join(pack, nacp)) != rows[nacp][0] or sha256(os.path.join(pack, nacp)) != rows[nacp][1]:
         sys.exit(f'{nacp} does not match index.tsv')
     title_id, name, version = nacp_info(os.path.join(pack, 'ctl', 'control.nacp'))
+    title_id = npdm_program_id(pack, title_id)
     with open(os.path.join(pack, 'game-build-artifact.json'), encoding='utf-8') as f:
         artifact = json.load(f)
     if artifact.get('titleId') != title_id:
@@ -447,6 +461,7 @@ def main():
     pack = os.path.abspath(sys.argv[1])
     rows = read_index(pack)
     title_id, name, version = nacp_info(os.path.join(pack, 'ctl', 'control.nacp'))
+    title_id = npdm_program_id(pack, title_id)
     try:   # 桌面标签：游戏自带标题（简中 → 繁中 → 英文 → 其余）+ S2Arm；取不到报红，不退回程序号
         label = display_name.display_name(os.path.join(pack, 'ctl', 'control.nacp'))
     except display_name.NoTitle as e:

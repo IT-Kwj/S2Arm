@@ -14,7 +14,10 @@ final class GameMetadata {
 
     static GamePack.Info read(File gameRoot, BootContract.Game boot) throws IOException, GamePack.BadPack {
         GamePack.Info info = new GamePack.Info();
-        GamePack.describe(info, GamePack.read(new File(boot.contentDir(gameRoot), boot.control)));
+        File content = boot.contentDir(gameRoot);
+        GamePack.describe(info, GamePack.read(new File(content, boot.control)),
+            GamePack.read(new File(content, boot.npdm)));
+        info.titleId = boot.titleId;   // 卡片按安装目录 / artifact 身份显示（旧包迁号前仍是旧号）
         return info;
     }
 }

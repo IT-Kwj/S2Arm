@@ -104,6 +104,9 @@ final class GameLibrary {
 
     /** 装好 / 登记好：日志（与电脑回报口）照旧记英文技术行（工具按它认），界面只给玩家一句（同 iOS「已安装完成，祝您玩得愉快」）。 */
     private void reportInstalled(String logText, GameInstall.Result r) {
+        // 旧号收尾在报「装好」之前做完：共享存储的旧号文件收掉、每款设置迁到新号（#3306）
+        if (r.retiredTitleId != null) GameInstall.removeMediaFiles(mediaGames(), r.retiredTitleId);
+        if (r.migratedFromTitleId != null) GameIdentityPrefs.migrate(context, r.migratedFromTitleId, r.titleId);
         tell(logText);
         listener.onStatus(context.getString(r.alreadyActive ? R.string.library_already_installed
             : r.inPlaceRoot != null && !r.artifactRefreshed ? R.string.library_registered_in_place
@@ -293,6 +296,7 @@ final class GameLibrary {
         TwoFileImport.scan(media[0], context.getFilesDir(), this::stageNative, progress(), new TwoFileImport.Listener() {
             @Override public void result(TwoFileImport.Result result, GameInstall.Result installed) {
                 // 玩家看到的那句由界面按结果码出（ImportNotice），这里只写日志
+                if (installed != null && installed.migratedFromTitleId != null) GameIdentityPrefs.migrate(context, installed.migratedFromTitleId, installed.titleId);
                 if (installed != null) tell("Game " + outcome(installed) + " from " + TwoFileImport.DROP + "/" + result.file);
                 else tell(result.toString());
                 listener.onImportResult(result);
@@ -599,6 +603,7 @@ final class GameLibrary {
             try {   // 起局要的 game.img 不在了：照常列出这款（名字、封面从内容目录照读），界面说怎么放回；不再从库里悄悄消失
                 GamePack.Info info = new GamePack.Info();
                 GamePack.describe(info, GamePack.read(new File(missing.content, missing.control)));
+                info.titleId = g.getName();
                 File banner = new File(missing.content, "banner.jpg"), icon = new File(missing.content, "icon.jpg");
                 listener.onGameImageMissing(info.titleId, info.name, banner.isFile() ? banner : icon.isFile() ? icon : null);
                 sb.append("\n").append(info.name).append(" [").append(info.titleId).append("]: game.img missing (").append(missing.getMessage()).append(")");

@@ -65,8 +65,9 @@ class PackLayoutTest(unittest.TestCase):
         _, table, _ = self.make()
         self.layout(table, 63, 3284, 1)   # 别名区未测：72 GiB − 固定 2146 MiB − 堆 3284 MiB = 68298 MiB → 66 GiB，封顶 63
 
-    def test_identity_mismatch_is_red_but_pack_completes(self):
-        # 玩家帖：程序（NPDM ACI0）与元数据（NACP 0x3038）来自不同区域的拼装转包。期望手写：打一行【红】写明两个号各来自哪一层，包照常出完
+    def test_identity_mismatch_uses_program_id_quietly(self):
+        # #3306：程序（NPDM ACI0）与元数据（NACP 0x3038）来自不同区域 / 版本时，安卓与苹果同取程序本体号，
+        # 包照常出完且不再打红（同一份原件在两端出的包 game.id 一致）
         import contextlib, io
         nacp = bytearray((self.root / 'ctl/control.nacp').read_bytes())
         struct.pack_into('<Q', nacp, 0x3038, 0x0100FE701475A000)
@@ -74,8 +75,8 @@ class PackLayoutTest(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             out, _, artifact = self.make()
-        self.assertEqual(artifact['titleId'], '0100FE701475A000')
-        self.assertIn('【红】程序号对不上：程序本体 exefs/main.npdm（ACI0）是 0100000000ABCDEF，元数据 ctl/control.nacp（0x3038）是 0100FE701475A000', err.getvalue())
+        self.assertEqual(artifact['titleId'], '0100000000ABCDEF')
+        self.assertNotIn('程序号对不上', err.getvalue())
 
     def test_sub_program_takes_npdm_title_quietly(self):
         # 多程序合集（#3254 真文件）：序号 1 的程序本体 ACI0 是应用号 + 1，control 与根共用（应用号）。

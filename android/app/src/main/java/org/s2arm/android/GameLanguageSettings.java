@@ -27,7 +27,7 @@ import java.util.List;
  * </ul>
  */
 final class GameLanguageSettings {
-    private static final String PREFS = "game_language";
+    static final String PREFS = "game_language";
     static final String EXTRA = "org.s2arm.android.GAME_LANGUAGE";
     private static boolean applied;
     private static String bootTag;   // 这个 :game 进程这一局交给宿主的语言标签；null = 跟随系统

@@ -354,7 +354,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
         return failed(S2A_RUNTIME_MEMORY, 0, "native layout mismatch");
     // 程序本体（exefs/main.npdm 的 ACI0 程序号）与起局请求（元数据 control.nacp 的应用号）对不上：拼装转包（程序与元数据来自不同区域 / 版本）
     //   常见。真机照样跑程序本体，图形描述、存档目录、直连守卫都按请求号走，没有一处要求两号相等——只报红、照常起局（维护者口径「不许堵门」；
-    //   出包期同一核对 a62f5a9bf 已是只报红不拦）。原先这里按 -104「native layout or program identity mismatch」拦下，玩家进不了游戏（D-PTVW）
+    //   出包期自 #3306 起包身份就取程序本体号，新包这里两号一致）。原先这里按 -104「native layout or program identity mismatch」拦下，玩家进不了游戏（D-PTVW）
     if (s2a_program_id() != r->program_id) {
         fprintf(stderr, "[s2a] 【红】程序本体号 %016llX 与起局请求号 %016llX 不同（程序与元数据可能来自不同区域 / 版本的原件），照常起局；"
                         "画面或存档异常时换同区域、未拼装的原件\n",
