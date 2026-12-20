@@ -10,6 +10,8 @@
 #   ② 同一份写成文件按 onepass.map_big（BigMapped）映射再扫：记录、统计与 ① 逐条相同；BigMapped 上各标记的位置与 bytes 的 re.finditer 相同；
 #   ③ 256 MB 文件（块 8 MB）只有开头一对：映射着跑 _scan_blob 后本进程常驻涨幅 < 4 块（32 MB）；
 #      负对照：同一份文件按改前的裸映射（romfs_list.map_file）跑 _scan_blob，常驻涨幅 ≥ 128 MB（经映射扫的页全算进常驻；判据能分出两种读法）。
+#   ④ 进度（work，3 个文件：两个小文件 + ① 那份大文件，BIG 调到 1 MB）：扫大文件时共享计数 = 2（前两个扫完；按「开始扫」计会是 3 = 满格），
+#      work 返回后 = 3；进度文件里「抽取·S2Arm·大文件扫描」一项总数 = 大文件 MB 数 3（3.5 MB 取整），末行做到 3。
 import collections, hashlib, os, re, struct, sys, tempfile
 D = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path.insert(0, os.path.abspath(D)); import nxsh_extract as X
@@ -71,6 +73,25 @@ try:
     got = {x: onepass.at(m, x) for x in X._big_where()}; want_pos = {x: [h.start() for h in re.finditer(re.escape(x), bytes(buf))] for x in X._big_where()}
     check(got == want_pos, '② 各标记位置同 bytes 的 re.finditer（' + '、'.join(f'{len(v)}' for v in want_pos.values()) + ' 处）')
     del m
+
+    import multiprocessing as mp
+    d4 = os.path.join(tmp, 'w4'); os.makedirs(d4); fs = []
+    for nm, b in (('a.bin', b'\0' * 4096), ('b.bin', b'\1' * 4096), ('c.bin', bytes(buf))):
+        fs.append(os.path.join(d4, nm)); open(fs[-1], 'wb').write(b)
+    cnt = mp.Value('i', 0); X._pool_init(cnt); seen = []; orig = X.scan_blob; big0 = X.BIG
+    def spy(path, data, *a, **k):   # 只记大文件那一次（小文件经 visit 也进 scan_blob，给的是 bytes）
+        if isinstance(data, onepass.OnePass): seen.append(cnt.value)
+        return orig(path, data, *a, **k)
+    prog = os.path.join(tmp, 'progress.tsv'); os.environ['S2A_PROGRESS'] = prog
+    X.scan_blob, X.BIG = spy, 1 << 20
+    try: X.work((d4, fs, os.path.join(tmp, 'out4')))
+    finally: X.scan_blob, X.BIG = orig, big0; X._pool_init(None); del os.environ['S2A_PROGRESS']
+    check(seen == [2], f'④ 扫大文件时共享计数 = 2（前两个扫完才计；按开始扫计 = 3 满格）：真结果 {seen}')
+    check(cnt.value == 3, f'④ work 返回后共享计数 = 3：真结果 {cnt.value}')
+    rows4 = [l.split('\t') for l in open(prog, encoding='utf-8').read().splitlines()] if os.path.exists(prog) else []
+    sub = [(int(r[2]), int(r[3])) for r in rows4 if len(r) == 4 and r[1] == '抽取·S2Arm·大文件扫描']
+    check(bool(sub) and sub[-1] == (N >> 20, N >> 20) and all(t == N >> 20 for _, t in sub),
+          f'④ 大文件按 MB 报子进度：「抽取·S2Arm·大文件扫描」总数 {N >> 20}、末行做满：真结果 {sub}')
 
     onepass.CHUNK = 8 << 20; C = onepass.CHUNK
     big = os.path.join(tmp, 'huge.bin'); blk = bytes([0x5a]) * (1 << 20)

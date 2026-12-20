@@ -1022,8 +1022,10 @@ def mdb1_visit(path, arc, rows, blobs, stat, depth=0):
         print(f'【红】MDB1 归档条目解不出：{path}（{type(e).__name__}：{e}）', file=sys.stderr, flush=True); return
     stat['MDB1 归档'] += 1; stat['MDB1 着色器条目'] += len(rows) - n0
 # 按文件计的进度（12-02：一款大型赛车游戏 Windows 出包「抽取着色器 4/4」两小时以上进度不动、看着像卡住）：最后那段普通文件按 8 × J 份分给进程池，
-#   原先完成一份才进一格，一份要几分钟。工作进程每开始扫一个文件给共享计数加一（进程池初始化时交进来），主进程每 PROG_POLL 秒按「已开始的文件 + 已完成的
-#   大文件分段」写进度（wait_progress）。只改进度粒度，任务怎么分、结果按什么次序收都不变（次序决定 index.tsv 的「首个来源」）
+#   原先完成一份才进一格，一份要几分钟。工作进程每扫完一个文件给共享计数加一（进程池初始化时交进来），主进程每 PROG_POLL 秒按「已扫完的文件 + 已完成的
+#   大文件分段」写进度（wait_progress）。只改进度粒度，任务怎么分、结果按什么次序收都不变（次序决定 index.tsv 的「首个来源」）。
+#   按「扫完」计、不按「开始扫」计（#3323 鸿蒙 Pura X：开始就加一，最后一个 13.6 GB 的文件刚开始扫进度就到 147/147，玩家看着卡在满格）；
+#   大文件扫的过程另有按 MB 的计数（onepass.one_pass 的「抽取·S2Arm·大文件扫描」），两个计数各自显示
 _PROG, PROG_POLL = None, 2.0
 def _pool_init(counter):
     global _PROG; _PROG = counter
@@ -1042,8 +1044,8 @@ def wait_progress(fw, fz, counter, nfiles, tk, poll=PROG_POLL):
 
 def work(args):
     root, files, outdir = args; rows, blobs, stat = [], {}, collections.Counter()
-    for p in files:
-        _tick()
+    for i, p in enumerate(files):
+        if i: _tick()   # 上一个文件扫完才计（见 _PROG 一节）；循环里各种 continue 都要经过这里，最后一个在循环后计
         if skip_wwise(root, p, stat): continue
         try:
             # 读内容按路径经 romfs_list（目录形态同 open / mmap；RomFS 不落散文件、只有镜像时从镜像读）
@@ -1071,6 +1073,7 @@ def work(args):
             if stat[READ_RED] <= READ_RED_SHOW: print(f'【红】文件读不了：{_rel(p, root)}（{type(e).__name__}：{e}）', file=sys.stderr, flush=True)
             continue
         stat['顶层文件'] += 1; visit(_rel(p, root), data, rows, blobs, stat)
+    if files: _tick()   # 最后一个文件扫完
     flush(blobs, outdir); return rows, stat
 def work_zlib(args):   # 大文件的一段：只认起点在 [lo, hi) 的 zlib 流；往前多解 16 MB 接上跨段的尾巴（单个流不超过 16 MB，见 scan_zlib 的解压上限）
     root, p, lo, hi, outdir = args; rows, blobs, stat = [], {}, collections.Counter()
