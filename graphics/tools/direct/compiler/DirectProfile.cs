@@ -9,6 +9,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 
 namespace S2A.DirectCompiler
 {
@@ -44,7 +45,9 @@ namespace S2A.DirectCompiler
             Hash = "sha256-" + Convert.ToHexStringLower(digest);
         }
 
-        public static SupportLayout Compile() => new();
+        private static readonly SupportLayout s_compiled = new();
+
+        public static SupportLayout Compile() => s_compiled;
     }
 
     public sealed class DirectProfile
@@ -71,8 +74,24 @@ namespace S2A.DirectCompiler
             DirectAbi = directAbi; Caps = caps; TranslationCaps = translationCaps; TessellationShader = tessellationShader;
         }
 
+        private sealed class CachedProfile
+        {
+            public readonly string Raw;
+            public readonly DirectProfile Profile;
+            public CachedProfile(string raw, DirectProfile profile) { Raw = raw; Profile = profile; }
+        }
+        private static CachedProfile s_lastProfile;
+
         public static DirectProfile Parse(JsonElement e, string where)
         {
+            string raw = null;
+            if (e.ValueKind == JsonValueKind.Object)
+            {
+                raw = e.GetRawText();
+                CachedProfile cached = Volatile.Read(ref s_lastProfile);
+                if (cached != null && string.Equals(cached.Raw, raw, StringComparison.Ordinal))
+                    return cached.Profile;
+            }
             JsonStrict.OnlyKeys(e, where, "schema", "profileHash", "directABI", "translatorClosure",
                 "runtimeCompilerABI", "apiVersion", "spirvVersion", "targetEnv", "capabilities", "supportLayout");
             if (JsonStrict.String(e, "schema", where) != Schema)
@@ -225,7 +244,10 @@ namespace S2A.DirectCompiler
                 parsed.S2AVertexPull || parsed.RequiresLinkedVaryingInterface)
                 throw new DirectCompileException("UNSUPPORTED_PROFILE",
                     cw + " enables a stage/feature the first direct backend does not implement");
-            return new DirectProfile(hash, closure, compilerAbi, directAbi, parsed, translation, JsonStrict.OptionalBool(caps, "supportsTessellationShader", cw, false));
+            var result = new DirectProfile(hash, closure, compilerAbi, directAbi, parsed, translation, JsonStrict.OptionalBool(caps, "supportsTessellationShader", cw, false));
+            if (raw != null)
+                Volatile.Write(ref s_lastProfile, new CachedProfile(raw, result));
+            return result;
         }
     }
 }

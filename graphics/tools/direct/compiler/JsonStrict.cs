@@ -50,13 +50,16 @@ namespace S2A.DirectCompiler
             }
         }
 
-        public static JsonDocument Parse(byte[] utf8, int maxBytes)
+        public static JsonDocument Parse(byte[] utf8, int maxBytes) =>
+            Parse(utf8 == null ? ReadOnlyMemory<byte>.Empty : new ReadOnlyMemory<byte>(utf8), maxBytes);
+
+        public static JsonDocument Parse(ReadOnlyMemory<byte> utf8, int maxBytes)
         {
-            if (utf8 == null || utf8.Length == 0)
+            if (utf8.IsEmpty)
                 throw new DirectCompileException("INVALID_JSON", "empty request");
             if (utf8.Length > maxBytes)
                 throw new DirectCompileException("RESOURCE_LIMIT", $"request larger than {maxBytes} bytes");
-            EnsureNoDuplicateKeys(utf8);
+            EnsureNoDuplicateKeys(utf8.Span);
             try
             {
                 return JsonDocument.Parse(utf8, new JsonDocumentOptions

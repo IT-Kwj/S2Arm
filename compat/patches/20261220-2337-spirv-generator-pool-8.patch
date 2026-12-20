@@ -1,0 +1,14 @@
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+index 62e54650de8ef1c3ee7518d6d877f37be19fb47a..313d7c2b8e4209d19fc01005f7a7feab17b3eac7 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+@@ -17,7 +17,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+     static class SpirvGenerator
+     {
+         // Resource pools for Spirv generation. Note: Increase count when more threads are being used.
+-        private const int GeneratorPoolCount = 1;
++        // S2Arm: 与后台取库 / 现编线程上限 8 对齐，避免并发生成时反复分配指令池和字面量池。
++        private const int GeneratorPoolCount = 8;
+         private static readonly ObjectPool<SpvInstructionPool> _instructionPool;
+         private static readonly ObjectPool<SpvLiteralIntegerPool> _integerPool;
+         private static readonly Lock _poolLock = new();

@@ -4883,7 +4883,53 @@ internal static unsafe class Program
 
         // 10) 支持缓冲布局身份稳定。
         SupportLayout a1 = SupportLayout.Compile(), a2 = SupportLayout.Compile();
-        Check(a1.Hash == a2.Hash && a1.RequiredSize > 0 && a1.Binding == 0 && a1.Fields.Length >= 8, "support layout stable");
+        Check(ReferenceEquals(a1, a2) && a1.Hash == a2.Hash && a1.RequiredSize > 0 && a1.Binding == 0 && a1.Fields.Length >= 8, "support layout stable singleton");
+
+        // 11) DirectProfile 缓存正负控 + ReadOnlyMemory 切片零拷贝 + 8 线程并发编译（验证 SpirvGenerator 池=8 与单次反射无竞态）
+        {
+            byte[] profA = ProfileJson(vertexStores: true);
+            byte[] profB = ProfileJson(vertexStores: false);
+            using JsonDocument dA1 = JsonStrict.Parse(profA, 1 << 20);
+            using JsonDocument dA2 = JsonStrict.Parse(profA, 1 << 20);
+            using JsonDocument dB = JsonStrict.Parse(profB, 1 << 20);
+            DirectProfile pA1 = DirectProfile.Parse(dA1.RootElement, "p");
+            DirectProfile pA2 = DirectProfile.Parse(dA2.RootElement, "p");
+            DirectProfile pB = DirectProfile.Parse(dB.RootElement, "p");
+            Check(ReferenceEquals(pA1, pA2), "DirectProfile.Parse hits cache on byte-identical profile JSON");
+            Check(!ReferenceEquals(pA1, pB) && pA1.Caps.SupportsVertexStoreAndAtomics && !pB.Caps.SupportsVertexStoreAndAtomics,
+                  "DirectProfile.Parse misses cache when profile JSON differs");
+            byte[] badProf = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(profA).Replace("\"1.1\"", "\"1.3\""));
+            using JsonDocument dBad = JsonStrict.Parse(badProf, 1 << 20);
+            Throws("UNSUPPORTED_PROFILE", () => DirectProfile.Parse(dBad.RootElement, "p"),
+                   "DirectProfile.Parse still rejects mutated invalid profile JSON");
+
+            byte[] req = RequestJson(profA, "graphics", 1, 1, "mt-pool8", VertexStoreGuest(), FsUniform(), vsCbUse: 1);
+            byte[] expectedOut = DirectShaderCompiler.Compile(req);
+            // 模拟 ArrayPool.Rent 尾部带脏字节的 ReadOnlyMemory 切片
+            byte[] padded = new byte[req.Length + 64];
+            Array.Fill(padded, (byte)'X');
+            Buffer.BlockCopy(req, 0, padded, 0, req.Length);
+            byte[] sliceOut = DirectShaderCompiler.Compile(new ReadOnlyMemory<byte>(padded, 0, req.Length));
+            Check(expectedOut.AsSpan().SequenceEqual(sliceOut), "Compile(ReadOnlyMemory<byte>) with trailing padding matches Compile(byte[]) byte-for-byte");
+
+            // 8 线程并行编译压力验证（覆盖 GeneratorPoolCount=8、单次反射及 volatile 档案缓存）
+            var barrier = new System.Threading.Barrier(8);
+            var results = new byte[32][];
+            var tasks = new System.Threading.Tasks.Task[8];
+            for (int t = 0; t < 8; t++)
+            {
+                int tid = t;
+                tasks[t] = System.Threading.Tasks.Task.Run(() =>
+                {
+                    barrier.SignalAndWait();
+                    for (int k = 0; k < 4; k++)
+                        results[tid * 4 + k] = DirectShaderCompiler.Compile(new ReadOnlyMemory<byte>(padded, 0, req.Length));
+                });
+            }
+            System.Threading.Tasks.Task.WaitAll(tasks);
+            bool allSame = results.All(r => r != null && r.AsSpan().SequenceEqual(expectedOut));
+            Check(allSame, "8-thread concurrent Compile produces 32/32 byte-identical results");
+        }
 
         Console.WriteLine(_failures == 0
             ? $"direct-compiler: ok ({_checks} checks)"
