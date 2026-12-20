@@ -147,7 +147,7 @@ int main(void) {
       pthread_join(th, NULL);
       CK(v == 0xAB, "游戏读到落地后的值（实得 %#x）", (unsigned)v);
       CK(us >= 15000, "等到落地才重执行（等了 %llu 微秒，期望 ≥ 15000）", (unsigned long long)us);
-      CK(st(NVN_DIRTY_RW_ARM) == 1 && st(NVN_DIRTY_RW_WAIT_N) == 1 && st(NVN_DIRTY_RW_TIMEOUT) == 0, "读数：武装 1、真等 1、超时 0"); }
+      CK(st(NVN_DIRTY_RW_ARM) == 1 && st(NVN_DIRTY_RW_WAIT_N) == 1 && st(NVN_DIRTY_RW_TIMEOUT) == 0, "读数：武装 %llu、真等 %llu、超时 %llu（期望 1 / 1 / 0）", (unsigned long long)st(NVN_DIRTY_RW_ARM), (unsigned long long)st(NVN_DIRTY_RW_WAIT_N), (unsigned long long)st(NVN_DIRTY_RW_TIMEOUT)); }
     int logged = 0;
     CK(nvn_dirty_since_span(span, g_a + 64, 1, stamp) &&
        nvn_dirty_log_read(span, ident, &cursor, note_write, &logged) && logged == 1,
