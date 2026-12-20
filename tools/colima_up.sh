@@ -36,7 +36,14 @@ s2a_colima_up() {
     sleep 5; w=$((w + 5))
   done
   lp=$PLOCK_PID
-  if s2a_colima_t "$ts" colima status > /dev/null 2>&1; then rc=0; else echo "colima 没起，起它（aarch64）" >&2; s2a_colima_t "${S2A_COLIMA_START_S:-300}" colima start > /dev/null 2>&1; rc=$?; fi
+  # 起虚拟机要脱开调用它的门禁步（12-19）：colima start 留下的常驻进程（limactl hostagent / 虚拟机）继承调用方的环境、工作目录、TMPDIR。
+  #   门禁执行器收尾按「运行标记 S2A_GATE2_RUN（环境）+ 沙箱占用（工作目录 / 打开的文件在沙箱里）」认残留并 SIGKILL——
+  #   谁第一个拉起虚拟机，它一结束虚拟机就被当残留杀掉，同时在用的别的步中途失去 colima（一台 Mac 门禁机 12-19 09:52:35 一步收尾、2 秒后另一步报
+  #   「跑到一半 colima 虚拟机不在了」退 75；18:16:4x 两步收尾、hostagent 18:16:48 无停机日志就没了）。去掉运行标记、工作目录切到 /、TMPDIR 用系统的、
+  #   标准输入输出接 /dev/null：常驻进程不再被认成这一步的
+  if s2a_colima_t "$ts" colima status > /dev/null 2>&1; then rc=0; else echo "colima 没起，起它（aarch64）" >&2
+    local tb; tb="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bin/timeout"   # cd / 之前取绝对路径（BASH_SOURCE 可能是相对的）
+    ( cd / && exec env -u S2A_GATE2_RUN TMPDIR=/tmp perl "$tb" "${S2A_COLIMA_START_S:-300}" colima start ) < /dev/null > /dev/null 2>&1; rc=$?; fi
   plock_release "$lp"
   touch "$H/s2a-last-use" 2> /dev/null
   [ $rc = 124 ] && { S2A_COLIMA_WHY="colima start 超 ${S2A_COLIMA_START_S:-300} 秒没起好（虚拟机起不来）"; return 75; }
