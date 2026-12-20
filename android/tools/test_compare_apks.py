@@ -146,6 +146,18 @@ class CompareTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
                 self.assertIn(f'无法证明加载态一致 {name}', r.stderr)
 
+    def test_failure_reason_names_non_elf_input(self):
+        """objcopy 处理不了的原因要说对：输入不是 ELF 时报「输入不是 ELF」，不报成工具不可用；真 ELF 头才报 objcopy 处理失败。"""
+        name = 'lib/arm64-v8a/liba.so'
+        fail = self.objcopy_stub('exit 7')
+        r = self.run_compare(self.apk('l.apk', {name: b'left!'}), self.apk('r.apk', {name: b'right'}), self.nm_fixed, fail)
+        self.assertIn(f'无法证明加载态一致 {name}: 输入不是 ELF（left、right', r.stderr)
+        self.assertNotIn('不可用', r.stderr)
+        elf = {name: b'\x7fELF' + b'\0' * 60}
+        r = self.run_compare(self.apk('l2.apk', elf), self.apk('r2.apk', dict(elf)), self.nm_fixed, fail)
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        self.assertIn(f'无法证明加载态一致 {name}: llvm-objcopy 处理失败', r.stderr)
+
     def test_unwritten_objcopy_output_does_not_reuse_previous_library(self):
         first = 'lib/arm64-v8a/liba.so'
         second = 'lib/arm64-v8a/libb.so'
