@@ -359,7 +359,7 @@ def safe_name(n, raw):
     return name
 
 
-def write_nupmap(n, d, dst, stat):
+def write_nupmap(n, d, dst, stat, src=None):
     """镜像形态：容器里的 romfs 目录 d 不展开，写清单 dst（nx_unpack --romfs-image 格式：相对路径 字节数 容器 偏移 长度 编码 SHA-256）。
     数据不在这里读，SHA-256 由 nx_unpack 写镜像时核。"""
     rows = []
@@ -373,7 +373,7 @@ def write_nupmap(n, d, dst, stat):
             _, size, sha, eoff, esz, codec = n.files[i]
             if '\t' in rel or '\n' in rel or '\r' in rel:
                 raise Error(f'{n.path}：文件名带制表 / 换行，写不进清单：{rel!r}')
-            rows.append(f'{rel}\t{size}\t{os.path.abspath(n.path)}\t{eoff}\t{esz}\t{"zstd" if codec else "raw"}\t{sha.hex()}\n')
+            rows.append(f'{rel}\t{size}\t{src or os.path.abspath(n.path)}\t{eoff}\t{esz}\t{"zstd" if codec else "raw"}\t{sha.hex()}\n')
             stat[0] += 1
     walk(d, '')
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -459,6 +459,33 @@ def key_of(n):
     return hashlib.sha256(n.toc_sha + me + (b'romfs-image' if image_mode() else b'')).hexdigest()   # 两种形态展开的东西不同，不能互相复用
 
 
+SRC_DIR = '.nup_source'   # 导出目录里容器的硬链接（pack/ns2_dump.walk 不进这层）
+
+
+def pin_source(out, nup, at=None, say=print):
+    """镜像形态清单第 3 列要指一个和导出目录同生同死的容器路径（12-19：出包机每单的 work/<单号>.in 收单即删，
+    清单里记的却是它的绝对路径；挪了位置靠复用时指回只补了下一单，两单之间清单指着已删的文件，从常驻件重建镜像就 source_missing）。
+    在 <out>/.nup_source/<容器名> 放一个硬链接（同卷不占新空间；原件删了数据还在，导出目录删了一起没）→ 返回清单该写的路径
+    （at 给了就按 at 下的位置建链接、返回 out 下的路径：展开时先写临时目录再改名）。已有且大小对 → 原样用（修改时间不变，ns2_dump 键也不进这层）。
+    建不了（跨卷 / 文件系统不支持）→ 退回写容器本身的绝对路径并打黄，同改前"""
+    name = os.path.basename(nup)
+    final = os.path.join(os.path.abspath(out), SRC_DIR, name)
+    dst = os.path.join(at or out, SRC_DIR, name)
+    try:
+        if os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(nup):
+            return final
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + '.tmp'
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+        os.link(nup, tmp)
+        os.replace(tmp, dst)
+        return final
+    except OSError as e:
+        say(f'🟡 容器硬链接建不了（{e.strerror or e}），清单照旧记容器原路径：{os.path.abspath(nup)}——原件删了要重展开')
+        return os.path.abspath(nup)
+
+
 def repoint_nupmaps(out, nup):
     """复用时把镜像形态清单（romfs.nupmap 第 3 列：容器绝对路径）指回这次的容器，返回改了几份。
     键只认容器内容（目录表 SHA-256），同一份 NUP 换了位置（出包机每单一个 work 目录、旧单清掉）复用会命中，
@@ -496,7 +523,7 @@ def convert(src, out, say=print):
         key = key_of(n)
         kf = os.path.join(out, '.ns2_nup_key')
         if os.path.isfile(kf) and open(kf).read().strip() == key:
-            n_re = repoint_nupmaps(out, os.path.abspath(n.path))
+            n_re = repoint_nupmaps(out, pin_source(out, n.path, say=say)) if image_mode() else 0
             say(f'🟢 NUP 没变（键 {key[:16]}），复用 {out}' + (f'；清单指回当前容器（{n_re} 份）' if n_re else ''))
             return app
         ver = max(vers, default=0)
@@ -512,12 +539,13 @@ def convert(src, out, say=print):
         tmp = out + '.tmp'
         shutil.rmtree(tmp, ignore_errors=True)
         stat, written = [0, 0, 0], {}   # 文件数、真写字节、按内容共用省下的字节
+        src_ = pin_source(out, n.path, at=tmp, say=say) if image_mode() else None
         for k, rel in ([(base, 'base')] if base else []) + ([(vers[ver], os.path.join('updates', str(ver)))] if ver else []):
             if k.exefs == NO_DIR or n.child(k.exefs, b'main') is None or n.child(k.exefs, b'main.npdm') is None:
                 raise Error(f'{k.kind} v{k.version}：没有 exefs/main 与 exefs/main.npdm')
             write_tree(n, k.exefs, os.path.join(tmp, rel, 'exefs'), stat, written)
             if k.romfs != NO_DIR and image_mode():
-                write_nupmap(n, k.romfs, os.path.join(tmp, rel, 'romfs.nupmap'), stat)
+                write_nupmap(n, k.romfs, os.path.join(tmp, rel, 'romfs.nupmap'), stat, src_)
             elif k.romfs != NO_DIR:
                 write_tree(n, k.romfs, os.path.join(tmp, rel, 'romfs'), stat, written)
             if write_control(n, k, base, os.path.join(tmp, rel)):

@@ -39,6 +39,7 @@ import sys
 
 NACP_SIZE = 0x4000
 SKIP = {'.listing'}
+NUP_SRC_DIR = '.nup_source'   # 同 pack/ns2_nup.SRC_DIR
 FOREIGN_LINE = '跳过不属于游戏的文件：'   # 后接个数；作业层按这行给出包结果加一句（pack/jobs/build.py extract_folder）
 SHORTCUT_EXT = ('.url', '.webloc', '.lnk')   # 系统快捷方式：Switch 游戏的 romfs 里没有这类文件
 FOREIGN_MAX = 64 << 10   # 外来说明文件都很小；大文件不参与判定，也就不必读它的内容
@@ -117,7 +118,7 @@ def walk(root):
     """相对路径 → 绝对路径（只文件，跳过 .listing）。"""
     out = {}
     for dp, dns, fns in os.walk(root):
-        dns.sort()
+        dns[:] = sorted(x for x in dns if x != NUP_SRC_DIR)   # pack/ns2_nup.py 放的容器硬链接（12-19）：不是游戏文件，不进键、不搬进解包目录
         for f in sorted(fns):
             if f in SKIP:
                 continue
