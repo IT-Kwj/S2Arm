@@ -16,7 +16,7 @@ final class FrameRateOverlay extends TextView {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final FrameRateSample sample = new FrameRateSample();
     private final PssSampler memory = PssSampler.forSelf(NativeBridge::guestBackingBytes);
-    private final String format, thermalFormat;
+    private final String format, fpsFormat, thermalFormat;
     private final String[] thermalLevels;
     private final android.os.PowerManager power;
     private boolean resumed, enabled;
@@ -24,7 +24,9 @@ final class FrameRateOverlay extends TextView {
         @Override public void run() {
             if (!resumed || !enabled) return;
             double fps = sample.sample(NativeBridge.gamePresentCount(), SystemClock.elapsedRealtimeNanos());
-            setText(PerfBrief.line(format, fps, memory.latestKb()) + "\n" + thermal());
+            String t = text(fps);
+            setText(t);
+            setVisibility(t.isEmpty() ? GONE : VISIBLE);
             handler.postDelayed(this, 1000);
         }
     };
@@ -32,6 +34,7 @@ final class FrameRateOverlay extends TextView {
     FrameRateOverlay(Context context) {
         super(context);
         format = context.getString(R.string.fps_overlay_brief);
+        fpsFormat = context.getString(R.string.fps_overlay_fps);
         thermalFormat = context.getString(R.string.fps_overlay_thermal);
         thermalLevels = context.getResources().getStringArray(R.array.thermal_levels);
         power = context.getSystemService(android.os.PowerManager.class);
@@ -55,21 +58,6 @@ final class FrameRateOverlay extends TextView {
 
     void setResumed(boolean value) { resumed = value; refresh(); }
 
-    /** 第二行：电池温度（粘性广播，registerReceiver(null, …) 只取当前值、不登记接收器）与系统热状态档；读不到的一段显示「—」。 */
-    private String thermal() {
-        int tenths = PerfBrief.TEMP_NONE, status = -1;
-        try {
-            android.content.Intent battery = getContext().registerReceiver(null,
-                new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
-            if (battery != null && battery.hasExtra(android.os.BatteryManager.EXTRA_TEMPERATURE))
-                tenths = battery.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, PerfBrief.TEMP_NONE);
-        } catch (RuntimeException ignored) { }
-        try {
-            if (power != null) status = power.getCurrentThermalStatus();
-        } catch (RuntimeException ignored) { }
-        return PerfBrief.thermalLine(thermalFormat, thermalLevels, tenths, status);
-    }
-
     /** 偏好 display/fps_pos 对应的停靠方位（PerfBrief.position）。 */
     static int gravity(int pos) {
         switch (PerfBrief.position(pos)) {
@@ -81,11 +69,49 @@ final class FrameRateOverlay extends TextView {
         }
     }
 
+    private boolean item(String key) {
+        return getContext().getSharedPreferences("display", Context.MODE_PRIVATE).getBoolean(key, true);
+    }
+
+    private boolean anyItem() { return item(PerfBrief.PREF_FPS) || item(PerfBrief.PREF_MEMORY) || item(PerfBrief.PREF_TEMPERATURE); }
+
+    private String text(double fps) {
+        boolean showFps = item(PerfBrief.PREF_FPS), showMemory = item(PerfBrief.PREF_MEMORY), showTemperature = item(PerfBrief.PREF_TEMPERATURE);
+        return PerfBrief.overlayText(format, fpsFormat, thermalFormat, thermalLevels, fps,
+            showMemory ? memory.latestKb() : -1,
+            showTemperature ? batteryTenths() : PerfBrief.TEMP_NONE,
+            showTemperature ? thermalStatus() : -1,
+            showFps, showMemory, showTemperature);
+    }
+
+    /** 电池温度（粘性广播，registerReceiver(null, …) 只取当前值、不登记接收器）。 */
+    private int batteryTenths() {
+        try {
+            android.content.Intent battery = getContext().registerReceiver(null,
+                new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            if (battery != null && battery.hasExtra(android.os.BatteryManager.EXTRA_TEMPERATURE))
+                return battery.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, PerfBrief.TEMP_NONE);
+        } catch (RuntimeException ignored) { }
+        return PerfBrief.TEMP_NONE;
+    }
+
+    private int thermalStatus() {
+        try {
+            if (power != null) return power.getCurrentThermalStatus();
+        } catch (RuntimeException ignored) { }
+        return -1;
+    }
+
     private void refresh() {
         handler.removeCallbacks(tick);
         sample.reset();
-        setText(PerfBrief.line(format, Double.NaN, -1) + "\n" + thermal());
-        if (enabled && resumed) { memory.start(); handler.post(tick); }
-        else memory.stop();
+        String t = text(Double.NaN);
+        setText(t);
+        boolean show = enabled && !t.isEmpty();
+        setVisibility(show ? VISIBLE : GONE);
+        if (enabled && resumed && anyItem()) {
+            if (item(PerfBrief.PREF_MEMORY)) memory.start();
+            handler.post(tick);
+        } else memory.stop();
     }
 }

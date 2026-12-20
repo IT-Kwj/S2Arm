@@ -204,6 +204,10 @@ public final class LibraryActivity extends Activity {
                 display.edit().putBoolean("fps", checked).apply();
         });
         appSection.addView(fpsOverlay);
+        // 浮层分项（#3252）：帧数 / 内存 / 温度可分别关，缺省都开；存 display/fps_frames、fps_memory、fps_temperature
+        appSection.addView(fpsItem(display, PerfBrief.PREF_FPS, R.string.fps_overlay_item_fps));
+        appSection.addView(fpsItem(display, PerfBrief.PREF_MEMORY, R.string.fps_overlay_item_memory));
+        appSection.addView(fpsItem(display, PerfBrief.PREF_TEMPERATURE, R.string.fps_overlay_item_temperature));
         // 浮层位置（#2993）：上中（缺省，原位置）/ 四角，存 display/fps_pos，游戏进程开局与回前台时读（MainActivity.placeFrameRate）
         android.widget.LinearLayout fpsPosRow = new android.widget.LinearLayout(this);
         fpsPosRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
@@ -1173,6 +1177,17 @@ public final class LibraryActivity extends Activity {
             @Override public void say(String text) { show(text); }
             @Override public void pendingSave(String name) { pendingSave = name; }
         });
+    }
+
+    private CheckBox fpsItem(android.content.SharedPreferences display, String key, int label) {
+        CheckBox box = new CheckBox(this);
+        box.setText(label);
+        box.setTextColor(0xFFFFFFFF);
+        box.setChecked(display.getBoolean(key, true));
+        box.setOnCheckedChangeListener((button, checked) -> {
+            if (display.getBoolean(key, true) != checked) display.edit().putBoolean(key, checked).apply();
+        });
+        return box;
     }
 
     @Override protected void onResume() {
