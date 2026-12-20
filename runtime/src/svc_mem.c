@@ -51,6 +51,7 @@ enum { ST_FREE = 0, ST_CODE = 3, ST_CODEDATA = 4, ST_HEAP = 5, ST_SHARED = 6, ST
 
 static s2a_layout L;
 static int g_npdm_core, g_npdm_prio;   // NPDM 头的缺省核 / 主线程优先级（S2A_SCHED_HZ 用，thread.c）
+static int g_npdm_a64;                 // NPDM 头 +0x0C 位 0（Is64BitInstruction）：起局记进日志，地址空间不支持时诊断里有指令集读数（#3323 只有类型、没有位数）
 static int g_npdm_ounce;                // NPDM 是 Switch 2 布局（npdm_read 认，系统计数器按 31.25 MHz）
 // 直连图形层按它走 NVN2（graphics/nvn/gfx/nvn/nvn2.c；那边有弱定义缺省 0，单测不链原生层）：装载时 npdm_read 已定，之后只读
 int s2a_platform_ounce(void) { return g_npdm_ounce; }
@@ -474,7 +475,7 @@ static int npdm_read(const char *path, uint32_t *as_type, uint64_t *sysres, uint
     if (n < sizeof meta || memcmp(meta, "META", 4)) { fclose(f); return -1; }
     uint32_t sr, aci; memcpy(&sr, meta + 0x14, 4); memcpy(main_stack, meta + 0x1C, 4); memcpy(&aci, meta + 0x70, 4);
     *as_type = (meta[0x0C] >> 1) & 7; *sysres = sr;
-    if (apply) { g_npdm_prio = meta[0x0E]; g_npdm_core = meta[0x0F]; }   // NPDM 头：+0x0E 主线程优先级、+0x0F 缺省核（Ryujinx Npdm.MainThreadPriority / DefaultCpuId）
+    if (apply) { g_npdm_prio = meta[0x0E]; g_npdm_core = meta[0x0F]; g_npdm_a64 = meta[0x0C] & 1; }   // NPDM 头：+0x0E 主线程优先级、+0x0F 缺省核（Ryujinx Npdm.MainThreadPriority / DefaultCpuId）
     // ACI0：+0x10 程序号，+0x30 / +0x34 内核能力（相对 ACI0）。能力字低位连续 1 的个数定类型，3 个 = ThreadInfo：
     // 位 4–9 最高优先级数、10–15 最低优先级数、16–23 最小核、24–31 最大核
     // Switch 2（Ounce）的 ACID 用 RSA-3072 签名：签名 / 公钥各 0x180，魔数在 ACID +0x300（Switch 1 +0x200；switchbrew NPDM）。按它认 Switch 2 进程
@@ -625,6 +626,7 @@ static void layout_prepare(const char *npdm) {
     if (g_lay_ok) return;
     uint32_t t, ms; uint64_t sr, pid, wb, ws;
     if (npdm_read(npdm, &t, &sr, &ms, &pid, 1)) die("读不到 NPDM：%s", npdm);
+    LOG("【事实】NPDM：指令集 %s，地址空间类型 %u = %s", g_npdm_a64 ? "aarch64" : "aarch32", t, s2a_as_type_bits(t));
     s2a_window_get(&wb, &ws);
     char detail[256] = {0};
     int platform_result = plat_layout_override(npdm, t, sr, pid, wb, ws, &L, &g_lay_need, detail, sizeof detail);
