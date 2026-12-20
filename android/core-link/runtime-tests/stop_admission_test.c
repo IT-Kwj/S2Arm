@@ -64,6 +64,7 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(
 int s2a_window_ok(void) { return 1; }
 int s2a_selfcheck(void) { return 1; }
 const char *s2a_selfcheck_hint(void) { return "fixture"; }
+int s2a_selfcheck_npdm(const char *npdm) { (void)npdm; return 1; }   // 起局按 NPDM 停 32 位款（#3323）：替身一律放行，判定本身由 android/tests/npdm_selfcheck_test 单测
 int s2a_android_guest_writers_init(void) { return 0; }
 int s2a_track_runtime_prepare(void) { return 0; }
 int s2a_android_tracking_vm_prepare(void) { return 0; }
