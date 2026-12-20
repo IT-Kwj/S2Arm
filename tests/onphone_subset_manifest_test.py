@@ -61,6 +61,15 @@ with tempfile.TemporaryDirectory() as d:
     n = rows(t / "neg.tsv") if (t / "neg.tsv").is_file() else set()
     ck("② 负对照：不算静态闭包时两个都不在", "x/y.py" not in n and "x/z.py" not in n, str(sorted(n)))
     print("【负对照结束】")
+    # ①b sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lib')))：
+    #   插进来的搜索根要求得出，经它 import 的模块进清单（12-19 nxsh_extract → tools/onepass.py 曾漏：别的文件不 import 它就不在手机包里）
+    (t / "x" / "y.py").write_text("import x.z\nimport x.w\n", encoding="utf-8")
+    (t / "x" / "w.py").write_text("import os, sys\nsys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname("
+                                  "os.path.abspath(__file__)), '..', 'lib'))); import only_here\n", encoding="utf-8")
+    (t / "lib").mkdir(); (t / "lib" / "only_here.py").write_text("V = 2\n", encoding="utf-8")
+    gen(t, t / "out_b.tsv", "--measured", "none")
+    ob = rows(t / "out_b.tsv") if (t / "out_b.tsv").is_file() else set()
+    ck("①b normpath(join(dirname(abspath(__file__)), '..', 'lib')) 插的根下的 lib/only_here.py 在清单里", "lib/only_here.py" in ob, str(sorted(ob)))
 
 have = rows(MANIFEST)
 lits = []

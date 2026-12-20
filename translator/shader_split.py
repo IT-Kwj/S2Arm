@@ -53,6 +53,7 @@ _NXFMT_SRC = 'graphics/tools/nxfmt.py'  # 字面路径给 pack/stage_inputs.py �
 if os.path.basename(nxfmt.__file__) != os.path.basename(_NXFMT_SRC):
     raise ImportError(_NXFMT_SRC)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../tools')); from progress import Ticker   # the pack progress protocol (tools/progress.py)
+import onepass   # 大文件只从盘上读一遍（与 graphics/tools/shbake/nxsh_extract.py 共用的一份）
 GAME = _game.load()   # the current game profile (DM_GAME, required): source group rules and the table header note
 GROUPS, NOTE = GAME.pairs('shader_groups'), GAME.get('shader_note')
 # The sources are what the game files hold, with no profile switch: GLSLC outputs in main (glslc_shaders), the outputs the game compiles at run time when a capture is there (DM_GLSLC_CAPTURE,
@@ -332,8 +333,7 @@ def glslc_shaders(d, label, need=True):
     start at code +0 (the first word is a scheduling word), and the stage then comes from the control's thread group (+0x748), which only compute sections fill. Its few version-0x1d.0 outputs keep
     something else at control +0x20 (odd values such as 0x136b), so a length that is not a multiple of 4 is not a control length"""
     out = []
-    for m in re.finditer(b'\x91\x68\x86\x19', d):
-        h = m.start()
+    for h in at(d, b'\x91\x68\x86\x19'):
         if h + 0x48 > len(d): continue   # the magic sits at the file's end: the length field itself is not in the file (check before reading, audit P2-45)
         size = struct.unpack_from('<I', d, h + 0x44)[0]
         c = d.find(CTL_MAGIC, h, h + size) if 0x760 < size <= len(d) - h else -1
@@ -583,89 +583,26 @@ def mtarc_shaders(d, label, out):
 SCNE, ZSTD_MAGIC = b'SCNE', bytes.fromhex('28b52ffd')
 BIG = 128 << 20   # plain files above this are scanned through mmap (scan_file); the same threshold as graphics/tools/shbake/nxsh_extract.py BIG
 
-CHUNK = 64 << 20   # one_pass 一块的大小：块内各标记逐个 find 时页已在内存，整份文件只从盘上读一遍
+CHUNK = onepass.CHUNK   # one_pass 一块的大小（tools/onepass.py，与 S2Arm 抽取共用）
 
 def _needles():
     """scan_plain / scan_blob 对整份大文件问「有没有」的全部标记（判这份文件要不要细读）。要加新标记就加在这里，否则那个标记照旧单独扫一遍"""
     return (UE3_DNBC, b'BNSH\0\0\0\0', b'BAHS', ns2.CTL_MAGIC + ns2.CTL_VERSION, b'Yaz0', b'\x91\x68\x86\x19', MGFX)
 
-def one_pass(d, needles):
-    """大文件里有哪些标记：按 CHUNK 分块、整份只读一遍（块与块重叠最长标记长 - 1，跨块边界的标记照样认得），返回在的那些。
-    原先 scan_plain 对 Mapped 逐个 `x in d`，没有命中的文件每个标记各从头扫一遍整份：一款 CRI 中间件游戏 13.6 GB 的 CPK
-    七八遍，内存装不下整份时每遍都重新读盘（#3323 鸿蒙手机：「直连抽取 0/4」57 分钟不动；MateBook 32 GB 内存 400 秒）。
-    map_big 出来的映射带 source（文件, 起点）：按块 read 进一块缓冲区扫、扫完即丢，本进程常驻只有一块，与文件大小无关。
-    原先经映射扫，扫过的页全算进本进程常驻且不放：13.6 GB 的 CPK 两个工作进程各 12 GB 常驻、整机换页 19.6 GB（同上 MateBook 实测）；
-    madvise DONTNEED 在 macOS / iOS 上对文件映射不降常驻（实测），所以不经映射
-    扫的时候按 MB 报进度（阶段「直连库·大文件扫描」，S2A_PROGRESS 由父进程环境传进工作进程）：长文件不再整段没有进度"""
-    n, over = len(d), max(len(x) for x in needles) - 1
-    left, found = list(needles), set()
-    tk = Ticker('直连库·大文件扫描', max(1, n >> 20)) if n > CHUNK else None
-    src = getattr(d, 'source', None)   # map_big 记下的（文件, 起点）：按块 read 进一块缓冲区扫，不经映射
-    f = open(src[0], 'rb') if src else None
-    try:
-        for s in range(0, n, CHUNK):
-            e = min(n, s + CHUNK + over)
-            if f:
-                f.seek(src[1] + s); buf = f.read(e - s)
-                hit = [x for x in left if buf.find(x) >= 0]; del buf
-            else: hit = [x for x in left if d.find(x, s, e) >= 0]
-            for x in hit: found.add(x); left.remove(x)
-            if tk: tk.update(min(n, s + CHUNK) >> 20)
-            if not left: break
-    finally:
-        if f: f.close()
-    if tk: tk.update(tk.total)
-    return found
+def _where_needles():
+    """scan_blob / glslc_shaders / mgfx_shaders / ns2.bare_programs 要逐个位置读的标记：大文件在 one_pass 那一遍里顺手记下全部命中位置（at() 取），
+    不再各自对整份映射 re.finditer 一遍（#3323 Pura X：一款 13.6 GB 单文件 CPK「有没有标记」扫完后，scan_blob 对整份映射再找一遍 BNSH，
+    手机内存装不下整份、换页换出又读回，第 3 步 20 分钟没有输出；MateBook 上这个工作进程映射常驻涨到 13 GB）"""
+    return (b'BNSH\0\0\0\0', b'NDSR', ns2.CTL_MAGIC + ns2.CTL_VERSION, MGFX, ns2.GLSLC_MAGIC)
 
-class _OnePass:
-    """Mapped / MappedSpan 的「多字节包含」：问的是 _needles() 里的标记时，第一次问就 one_pass 一遍把全部标记的有无记下，之后直接查；别的内容照旧 find"""
-    def __contains__(self, x):
-        if not isinstance(x, (bytes, bytearray)): x = bytes([x])
-        x = bytes(x)
-        if x in _needles():
-            if getattr(self, '_present', None) is None: self._present = one_pass(self, _needles())
-            return x in self._present
-        return self.find(x) >= 0
-
-class Mapped(_OnePass, mmap.mmap):
-    """A read-only map of a big file that the readers take like bytes. A bare mmap differs from bytes silently in two places: `b'BNSH' in m` is False even when
-    m holds it (mmap's `in` only matches one byte), and iterating yields 1-byte bytes instead of ints. Slicing, len, indexing, find, re and struct already agree;
-    any other bytes method is missing and fails loudly. `in` for the markers scan_plain asks about reads the file once for all of them (_OnePass)"""
-    def __iter__(self): return iter(memoryview(self))
-
-class MappedSpan(_OnePass, romfs_list._ImageSpan):
-    """镜像里起点不对齐的大文件（romfs_list.map_file 的 _ImageSpan：文件映射、下标平移）：补上 Mapped 的「多字节包含」按内容判（同 _OnePass）与逐字节遍历给整数"""
-    def __iter__(self): return iter(memoryview(self))
+one_pass, at = onepass.one_pass, onepass.at   # 大文件只读一遍、命中位置按 at() 取（tools/onepass.py）
+# 大文件映射：「多字节包含」按 _needles() 一遍记下、_where_needles() 的命中位置同一遍记下（tools/onepass.py OnePass；进度阶段「直连库·大文件扫描」）
+Mapped, MappedSpan = onepass.classes(_needles, _where_needles, '直连库·大文件扫描')
+_OnePass = onepass.OnePass
 
 def map_big(path):
-    """大文件按 Mapped 映射（同 Mapped(open(path).fileno(), 0, ACCESS_READ)）。RomFS 只有镜像 romfs.std（不落散文件，Windows 单一 IMG 出包正是这样）时
-    映射镜像里那一段：起点按映射粒度对齐就是镜像上的 Mapped，不对齐就是 MappedSpan（同 romfs_list.map_file，#1439）；都是文件映射、零拷贝，页走系统文件缓存。
-    原先这里拷进同长的匿名映射：大乱斗特别版 RomFS 那个约 16 GB 的单文件一拷就是 16 GB，15 GB 内存的 Windows 机在「直连抽取 0/114」卡死、整机换页（#1560）。
-    Python 3.12 以下没有 __buffer__（PEP 688），不对齐时正则 / struct 拿不到平移后的内容，才退回拷贝"""
-    try:
-        with open(path, 'rb') as f: m = Mapped(f.fileno(), 0, access=mmap.ACCESS_READ)
-        m.source = (path, 0); return m
-    except FileNotFoundError:
-        pass
-    hit = romfs_list._in_image(path)
-    if hit is not None and hit[1] in hit[0]:
-        im, rel = hit; start, size = im.span(rel); delta = start % mmap.ALLOCATIONGRANULARITY
-        if size and (delta == 0 or sys.version_info >= (3, 12)):
-            with open(im.path, 'rb') as g:
-                m = Mapped(g.fileno(), size, offset=start, access=mmap.ACCESS_READ) if delta == 0 else \
-                    MappedSpan(mmap.mmap(g.fileno(), size + delta, offset=start - delta, access=mmap.ACCESS_READ), delta, size)
-                m.source = (im.path, start); return m
-    n = romfs_list.file_size(path); m = Mapped(-1, n)
-    with romfs_list.open_file(path) as f:
-        view, at = memoryview(m), 0
-        try:
-            while at < n:
-                got = f.readinto(view[at:at + (8 << 20)])
-                if not got: raise OSError(f'{path}：从 RomFS 镜像读短了（{at} / {n} 字节）')
-                at += got
-        finally:
-            view.release()
-    return m
+    """大文件按 Mapped 映射（RomFS 只有镜像时映射镜像里那一段，见 tools/onepass.py map_big）"""
+    return onepass.map_big(path, Mapped, MappedSpan)
 
 
 def bea_members(d, label):
@@ -1023,7 +960,7 @@ def mgfx_effect(d, p, label):
 
 def mgfx_shaders(d, label):
     out = []
-    for m in re.finditer(MGFX, d): out += mgfx_effect(d, m.start(), label) or []
+    for i in at(d, MGFX): out += mgfx_effect(d, i, label) or []
     if label.endswith('.xnb') and b'EffectReader' in d[:0x200] and not out: red(f'{label}: an XNB effect without an MGFX version 8 effect of NVN shaders')
     return out
 
@@ -1418,13 +1355,13 @@ def scan_blob(d, label, out):
     if d[:4] == b'NDSR': out.extend(ndsr_shaders(d, label)); return
     if shaders := sead_prim_shaders(d, label): out.extend(shaders); return
     n0 = len(out)
-    for m in re.finditer(b'BNSH\0\0\0\0', d):
-        size = struct.unpack_from('<I', d, m.start() + 0x1c)[0]
-        if m.start() + size <= len(d) and d[m.start() + 0x60:m.start() + 0x64] == b'grsc': out.extend(bnsh_shaders(d, m.start(), label))
+    for i in at(d, b'BNSH\0\0\0\0'):
+        size = struct.unpack_from('<I', d, i + 0x1c)[0]
+        if i + size <= len(d) and d[i + 0x60:i + 0x64] == b'grsc': out.extend(bnsh_shaders(d, i, label))
     if MGFX in d: out.extend(mgfx_shaders(d, label))
     if ns2.CTL_MAGIC + ns2.CTL_VERSION in d:   # NVN2 shaders outside the containers above (Ocarina's Movie/Ndve/*.dat): an NDSR pack inside the file, then bare control block + code area
-        for m in re.finditer(b'NDSR', d): out.extend(ndsr_shaders(d, f'{label}@{m.start():#x}', m.start()))
-        out.extend(ns2.bare_programs(d, label, {ns2.key_ctl(c) for _, _, c, _ in out[n0:] if ns2.is_nvn2(c)}))
+        for i in at(d, b'NDSR'): out.extend(ndsr_shaders(d, f'{label}@{i:#x}', i))
+        out.extend(ns2.bare_programs(d, label, {ns2.key_ctl(c) for _, _, c, _ in out[n0:] if ns2.is_nvn2(c)}, at=at(d, ns2.CTL_MAGIC + ns2.CTL_VERSION)))
 
 def group(label):
     """source group (second half of the package file name)"""

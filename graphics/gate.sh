@@ -499,6 +499,7 @@ py_items() {
   HOOK_REST=1 job bnsh_slice timeout 60 "$PYV" graphics/tools/shbake/tests/t_bnsh_slice.py
   HOOK_REST=1 job whole_zstd_scan timeout 60 "$PYV" graphics/tools/shbake/tests/t_whole_zstd_scan.py
   HOOK_REST=1 job mmap_contains timeout 60 "$PYV" graphics/tools/shbake/tests/t_mmap_contains.py
+  HOOK_REST=1 job big_onepass timeout 120 "$PYV" graphics/tools/shbake/tests/t_big_onepass.py   # 大文件按块读一遍、各扫描按位置读（#3323，tools/onepass.py）
   HOOK_REST=1 job zstd_frame_nocopy timeout 60 "$PYV" graphics/tools/shbake/tests/t_zstd_frame_nocopy.py
   HOOK_REST=1 job zsdict_heads timeout 60 "$PYV" graphics/tools/shbake/tests/t_zsdict_heads.py
   HOOK_REST=1 job container_b timeout 60 "$PYV" -B graphics/tools/shbake/tests/t_container_b.py

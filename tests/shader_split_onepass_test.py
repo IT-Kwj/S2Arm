@@ -2,7 +2,9 @@
 每个标记各从头扫一遍，手机内存装不下整份时每遍重新读盘，「直连抽取 0/4」57 分钟不动）。合成字节，不用游戏数据，期望手写：
 ① 标记跨块边界、在末尾、不在：Mapped 与 MappedSpan 的 `in` 都同 bytes；不是标记的内容照旧按内容判
 ② 只读一遍：第一次问标记时 find 只按块往前走（块起点不回头），之后再问别的标记 0 次 find
-③ 进度：超过一块的文件按 MB 报「直连库·大文件扫描」，最后一行 已完成 = 总数"""
+③ 进度：超过一块的文件按 MB 报「直连库·大文件扫描」，最后一行 已完成 = 总数
+④ 常驻有上限（按块 read）；④b 取命中位置后常驻仍有上限（不对整份映射再扫一遍）
+⑤ 命中位置 at()：映射取 one_pass 记下的，与 bytes 上 re.finditer 逐个相同；再取 0 次 find"""
 import mmap, os, sys, tempfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="s2a-ss1p-") as d:
     os.environ["DM_GAME"] = str(prof)
     prog = Path(d) / "progress.tsv"; os.environ["S2A_PROGRESS"] = str(prog)
     import shader_split as ss, romfs_list
-    ss.CHUNK = 1 << 20
+    ss.CHUNK = ss.onepass.CHUNK = 1 << 20   # one_pass 读的是共用模块 tools/onepass.py 的 CHUNK
     N = 3 * ss.CHUNK + 777
     data = bytearray(N)
     data[ss.CHUNK - 3:ss.CHUNK + 5] = b"BNSH\0\0\0\0"      # 跨第一、二块边界
@@ -46,8 +48,9 @@ with tempfile.TemporaryDirectory(prefix="s2a-ss1p-") as d:
     first = b"BAHS" in c
     starts = list(calls)
     ck("② 第一次问：True", True, first)
-    ck("② find 按块往前走、起点不回头", True, len(starts) > 0 and starts == sorted(starts))
-    ck("② 块数 ≤ 文件 / 块 + 1（整份只走一遍）", True, len(set(starts)) <= (pad + N) // ss.CHUNK + 1)
+    blocks = [x // ss.CHUNK for x in starts]   # 同一块里各标记都从块起点找（还要记命中位置），只看块号：块不回头
+    ck("② find 按块往前走、块起点不回头", True, len(blocks) > 0 and blocks == sorted(blocks))
+    ck("② 块数 ≤ 文件 / 块 + 1（整份只走一遍）", True, len(set(blocks)) <= (pad + N) // ss.CHUNK + 1)
     calls.clear()
     rest = [x in c for x in ss._needles()]
     ck("② 再问全部标记：0 次 find", 0, len(calls))
@@ -57,13 +60,37 @@ with tempfile.TemporaryDirectory(prefix="s2a-ss1p-") as d:
     ck("③ 最后一行 已完成 = 总数", True, bool(lines) and lines[-1][2] == lines[-1][3])
     m.close(); c.close(); bare.close()
 
+    # ⑤ 命中位置（at()，#3323：扫完「有没有」后 scan_blob 对整份映射 re.finditer 找 BNSH 再读一遍，手机上换页 20 分钟没输出）：
+    #   大文件映射取 one_pass 那一遍记下的位置，与 bytes 上 re.finditer 逐个相同（跨块边界、落在块间重叠段、紧挨着重复的不重叠、在末尾）
+    import re, ns2_shaders as ns2
+    q = bytearray(N)
+    q[ss.CHUNK - 3:ss.CHUNK + 5] = b"BNSH\0\0\0\0"            # 跨第一、二块边界
+    q[2 * ss.CHUNK - 2:2 * ss.CHUNK + 6] = b"NDSRNDSR"           # 紧挨着两处，第一处跨第二、三块边界
+    q[4096:4104] = ns2.CTL_MAGIC + ns2.CTL_VERSION
+    q[2 * ss.CHUNK + 4:2 * ss.CHUNK + 12] = ns2.CTL_MAGIC + ns2.CTL_VERSION   # 落在第二块的重叠段里，归第三块
+    q[ss.CHUNK + 50:ss.CHUNK + 54] = ns2.GLSLC_MAGIC
+    q[N - 4:N] = b"MGFX"                                         # 在末尾
+    q[300:304] = b"MGFX"
+    g = Path(d) / "where.bin"; g.write_bytes(bytes(q))
+    wm = ss.map_big(str(g))
+    want5 = {x: [mm.start() for mm in re.finditer(re.escape(x), bytes(q))] for x in ss._where_needles()}
+    ck("⑤ 各标记都有命中（构造对）", True, all(want5.values()))
+    ck("⑤ map_big 映射的 at() 同 bytes 的 re.finditer", want5, {x: ss.at(wm, x) for x in ss._where_needles()})
+    with open(g, "rb") as h: wc = Counting(h.fileno(), 0, access=mmap.ACCESS_READ)
+    calls.clear(); got5 = {x: ss.at(wc, x) for x in ss._where_needles()}; n_first = len(calls)
+    ck("⑤ 不带源文件的映射 at() 同 bytes", want5, got5)
+    calls.clear(); again = {x: ss.at(wc, x) for x in ss._where_needles()}
+    ck("⑤ 再取位置：0 次 find（不再扫）", 0, len(calls))
+    ck("⑤ bytes 的 at() 同 re.finditer", want5, {x: ss.at(bytes(q), x) for x in ss._where_needles()})
+    wm.close(); wc.close()
+
     # ④ 常驻有上限、与文件大小无关（#3323：13.6 GB CPK 两个工作进程各 12 GB 常驻、换页 19.6 GB）：
     #   256 MB 文件、块 8 MB，map_big 映射还开着时扫完一遍，本进程常驻涨幅 < 4 块（经映射扫时涨 ≈ 整份 256 MB）
     def rss():
         try: return int(Path('/proc/self/statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE')
         except OSError: return int(__import__('subprocess').run(['ps', '-o', 'rss=', '-p', str(os.getpid())], capture_output=True, text=True).stdout) * 1024
     if True:
-        ss.CHUNK = 8 << 20; big = Path(d) / "huge.bin"; blk = b"\x5a" * (1 << 20)
+        ss.CHUNK = ss.onepass.CHUNK = 8 << 20; big = Path(d) / "huge.bin"; blk = b"\x5a" * (1 << 20)
         with big.open("wb") as w:
             for _ in range(256): w.write(blk)
         hm = ss.map_big(str(big))
@@ -71,6 +98,13 @@ with tempfile.TemporaryDirectory(prefix="s2a-ss1p-") as d:
         r0 = rss(); got = ss.one_pass(hm, ss._needles()); grow = rss() - r0
         ck("④ 扫完 256 MB 常驻涨幅 < 4 块（32 MB）", True, grow < 4 * ss.CHUNK)
         print(f"   常驻涨幅 {grow >> 20} MB")
+        hm.close()
+        # ④b 扫完再按位置读（scan_blob 找 BNSH 那一步走 at()）：常驻仍 < 4 块；原先对整份映射 re.finditer，涨 ≈ 整份
+        hm = ss.map_big(str(big)); r0 = rss()
+        hits = ss.at(hm, b"BNSH\0\0\0\0"); grow = rss() - r0
+        ck("④b 取命中位置后常驻涨幅 < 4 块（32 MB）", True, grow < 4 * ss.CHUNK)
+        ck("④b 全是 0x5a 的文件没有 BNSH", [], hits)
+        print(f"   取位置后常驻涨幅 {grow >> 20} MB")
         hm.close()
 print("shader_split_onepass：" + ("全过" if not bad else f"{bad} 项不通"))
 sys.exit(1 if bad else 0)
