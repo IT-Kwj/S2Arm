@@ -5,6 +5,6 @@ NATIVE_TEST_OWN += mouse_map
 .PHONY: native-test-mouse_map
 native-test-mouse_map:
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) -Iios -Iruntime/include -o $(BUILD)/tests/t_mouse_map runtime/tests/t_mouse_map.c runtime/src/input_config.c
+	$(CC) $(CFLAGS) -Iios -Iruntime/include -o $(BUILD)/tests/t_mouse_map runtime/tests/t_mouse_map.c runtime/src/input_config.c $(S2A_LIBM)
 	$(BUILD)/tests/t_mouse_map macos/front_mac.m ios/mouse.m ios/keyboard.m ios/vpad.m ios/controller.m ios/app.m ios/tv_host.m runtime/build.mk
 TEST_TARGETS += native-test-mouse_map

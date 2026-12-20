@@ -1,6 +1,7 @@
 // 直连冷启动清兜底目录（graphics/nvn/host/dsh_cold.inc）单测：临时目录里摆 wire/<程序号>/{mode, pso_user.tsv, shaders/{a_b.metal 10 字节, a_b.json 20 字节, vk/k.spv 30 字节}}，
 // 对 shaders/ 调 dsh_cold_clear。期望（按摆放算）：删 3 个文件、60 字节；shaders/ 下不剩文件；mode 与 pso_user.tsv 还在；空串 / 不存在的目录删 0 个、不出错。
 // 反证：旧代码没有 dsh_cold.inc，编不过。
+#define _GNU_SOURCE   // nftw 的 FTW_PHYS：glibc 要特性宏才给（macOS 缺省就有）
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

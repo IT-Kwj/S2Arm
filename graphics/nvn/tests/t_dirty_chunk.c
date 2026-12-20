@@ -173,7 +173,7 @@ static void shared_boundary(size_t pg, int via_fault) {
     CK(bs && nvn_dirty_page_armed(bs, b), "B 的边界页已保护");
     if (!via_fault) host_prepare(a + pg, 1);
     sig_atomic_t faults = fault_count;
-    a[pg] = 1;
+    *(volatile uint8_t *)&a[pg] = 1;   // volatile：普通写可被编译器挪到下面读 fault_count 之后（gcc -O2 真这么挪，判据先读到 0、打印时才 1）
     CK(fault_count == faults + via_fault, "A 的写入经过预期入口");
     uint64_t stamp = nvn_dirty_now();
     faults = fault_count;
@@ -184,7 +184,7 @@ static void shared_boundary(size_t pg, int via_fault) {
     nvn_dirty_remove_range(b);
     nvn_dirty_protect(a, b - a);
     stamp = nvn_dirty_now();
-    if (via_fault) a[pg] = 3; else host_prepare(a + pg, 1);
+    if (via_fault) *(volatile uint8_t *)&a[pg] = 3; else host_prepare(a + pg, 1);
     CK(nvn_dirty_since(a + 32 * pg, 1, stamp), "最后一个邻池注销后 A 恢复整块解保护");
     nvn_dirty_remove_range(a);
     munmap(a, 128 * pg);

@@ -26,7 +26,9 @@ int main(void) {
     for (uint64_t c = 300; c <= 1300; c++) {
         uint64_t dur = c == 700 ? 5 * ms : 3 * ms, now = t0 + (c - 300) * 10 * ms;
         int r = land_log_note(&w2, c, now, dur, &s);
-        if (c == 300) first = r; if (c == 700) at700 = r; if (c == 701) at701 = r;
+        if (c == 300) first = r;
+        if (c == 700) at700 = r;
+        if (c == 701) at701 = r;
         if (r & LAND_LOG_LINE) lines++;
         if (r & LAND_LOG_SUM) { sums++; if (sums == 1) { sum_n = s.n; sum_ns = s.ns; sum_max = s.max; } }
     }
