@@ -17,6 +17,12 @@
 #   「在动」不等于「在前进」（#1560：玩家出包最后一批两个 metal 进程卡了三个半小时——编译子进程一直活着、CPU 一直在涨，②③ 每轮都算进展，看门狗永远不判）：
 #     ②③④ 只说明进程在忙，只有 ① 说明产出在前进。所以另设产出上限：连续 <无进展秒> × OUT_X 秒 ① 一次都没成立（被盯路径、日志、出包进度文件都没有新写入），
 #     不管 ②③④ 怎样都判挂死。出包进度文件 = 环境变量 S2A_PROGRESS 指的那份（dsh_batch 每编完一批写一行，不写心跳），设了就自动盯上
+#   出包进度另算（12-19 #3323：鸿蒙 Pura X 抽取一个 13.6 GB 的文件在换页里转了半小时以上，CPU / 读盘一直在涨，600 秒那道永远不判，
+#     只剩 3600 秒产出上限，玩家等不到就只看到「卡住不报错」）：进度行（tools/progress.py / progress.sh）只在计数前进时才写，是「在前进」的直接证据。
+#     本命令一律拿一份自己的进度文件（子进程的 S2A_PROGRESS 指向它），每 RELAY 秒把新写的整行转抄进调用方的进度文件（界面照常看得到）。
+#     命令写过进度行（说明它按协议报进度）之后，连续 <无进展秒> 它自己的进度一行都没新写，就不管 CPU / 读盘 / 编译子进程，判卡死，
+#     红行写明最后一行停在哪（阶段、第几个 / 共几个）。只认自己那份：调用方的进度文件同一作业里别的步骤（并行的另一路抽取）也在写，混在一起会互相遮掩。
+#     从没写过进度行的命令照旧（②③④ + 产出上限）
 #   判挂死：打一行「【红】无进展看门狗：…」到标准错误、TERM 整棵树、10 秒后 KILL，退出 124（同 timeout，调用方按超时归类）。
 #   停之前先给树里每个进程抓 1 秒原生调用栈（/usr/bin/sample，各进程同时抓；Linux 没有 sample，记 /proc/<pid>/stack 内核栈 + 状态行），写进第一个被盯目录下的 nostall_stacks.<命令进程号>.log，红行写明路径
 #   （11-02 无主之地3 S2Arm 抽取 600 秒无进展被停、CPU 停在 17.2 秒，只剩一行红：看不出是哪个进程停在管道读、信号量还是锁上；
@@ -27,6 +33,7 @@ import atexit, ctypes, os, re, signal, stat, subprocess, sys, tempfile, time
 
 COMPILER = re.compile(r'^(xcrun|metal[-\w.]*|metallib|air[-\w.]*|clang(\+\+)?(-\d+)?|spirv-[-\w.]+|glslc|glslangValidator|dxc)$')
 EARLY_MAX = 3   # 先抓栈（不停）：产出连续 <无进展秒> 不动就抓一次，每段停顿一次、一次运行至多这么多份（见 main）
+RELAY = 1.0   # 进度转抄间隔（秒）：界面上的进度最多晚这么久
 OUT_X = 6   # 产出上限 = <无进展秒> × OUT_X（出包链缺省 600 → 3600 秒）：正常最慢的一步（满载换页、缺页读）也在几百秒内写出东西
 PEEK, DEPTH = 64, 3   # 被盯目录只看自身与前 PEEK 项里的子目录（至多 DEPTH 层），不列全目录（10-31 符文工房5：一层平铺 26.9 万个文件，全量列一次 36 秒以上、卡在 IO 等待）
 
@@ -233,6 +240,36 @@ def keep_dir():
         for f in old[:max(0, len(old) - 19)]: os.unlink(os.path.join(d, f))
     except OSError: return None
     return d
+class Relay:
+    """本命令自己的进度文件 → 调用方的进度文件：只抄整行（写到一半的行等下次），记最后一行与「有没有新行」。"""
+    def __init__(self, own, up):
+        self.own, self.up, self.off, self.last, self.grew = own, up, 0, None, False
+    def pump(self):
+        try:
+            with open(self.own, 'rb') as f: f.seek(self.off); b = f.read()
+        except OSError: return
+        end = b.rfind(b'\n') + 1
+        if not end: return
+        chunk, self.off = b[:end], self.off + end
+        self.last, self.grew = chunk.rstrip(b'\n').rsplit(b'\n', 1)[-1].decode('utf-8', 'replace'), True
+        if self.up:
+            try:
+                with open(self.up, 'ab') as f: f.write(chunk)
+            except OSError: pass
+    def wait(self, p, poll):   # 同 p.wait(timeout=poll)，期间每 RELAY 秒转抄一次；进程退出时把剩下的抄完
+        left = poll
+        while True:
+            step = min(RELAY, left)
+            try: rc = p.wait(timeout=step)
+            except subprocess.TimeoutExpired:
+                self.pump(); left -= step
+                if left <= 1e-9: raise
+                continue
+            self.pump(); return rc
+    def where(self):   # 最后一行「时刻 阶段 已完成 总数」→「阶段 已完成/总数」
+        f = (self.last or '').split('\t')
+        return f'{f[1]} {f[2]}/{f[3]}' if len(f) >= 4 else (self.last or '?')
+
 def main():
     a, watch = sys.argv[1:], []
     while len(a) >= 2 and a[0] == '--watch': watch.append(a[1]); a = a[2:]
@@ -241,11 +278,13 @@ def main():
     poll = float(os.environ.get('S2A_NOSTALL_POLL', '30'))
     # 出包进度文件：调用方没设 S2A_PROGRESS 就自己建一份交给子进程并盯着（0400A3A01EE4C000：一台 Windows 出包机上由测试车道直接起出包、没设它，dsh_batch 编批库
     #   一小时一行进度都不写，被盯目录与日志也没动，正常在编被判挂死；玩家走作业层有它、不会这样）。放系统临时目录（不混进被盯的产物目录），退出时删掉
-    if not os.environ.get('S2A_PROGRESS'):
-        own = os.path.join(tempfile.gettempdir(), f'nostall_progress.{os.getpid()}.tsv')
-        open(own, 'a').close(); os.environ['S2A_PROGRESS'] = own
-        atexit.register(lambda: os.path.exists(own) and os.unlink(own))
-    watch.append(os.environ['S2A_PROGRESS'])
+    up = os.environ.get('S2A_PROGRESS') or None   # 调用方的进度文件（没有就不转抄）
+    own = os.path.join(tempfile.gettempdir(), f'nostall_progress.{os.getpid()}.tsv')
+    if up and not os.environ.get('S2A_PROGRESS_WAIT'): os.environ['S2A_PROGRESS_WAIT'] = up + '.wait'   # 内存准入的排队行（tools/mem_admit.sh 写 <进度文件>.wait）留在调用方那份旁边，界面照常读到
+    open(own, 'w').close(); os.environ['S2A_PROGRESS'] = own
+    atexit.register(lambda: os.path.exists(own) and os.unlink(own))
+    relay = Relay(own, up)
+    watch.append(own)
     for fd in (1, 2):   # 标准输出 / 错误是日志文件就一并盯
         try:
             if stat.S_ISREG(os.fstat(fd).st_mode):
@@ -263,9 +302,11 @@ def main():
     last_cpu, last_fp, last_io, since = -1.0, footprint(watch), {}, time.time()
     since_out = since
     early_due, early_n = True, 0   # 先抓栈：本段停顿还没抓过 / 已抓份数
+    since_prog = since
     while True:
-        try: rc = p.wait(timeout=poll); return rc if rc >= 0 else 128 - rc
+        try: rc = relay.wait(p, poll); return rc if rc >= 0 else 128 - rc
         except subprocess.TimeoutExpired: pass
+        if relay.grew: since_prog, relay.grew = time.time(), False
         t = tree(p.pid); c = sum(v[0] for v in t.values()); fp = footprint(watch)
         comp = sorted({v[1] for v in t.values() if COMPILER.match(v[1])})
         io = diskio(t)   # 按进程比（进程退出不让合计倒退）；新出现的进程和 0 比
@@ -276,7 +317,7 @@ def main():
         if out: since_out = now
         if moved: since = now
         if out: early_due = True
-        elif early_due and early_n < EARLY_MAX and now - since_out >= limit and now - since < limit:
+        elif early_due and early_n < EARLY_MAX and now - since_out >= limit and now - since < limit and not (relay.last and now - since_prog >= limit):   # 进度判卡死那一刻直接停（停前照样抓栈），不先打黄
             # 先抓栈不停（12-16 D-N2YW：Mac 出包收尾一小时没产出，看门狗 3600 秒才停；玩家中途取消 / 退出时走不到停树那一步，一份栈都没有，定不了因）：
             #   产出连续 <无进展秒>（出包链 600 = 10 分钟）没前进就先抓一次各进程调用栈，进程照跑；产出再前进算新一段，下一段停顿再抓，一次运行至多 EARLY_MAX 份。
             #   文件名 nostall_stacks.<号>.slow<n>.log 同停树那份的样式：出库失败 / 取消收尾（direct_lib keep_failed_logs）照样挪进 .failed/、诊断包收
@@ -286,7 +327,10 @@ def main():
             print(f'【黄】无进展看门狗：{" ".join(cmd)[:160]} 产出 {now - since_out:.0f} 秒没前进（进程在忙，先不停）：'
                   + (f'已抓各进程调用栈 {got}' if got else '调用栈没抓成（没有可写的被盯目录或平台不支持）'), file=sys.stderr, flush=True)
             continue
-        if now - since >= limit:
+        if relay.last and now - since_prog >= limit:
+            print(f'【红】无进展看门狗：{" ".join(cmd)[:160]} 出包进度 {now - since_prog:.0f} 秒没前进（上限 {limit:.0f} 秒），停在「{relay.where()}」；'
+                  f'进程还在忙（CPU {c:.1f} 秒、编译子进程 {", ".join(comp) or "无"}）不算进展，判卡死、停掉', file=sys.stderr, flush=True)
+        elif now - since >= limit:
             print(f'【红】无进展看门狗：{" ".join(cmd)[:160]} {limit:.0f} 秒没有任何进展——进程树 CPU 时间没涨（停在 {c:.1f} 秒）、磁盘读写字节没涨、'
                   f'被盯的输出 / 日志没有新写入（{len(watch)} 处）、树里没有编译子进程，判挂死、停掉', file=sys.stderr, flush=True)
         elif now - since_out >= limit * OUT_X:

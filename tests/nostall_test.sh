@@ -39,6 +39,11 @@ ck "⑧ 反证（真进程）：盯着目录和日志但没人写、无编译器
 #   （12-07 墙钟判据清单第 58 项：原窗口 2 秒、每秒写一行，进程树停 2 秒就把正例当挂死杀掉；窗口 4 秒容停 3 秒）
 o=$(env -u S2A_PROGRESS python3 "$H/tools/nostall.py" --watch "$T/out" 4 -- sh -c 'i=0; while [ $i -lt 26 ]; do echo "$(date +%s)	x	$i	26" >> "$S2A_PROGRESS"; sleep 1; i=$((i+1)); done' 2>&1 >> "$T/log"); r12=$?
 ck "⑫ 没设 S2A_PROGRESS、子进程只写出包进度 26 秒（窗口 4）→ rc=${r12}（0）" '[ $r12 = 0 ]'
+# ⑮d 真进程：调用方给了 S2A_PROGRESS → 子进程看到的是看门狗自己那份（不是调用方的），S2A_PROGRESS_WAIT = 调用方那份 + .wait（内存准入排队行照旧写在调用方旁边）；
+#   子进程写的进度行退出前抄进调用方那份
+: > "$T/up15.tsv"
+o=$(S2A_PROGRESS="$T/up15.tsv" python3 "$H/tools/nostall.py" 20 -- sh -c 'printf "%s|%s\n" "$S2A_PROGRESS" "$S2A_PROGRESS_WAIT"; printf "1\ty\t1\t1\n" >> "$S2A_PROGRESS"' 2> /dev/null); r15=$?
+ck "⑮d 子进程的进度文件 ${o%%|*}（不是调用方的）、排队文件 ${o#*|}（= 调用方 .wait）、调用方收到 $(wc -l < "$T/up15.tsv" | tr -d ' ') 行（1）" '[ $r15 = 0 ] && [ "${o%%|*}" != "$T/up15.tsv" ] && [ "${o#*|}" = "$T/up15.tsv.wait" ] && [ "$(cat "$T/up15.tsv")" = "$(printf "1\ty\t1\t1")" ]'
 rm -f "$T/out"/nostall_stacks.*.log; mkdir "$T/st"
 o=$(python3 "$H/tools/nostall.py" --watch "$T/st" 2 -- sh -c "sleep 30; true" 2>&1); r8b=$?   # 「; true」让 sh 不直接 exec 成 sleep：树里两个进程
 SF=$(ls "$T/st"/nostall_stacks.*.log 2> /dev/null | head -1)
@@ -170,6 +175,8 @@ def append(path):
     def w(k):
         with open(path, 'a') as f: f.write(f'{k}\n')
     return w
+def own_line(k, total=99):   # 子进程按出包进度协议写一行：写进它看到的 S2A_PROGRESS（看门狗给它的那份自己的文件，main() 起子进程前设好）
+    with open(os.environ['S2A_PROGRESS'], 'a') as f: f.write(f'{k}\tx\t{k}\t{total}\n')
 
 # 期望（按规则：每 0.5 秒看一次、连续 2 秒一条进展都没有才判挂死）：跑 4 秒的命令要被看 7 次（0.5 … 3.5），跨过 2 秒窗口；
 #   停的时刻 ∈ [2, 2.5]：窗口满 2 秒之后的第一次轮询
@@ -198,9 +205,9 @@ ck(f'⑪ 编译器一直活着、CPU 一直涨、产出 30 秒不动（假时钟
    rc == 124 and p.term_at is not None and 12.0 <= p.term_at <= 12.5 and '产出没有前进' in err)
 prog = os.path.join(T, 'progress.tsv'); open(prog, 'w').close(); os.environ['S2A_PROGRESS'] = prog
 try:
-    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=append(prog), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
+    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=own_line, cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
     ck(f'⑪b 同样忙、出包进度文件每格写一行（假时钟）→ rc={rc}（0）、发停时刻 {p.term_at}（None）', rc == 0 and p.term_at is None)
-    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=lambda k: k % 20 == 0 and append(prog)(k), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
+    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=lambda k: k % 20 == 0 and newfile(os.path.join(T, 'out'))(k), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
     ck(f'⑪c 产出每 10 秒前进一次（假时钟）→ rc={rc}（0）、发停时刻 {p.term_at}（None）', rc == 0 and p.term_at is None)
 finally: del os.environ['S2A_PROGRESS']
 # ⑭ 期望（按规则手写，窗口 2 秒 → 产出上限 12 秒）：同 ⑪ 忙而无产出 30 秒 → 第一次抓栈在 [2, 2.5]、名字带 slow1、当时没停；停树在 [12, 12.5]、再抓一份不带 slow 的；
@@ -214,16 +221,37 @@ ck(f'⑭ 忙而无产出 30 秒（假时钟）→ 抓栈 {shots}：先 slow1 ∈
 prog = os.path.join(T, 'progress14.tsv'); open(prog, 'w').close(); os.environ['S2A_PROGRESS'] = prog
 try:
     shots = []
-    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 50.0, work=lambda k: k % 20 == 0 and append(prog)(k), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6, shots=shots)
+    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 50.0, work=lambda k: k % 20 == 0 and newfile(os.path.join(T, 'out'))(k), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6, shots=shots)
     ck(f'⑭b 产出每 10 秒前进、跑 50 秒（假时钟）→ rc={rc}（0）、抓栈 {[(t, n) for t, n, _ in shots]}：3 份 slow1..3、分在 3 段（[2,2.5] [12,12.5] [22,22.5]）',
        rc == 0 and p.term_at is None and [n for _, n, _ in shots] == [f'nostall_stacks.{FakeProc.pid}.slow{i}.log' for i in (1, 2, 3)]
        and all(10 * i + 2.0 <= shots[i][0] <= 10 * i + 2.5 for i in range(3)))
 finally: del os.environ['S2A_PROGRESS']
 # ⑭c 一直在前进（同 ⑪b，每格写进度）→ 一次都不抓
 shots = []; os.environ['S2A_PROGRESS'] = prog
-try: rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=append(prog), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6, shots=shots)
+try: rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=own_line, cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6, shots=shots)
 finally: del os.environ['S2A_PROGRESS']
 ck(f'⑭c 产出一直前进（假时钟）→ rc={rc}（0）、抓栈 {len(shots)} 次（0）', rc == 0 and shots == [])
+# ⑮ 12-19 #3323（鸿蒙抽取在换页里转，CPU / 读盘一直涨，600 秒那道永远不判、只剩 3600 秒产出上限，玩家看到「卡住不报错」）：
+#   命令按出包进度协议报过进度之后，它自己的进度连续一个窗口没新行 → 不管忙不忙都判卡死，红行写停在哪一行。期望（按规则手写，窗口 2 秒、每 0.5 秒看一次）：
+#   第 1 格（假时刻 0.5）写一行「x 3/9」，之后 CPU 一直涨、编译子进程一直活着、被盯目录 / 日志不动 → 0.5 那一格看到新行，
+#   0.5 + 2 = 2.5 发 TERM、rc=124、红行带「停在「x 3/9」」。反证（旧实现）：只有产出上限 2 × 6 = 12 秒那道，发停时刻 12
+prog15 = os.path.join(T, 'progress15.tsv'); open(prog15, 'w').close(); os.environ['S2A_PROGRESS'] = prog15
+try:
+    rc, p, err = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=lambda k: k == 1 and own_line(3, 9), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
+    up = open(prog15).read()
+finally: del os.environ['S2A_PROGRESS']
+ck(f'⑮ 报过进度后进度不动、进程一直忙（假时钟）→ rc={rc}（124）、假时刻 {p.term_at} 发 TERM（2.5）、红行写停在「x 3/9」',
+   rc == 124 and p.term_at == 2.5 and '停在「x 3/9」' in err)
+ck(f'⑮b 自己那份的进度行转抄进调用方的进度文件：调用方文件 {up!r}（应正好一行 3\tx\t3\t9）', up == '3\tx\t3\t9\n')
+# ⑮c 转抄只抄整行：写到一半的行（没有换行）不抄，补完换行后下一次才抄；调用方文件不出现半行
+R = os.path.join(T, 'r15'); os.mkdir(R); o15, u15 = os.path.join(R, 'own'), os.path.join(R, 'up'); open(o15, 'w').close(); open(u15, 'w').close()
+rl = N.Relay(o15, u15)
+with open(o15, 'a') as f: f.write('1\ta\t1\t4\n2\ta\t2')
+rl.pump(); u_half = open(u15).read(); last_half = rl.last
+with open(o15, 'a') as f: f.write('\t4\n')
+rl.pump(); u_full = open(u15).read()
+ck(f'⑮c 只抄整行：半行时调用方 {u_half!r}、最后一行 {last_half!r}；补完后 {u_full!r}、停在「{rl.where()}」',
+   u_half == '1\ta\t1\t4\n' and last_half == '1\ta\t1\t4' and u_full == '1\ta\t1\t4\n2\ta\t2\t4\n' and rl.where() == 'a 2/4')
 rc, p, _ = run(['--watch', os.path.join(T, 'ms'), '2'], 4.0, work=newfile(os.path.join(T, 'ms', 'b-x')))
 n = [0]; st = os.stat
 def counting(*a, **k): n[0] += 1; return st(*a, **k)
