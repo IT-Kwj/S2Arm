@@ -58,6 +58,7 @@ int plat_fault_install(int signal, void (*handler)(int, siginfo_t *, void *), un
     sigemptyset(&a.sa_mask); return sigaction(signal, &a, NULL) ? errno : 0;
 }
 int plat_tsd_init(void) { return 0; }
+int s2a_selfcheck_npdm(const char *npdm) { (void)npdm; return 1; }   // 起局按 NPDM 停 32 位款（#3323）：替身一律放行，本套测关停不测判定
 int plat_tsd_offset(uint32_t key, uint64_t *offset) { *offset = (uint64_t)key * 8; return 0; }
 int plat_thread_stack_bounds(uintptr_t *lo, uintptr_t *hi) {
     pthread_attr_t attr; void *p; size_t n; int e = pthread_getattr_np(pthread_self(), &attr);
