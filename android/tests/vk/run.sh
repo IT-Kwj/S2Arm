@@ -452,7 +452,7 @@ inc=(-I "$repo/android/tests/vkhost"
 # 计算派发前的屏障（#978 与其跟帖；真 rp_dispatch / rp_buf / 后端，开同步校验；臂的含义见 t_replay_dispatch_barrier.c 文件头）：
 #   --dispatch-barrier      传输写 → 游戏屏障 → 派发：读回 i*6，同步校验 0 条；
 #   --dispatch-barrier-neg  检测器负控：测试钩子关掉后端派发前那道屏障、也不发游戏屏障，同步校验必须报写后读冒险；
-#   --xfer-dispatch         不发游戏屏障的四臂（none / resync / xseg / dd）：同步校验 0 条、读回 i*6，派发前后端自己补了屏障、连续派发之间 0 道。
+#   --xfer-dispatch         不发游戏屏障的六臂（none / resync / xseg / cs-xseg / cs-inherit / dd）：同步校验 0 条、读回 i*6，派发前后端自己补了屏障、连续派发之间 0 道。
 # 原始日志不回显、只报条数（容器会把日志里的校验报错当成失败），留在 build/978-tests/。
 # 负对照档（模式名带 -neg）的原始输出按设计带 FAIL / 【红】：包进标记（门禁取红因跳过段内，neg_relabel 改写成预期行）；
 #   判定没击中的那句【红】在 neg_end 之后打，留在段外
@@ -460,17 +460,23 @@ neg_begin() { case "$mode" in *-neg*) echo '【负对照开始】' ;; esac; }
 neg_end() { case "$mode" in *-neg*) echo '【负对照结束】' ;; esac; }
 if [ "$mode" = "--dispatch-barrier" ] || [ "$mode" = "--dispatch-barrier-neg" ] || [ "$mode" = "--xfer-dispatch" ]; then
     "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/bar_double.comp" -o "$out/shaders/bar_double.comp.spv"
-    src=("$repo/android/tests/vk/t_replay_dispatch_barrier.c")
+    src=("$repo/android/tests/vk/t_replay_dispatch_barrier.c" "$repo/android/tests/vk/replay_peek_absent.c")
     for f in graphics/nvn/replay/rp_draw.c graphics/nvn/replay/rp_buf.c graphics/nvn/replay/rp_state.c graphics/nvn/replay/nvn_unimpl.c android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c; do src+=("$repo/$f"); done
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=vkGetDeviceProcAddr -lvulkan -lpthread -lm -o "$out/dispatch-barrier"
     mkdir -p "$repo/build/978-tests"
+    # 新版层的 VK_LAYER_ENABLES 与设置文件互斥。显式启用着色器访存检查，撤掉依赖必须真报冒险。
+    unset VK_LAYER_ENABLES
+    cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
+khronos_validation.validate_sync = true
+khronos_validation.syncval_shader_accesses_heuristic = true
+SETTINGS
     db_red=0
     db_arm() {   # $1 臂；$2 期望的写后读冒险：0 或 hit（≥1）；$3 额外的屏障数判据（awk 表达式，变量 before / between），可空
         local arm=$1 want=$2 cond=${3:-} rc raw other line before between tag=$1 reads
         [ -n "${db_log_off:-}" ] && tag="$1-dirtylog-off"   # db_log_off=1：开关 nvk_buf_dirtylog 关那一档（逐页退回路径）
         tag="dq$db_dq-$tag"   # 两级录制 nvk_dq 关 / 开两档都跑（夹具在 fence 之后按真实 vkCmd 快照数屏障，不靠关 DQ）
         set +e
-        VK_DRIVER_FILES="$icd" VK_LAYER_PATH="$layer" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+        VK_DRIVER_FILES="$icd" VK_LAYER_PATH="$layer" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt" \
             env S2A_REPLAY_DB_DQ=$db_dq ${db_log_off:+S2A_REPLAY_DIRTYLOG_OFF=1} timeout 120 "$out/dispatch-barrier" "$out/shaders" "$arm" > "$out/db-$tag.log" 2>&1
         rc=$?
         set -e
@@ -498,8 +504,8 @@ if [ "$mode" = "--dispatch-barrier" ] || [ "$mode" = "--dispatch-barrier-neg" ] 
     case "$mode" in
         --dispatch-barrier) db_arm barrier 0 ;;
         --dispatch-barrier-neg) db_arm none-nobar hit 'before == 0' ;;
-        --xfer-dispatch) db_arm none 0 'before == 1'; db_arm resync 0 'before >= 2'; db_arm xseg 0 'before == 1'; db_arm dd 0 'before == 1 && between == 0'
-                         db_log_off=1; db_arm none 0 'before == 1'; db_arm xseg 0 'before == 1'; db_arm dd 0 'before == 1 && between == 0'; db_log_off= ;;   # 关那一档：受跟踪的三臂走逐页路径再跑一遍
+        --xfer-dispatch) db_arm none 0 'before == 1'; db_arm resync 0 'before >= 2'; db_arm xseg 0 'before == 1'; db_arm cs-xseg 0 'before == 1'; db_arm cs-inherit 0 'before == 1'; db_arm dd 0 'before == 1 && between == 0'
+                         db_log_off=1; db_arm none 0 'before == 1'; db_arm xseg 0 'before == 1'; db_arm cs-xseg 0 'before == 1'; db_arm cs-inherit 0 'before == 1'; db_arm dd 0 'before == 1 && between == 0'; db_log_off= ;;   # 关那一档：受跟踪的五臂走逐页路径再跑一遍
     esac
     done
     if [ "$db_red" -ne 0 ]; then echo "【红】$mode" >&2; exit 1; fi

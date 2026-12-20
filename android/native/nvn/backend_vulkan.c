@@ -116,7 +116,7 @@ static _Atomic uint64_t g_pd_overlap_seq;
 static struct {
     uint64_t gen, nr_seq;
     uint32_t pending;
-    uint8_t gstore, cs;
+    uint8_t gstore;
 } g_pd_tail;
 static struct { _Atomic uintptr_t cb; _Atomic uint32_t pending, frag_pending, recs; } g_pd[PD_SLOTS];
 #define PD_ALL (NVK_PD_W_XFER | NVK_PD_W_COMPUTE | NVK_PD_W_GSTORE | NVK_PD_W_ATTACH | NVK_PD_W_XFER_IMG)
@@ -778,14 +778,14 @@ struct nvn_gpu_cmd_s {
     VkImageView pending_fb_views[9];
     uint8_t pending_fb_count;
     unsigned area_cuts;
-    // 上一道全屏障之后录过「缓冲作目标」的传输：传输只在开头带屏障，绘制有渲染通道开头的外部依赖兜着，
+    // 上一道覆盖派发的屏障之后录过「缓冲作目标」的传输：传输只在开头带屏障，绘制有渲染通道开头的外部依赖兜着，
     // 计算派发没有，所以派发前按它补一道（开段置 1：前置段 / 上一段的传输写，段末那道屏障只对主机可见）
     int xfer_dirty;
     uint8_t gstore_cs_dirty;     // 上一道全屏障 / 计算定向屏障之后录过图形存储或变换反馈写：派发前补定向屏障
     uint64_t pd_gen, pd_epoch, pd_nr_seq;
     uint8_t pd_inherited;
     uint32_t pd_begin;           // 开这个通道时还没对顶点阶段可见的写（只剩附件写 / 只写图像的传输时才留着，见 pd_pass_begin）：通道里遇到 pd_prefrag 的笔要先补屏障重开
-    uint8_t cs_owed;            // 收窄的游戏屏障尚未覆盖计算与间接取参
+    uint8_t cs_owed;            // 段首或收窄的游戏屏障尚未覆盖计算与间接取参
     uint8_t prefrag_war_owed;   // ORDER_PRIMITIVES 后，顶点前写或变换反馈写需排在先前读取之后
     uint8_t pd_reopen_bar;       // pass_reopen 收通道之后、重开之前补一道到顶点阶段的屏障
     struct open_att_ent open_att[OPEN_ATT_MAX];
@@ -7078,7 +7078,7 @@ void nvn_gpu_buf_write(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, const void 
         c->wb_ranges[c->wb_nranges].off = off;
         c->wb_ranges[c->wb_nranges].end = off + bytes;
         c->wb_nranges++;
-        c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
+        c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（见 nvn_gpu_dispatch）
         cmd_ref(c, b, REF_BUF);
         cold_note_write(c, b, off, bytes, COLD_READ_TRANSFER, 1);
         c->wb_stat_writes++;
@@ -7105,7 +7105,7 @@ void nvn_gpu_buf_write(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, const void 
         __atomic_fetch_add(&g_xb_stat[2], 1, __ATOMIC_RELAXED);
         done += n;
     }
-    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
+    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（见 nvn_gpu_dispatch）
     cmd_ref(c, b, REF_BUF);
     cold_note_write(c, b, off, bytes, COLD_READ_TRANSFER, 1);
     pthread_mutex_lock(&g_mu);
@@ -7126,7 +7126,7 @@ void nvn_gpu_fill_buf(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, uint64_t byt
     if (bytes == 0) return;
     transfer_begin(c);
     vkCmdFillBuffer(c->cb, b->buffer, off, bytes, value);
-    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
+    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（见 nvn_gpu_dispatch）
     cmd_ref(c, b, REF_BUF);
     cold_note_write(c, b, off, bytes, COLD_READ_TRANSFER, 1);
     pthread_mutex_lock(&g_mu);
@@ -7146,7 +7146,7 @@ void nvn_gpu_copy_buf(nvn_gpu_cmd ch, nvn_gpu_buf src, uint64_t soff, nvn_gpu_bu
     transfer_begin(c);
     VkBufferCopy bc = {soff, doff, bytes};
     vkCmdCopyBuffer(c->cb, s->buffer, d->buffer, 1, &bc);
-    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
+    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（见 nvn_gpu_dispatch）
     cmd_ref(c, s, REF_BUF);
     cmd_ref(c, d, REF_BUF);
     cold_note_write(c, d, doff, bytes, 0, 0);
@@ -7184,7 +7184,7 @@ void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd ch, const nvn_gpu_buf_copy *v, uint32
             cold_note_write(c, d, r[j].dstOffset, r[j].size, 0, 0);
     }
     mem_barrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, dst, VK_ACCESS_UNIFORM_READ_BIT);
-    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（同 nvn_gpu_copy_buf）
+    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（同 nvn_gpu_copy_buf）
     pthread_mutex_lock(&g_mu);
     g.stats[STAT_COPIES] += n;
     pthread_mutex_unlock(&g_mu);
@@ -14479,23 +14479,28 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
     // 之前录过缓冲作目标的传输（核心的池镜像同步、缓冲写 / 填 / 拷贝、贴图→缓冲）：契约说之后的读看到新值（nvn_backend.h buf_write），
     // 传输自己只在开头带屏障，这里补一道再派发；连续派发之间不加（NVN 不保证无屏障的派发之间的顺序，游戏屏障另走 nvn_gpu_barrier）
     const uint8_t had_xfer_bar = (c->xfer_dirty && !g_test_no_xfer_bar) ? 1 : 0;
-    if (c->cs_owed) {
-        // compute_to_graphics 只发布给图形。游戏屏障还须把此前的计算写、图形读排在本次派发之前。
-        scoped_barrier(c, BAR_DISPATCH);
-    } else if (had_xfer_bar) {
+    if (had_xfer_bar && !g.barrier_opt) {
+        // 保留关闭优化时的全屏障。冷写账本只在全屏障处分代，不能用只覆盖派发的屏障推进它。
         full_barrier(c);
-    } else if (c->gstore_cs_dirty) {
-        // 通道外部依赖只覆盖附件写，不发布图形存储 / 变换反馈写；此前若有此类写，派发前补一道定向屏障。
-        VkPipelineStageFlags src_st = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
-        VkAccessFlags src_acc = VK_ACCESS_SHADER_WRITE_BIT;
-        if (g.dev && g.dev->transform_feedback_enabled) {
-            src_st |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
-            src_acc |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
-                       VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+    } else if (c->cs_owed) {
+        // 段首和图形侧游戏屏障后还须把此前的计算写、图形读排在本次派发之前。
+        scoped_barrier(c, BAR_DISPATCH);
+    } else if (had_xfer_bar || c->gstore_cs_dirty) {
+        // 上面已发出批内命令。传输写和图形存储写可以同时在途，合并来源，覆盖直接派发和间接取参。
+        VkPipelineStageFlags src_st = had_xfer_bar ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0;
+        VkAccessFlags src_acc = had_xfer_bar ? VK_ACCESS_TRANSFER_WRITE_BIT : 0;
+        if (c->gstore_cs_dirty) {
+            src_st |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+            src_acc |= VK_ACCESS_SHADER_WRITE_BIT;
+            if (g.dev && g.dev->transform_feedback_enabled) {
+                src_st |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+                src_acc |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+                           VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+            }
         }
-        mem_barrier_raw(c, src_st, src_acc,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-                        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        mem_barrier_raw(c, src_st, src_acc, BAR_DISPATCH, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        // 这两位只管派发。顶点/片元仍须看到原写，不清 pd、附件、WAR 或冷写代次。
+        if (had_xfer_bar) c->xfer_dirty = 0;
         c->gstore_cs_dirty = 0;
     }
     if (c->open_att_n) open_att_flush(c, PO_STAT_FLUSH_OTHER);
@@ -16120,7 +16125,7 @@ void nvn_gpu_copy_tex_buf(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32
     bc.imageOffset = o;
     bc.imageExtent = e;
     vkCmdCopyImageToBuffer(c->cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b->buffer, 1, &bc);
-    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
+    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（见 nvn_gpu_dispatch）
     image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
     cmd_ref(c, t, REF_TEX);
     cmd_ref(c, b, REF_BUF);
@@ -16482,7 +16487,7 @@ static void bc_readback(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, uint32
     transfer_begin(c);
     vkCmdCopyBuffer(c->cb, t->bc_sbuf, b->buffer, (uint32_t)bh, rg);
     t->bc_shadow_cmd_id = bc_cmd_id(c);
-    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
+    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（见 nvn_gpu_dispatch）
     free(rg);
     cmd_ref(c, b, REF_BUF);
     cmd_ref(c, t, REF_TEX);
@@ -16771,7 +16776,7 @@ static int bc_shadow_ensure_ex(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t,
         vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, NULL, 1, &zb, 0, NULL);
     }
-    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
+    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（见 nvn_gpu_dispatch）
     return 1;
 }
 static int bc_shadow_ensure(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, uint64_t total) {
@@ -17097,7 +17102,7 @@ static int bc_record_slice_ex(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, 
     }
     vkCmdCopyBuffer(c->cb, sb, t->bc_sbuf, count, rg);
     t->bc_shadow_cmd_id = cid;
-    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
+    c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（见 nvn_gpu_dispatch）
     if (rg != &tight) free(rg);
     if (astc) return bc1_astc_encode(c, t, sb, soff, bh * (packed_row / 8), level, layer, off, ext);
     struct bc_temp *tmp = bc_pool_take(t, ext);   // 复用池命中：整套资源（两张图、显存、视图、描述符）原样再用
@@ -17225,7 +17230,7 @@ static void bc_copy_from_buf(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, u
         if (!g.bc_batch_on) full_barrier(c);   // 源缓冲此前在本段里的写（如回读）对拷贝可见
         for (uint64_t y = 0; y < bh; y++) rg[y] = (VkBufferCopy){boff + (uint64_t)z * slice_stride + y * row_bytes, ss.off + y * packed_row, packed_row};
         vkCmdCopyBuffer(c->cb, b->buffer, ss.buf->buffer, (uint32_t)bh, rg);
-        c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
+        c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补屏障（见 nvn_gpu_dispatch）
         uint64_t dst = sh_loff + (uint64_t)s * sh_sp + (uint64_t)(off.y / 4) * sh_rp + (uint64_t)(off.x / 4) * (uint32_t)bb;
         if (!bc_record_slice_ex(c, t, ss.buf->buffer, ss.off, bh, packed_row, dst, sh_rp, level, layer, off, ext, z, BC_SRC_GPU_BUF)) break;
     }
@@ -17730,10 +17735,12 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
         return fail(err, NVN_GPU_E_DEVICE, "vkBeginCommandBuffer 失败");
     }
     c->recording = 1;
-    c->pd_begin = 0; c->pd_reopen_bar = 0; c->prefrag_war_owed = 0; c->cs_owed = 0;
+    c->pd_begin = 0; c->pd_reopen_bar = 0; c->prefrag_war_owed = 0;
     c->open_att_n = 0; c->open_att_bloom = 0; c->open_att_frag_dirty = 1;   // frag_dirty：本段首个通道必补 dep[0]
     open_rd_clear(c);
-    c->xfer_dirty = 1;   // 前置段 / 上一段的传输写：段末屏障只对主机可见，本段第一次派发前补一道
+    // 段末只发布到 HOST。上一段既可能传输写，也可能计算写，本段首次派发须从 ALL_COMMANDS 同步。
+    c->xfer_dirty = 1;
+    c->cs_owed = 1;
     c->gstore_cs_dirty = 1;   // 前置段 / 上一段的图形存储与变换反馈写：保守置位，首派发或全屏障清零
     c->sticky = rc(NVN_GPU_OK);
     c->q_active = -1;
@@ -17803,7 +17810,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
                 c->gstore_cs_dirty = g_pd_tail.gstore;
                 // 旧段首 PD_ALL 会令顶点前写和 XFB 等待上一段的读，pending 只描述写，不能据此省去 WAR。
                 c->prefrag_war_owed = 1;
-                c->cs_owed = g_pd_tail.cs;
+                // 图形待同步位不跟踪计算写，继承命中也保留段首的 cs_owed。
                 c->pd_gen = g_pd_tail.gen;
             }
         }
@@ -17868,7 +17875,6 @@ static void pd_save_tail_locked(struct nvn_gpu_cmd_s *c) {
         g_pd_tail.nr_seq = c->pd_nr_seq;
         g_pd_tail.pending = pd_get(c->cb);
         g_pd_tail.gstore = c->gstore_cs_dirty;
-        g_pd_tail.cs = c->cs_owed;
         atomic_store(&g_pd_inherit_valid, 1);
         // DQ 可能已经失败，若失败在此之后发生，由 asub_exec 清掉有效位。
         if (atomic_load(&g_asub_fail)) atomic_store(&g_pd_inherit_valid, 0);

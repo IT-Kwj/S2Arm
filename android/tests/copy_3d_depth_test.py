@@ -283,6 +283,34 @@ static int check_dispatch(int full, int dirty) {
     }
     return 0;
 }
+// 传输到计算仅清本次派发所欠的写，图形、片元和 WAR 仍欠。混合时须一并覆盖存储和变换反馈。
+static int check_xfer_dispatch(int store, int xfb) {
+    struct nvn_gpu_cmd_s c={.recording=1,.xfer_dirty=1,.gstore_cs_dirty=store,.prefrag_war_owed=1};
+    dev.transform_feedback_enabled=xfb;
+    pending=frag_pending=PD_ALL;
+    barriers=dispatches=0;
+    nvn_gpu_dispatch(&c,NULL,1,1,1,NULL,0);
+    nvn_gpu_dispatch(&c,NULL,1,1,1,NULL,0);
+    VkPipelineStageFlags src=VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkAccessFlags access=VK_ACCESS_TRANSFER_WRITE_BIT;
+    if(store){src|=VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;access|=VK_ACCESS_SHADER_WRITE_BIT;}
+    if(store && xfb){
+        src|=VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+        access|=VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT|VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+    }
+    if (!g.barrier_opt) {src=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;access=VK_ACCESS_MEMORY_WRITE_BIT;}
+    if (dispatches!=2 || barriers!=1 || c.xfer_dirty || c.gstore_cs_dirty ||
+        seen_src!=src || seen_from!=access ||
+        seen_dst!=(g.barrier_opt ? BAR_DISPATCH : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) ||
+        seen_access!=(VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT) ||
+        pending!=(g.barrier_opt?PD_ALL:0) || frag_pending!=pending ||
+        c.prefrag_war_owed!=g.barrier_opt || c.cold_barriers!=!g.barrier_opt) {
+        fprintf(stderr,"FAIL transfer dispatch opt=%d store=%d xfb=%d stages=%#x->%#x pd=%d/%d\n",
+                g.barrier_opt,store,xfb,seen_src,seen_dst,pending,frag_pending);
+        return 1;
+    }
+    return 0;
+}
 static int check_publish(void) {
     struct nvn_gpu_cmd_s c={.xfer_dirty=1,.open_att_n=1};
     g.cs_publish_split=1;
@@ -331,11 +359,15 @@ static int check_scopes(void) {
     errors+=check_dispatch(0,0);
     errors+=check_dispatch(0,1);
     errors+=check_dispatch(1,0);
+    errors+=check_xfer_dispatch(0,0);
+    errors+=check_xfer_dispatch(1,0);
+    errors+=check_xfer_dispatch(1,1);
     g.barrier_opt=0;
     errors+=check_scope(0,all,1);
     errors+=check_scope(0,all,2);
     errors+=check_scope(NVN_BARRIER_ORDER_PRIMITIVES_BIT,all,0);
     errors+=check_dispatch(0,0);
+    errors+=check_xfer_dispatch(1,1);
     g.barrier_opt=1;
     return errors;
 }
@@ -475,6 +507,10 @@ with tempfile.TemporaryDirectory(prefix='copy-3d-depth-') as path:
     # 每个跟踪器独立误清，以及省略结账/误收只读路径，都必须各自触发行为断言。
     mutations = [
         ('overclaim-epoch', 'if (all && g.cold_enabled)', 'if (g.cold_enabled)', 'FAIL scope mode=1'),
+        ('clear-pending-xfer', 'if (had_xfer_bar) c->xfer_dirty = 0;', 'if (had_xfer_bar) {c->xfer_dirty=0; pd_clear_bits(c->cb,NVK_PD_W_XFER);}', 'FAIL transfer dispatch opt=1 store=0'),
+        ('miss-mixed-store', 'if (c->gstore_cs_dirty) {', 'if (!had_xfer_bar && c->gstore_cs_dirty) {', 'FAIL transfer dispatch opt=1 store=1'),
+        ('miss-xfer-access', 'had_xfer_bar ? VK_ACCESS_TRANSFER_WRITE_BIT : 0', '0', 'FAIL transfer dispatch opt=1 store=0'),
+        ('miss-xfb-counter', 'VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;', '0;', 'FAIL transfer dispatch opt=1 store=1 xfb=1'),
         ('drop-dispatch', 'c->cs_owed = 1;', 'c->cs_owed = 0;', 'FAIL dispatch opt=1 full=0 dirty=0'),
         ('overpay-dispatch', 'c->cs_owed = 0;', 'c->cs_owed = 1;', 'FAIL dispatch opt=1 full=1'),
         ('ignore-opt', '!g.barrier_opt || !nvn_bits', '!nvn_bits', 'FAIL dispatch opt=0'),

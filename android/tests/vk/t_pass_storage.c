@@ -2,8 +2,14 @@
 // Copyright 2026 S2Arm contributors
 #define S2A_PASS_OVERLAP_TEST 1
 #define main backend_fixture_main
+#define nvn_plat_flag fixture_flag
 #include "t_backend_vk.c"
+#undef nvn_plat_flag
 #undef main
+int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_barrier_opt")) return 1;
+    return fixture_flag(name, dflt);
+}
 
 enum { W = 8, H = 8 };
 enum reader {
@@ -17,6 +23,9 @@ enum reader {
     CS_ATT_PO0,
     CS_IND_ATT_PO2,
     CS_INTERLEAVE_PO2,
+    CS_MIXED,
+    CS_STORE_LAST,
+    XFER_VS,
 };
 
 static nvn_gpu_pipe make_pass_storage_pipe(const char *dir, const char *vs_name, const char *fs_name,
@@ -84,23 +93,25 @@ static nvn_gpu_pipe make_compute_read_pipe(const char *dir) {
 }
 
 static int is_compute_reader(enum reader r) {
-    return r >= CS_NOATT_PO2 && r <= CS_INTERLEAVE_PO2;
+    return r >= CS_NOATT_PO2 && r <= CS_STORE_LAST;
 }
 
 static unsigned run_pass_storage(const char *dir, enum reader reader) {
     const int copy = reader == TRANSFER;
+    const int mixed = reader == CS_MIXED || reader == CS_STORE_LAST, xfer_vs = reader == XFER_VS;
+    const int vs_read = reader == VERTEX_SHADER || xfer_vs;
     const int compute = is_compute_reader(reader);
     const int prod_att = reader == CS_ATT_PO2 || reader == CS_ATT_PO0 ||
                          reader == CS_IND_ATT_PO2 || reader == CS_INTERLEAVE_PO2;
     const int cs_ind = reader == CS_IND_ATT_PO2;
     const int cs_interleave = reader == CS_INTERLEAVE_PO2;
-    const nvn_gpu_stage stage = reader == VERTEX_SHADER ? NVN_GPU_SH_VS : NVN_GPU_SH_FS;
+    const nvn_gpu_stage stage = vs_read ? NVN_GPU_SH_VS : NVN_GPU_SH_FS;
     const char *prod_fs = cs_ind ? "pass_store_write_ind.frag"
                                  : (prod_att ? "pass_store_write_color.frag" : "pass_store_write.frag");
     nvn_gpu_pipe producer = make_pass_storage_pipe(dir, "fullscreen.vert", prod_fs,
                                                    prod_att, NVN_GPU_SH_FS, NVN_GPU_ACC_W);
     nvn_gpu_pipe consumer = copy ? NULL : (compute ? make_compute_read_pipe(dir) : make_pass_storage_pipe(
-        dir, reader == VERTEX_SHADER ? "pass_store_read.vert" : "fullscreen.vert",
+        dir, vs_read ? "pass_store_read.vert" : "fullscreen.vert",
         reader == FRAGMENT_SHADER ? "pass_store_read.frag" : "solid_green.frag",
         1, stage, reader == INDIRECT ? 0 : NVN_GPU_ACC_R));
     if (!producer || (!copy && !consumer)) return 1;
@@ -119,9 +130,15 @@ static unsigned run_pass_storage(const char *dir, enum reader reader) {
     nvn_gpu_view view = need_tex ? make_view(tex) : NULL;
     if (!storage || (cs_ind && !cs_src) || !readback || (need_tex && !view)) return 1;
 
+    // 混合臂用传输写间接参数、片元写 CS 输入。另一臂用传输写 VS 输入，中间派发读取独立缓冲。
+    nvn_gpu_buf args = mixed ? make_buf(sizeof initial, NVN_GPU_MEM_SHARED, &initial) : NULL;
+    nvn_gpu_pipe mid = xfer_vs ? make_compute_read_pipe(dir) : NULL;
+    nvn_gpu_buf src = xfer_vs ? make_buf(sizeof expected, NVN_GPU_MEM_SHARED, &expected) : NULL;
+    nvn_gpu_buf dst = xfer_vs ? make_buf(sizeof initial, NVN_GPU_MEM_SHARED, &initial) : NULL;
+    if ((mixed && !args) || (xfer_vs && (!mid || !src || !dst))) return 1;
     nvn_gpu_cmd cmd = begin_cmd();
     // 清除段首 xfer_dirty，确保派发路径实测「图形存储写 → 计算」，不被段首全屏障掩盖。
-    if (compute) nvn_gpu_barrier(cmd, ~0u);
+    if (compute || xfer_vs) nvn_gpu_barrier(cmd, ~0u);
     // 生产端一律 1x1：单片元写入同一 SSBO，避免多片元非原子写竞态。
     nvn_gpu_pass_desc prod_pass = {.w = 1, .h = 1, .layers = 1, .ncolor = prod_att ? 1 : 0};
     if (prod_att) {
@@ -131,11 +148,26 @@ static unsigned run_pass_storage(const char *dir, enum reader reader) {
     }
     const nvn_gpu_binding binding = {.cls = NVN_GPU_RES_SSBO, .u.b = {.buf = storage, .len = sizeof initial}};
     nvn_gpu_draw_args draw = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
-    nvn_gpu_pass_begin(cmd, &prod_pass);
-    nvn_gpu_set_pipe(cmd, producer);
-    nvn_gpu_bind(cmd, NVN_GPU_SH_FS, &binding, 1);
-    nvn_gpu_draw(cmd, &draw);
-    nvn_gpu_pass_end(cmd);
+    if (xfer_vs) {
+        nvn_gpu_buf_write(cmd, storage, 0, &expected, sizeof expected);
+        const nvn_gpu_binding io[2] = {
+            {.cls = NVN_GPU_RES_SSBO, .u.b = {.buf = src, .len = sizeof expected}},
+            {.ent = 1, .cls = NVN_GPU_RES_SSBO, .u.b = {.buf = dst, .len = sizeof expected}},
+        };
+        nvn_gpu_set_pipe(cmd, mid);
+        nvn_gpu_bind(cmd, NVN_GPU_SH_CS, io, 2);
+        nvn_gpu_dispatch(cmd, mid, 1, 1, 1, NULL, 0);
+    } else {
+        // 先传输的对照避免批首 ALL_COMMANDS→TRANSFER 与派发前 TRANSFER→CS 链接，掩盖漏掉的图形写。
+        const uint32_t groups[3] = {1, 1, 1};
+        if (reader == CS_STORE_LAST) nvn_gpu_buf_write(cmd, args, 0, groups, sizeof groups);
+        nvn_gpu_pass_begin(cmd, &prod_pass);
+        nvn_gpu_set_pipe(cmd, producer);
+        nvn_gpu_bind(cmd, NVN_GPU_SH_FS, &binding, 1);
+        nvn_gpu_draw(cmd, &draw);
+        nvn_gpu_pass_end(cmd);
+        if (reader == CS_MIXED) nvn_gpu_buf_write(cmd, args, 0, groups, sizeof groups);
+    }
 
     nvn_gpu_cmd others[64] = {0};
     if (cs_interleave) {
@@ -155,7 +187,8 @@ static unsigned run_pass_storage(const char *dir, enum reader reader) {
         };
         nvn_gpu_set_pipe(cmd, consumer);
         nvn_gpu_bind(cmd, NVN_GPU_SH_CS, cs_binds, 2);
-        if (cs_ind) nvn_gpu_dispatch(cmd, consumer, 0, 0, 0, storage, 0);
+        if (mixed) nvn_gpu_dispatch(cmd, consumer, 0, 0, 0, args, 0);
+        else if (cs_ind) nvn_gpu_dispatch(cmd, consumer, 0, 0, 0, storage, 0);
         else nvn_gpu_dispatch(cmd, consumer, 1, 1, 1, NULL, 0);
     } else {
         nvn_gpu_pass_desc target = {.w = W, .h = H, .layers = 1, .ncolor = 1};
@@ -185,6 +218,10 @@ static unsigned run_pass_storage(const char *dir, enum reader reader) {
     const uint8_t green[4] = {0, 255, 0, 255};
     if (buf_readback) bad = memcmp(data, &expected, sizeof expected) != 0;
     else for (unsigned i = 0; i < W * H; i++) bad += memcmp(data + i * 4, green, sizeof green) != 0;
+    if (xfer_vs) CHECK(!memcmp(buf_cpu(dst), &expected, sizeof expected), "intervening dispatch result");
+    if (args) nvn_gpu_buf_release(args, NULL, NULL);
+    if (src) nvn_gpu_buf_release(src, NULL, NULL);
+    if (dst) nvn_gpu_buf_release(dst, NULL, NULL);
     if (view) nvn_gpu_view_release(view);
     if (tex) nvn_gpu_tex_release(tex);
     nvn_gpu_buf_release(readback, NULL, NULL);
@@ -196,12 +233,12 @@ static unsigned run_pass_storage(const char *dir, enum reader reader) {
 int main(int argc, char **argv) {
     static const char *const names[] = {
         "vs", "indirect", "fs", "copy",
-        "cs-noatt-po2", "cs-noatt-po0", "cs-att-po2", "cs-att-po0", "cs-ind-att-po2", "cs-interleave-po2",
+        "cs-noatt-po2", "cs-noatt-po0", "cs-att-po2", "cs-att-po0", "cs-ind-att-po2", "cs-interleave-po2", "cs-mixed", "cs-store-last", "xfer-vs",
     };
     if (argc != 3) return 2;
     enum reader reader = VERTEX_SHADER;
-    while (reader <= CS_INTERLEAVE_PO2 && strcmp(argv[2], names[reader])) reader++;
-    if (reader > CS_INTERLEAVE_PO2) return 2;
+    while (reader <= XFER_VS && strcmp(argv[2], names[reader])) reader++;
+    if (reader > XFER_VS) return 2;
 
     if (reader == CS_NOATT_PO2 || reader == CS_ATT_PO2 ||
         reader == CS_IND_ATT_PO2 || reader == CS_INTERLEAVE_PO2)
