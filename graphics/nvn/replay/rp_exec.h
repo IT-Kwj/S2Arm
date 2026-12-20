@@ -50,6 +50,7 @@ uint64_t rp_write_mark(void);
 int rp_write_touched(uint64_t mark, uint64_t addr, uint64_t len);
 void rp_write_note(uint64_t addr, uint64_t len);   // 记一笔「回放自己在 CPU 上改了游戏内存这一段」：段内切片表按它作废；不受写跟踪的池里对应的镜像页也按它作废（rp_buf.c）
 void rp_buf_stats(uint64_t *bytes, uint64_t *runs);   // 累计同步字节数 / 段数
+void rp_buf_progress(uint64_t *bytes, uint64_t *runs, uint64_t *last_addr, uint64_t *last_len);   // 同上加最近一段，不取锁（回放线程持锁卡住时也能读）
 int rp_buf_mirrors(void);                             // 现有镜像个数
 // 缓冲类命令（rec = 命令记录地址，只进未接日志）
 void rp_op_update_ub(const void *a, const void *rec);

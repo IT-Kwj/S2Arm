@@ -5789,9 +5789,16 @@ static void t_buf_dirtylog(void) {
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     // 写一页：只同步这一页，内容对
     fake_log_write(70, 0x7b);
+    uint64_t pb0 = 0, pr0 = 0, pb1 = 0, pr1 = 0, pa = 0, pn = 0;
+    rp_buf_progress(&pb0, &pr0, NULL, NULL);
     nvn_be_sub_begin(); g_block_pages_examined = 0; sb0 = sync_bytes_now();
     CHECK(rp_buf_resolve(&g_fake_cmd, base, all, &b, NULL) == 1);
     CHECK(g_block_pages_examined == 0 && sync_bytes_now() - sb0 == PG);
+    // 不取锁的进度读数（rp_buf_progress）：这一次只同步了第 70 页这一段，累计 +1 页 / +1 段，最近一段 = 第 70 页起、一页长
+    rp_buf_progress(&pb1, &pr1, &pa, &pn);
+    printf("dirtylog progress: +%llu B +%llu 段 最近 %+lld 页 %llu B（期望 +%u B +1 段 第 70 页 %u B）\n", (unsigned long long)(pb1 - pb0), (unsigned long long)(pr1 - pr0),
+           (long long)((int64_t)(pa - base) / (int64_t)PG), (unsigned long long)pn, (unsigned)PG, (unsigned)PG);
+    CHECK(pb1 - pb0 == PG && pr1 - pr0 == 1 && pa == base + 70 * PG && pn == PG);
     if (b && b->cpu) CHECK(!memcmp(b->cpu, g_block_mem, all));
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     // 写两页、只解析前一页：后一页的旧位留着，之后解析它照样同步
