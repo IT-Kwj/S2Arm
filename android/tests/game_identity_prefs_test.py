@@ -125,6 +125,16 @@ class GameIdentityPrefsTest(unittest.TestCase):
         self.assertIn('GameIdentityPrefs.migrate(context, installed.migratedFromTitleId, installed.titleId)', two)
         print('game identity prefs wiring: GameInstall.migrateIdentity records the source → GameLibrary reportInstalled / two-file import migrate')
 
+    def test_save_root_same_path(self):
+        # GameInstall 迁存档自带 saveRoot（宿主单测编不进 GameSession），路径要与 GameSession.saveRoot 一致：
+        # GameSession = userRoot（privateRoot + "user/0"）+ "saves/" + 号；GameInstall = privateRoot + "user/0/saves/" + 号
+        inst = (JAVA / 'GameInstall.java').read_text(encoding='utf-8')
+        sess = (JAVA / 'GameSession.java').read_text(encoding='utf-8')
+        self.assertIn('return new File(privateRoot, "user/0/saves/" + titleId);', inst)
+        self.assertIn('static File userRoot(File privateRoot) { return new File(privateRoot, "user/0"); }', sess)
+        self.assertIn('return new File(userRoot(privateRoot), "saves/" + titleId);', sess)
+        self.assertNotIn('GameSession.saveRoot(', inst.replace('与 GameSession.saveRoot 同一路径', ''))
+
     def test_negative_controls(self):
         print('【负对照开始】', flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
         self.addCleanup(lambda: print('【负对照结束】', flush=True))

@@ -447,6 +447,10 @@ final class GameInstall {
 
     // 旧安卓包按 control.nacp 应用号安装，存档根也在旧号下；新包按程序本体号（#3306）安装时把旧安装目录与存档迁到新号。
     // 只有旧目录的 exefs/main.npdm 程序号确实等于新号才删旧目录；旧包在跑时外层已拿不到旧号锁，不会走到这里。
+    /** 存档根 user/0/saves/<程序号>，与 GameSession.saveRoot 同一路径。本类不引 GameSession：宿主单测（make_pack_rewriter_test、
+     *  android/test.sh 的 GameInstallTest）只编本类与几个纯 Java 类，GameSession 连着界面 / 会话类编不进来。 */
+    private static File saveRoot(File privateRoot, String titleId) { return new File(privateRoot, "user/0/saves/" + titleId); }
+
     private static void migrateIdentity(File library, GamePack.Info info, Result result) throws IOException {
         String oldTitle = info.controlTitleId, newTitle = info.titleId;
         if (oldTitle == null || oldTitle.isEmpty() || oldTitle.equals(newTitle)) return;
@@ -454,7 +458,7 @@ final class GameInstall {
         // 先迁存档根 user/0/saves/<titleId>（含 ryujinx-android 里的存档、mod、金手指与缓存）和存档事务目录；目标已有内容时不覆盖。
         // 迁不动就保留旧包目录（旧号仍能访问旧存档），重导同一新包时会再试一次迁移。
         File privateRoot = library.getParentFile();
-        File oldSaves = GameSession.saveRoot(privateRoot, oldTitle), newSaves = GameSession.saveRoot(privateRoot, newTitle);
+        File oldSaves = saveRoot(privateRoot, oldTitle), newSaves = saveRoot(privateRoot, newTitle);
         if (Files.isDirectory(oldSaves.toPath(), LinkOption.NOFOLLOW_LINKS)
                 && !Files.exists(newSaves.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             Files.createDirectories(newSaves.getParentFile().toPath());
