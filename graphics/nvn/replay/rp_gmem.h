@@ -114,24 +114,56 @@ static struct gm_slot *gm_take(void) {
     return free_slot;
 }
 
-// 计数（只读，不改行为）：一片为什么被整片重拷。各原因独立计（一次拷可同时有多个原因）；
-// 「只因全局代号」= 首次 / 未布防 / 映射变 / 脏页 / 区间写都不成立，单凭 rp_cpu_write_gen 或 rp_buf_epoch 变了就整片重拷。每 5 秒一行。
-enum { GMS_CALL, GMS_EVAL, GMS_COPY, GMS_COPY_B, GMS_FIRST, GMS_UNARMED, GMS_MAP, GMS_CPUGEN, GMS_GEN, GMS_DIRTY, GMS_TOUCH,
-       GMS_GLOBAL, GMS_GLOBAL_B, GMS_GPU, GMS_GPU_B, GMS_N };
+// 计数：每 5 秒一行。整片 = 首次 / 未布防 / 映射变；按页 = 只拷脏页与回放自写的页（并成连续段）；
+// 「旧判法会整片拷」= 全局写代号或缓冲代号变了但本片没有脏页 / 自写页，旧代码会整片重拷、现在跳过的片与字节。
+enum { GMS_CALL, GMS_EVAL, GMS_FULL, GMS_FULL_B, GMS_RUN, GMS_RUN_B, GMS_OLD, GMS_OLD_B, GMS_GPU, GMS_GPU_B, GMS_N };
 static uint64_t gms[GMS_N], gms_at;
 static void gms_flush(void) {
     const uint64_t now = rp_fu_now();
     if (!gms_at) { gms_at = now; return; }
     if (now - gms_at < 5000000000ull) return;
-    char b[400];
-    snprintf(b, sizeof b, "池表同步 %.1f 秒：调用 %llu 次、看片 %llu 次、整片重拷 %llu 次 %.1f MB（首次 %llu 未布防 %llu 映射变 %llu CPU写代号 %llu 缓冲代号 %llu 脏页 %llu 区间写 %llu）；"
-             "其中只因全局代号 %llu 次 %.1f MB；GPU 在途拷 %llu 次 %.1f MB", (double)(now - gms_at) / 1e9,
-             (unsigned long long)gms[GMS_CALL], (unsigned long long)gms[GMS_EVAL], (unsigned long long)gms[GMS_COPY], (double)gms[GMS_COPY_B] / 1048576.0,
-             (unsigned long long)gms[GMS_FIRST], (unsigned long long)gms[GMS_UNARMED], (unsigned long long)gms[GMS_MAP], (unsigned long long)gms[GMS_CPUGEN],
-             (unsigned long long)gms[GMS_GEN], (unsigned long long)gms[GMS_DIRTY], (unsigned long long)gms[GMS_TOUCH],
-             (unsigned long long)gms[GMS_GLOBAL], (double)gms[GMS_GLOBAL_B] / 1048576.0, (unsigned long long)gms[GMS_GPU], (double)gms[GMS_GPU_B] / 1048576.0);
+    char b[320];
+    snprintf(b, sizeof b, "池表同步 %.1f 秒：调用 %llu 次、看片 %llu 次；整片拷 %llu 次 %.1f MB，按页拷 %llu 段 %.1f MB；"
+             "旧判法会整片拷、现在跳过 %llu 片 %.1f MB；GPU 在途拷 %llu 次 %.1f MB", (double)(now - gms_at) / 1e9,
+             (unsigned long long)gms[GMS_CALL], (unsigned long long)gms[GMS_EVAL], (unsigned long long)gms[GMS_FULL], (double)gms[GMS_FULL_B] / 1048576.0,
+             (unsigned long long)gms[GMS_RUN], (double)gms[GMS_RUN_B] / 1048576.0, (unsigned long long)gms[GMS_OLD], (double)gms[GMS_OLD_B] / 1048576.0,
+             (unsigned long long)gms[GMS_GPU], (double)gms[GMS_GPU_B] / 1048576.0);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b);
     memset(gms, 0, sizeof gms); gms_at = now;
+}
+
+// 片 [a, a+size) 按页（ps 为 2 的幂）切，dirty(lo, n) 为真的页并成连续段写进 rlo/rhi（首尾页截到片内）。
+// 返回段数；超过 max 段返回 -1（调用方退整片）。纯函数，单测 graphics/nvn/tests/gm_dirty_runs_test.py。
+typedef int (*gm_dirty_fn)(uint64_t lo, uint64_t n, const void *ctx);
+static int gm_dirty_runs(uint64_t a, uint64_t size, uint64_t ps, gm_dirty_fn dirty, const void *ctx, uint64_t *rlo, uint64_t *rhi, int max) {
+    const uint64_t end = a + size;
+    uint64_t run_lo = 0; int on = 0, nr = 0;
+    for (uint64_t pg = a & ~(ps - 1); pg < end; pg += ps) {
+        const uint64_t lo = pg < a ? a : pg, hi = pg + ps > end ? end : pg + ps;
+        const int d = dirty(lo, hi - lo, ctx) != 0;
+        if (d && !on) { run_lo = lo; on = 1; }
+        if (on && (!d || hi == end)) {
+            if (nr == max) return -1;
+            rlo[nr] = run_lo; rhi[nr] = d ? hi : lo; nr++; on = 0;
+        }
+    }
+    return nr;
+}
+struct gm_dirty_ctx { uint64_t stamp, wmark; };
+static int gm_page_dirty(uint64_t lo, uint64_t n, const void *ctx) {
+    const struct gm_dirty_ctx *x = ctx;
+    return nvn_dirty_since((const void *)(uintptr_t)lo, (size_t)n, x->stamp) || rp_write_touched(x->wmark, lo, n);
+}
+
+// 把游戏内存 [lo, hi)（在片 v 内）安全取快照，录成对本片表内偏移的有序更新。
+static const char *gm_copy_run(nvn_gpu_cmd c, struct gm_slot *s, const struct gm_piece *v, uint64_t lo, uint64_t hi, int *flushed) {
+    const uint64_t n = hi - lo;
+    void *tmp = malloc((size_t)n);
+    if (!tmp || !rp_cpu_peek((const void *)(uintptr_t)lo, tmp, (size_t)n)) { free(tmp); return "pool_map_cpu_unreadable"; }
+    if (!*flushed) { rp_pass_flush(c); *flushed = 1; }
+    nvn_gpu_buf_write(c, s->buf, v->offset + (lo - v->r.cpu), tmp, n);
+    free(tmp);
+    return NULL;
 }
 
 static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
@@ -158,30 +190,43 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
             if (!rp_buf_resolve(c, a, size, &buf, &off) || (off & 3)) return "pool_map_gpu_unresolved";
             nvn_gpu_copy_buf(c, buf, off, s->buf, v->offset, size);
             v->unarmed = 0;   // 镜像的登记和回写会推进 rp_buf_epoch，落地后再从 CPU 取数。
-        } else if ((++gms[GMS_EVAL], first) || v->unarmed || mapping != s->mapping || cpu_gen != s->cpu_gen ||
-                   gen != s->buf_gen || nvn_dirty_since(src, size, s->dirty)) {
-            {   // 计数：各原因独立判一遍（脏页与区间写在非首次时才有意义）
-                const int dg = !first && nvn_dirty_since(src, size, s->dirty), tw = !first && s->wmark && rp_write_touched(s->wmark, a, size);
-                const int loc = first || v->unarmed || mapping != s->mapping || dg || tw;
-                gms[GMS_COPY]++; gms[GMS_COPY_B] += size;
-                gms[GMS_FIRST] += first != 0; gms[GMS_UNARMED] += v->unarmed != 0; gms[GMS_MAP] += mapping != s->mapping;
-                gms[GMS_CPUGEN] += cpu_gen != s->cpu_gen; gms[GMS_GEN] += gen != s->buf_gen; gms[GMS_DIRTY] += dg; gms[GMS_TOUCH] += tw;
-                if (!loc) { gms[GMS_GLOBAL]++; gms[GMS_GLOBAL_B] += size; }
+        } else {
+            // 游戏内存这一片只有三种来源会变：游戏写（写跟踪）、GPU 写落地（落地的 memcpy 同样触发写跟踪；未跟踪的池
+            // 在下面 nvn_dirty_protect_armed 处判成未布防、每次整片取）、回放自己在 CPU 上写（rp_write_note 区间日志）。
+            // 所以按页判：只拷脏页和回放自写过的页。全局代号 rp_cpu_write_gen / rp_buf_epoch 任何一处写或换帧都会变，
+            // 拿它们判会让每次计算派发都把所有热片整片重拷（安卓提交线程剖面 gm_sync 占 34.65%），这里不再用。
+            gms[GMS_EVAL]++;
+            // 先定要拷的段，再整片重新布防，最后才读：布防之后的写一定落进下一轮的脏页（与原先「先布防后取快照」同序），
+            // 读在布防前会漏掉「已解保护的脏页在读完、布防前又被写」的那一笔。段太多（> GM_RUNS）退整片。
+            enum { GM_RUNS = 32 };
+            uint64_t rlo[GM_RUNS], rhi[GM_RUNS]; int nr = 0;
+            int full = first || v->unarmed || mapping != s->mapping || nvn_dirty_tracking_unreliable();
+            if (!full) {
+                const struct gm_dirty_ctx x = {s->dirty, s->wmark};
+                nr = gm_dirty_runs(a, size, nvn_dirty_page_size(), gm_page_dirty, &x, rlo, rhi, GM_RUNS);
+                if (nr < 0) { full = 1; nr = 0; }
+                if (!full && !nr) {
+                    if (cpu_gen != s->cpu_gen || gen != s->buf_gen) { gms[GMS_OLD]++; gms[GMS_OLD_B] += size; }
+                    continue;   // 本片一页没变：保护仍在，不重新布防
+                }
             }
             // 只有重新保护过的页才保证后续写入推进脏页代号。未跟踪、并发解保护或缺少钩子时，
-            // 下一笔仍需取新快照，不能因为全局代号没变就复用这一片。
+            // 下一笔仍需取新快照，不能因为没有脏页就复用这一片。布防总按整片。
             v->unarmed = !nvn_dirty_protect_armed || !nvn_dirty_protect_armed(src, (size_t)size);
             unarmed |= v->unarmed;
             if (first) {
+                gms[GMS_FULL]++; gms[GMS_FULL_B] += size;
                 if (!rp_cpu_peek(src, nvn_gpu_buf_cpu(s->buf)+v->offset, size)) return "pool_map_cpu_unreadable";
                 continue;
             }
             // 同一提交内已经有命令在读它，不能再直写。先安全取快照，再录有序更新。
-            void *tmp = malloc((size_t)size);
-            if (!tmp || !rp_cpu_peek(src, tmp, size)) { free(tmp); return "pool_map_cpu_unreadable"; }
-            rp_pass_flush(c);
-            nvn_gpu_buf_write(c, s->buf, v->offset, tmp, size);
-            free(tmp);
+            int flushed = 0;
+            if (full) { rlo[0] = a; rhi[0] = a + size; nr = 1; gms[GMS_FULL]++; gms[GMS_FULL_B] += size; }
+            else for (int k = 0; k < nr; k++) { gms[GMS_RUN]++; gms[GMS_RUN_B] += rhi[k] - rlo[k]; }
+            for (int k = 0; k < nr; k++) {
+                const char *why = gm_copy_run(c, s, v, rlo[k], rhi[k], &flushed);
+                if (why) return why;
+            }
         }
     }
     s->unarmed = unarmed; s->dirty = dirty; s->mapping = mapping; s->buf_gen = gen; s->cpu_gen = cpu_gen; s->wmark = wmark;
