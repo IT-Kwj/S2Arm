@@ -2,13 +2,14 @@
 """块线性 CPU 贴图局部重传（rp_res.c upload_bl_dirty + nvn_deswizzle.c nvn_deswizzle_rect）的负对照：
 正控 t_nvn_replay 全绿；六个变异（撤调用、矩形列号算错、解排横向起点算错、不比散列、重传不记散列、去掉「变的过半整张传」）每个都要让 t_tex_bl_dirty_rects 红。
 编法同 android/tests/tbuf_replay_core_test.py（native-test-nvn_replay 同款）。用法：python3 graphics/nvn/tests/tex_bl_dirty_mutation_test.py"""
-import os, subprocess, sys, tempfile
+import atexit, contextlib, os, subprocess, sys
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / 'tools'))
 import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
-out = Path(tempfile.mkdtemp(prefix='tex-bl-dirty-'))
+_mut = contextlib.ExitStack(); atexit.register(_mut.close)
+out = Path(_mut.enter_context(cc_cache.mutant_dir('tex-bl-dirty')))   # 固定目录：编译缓存的键含源文件路径（cc_cache.mutant_dir）
 base = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
         *('graphics/nvn/replay/' + x for x in ('rp_exec.c', 'rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_entry.c', 'rp_buf.c', 'rp_pass.c', 'rp_present.c', 'rp_draw.c', 'nvn_unimpl.c')),
         'graphics/nvn/gfx/nvn/nvn_tex.c']

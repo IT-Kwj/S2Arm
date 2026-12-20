@@ -6,7 +6,6 @@
 import pathlib
 import subprocess
 import sys
-import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'tools'))
@@ -42,7 +41,7 @@ def build(out, target=None, mut_src=None):
 
 def main() -> int:
     fails = []
-    with tempfile.TemporaryDirectory(prefix='rp_rec_mut_') as td:
+    with cc_cache.mutant_dir('rp_rec_mut') as td:
         work = pathlib.Path(td)
         bin_base = work / 't_base'
         r = build(bin_base)

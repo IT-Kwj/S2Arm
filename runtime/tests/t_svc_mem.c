@@ -102,11 +102,16 @@ static int old_mapped(uint64_t va, uint64_t size) {
     while (va < end) { s2a_meminfo m; if (s2a_mem_query(va, &m) != 0 || m.perm == 0 || m.size == 0) return 0; va = m.base + m.size; }
     return 1;
 }
-// 诊断关闭 fatal 用例的并发查询线程：等 die 进入 write 后查询，完成即往管道写一字节。
-static void *query_after_delay(void *fd) {
-    usleep(200000); s2a_meminfo m; s2a_mem_query(0x1000, &m);
-    if (write(*(int *)fd, "Q", 1) != 1) {}
-    return NULL;
+// 诊断关闭 fatal 用例：die 走到 abort 前（native.h s2a_native_fatal 按 dlsym 调 s2a_session_abort_boot）另起线程探 g_mu，
+//   还被持着写 'H'、已放开写 'F'。12-20 前是「塞满日志管道让 die 卡在 write、200 ms 后另一线程查询、等 30 秒看它没完成」：
+//   绿的那一次永远要等满 30 秒（门禁 svc_mem 组 33 秒里的 30 秒）；现在直接在终止前那一刻判锁，判据同（fatal 持 g_mu 终止），不等时间
+static int g_fatal_probe_fd = -1;
+static void *mu_probe(void *x) { int s2a_mem_test_mu_busy(void); *(int *)x = s2a_mem_test_mu_busy(); return NULL; }
+void s2a_session_abort_boot(void);
+void s2a_session_abort_boot(void) {
+    if (g_fatal_probe_fd < 0) return;
+    int busy = -1; pthread_t t; if (!pthread_create(&t, NULL, mu_probe, &busy)) pthread_join(t, NULL);
+    char c = busy == 1 ? 'H' : 'F'; if (write(g_fatal_probe_fd, &c, 1) != 1) {}
 }
 // 诊断日志里「源账本=…/state=X」的 X；找不到回 UINT32_MAX。
 static uint32_t log_src_state(FILE *log) {
@@ -549,28 +554,26 @@ int main(void) {
                   strstr(out, "原因=host-mprotect-fatal result=none") && strstr(out, expected_errno) &&
                   strstr(out, "账本可用=1 采样=failure") && strstr(out, "FATAL MapMemory mprotect"),
                   "宿主 mprotect 失败记录一次现场并保留 fatal");
-            // 诊断关闭时 fatal 照 main 持 g_mu 终止：日志管道塞满让 die 卡在 write，另一线程的查询 1 s 内不得完成。
+            // 诊断关闭时 fatal 照 main 持 g_mu 终止：die 走到 abort 前，另一线程探 g_mu 必须仍被持着（见 s2a_session_abort_boot）。
             unsetenv("S2A_MAP_DIAG"); s2a_mem_test_map_diag_reset();
             s2a_mem_test_stack(b + 0x28000, 0x4000);
-            int lp[2], qp[2];
-            if (pipe(lp) == 0 && pipe(qp) == 0) {
+            int qp[2];
+            if (pipe(qp) == 0) {
                 pid_t held = fork();
                 if (held == 0) {
                     struct rlimit no_core = {0, 0}; setrlimit(RLIMIT_CORE, &no_core);
-                    char junk[4096] = {0}; fcntl(lp[1], F_SETFL, O_NONBLOCK);
-                    while (write(lp[1], junk, sizeof junk) > 0) {}
-                    fcntl(lp[1], F_SETFL, 0); g_s2a_logfd = lp[1];
+                    close(qp[0]); g_fatal_probe_fd = qp[1];
                     if (munmap((void *)(b + 0x28000), 0x4000)) _exit(2);
-                    pthread_t qt; pthread_create(&qt, NULL, query_after_delay, &qp[1]);
                     SV(0x04, b + 0x28000, b + 0x1000, 0x3000, 0);
                     _exit(3);
                 }
-                close(qp[1]); close(lp[1]);
-                struct pollfd pf = {qp[0], POLLIN, 0};
-                int queried = held > 0 && poll(&pf, 1, 30000) > 0;   // 30 秒兜底（原 1.2 秒：负载高时查询线程慢一点就被当成卡在锁上）
-                if (held > 0) { kill(held, SIGKILL); waitpid(held, NULL, 0); }
-                CHECK(held > 0 && !queried, "诊断关闭时 mprotect fatal 持 g_mu 终止，并发查询 1 s 内不得完成");
-                close(qp[0]); close(lp[0]);
+                close(qp[1]);
+                char probe = 0; ssize_t pn = held > 0 ? read(qp[0], &probe, 1) : -1;   // 子进程 abort / 退出即 EOF，不靠时限
+                int hs = 0; if (held > 0) waitpid(held, &hs, 0);
+                CHECK(held > 0 && pn == 1 && probe == 'H' && WIFSIGNALED(hs) && WTERMSIG(hs) == SIGABRT,
+                      "诊断关闭时 mprotect fatal 持 g_mu 终止：期望 abort 前探锁 H（仍持着）、子进程按 SIGABRT 退 → 实 探锁 %c（读 %zd 字节）、信号 %d",
+                      probe ? probe : '-', pn, WIFSIGNALED(hs) ? WTERMSIG(hs) : 0);
+                close(qp[0]);
             } else CHECK(0, "诊断关闭 fatal 用例：建管道");
             unsetenv("S2A_MAP_DIAG"); g_s2a_logfd = saved_log; fclose(log);
         }

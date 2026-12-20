@@ -8,7 +8,6 @@ val_set 写 NULL 不清 ctrl / put 新槽不写 ctrl / 标签不带占用位，�
 import pathlib
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'tools'))
 import cc_cache  # noqa: E402
@@ -74,7 +73,7 @@ def build(work: pathlib.Path, test: pathlib.Path, out: pathlib.Path):
 
 def main() -> int:
     base = HEADER.read_text(encoding='utf-8')
-    with tempfile.TemporaryDirectory(prefix='hmap_aos_mut_') as td:
+    with cc_cache.mutant_dir('hmap_aos_mut') as td:
         root = pathlib.Path(td)
         (root / 'base').mkdir()
         test = prepare(root / 'base', base)

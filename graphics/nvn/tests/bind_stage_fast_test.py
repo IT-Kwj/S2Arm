@@ -7,7 +7,8 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
-import tempfile
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
+import cc_cache  # noqa: E402  变异源文件固定目录（cc_cache.mutant_dir：编译缓存的键含源文件路径，临时目录次次不命中）
 
 ROOT = Path(__file__).resolve().parents[3]
 REPLAY = Path("graphics/nvn/replay")
@@ -90,7 +91,7 @@ def main():
     files = [ROOT / "graphics/nvn/tests/t_bind_stage_fast.c", "graphics/nvn/tests/nvn_clear_view_unused.c",
              *(REPLAY / (n + ".c") for n in MODULES),
              "graphics/nvn/gfx/nvn/nvn_tex.c", "graphics/nvn/gfx/tex/nvn_deswizzle.c"]
-    with tempfile.TemporaryDirectory(prefix="s2a-bind-stage-") as d:
+    with cc_cache.mutant_dir('bind-stage') as d:
         tmp = Path(d)
         objects = []
         for i, src in enumerate(files):

@@ -7,7 +7,6 @@ import pathlib
 import shutil
 import subprocess
 import sys
-import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'tools'))
 import cc_cache  # noqa: E402
 
@@ -34,7 +33,7 @@ def build(work: pathlib.Path, source: pathlib.Path, out: pathlib.Path) -> int:
 
 def main() -> int:
     fails = []
-    with tempfile.TemporaryDirectory(prefix='rp_split_mut_') as td:
+    with cc_cache.mutant_dir('rp_split_mut') as td:
         work = pathlib.Path(td)
         base = work / 'rp_split_base.c'
         shutil.copy(SRC, base)

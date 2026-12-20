@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
-import tempfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
+import cc_cache  # noqa: E402  变异源文件固定目录（cc_cache.mutant_dir：编译缓存的键含源文件路径，临时目录次次不命中）
 
 TEST = Path(__file__).with_name("t_nvn_ga2ca_memo.c").resolve()
 HLE = TEST.parent.parent / "gfx/nvn/hle_nvn.c"
@@ -67,7 +69,7 @@ def main():
     text = HLE.read_text(encoding="utf-8")
     start = text.index(START)
     segment = text[start:text.index(END, start)]
-    with tempfile.TemporaryDirectory(prefix="ga2ca-memo-") as directory:
+    with cc_cache.mutant_dir('ga2ca-memo') as directory:
         result = build_and_run(Path(directory), segment, case=args.case, sanitizer=args.sanitizer)
         print(result.stdout, end="")
         if not result.returncode and args.mutations:

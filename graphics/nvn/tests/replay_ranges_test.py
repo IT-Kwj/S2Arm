@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
-import tempfile
 
 from rp_rec_mutation_test import CORE, FLAGS, REPO, WEAK
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
+import cc_cache  # noqa: E402  变异源文件固定目录（cc_cache.mutant_dir：编译缓存的键含源文件路径，临时目录次次不命中）
 
 parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group()
@@ -56,7 +58,7 @@ def build(folder, tag, base=None, count=False, edit=None):
     return exe
 
 
-with tempfile.TemporaryDirectory() as temp:
+with cc_cache.mutant_dir('replay-ranges') as temp:
     root = Path(temp)
     if not args.base:
         result = subprocess.run([build(root, 'check', args.check_ref, count=True)])

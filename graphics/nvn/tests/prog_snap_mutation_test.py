@@ -8,7 +8,9 @@ from pathlib import Path
 import resource
 import signal
 import subprocess
-import tempfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
+import cc_cache  # noqa: E402  变异源文件固定目录（cc_cache.mutant_dir：编译缓存的键含源文件路径，临时目录次次不命中）
 
 HERE = Path(__file__).resolve().parent
 NVN = HERE.parent / "gfx/nvn"
@@ -29,7 +31,7 @@ def extract(source):
 
 
 def run(source, sanitize=None, baseline=False):
-    with tempfile.TemporaryDirectory(prefix="t-nvn-prog-snap-") as tmp:
+    with cc_cache.mutant_dir('prog-snap') as tmp:
         temp = Path(tmp)
         (temp / "prog_snap_source.inc").write_text(extract(source))
         exe = temp / "test"
