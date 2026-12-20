@@ -212,8 +212,9 @@ def run_tool(argv):
 
 # 工具级失败：metal-tt 不认这个目标（系统大版本 / 架构），和哪支函数无关（12-12 Windows 出包机实测：Metal 32023.850 对 iOS 27 当场报
 #   「Architectures not supported for deployment target 'iOS 27.0': 'applegpu_g18p'」）。原先照旧逐支起 metal-tt、支支同样失败，一款中型游戏白跑 26–45 分钟、什么都不出。
-#   撞上一次就置 TOOL_STOP，之后的 run_tt 不再起进程、直接按同一原因返回；按函数的普通失败（编不过、超时）照旧逐支处理
-TOOL_LEVEL = ('not supported for deployment target', 'Unsupported deployment target')
+#   撞上一次就置 TOOL_STOP，之后的 run_tt 不再起进程、直接按同一原因返回；按函数的普通失败（编不过、超时）照旧逐支处理。
+#   工具不认目标里的某个架构同属此类（12-20 Windows 出包机实测：iOS 27 目标带 applegpu_g19p，metal-tt 报「invalid architecture 'applegpu_g19p'」，2022 对逐对白跑约 3 分钟）
+TOOL_LEVEL = ('not supported for deployment target', 'Unsupported deployment target', 'invalid architecture')
 TOOL_STOP = threading.Event(); TOOL_WHY = []
 
 
@@ -238,6 +239,13 @@ def run_tt(argv, env, log):
 #   直接照样起就互不排队：同一份计算脚本 32 路每份均摊 0.017 秒；真库 150 对 × 4 个架构 4 路 72 秒、16 路 29 秒，剩下的是翻译器真在编。
 #   每个目标（脚本种类、平台版本、架构）头一份两种都出、内容相同（tt_core）才对其余的直调；工具包布局不认得、内容对不上就照旧走 metal-tt。直调没成的那一份也交回 metal-tt，报错是它的原话
 _DIRECT, _DMU = {}, threading.Lock()   # 目标 → 翻译器所在目录，None = 不直调
+DIRECT_MISS = []   # 直调没成、退回 metal-tt 的原因（每次一条）：退回原先不打日志，12-20 查 Windows 出包变慢时只能看进程猜走的哪条路
+
+
+def direct_line(what):
+    """直调退回读数（进出包日志）：没退回过 → []"""
+    if not DIRECT_MISS: return []
+    return [f'【黄】{what}直调翻译器 {len(DIRECT_MISS)} 次没成、退回 metal-tt（首个原因：{DIRECT_MISS[0]}）']
 
 
 def nt_dir(tt):
@@ -264,11 +272,14 @@ def nt_direct(d, argv, env, log, out):
     cmds.append(['air-pack', whole] + [x for k in ('metallibs', 'descriptors', 'reflections', 'sources') for x in (f'-pack-{k}', 'internal')] + ['-o', out])
     try:
         for c in cmds:
-            if subprocess.run([str(d / f'{c[0]}.exe'), *c[1:]], env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TT_TIMEOUT).returncode:
-                return False
-        return (work / out).is_file() and (work / out).stat().st_size > 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+            rc = subprocess.run([str(d / f'{c[0]}.exe'), *c[1:]], env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TT_TIMEOUT).returncode
+            if rc:
+                DIRECT_MISS.append(f'{c[0]} 退出 {rc}'); return False
+        if (work / out).is_file() and (work / out).stat().st_size > 0:
+            return True
+        DIRECT_MISS.append(f'{c[0]} 没出产物'); return False
+    except (OSError, subprocess.TimeoutExpired) as e:
+        DIRECT_MISS.append(f'{c[0]} {type(e).__name__}: {e}'[:200]); return False
     finally:
         for p in {*parts, whole}: (work / p).unlink(missing_ok=True)
 
@@ -290,6 +301,8 @@ def win_tt(argv, env, log):
             if rc == 0:
                 d, probe = nt_dir(argv[0]), log.with_suffix('.probe')
                 same = bool(d) and nt_direct(d, argv, env, log, probe.name) and tt_core(probe.read_bytes()) == tt_core(out.read_bytes())
+                if not d: DIRECT_MISS.append('工具包布局认不出（metal/<版本>/bin 下要恰有一份 applegpu-nt / air-lipo / air-pack）')
+                elif not same and probe.is_file(): DIRECT_MISS.append('直调产物与 metal-tt 的内容对不上')
                 probe.unlink(missing_ok=True); _DIRECT[key] = d if same else None
             return rc, text
     if _DIRECT[key] and nt_direct(_DIRECT[key], argv, env, log, out.name):
@@ -610,7 +623,7 @@ def main():
     ok = len(keys) - len(stat['fail']) - len(stat['skip'])
     if TOOL_STOP.is_set():   # 工具级：只报一句，不逐支列
         print(f'【黄】计算管线这一步停了：这台的 Metal 工具出不了 {a.plat} {a.os}.0 这个目标（{TOOL_WHY[0] if TOOL_WHY else "?"}），其余 {len(stat["fail"]) - 1} 支没再试', file=sys.stderr)
-    for x in gate.line('计算管线'):
+    for x in gate.line('计算管线') + direct_line('计算管线'):
         print(x, file=sys.stderr if x.startswith('【黄】') else sys.stdout)
     if stat['skip']:
         print(f'【黄】计算管线 {len(stat["skip"])} 支同输入、同工具版本上次编满 {TT_TIMEOUT} 秒被杀，这次不再编（不随包，设备上首遇现编）：{" ".join(sorted(stat["skip"])[:8])}', file=sys.stderr)

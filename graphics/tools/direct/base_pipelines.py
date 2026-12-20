@@ -399,7 +399,7 @@ def main():
         print(f'【黄】拉取基础管线 {stat["skip"]} 对同输入、同工具版本上次编满 {cs_pipelines.TT_TIMEOUT} 秒被杀，这次不再编（不随包，设备上首遇现编）', file=sys.stderr)
     for v, f, rc, who, why in ([] if TOOL_STOP.is_set() else fail[:8]):
         print(f'【黄】拉取基础管线 {v} × {f} 没编成（{who}，退出 {rc}）：{why}', file=sys.stderr)
-    for x in (gate.line('拉取基础管线') if jobs else []):
+    for x in (gate.line('拉取基础管线') + cs_pipelines.direct_line('拉取基础管线') if jobs else []):
         print(x, file=sys.stderr if x.startswith('【黄】') else sys.stdout)
     how = '逐对 lzfse 压缩' if pack else '原样不压'
     pair_bytes = sum(path(job).stat().st_size for job in jobs if path(job).is_file())

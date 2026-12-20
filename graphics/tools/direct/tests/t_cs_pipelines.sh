@@ -11,7 +11,7 @@
 #   ④ 再跑同参数：缓存命中 2、现编 0，文件逐字节相同
 #   ⑤ metal-tt 失败（S2A_METAL_TT 换成退 1 的假工具、空缓存）：退出 3、0 个文件、读数「失败 2 支」
 #   ⑦ 工具级失败（假 metal-tt 吐「Architectures not supported for deployment target」、单线程）：只调 1 次就停、退出 3、读数一句「这一步停了」；
-#      对照 ⑤ 普通失败（假工具只说 broken）两支都试（调 2 次）
+#      对照 ⑤ 普通失败（假工具只说 broken）两支都试（调 2 次）；假工具改吐「invalid architecture 'applegpu_g19p'」（工具不认目标里的架构）同样只调 1 次就停
 #   ⑧ 超时记账（12-18：一款大型 3D 游戏十几对大片元每次编满 600 秒被杀，下次出包又白等）：上限改 1 秒，假 metal-tt 编 A 时睡 5 秒、编 B 写 1000 字节，-j 1、带缓存：
 #      头一次：退出 3、出 B 不出 A、A 调 1 次、缓存里恰 1 个超时标记 .t、内容是当时的上限 1；
 #      同上限再跑：A 不再调（仍 1 次）、退出 3、读数「上次超时跳过 1 支」、打一行黄；上限放宽到 2 再跑：A 重新调（2 次）、标记改记 2
@@ -81,6 +81,9 @@ ck "⑤ metal-tt 失败：退出 3、0 个文件、读数失败 2 支（退出 $
 printf '#!/bin/sh\necho x >> "%s"\necho "metal-tt: Architectures not supported for deployment target '"'"'iOS 27.0'"'"': '"'"'applegpu_g18p'"'"'" >&2; exit 1\n' "$T/n7" > "$T/tooltt"; chmod +x "$T/tooltt"
 o=$(S2A_METAL_TT=$T/tooltt CS "$T/o7" --os "$MAJ" --arch "$ARCH" --cache "$T/cache7" -j 1 2>&1); r=$?
 ck "⑦ 工具级失败：调 1 次就停（$(wc -l < "$T/n7" | tr -d ' ') 次）、退出 ${r}（期望 3）、读数「这一步停了」" '[ "$(wc -l < "$T/n7" | tr -d " ")" = 1 ] && [ $r = 3 ] && [[ "$o" == *这一步停了* ]]'
+printf '#!/bin/sh\necho x >> "%s"\necho "metal-tt.exe: invalid architecture '"'"'applegpu_g19p'"'"'" >&2; exit 1\n' "$T/n7a" > "$T/archtt"; chmod +x "$T/archtt"
+o=$(S2A_METAL_TT=$T/archtt CS "$T/o7a" --os "$MAJ" --arch "$ARCH" --cache "$T/cache7a" -j 1 2>&1); r=$?
+ck "⑦ 工具不认架构：调 1 次就停（$(wc -l < "$T/n7a" | tr -d ' ') 次）、退出 ${r}（期望 3）、读数「这一步停了」" '[ "$(wc -l < "$T/n7a" | tr -d " ")" = 1 ] && [ $r = 3 ] && [[ "$o" == *这一步停了* ]]'
 printf '#!/bin/sh\necho x >> "%s"\necho "fake metal-tt: broken" >&2; exit 1\n' "$T/n5" > "$T/badtt2"; chmod +x "$T/badtt2"
 S2A_METAL_TT=$T/badtt2 CS "$T/o7b" --os "$MAJ" --arch "$ARCH" --cache "$T/cache7b" -j 1 > /dev/null 2>&1
 ck "⑦ 对照：普通失败两支都试（$(wc -l < "$T/n5" | tr -d ' ') 次，期望 2）" '[ "$(wc -l < "$T/n5" | tr -d " ")" = 2 ]'

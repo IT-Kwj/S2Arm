@@ -8,6 +8,8 @@
 #   ④ 第 3 份翻译器失败 → 只有它交回 metal-tt：metal-tt 2 次，4 份齐
 #   ⑤ metal-tt 说这个目标不支持（工具级）→ 一次都不直调、后面的不再起
 #   ⑥ 改名时先到的那份正被读着（Windows 拒绝覆盖）→ 用先到的、临时件不留；目标不在还被拒（真没权限）→ 照抛
+#   ⑧ 头一份之后翻译器起不来（12-20：Windows 上 cwd 超长时 CreateProcess 报 WinError 267，原先吞掉、日志里看不出）→ 后 3 份交回 metal-tt：metal-tt 4 次、4 份齐
+#   退回原因（DIRECT_MISS）逐例核：① ⑤ 无；② 「对不上」1 条；③ 「布局认不出」1 条；④ 「applegpu-nt 退出 1」1 条；⑧ 「applegpu-nt FileNotFoundError」3 条；读数行带首个原因
 #   ⑦ 内容比对：只差随机临时名 specialize-xxxxxx.metallib 和 UUID、目录表条目随 UUID 换位 → 同；代码差一个字节、长度不同 → 不同
 import os, sys, tempfile
 from pathlib import Path
@@ -34,29 +36,34 @@ open(out, "w").write(r)
 bad = 0
 
 
-def case(name, mode, archs, want, layout=True):
+def case(name, mode, archs, want, layout=True, miss=(0, '')):
     global bad
     with tempfile.TemporaryDirectory() as t:
         t = Path(os.path.realpath(t)) / 'Two Words'; work = t / 'w'; work.mkdir(parents=True); calls = t / 'calls'; calls.touch()
         tools = [t / 'kit/bin/metal-tt.exe'] + ([t / f'kit/metal/1/bin/{n}.exe' for n in ('applegpu-nt', 'air-lipo', 'air-pack')] if layout else [])
         for p in tools: p.parent.mkdir(parents=True, exist_ok=True); p.write_text(FAKE); p.chmod(0o755)
-        cs.WIN = True; cs._DIRECT.clear(); cs.TOOL_STOP.clear(); cs.TOOL_WHY.clear(); made = []
+        cs.WIN = True; cs._DIRECT.clear(); cs.TOOL_STOP.clear(); cs.TOOL_WHY.clear(); cs.DIRECT_MISS.clear(); made = []
         for i in range(1, 5):
             (work / f'{i}.mtlp-json').write_text(f's{i}')
             rc, _ = cs.run_tt([str(tools[0])] + [x for a in archs for x in ('-arch', a)] + ['-ios-version-min', '26.0', str(work / f'{i}.mtlp-json'), '-o', str(work / f'{i}.bin')],
                               dict(os.environ, MODE=mode, CALLS=str(calls)), work / f'{i}.log')
             made.append(rc == 0 and (work / f'{i}.bin').read_text() == 'P(' + '+'.join(f'{a}:s{i}' for a in archs) + ')')
+            if mode == 'gone' and i == 1: tools[1].unlink()
         c = calls.read_text().split(); got = (sum(made), *(c.count(n) for n in ('metal-tt', 'applegpu-nt', 'air-lipo')))
         left = [p.name for p in work.iterdir() if '.nt' in p.name or p.suffix in ('.fat', '.probe')]
-        ok = got == want and not left; bad += not ok
-        print(f'{"✓" if ok else "✗"} {name}：出对 {got[0]} / 4 份，metal-tt {got[1]} 次、翻译器 {got[2]} 次、air-lipo {got[3]} 次（期望 {want}）' + (f'，残留 {left}' if left else ''))
+        dm, line = list(cs.DIRECT_MISS), cs.direct_line('X')
+        mok = len(dm) == miss[0] and (not dm or (miss[1] in dm[0] and miss[1] in line[0])) and bool(line) == bool(dm)
+        ok = got == want and not left and mok; bad += not ok
+        print(f'{"✓" if ok else "✗"} {name}：出对 {got[0]} / 4 份，metal-tt {got[1]} 次、翻译器 {got[2]} 次、air-lipo {got[3]} 次（期望 {want}）；'
+              f'退回原因 {len(dm)} 条 {dm[:1]}（期望 {miss[0]} 条含「{miss[1]}」）' + (f'，残留 {left}' if left else ''))
 
 
 case('① 一个架构', 'ok', ('g18p',), (4, 1, 4, 0))
 case('① 两个架构', 'ok', ('g18p', 'g17p'), (4, 1, 8, 4))
-case('② 字节不同 → 不直调', 'differ', ('g18p',), (4, 4, 1, 0))
-case('③ 认不出布局 → 不直调', 'ok', ('g18p',), (4, 4, 0, 0), layout=False)
-case('④ 第 3 份翻译器失败 → 那份交回 metal-tt', 'nt3', ('g18p',), (4, 2, 4, 0))
+case('② 字节不同 → 不直调', 'differ', ('g18p',), (4, 4, 1, 0), miss=(1, '对不上'))
+case('③ 认不出布局 → 不直调', 'ok', ('g18p',), (4, 4, 0, 0), layout=False, miss=(1, '布局认不出'))
+case('④ 第 3 份翻译器失败 → 那份交回 metal-tt', 'nt3', ('g18p',), (4, 2, 4, 0), miss=(1, 'applegpu-nt 退出 1'))
+case('⑧ 翻译器起不来 → 交回 metal-tt、记原因', 'gone', ('g18p',), (4, 4, 1, 0), miss=(3, 'applegpu-nt FileNotFoundError'))
 case('⑤ 目标不支持 → 不直调、不再起', 'unsupported', ('g18p',), (0, 1, 0, 0))
 with tempfile.TemporaryDirectory() as t:
     t = Path(t); (t / 'a').write_text('new'); (t / 'd').write_text('old'); real = os.replace
