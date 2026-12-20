@@ -738,7 +738,8 @@ internal static unsafe class Program
     }
 
     private static byte[] CapsJson(bool geometry = false, bool interlock = false, uint sampledImages = 64,
-        string schema = null, string duplicateField = null, bool gsOccQuery = false, ulong deviceLocalBytes = 12884901888UL)
+        string schema = null, string duplicateField = null, bool gsOccQuery = false, ulong deviceLocalBytes = 12884901888UL,
+        uint storageBuffers = 4)
     {
         using var stream = new MemoryStream();
         using (var w = new Utf8JsonWriter(stream))
@@ -757,7 +758,7 @@ internal static unsafe class Program
             w.WriteNumber("maxPerStageDescriptorSamplers", 16);
             w.WriteNumber("maxPerStageDescriptorSampledImages", sampledImages);
             w.WriteNumber("maxPerStageDescriptorUniformBuffers", 12);
-            w.WriteNumber("maxPerStageDescriptorStorageBuffers", 4);
+            w.WriteNumber("maxPerStageDescriptorStorageBuffers", storageBuffers);
             w.WriteNumber("maxPerStageDescriptorStorageImages", 4);
             w.WriteNumber("maxUniformBufferRange", 65536);
             w.WriteNumber("maxStorageBufferRange", 134217728);
@@ -1963,6 +1964,17 @@ internal static unsafe class Program
             Check(JsonDocument.Parse(DirectProfileComposer.Compose(CapsJson(sampledImages: 524288), closure))
                 .RootElement.GetProperty("capabilities").GetProperty("maximumTexturesPerStage").GetUInt32() == 64,
                 "a device limit above the descriptor layout clamps to 64");
+            // 存储缓冲：翻译器每阶段最多 32 个槽（NVN 存储表 16 + 计算 UBO 指针表 16）；设备报 524288 时按布局封顶 32。
+            byte[] storage32Profile = DirectProfileComposer.Compose(CapsJson(storageBuffers: 524288), closure);
+            using (JsonDocument storageProfile = JsonDocument.Parse(storage32Profile))
+            {
+                Check(storageProfile.RootElement.GetProperty("capabilities").GetProperty("maximumStorageBuffersPerStage").GetUInt32() == 32,
+                    "compute storage descriptor layout admits all 32 translator slots");
+                var storageAllocator = new DirectAllocator(DirectProfile.Parse(storageProfile.RootElement, "storage allocator"));
+                for (int i = 0; i < 32; i++) storageAllocator.Storage("cs", i);
+                Throws("RESOURCE_LIMIT", () => storageAllocator.Storage("cs", 32),
+                    "33rd per-stage storage descriptor exceeds the 32-slot layout");
+            }
             Throws("UNSUPPORTED_PROFILE", () => DirectProfileComposer.Compose(CapsJson(schema: "s2a-device-caps-v2"), closure),
                 "unknown caps schema rejected");
             Throws("DUPLICATE_KEY", () => DirectProfileComposer.Compose(

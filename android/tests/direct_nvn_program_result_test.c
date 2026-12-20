@@ -210,7 +210,7 @@ static void t_vertex_compute(void) {
         {"ok", "1", "0", "0", "16", NULL, NULL, "bindings are missing", "missing bindings"},
         {"ok", "0", "0", "0", "16", VC_BINDINGS, NULL, "vertexInfoBinding outside", "vb_info on the support binding 0"},
         {"ok", "19", "0", "0", "16", VC_BINDINGS, NULL, "vertexInfoBinding outside", "vb_info binding past 18"},
-        {"ok", "1", "16", "0", "16", VC_BINDINGS, NULL, "vertexOutputBinding outside", "vertex_output binding 16"},
+        {"ok", "1", "32", "0", "16", VC_BINDINGS, NULL, "vertexOutputBinding outside", "vertex_output binding 32"},
         {"ok", "1", "0", "64", "16", VC_BINDINGS, NULL, "indexBufferTextureBinding outside", "index buffer texture binding 64"},
         {"ok", "1", "0", "0", "18", VC_BINDINGS, NULL, "outputBytesPerVertex is zero", "bytes per vertex not word aligned"},
         {"ok", "1", "0", "0", "0", VC_BINDINGS, NULL, "outputBytesPerVertex is zero", "bytes per vertex zero"},

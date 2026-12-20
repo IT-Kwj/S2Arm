@@ -6,17 +6,17 @@
 
 /* 结果 bindings 条数的合同上限——按 producer 合同推导，不是拍出来的常量：
  * DirectAllocator/DirectProfile 每阶段至多 18 uniform（NVN/Maxwell cbuf 槽）+
- * 16 storage（存储描述符表项）+ 64 texture（执行层组合纹理上限）+ 16 image；
+ * 32 storage（NVN 存储缓冲表 16 + 计算阶段的 UBO 指针表 16）+ 64 texture（执行层组合纹理上限）+ 16 image；
  * DirectShaderCompiler 的图形程序固定 vs+fs+gs 三阶段，再加 1 条全程序共享的
- * support binding：1 + 3×(18+16+64+16) = 343。compute 程序仅 cs 一阶段
- * （1+18+16=35），同一上限同样覆盖。
+ * support binding：1 + 3×(18+32+64+16) = 391。compute 程序仅 cs 一阶段
+ * （1+18+32=51），同一上限同样覆盖。
  * 超过此数的结果已违反 s2a-direct-program-v1 合同或已损坏——照旧准确失败，
  * 绝不静默截断。设备端能否容纳另由 maxDescriptorSet* / maxPerStageDescriptor*
  * 校验把关：compute 侧在 nvn_vk_compute.c 建对象前显式比对设备限额（why =
  * "compute descriptors exceed device limits"）；图形侧当前没有消费点，靠
  * vkCreateDescriptorSetLayout 返回 VK_ERROR 兜底（准确报红但不可定位，显式比对待补）。 */
 #define FD_STAGE_MAX_UNIFORMS 18
-#define FD_STAGE_MAX_STORAGE 16
+#define FD_STAGE_MAX_STORAGE 32
 #define FD_STAGE_MAX_TEXTURES 64
 #define FD_STAGE_MAX_IMAGES 16
 /* Replay's RP_TEXARR_MAX; validate before the 16-bit backend layout count. */
@@ -100,7 +100,7 @@ struct fd_binding {
  *   stages 里的 vs 是去写版；写存储的那部分是这份计算版（Ryujinx 顶点转计算），回放在这笔绘制之前派发。
  *   保留位（Ryujinx ResourceReservations(vertexAsCompute)）：常量缓冲 set 0 / info_binding = vb_info（Ryujinx VertexInfoBuffer，FD_VC_INFO_BYTES 字节），
  *   存储缓冲 set 1 / output_binding = vertex_output（顶点数 × 实例数 × output_bytes），缓冲贴图 set 2 / index_binding = 索引（u32 读）。
- *   绑定表只有一个阶段（"vs"，状态取顶点阶段的槽）加 support，上限 = 1 + 18 + 16 + 64 + 16（同 FD_MAX_BINDINGS 的推导，单阶段）。 */
+ *   绑定表只有一个阶段（"vs"，状态取顶点阶段的槽）加 support，上限 = 1 + 18 + 32 + 64 + 16（同 FD_MAX_BINDINGS 的推导，单阶段）。 */
 #define FD_VC_MAX_BINDINGS (1 + FD_STAGE_MAX_UNIFORMS + FD_STAGE_MAX_STORAGE + FD_STAGE_MAX_TEXTURES + FD_STAGE_MAX_IMAGES)
 #define FD_VC_INFO_BYTES 1056u   // VertexInfoBuffer：vertex_counts、geometry_counts 两个 uvec4 + vertex_strides、vertex_offsets 各 32 个 uvec4（std140 步长 16）
 #define FD_VC_MAX_OUTPUT_BYTES 1024u   // 每顶点输出上限：Ryujinx FillIoOffsetMap 至多 位置 4 + 点大小 1 + 裁剪距离 8 + 层 / 视口号 / 视口掩码 + 32 个通用属性 × 4 < 256 个 32 位字
