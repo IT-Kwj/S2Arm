@@ -27,6 +27,7 @@ make ios 由 clang / dotnet / Python / cp 等多种进程组成，阶段键的 P
 """
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -260,6 +261,42 @@ def c_includes(repo, rows):
     return miss
 
 
+MSBUILD_LINK = re.compile(r'<(?:Compile|None|Content|EmbeddedResource|AdditionalFiles|ProjectReference)\b[^>]*?\bInclude="([^"]+)"|<Import\b[^>]*?\bProject="([^"]+)"')
+CS_ENTRY = re.compile(r'publish\s+"\$ROOT/([^"]+\.csproj)"')   # 出壳编进 C# 的入口工程：照 services/nxaot.sh 的 dotnet publish 行读，不另抄
+
+
+def msbuild_links(repo, rows):
+    """出壳编的 .NET 工程闭包里按路径点名的仓库文件：从 services/nxaot.sh 发布的入口工程起，顺 ProjectReference 走到底，
+    每份工程（及它 Import 的 .props / .targets）里 Compile / None / Content / EmbeddedResource / AdditionalFiles 的 Include、Import 的 Project，
+    相对该文件目录解析（$(RepoRoot) 按仓库根、$(MSBuildThisFileDirectory) 按该文件目录展开），是仓库里的文件就要在表里。其余带通配或 MSBuild 属性（* ? $( @( %(）的不解析（出壳闭包核对兜底）。
+    只走真编进壳的工程：表里整目录登记的 compat 下还有壳不编的工程（如 Ryujinx.Graphics.Vulkan），按目录扫会误报。
+    → 表里没覆盖的（排序）。起因 12-20：graphics/tools/direct/dsh/S2A.Dsh.csproj 11-29 起 Compile Include="../compiler/DeviceQuirks.cs"，
+    表只登记了 dsh 目录和 compiler/Sha256.cs，列车不出壳，夜间发版构建出壳才被闭包核对拦红"""
+    files = set(tracked(repo))
+    try:
+        with open(os.path.join(repo, 'services/nxaot.sh'), encoding='utf-8') as fh: todo = [e for e in CS_ENTRY.findall(fh.read()) if e in files]
+    except OSError: todo = []
+    seen, miss = set(), set()
+    while todo:
+        pj = todo.pop()
+        if pj in seen: continue
+        seen.add(pj)
+        try:
+            with open(os.path.join(repo, pj), encoding='utf-8', errors='replace') as fh: text = fh.read()
+        except OSError: continue
+        for m in MSBUILD_LINK.finditer(text):
+            for ref in (m.group(1) or m.group(2)).split(';'):
+                ref, base = ref.strip().replace('\\', '/'), os.path.dirname(pj)
+                if ref.startswith('$(RepoRoot)'): ref, base = ref[len('$(RepoRoot)'):], ''   # 各工程的 RepoRoot 都定义成仓库根
+                elif ref.startswith('$(MSBuildThisFileDirectory)'): ref = ref[len('$(MSBuildThisFileDirectory)'):]
+                if not ref or any(c in ref for c in '*?') or any(t in ref for t in ('$(', '@(', '%(')): continue
+                f = os.path.normpath(os.path.join(base, ref)).replace(os.sep, '/')
+                if f not in files: continue
+                if f.endswith(('.csproj', '.props', '.targets')): todo.append(f)
+                if not covered(f, rows): miss.add(f)
+    return sorted(miss)
+
+
 def suggest(repo, seen, frac=0.8):
     files = tracked(repo); seen = set(seen)
     total, hit = {}, {}
@@ -295,15 +332,18 @@ def main(a):
         print(f"壳输入表 C include 闭包核对：{'漏登记 ' + str(len(miss)) + ' 个' if miss else '0 个漏登记'}")
         return 1 if miss else 0
     if a[0] == 'pyimports':   # 列车上的静态核对（不出壳）：Python 顶层 import 闭包 + MSBuild 隐式读的 Directory.Build.* 两类漏登记
-        rows = table(repo); miss = py_imports(repo, rows); implicit = msbuild_implicit(repo, rows)
+        rows = table(repo); miss = py_imports(repo, rows); implicit = msbuild_implicit(repo, rows); links = msbuild_links(repo, rows)
         if miss:
             print(f'【红】壳输入表 {TABLE} 里「入」的 Python 会 import 到 {len(miss)} 个没登记的仓库文件（出壳会读，壳编号算不到）：' + ' '.join(miss), file=sys.stderr)
             print('  影响壳内容的记「入」，只读不影响产物的记「外」；和 import 它的改动同一笔登记', file=sys.stderr)
         if implicit:
             print(f'【红】壳输入表 {TABLE} 里「入」的 .NET 工程会被 MSBuild 隐式读到 {len(implicit)} 个没登记的文件（出壳会读，壳编号算不到）：' + ' '.join(implicit), file=sys.stderr)
             print('  记「入」（改它会改编译参数）；和加这份文件的改动同一笔登记', file=sys.stderr)
-        if miss or implicit: return 1
-        print('壳输入表 Python import 闭包与 MSBuild 隐式文件：全在表里'); return 0
+        if links:
+            print(f'【红】壳输入表 {TABLE} 里「入」的 .NET 工程按路径点名了 {len(links)} 个没登记的仓库文件（Compile / ProjectReference / Import 等，出壳会读，壳编号算不到）：' + ' '.join(links), file=sys.stderr)
+            print('  编进壳的记「入」；和加这条引用的改动同一笔登记', file=sys.stderr)
+        if miss or implicit or links: return 1
+        print('壳输入表 Python import 闭包、MSBuild 隐式文件与工程点名文件：全在表里'); return 0
     if a[0] == 'mark':
         lf = os.path.abspath(a[a.index('--list-from') + 1]) if '--list-from' in a else None
         print(f'壳输入闭包：{mark(repo, lf)} 个仓库文件访问时间已设旧'); return 0

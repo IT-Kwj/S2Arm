@@ -1,5 +1,5 @@
 #!/bin/bash
-# 门禁只看：pack/shell/closure.py pack/stage_inputs/shell.tsv pack/*.py tools/*.py *Directory.Build.* *Directory.Packages.props
+# 门禁只看：pack/shell/closure.py pack/stage_inputs/shell.tsv pack/*.py tools/*.py *Directory.Build.* *Directory.Packages.props *.csproj *.props *.targets services/nxaot.sh
 # 壳输入表 Python import 闭包（pack/shell/closure.py pyimports，不出壳的静态核对，约 1 秒）：bash tests/shell_pyimports_test.sh
 # 起因（11-06 维护者）：列车没有出壳这一步，#1586 让 pack/ship_ext.py 在模块顶层 import 新增的 tools/module_order.py、
 #   没登记进 pack/stage_inputs/shell.tsv 就合进了 main，全线出壳红。这里在列车上就把这类漏登记拦下。
@@ -14,6 +14,10 @@
 #   ⑦ 仓根 Directory.Build.props、src/Directory.Build.targets 都没登记 → 红，两份都点名
 #   ⑧ 两份登记后 → 绿
 #   ⑨ 只在没进壳的 other/ 下的 Directory.Build.props（other/b.csproj 不在表里）→ 不算，绿
+#   工程点名文件（12-20：S2A.Dsh.csproj 的 Compile Include="../compiler/DeviceQuirks.cs" 没登记，夜间发版出壳红）：services/nxaot.sh 发布 services/aot/A.csproj，
+#     A 用 $(RepoRoot)lib/L.csproj 引 L，L 用 Compile Include="../shared/X.cs" 编 X；表里整目录「入 compat」下另有壳不编的 compat/V.csproj 编 shared/Y.cs
+#   ⑩ shared/X.cs 没登记 → 红、点名 shared/X.cs，不点名 shared/Y.cs（顺 ProjectReference 走、展开 $(RepoRoot)，不按表里目录扫）
+#   ⑪ 登记 shared/X.cs 后 → 绿
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); C=$H/pack/shell/closure.py; T=$(mktemp -d); bad=0
 trap 'rm -rf "$T"' EXIT
@@ -49,6 +53,18 @@ ck "⑧ 登记后 → 绿（rc=${r8}）" '[ $r8 = 0 ]'
 printf '<Project/>\n' > "$M/other/b.csproj"; printf '<Project/>\n' > "$M/other/Directory.Build.props"; git -C "$M" add -A
 o9=$(python3 "$C" pyimports "$M" 2>&1); r9=$?
 ck "⑨ 没进壳的工程旁边的 Directory.Build.props 不算 → 绿（rc=${r9}：${o9}）" '[ $r9 = 0 ]'
+N=$T/n; mkdir -p "$N/pack/stage_inputs" "$N/services/aot" "$N/lib" "$N/shared" "$N/compat"; git -C "$N" init -q
+printf '"$DN" publish "$ROOT/services/aot/A.csproj" -c Release\n' > "$N/services/nxaot.sh"
+printf '<Project><ItemGroup><ProjectReference Include="$(RepoRoot)lib/L.csproj" /></ItemGroup></Project>\n' > "$N/services/aot/A.csproj"
+printf '<Project><ItemGroup><Compile Include="../shared/X.cs" Link="X.cs" /></ItemGroup></Project>\n' > "$N/lib/L.csproj"
+printf '<Project><ItemGroup><Compile Include="../shared/Y.cs" /></ItemGroup></Project>\n' > "$N/compat/V.csproj"
+printf 'class X {}\n' > "$N/shared/X.cs"; printf 'class Y {}\n' > "$N/shared/Y.cs"; git -C "$N" add -A
+printf '入\tservices\n入\tlib\n入\tcompat\n' > "$N/pack/stage_inputs/shell.tsv"
+o10=$(python3 "$C" pyimports "$N" 2>&1); r10=$?
+ck "⑩ 入口工程闭包里点名的 shared/X.cs 没登记 → 红、只点名它（rc=${r10}）" '[ $r10 = 1 ] && grep -q "shared/X.cs" <<< "$o10" && ! grep -q "shared/Y.cs" <<< "$o10"'
+printf '入\tservices\n入\tlib\n入\tcompat\n入\tshared/X.cs\n' > "$N/pack/stage_inputs/shell.tsv"
+o11=$(python3 "$C" pyimports "$N" 2>&1); r11=$?
+ck "⑪ 登记后 → 绿（rc=${r11}：${o11}）" '[ $r11 = 0 ]'
 o6=$(python3 "$C" pyimports "$H" 2>&1); r6=$?
 ck "⑥ 真仓库当前表：${o6}" '[ $r6 = 0 ]'
 [ $bad = 0 ] && echo "shell_pyimports 单测全过"; exit $bad
