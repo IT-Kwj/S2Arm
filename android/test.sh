@@ -1059,6 +1059,8 @@ echo "Android package C/Python backend matrix: running real rewrites and Java co
 # 多程序合集安卓包（#3254）：子包嵌进 programs/<n>/、根 artifact programs[]（序号连续、程序号 = 根 + n、只许一层）；负对照 2 处
 s2a_gate_step "$PY" "$android_dir/tests/make_pack_programs_test.py"
 )
+# buf_pre 变异测试缺 lavapipe / 验证层变量时开头就说清并退 75，不跑出像真红的「expected assertion absent」；负对照 1 处
+s2a_gate_step "$PY" "$android_dir/tests/vk/buf_pre_env_test.py"
 
 # Offline codec build/packaging regression (source preparation is explicit).
 s2a_gate_step python3 "$android_dir/tests/game_library_import_test.py"
