@@ -810,6 +810,12 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
         const uint64_t pct = (dt * 100000ULL) / (static_cast<uint64_t>(hz) * elapsed_ms);
 
         const bool is_nx = comm.rfind("nx-", 0) == 0;
+        // 后台预热线程固定留在小核（真机 #3270：预热编译占大核会提前触发热墙、拖慢同场景提交）：
+        //   名字由 nvn_warm.c 起线程时设（nvk-warm / nvk-gpl-warm / nvk-warm-save），忙碌时也不按占用率升重线程。
+        if (comm == "nvk-warm" || comm == "nvk-gpl-warm" || comm == "nvk-warm-save") {
+            light_tids.push_back(tid);
+            continue;
+        }
         if (p.active_2tier_oryon) {
             auto allowed = [&](unsigned cpu) {
                 for (const auto &slot : slots) {

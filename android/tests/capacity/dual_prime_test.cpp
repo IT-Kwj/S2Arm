@@ -8,6 +8,7 @@
 namespace {
 constexpr int main_role = 50001, recorder = 50002, submit = 50003, helper = 50004;
 constexpr int render = 50005, duplicate = 50006, app = 50007;
+constexpr int warm = 50008, warm_gpl = 50009, warm_save = 50010;
 struct Task {
     const char *name;
     unsigned mask = 255;
@@ -15,7 +16,8 @@ struct Task {
 };
 std::map<int, Task> tasks{
     {main_role, {"nx-10"}}, {recorder, {"s2a-vk-record"}}, {submit, {"nx-22"}},
-    {helper, {"nx-30"}}, {render, {"RenderThread"}}, {duplicate, {"s2a-vk-record"}}, {app, {"app"}}
+    {helper, {"nx-30"}}, {render, {"RenderThread"}}, {duplicate, {"s2a-vk-record"}}, {app, {"app"}},
+    {warm, {"nvk-warm"}}, {warm_gpl, {"nvk-gpl-warm"}}, {warm_save, {"nvk-warm-save"}}
 };
 unsigned now_ms = 1000;
 int fail_set = 0;
@@ -34,6 +36,9 @@ void step(unsigned a, unsigned b, unsigned other = 10, unsigned primary = 12, un
     tasks.at(recorder).ticks += ticks(b);
     tasks.at(helper).ticks += ticks(other);
     tasks.at(main_role).ticks += ticks(primary);
+    tasks.at(warm).ticks += ticks(35);
+    tasks.at(warm_gpl).ticks += ticks(35);
+    tasks.at(warm_save).ticks += ticks(35);
     for (unsigned i = 0; i < (30 * ms + 500) / 1000; ++i) s2a_capacity_note_present(now_ms * 1000000ULL);
     s2a_sd8g3_rebalance_tick();
 }
@@ -44,6 +49,8 @@ void expect_split() {
     assert(tasks.at(submit).mask == 0x80);
     assert(tasks.at(recorder).mask == 0x40);
     for (int id : {main_role, helper, render, duplicate, app}) assert(tasks.at(id).mask == 0x3c);
+    // 后台预热线程占用 35% 也只在小核（cpu0,1），不升中档 / 顶核
+    for (int id : {warm, warm_gpl, warm_save}) assert(tasks.at(id).mask == 3);
 }
 
 void closed_loop() {
@@ -343,7 +350,10 @@ int main(int argc, char **argv) {
     assert(g_cap_wide_active);
     step(25, 25, 10, 29);
     assert(!g_cap_wide_active);
-    for (auto &entry : tasks) assert(entry.second.mask == 0x3c);
+    for (auto &entry : tasks) {
+        const bool bg = entry.first == warm || entry.first == warm_gpl || entry.first == warm_save;
+        assert(entry.second.mask == (bg ? 3u : 0x3c));
+    }
     repeat(8, 60, 60, 48, 46); // 双热合计 214%，不凭占用唤醒
     assert(!g_cap_wide_active);
     repeat(4, 71, 70, 70, 69); // 恰好 280%
@@ -384,5 +394,5 @@ int main(int argc, char **argv) {
     s2a_capacity_stop();
     step(80, 60);
     assert(tasks.at(recorder).mask == 12 && tasks.at(submit).mask == 48);
-    for (int id : {main_role, helper, render, duplicate, app}) assert(tasks.at(id).mask == 255);
+    for (int id : {main_role, helper, render, duplicate, app, warm, warm_gpl, warm_save}) assert(tasks.at(id).mask == 255);
 }
