@@ -182,12 +182,15 @@ def community_patches(exefs, builtin=BUILTIN_CPATCH):
     """本款的社区补丁（#48 D2）：(索引目录, 缺省开的编号) 或 None（不打）。打不打、缺省开哪些与苹果改写阶段同一份判断
     （pack/orch/stages.py community_selection：有索引目录（出包作业 patches.prepare 按 S 级优化勾选给 S2A_CPATCH_DIRS）且 S2A_CPATCH 不是 none 就打；
     11-12 维护者：查到的全部进包，10-30 的 S2A_COMMUNITY_PATCHES=1 门槛作废，苹果早已撤，安卓同口径）。
-    仓内索引（BUILTIN_CPATCH）有本款的行就追加进索引目录，同样受 S2A_CPATCH=none（出包页取消 S 级优化）管"""
+    仓内索引（BUILTIN_CPATCH）有本款的行就追加进索引目录，同样受 S2A_CPATCH=none（出包页取消 S 级优化）管。
+    金手指（S2A_CHEATS_DIRS）单独也要跑 plan：同苹果 stages.rewrite_plan「on or cheats」/ stage_rewrite.sh CK，
+    只有金手指时索引目录为空列表（#3349：原先要求有补丁索引，只有金手指的包整份漏打）"""
     if os.environ.get('S2A_CPATCH') == 'none':
         return None   # 出包页取消了 S 级优化：不读 exefs 身份，与原先逐字节相同
+    cheats = [d for d in os.environ.get('S2A_CHEATS_DIRS', '').split(os.pathsep) if d]   # Windows 路径带盘符冒号：按系统分隔符
     builtin_programs = builtin_cpatch_programs(builtin)
-    if not os.environ.get('S2A_CPATCH_DIRS') and not builtin_programs:
-        return None   # 没有补丁索引：不读 exefs 身份，与原先逐字节相同
+    if not os.environ.get('S2A_CPATCH_DIRS') and not builtin_programs and not cheats:
+        return None   # 没有补丁索引也没有金手指：不读 exefs 身份，与原先逐字节相同
     try:
         raw = (Path(exefs) / 'main').read_bytes()[:0x60]
         npdm = (Path(exefs) / 'main.npdm').read_bytes()
@@ -199,16 +202,20 @@ def community_patches(exefs, builtin=BUILTIN_CPATCH):
         if pid[:13] in builtin_programs:
             env['S2A_CPATCH_DIRS'] = os.pathsep.join([p for p in env.get('S2A_CPATCH_DIRS', '').split(os.pathsep) if p] + [builtin])
         if not env.get('S2A_CPATCH_DIRS'):
-            return None   # 仓内索引没有本款、作业也没给索引：同原先不打（不落到本机配置的整库目录）
+            # 仓内索引没有本款、作业也没给索引：不调 community_selection（它没有目录时会落到本机配置的整库目录）。
+            #   只有金手指就以空索引列表跑 plan（缺省开的编号只来自出包作业 S2A_CPATCH）；连金手指也没有就同原先不打
+            return ([], os.environ.get('S2A_CPATCH', '')) if cheats else None
         if REPO not in sys.path:
             sys.path.insert(0, REPO)
         from pack.orch import stages
         dirs, selection, on = stages.community_selection(env, pid, raw[0x40:0x50].hex())
     except (OSError, ValueError, struct.error) as error:
-        if not os.environ.get('S2A_CPATCH_DIRS'):
+        if not os.environ.get('S2A_CPATCH_DIRS') and not cheats:
             return None   # 作业没给索引，只是看仓内索引有没有本款：认不出身份就是没有，同原先不打、不拦出包
         sys.exit('【红】社区补丁选择读不出：' + str(error))
-    return ([str(d) for d in dirs], selection) if on else None
+    if on:
+        return [str(d) for d in dirs], selection
+    return ([], selection) if cheats else None   # 同苹果「on or cheats」：补丁没开时不带补丁索引目录，金手指照跑
 
 
 class RewriteBytes:

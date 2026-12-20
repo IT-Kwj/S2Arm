@@ -405,8 +405,11 @@ class MakePackRewriterTest(unittest.TestCase):
         off, _ = self.make(out=self.directory / 'package-cpatch-none', S2A_CPATCH_DIRS=index, S2A_CPATCH='none',
                            S2A_CHEATS_DIRS=str(cheats))
         self.assertEqual(list((off / 'modules').glob('cheat-src.*')), [], 'S2A_CPATCH=none：plan 不跑，不带')
-        bare, _ = self.make(out=self.directory / 'package-no-index', S2A_CHEATS_DIRS=str(cheats))
-        self.assertEqual(list((bare / 'modules').glob('cheat-src.*')), [], '没有补丁索引：plan 不跑，不带')
+        # #3349：只有金手指、没有补丁索引也跑 plan（同苹果 stages.rewrite_plan「on or cheats」），原文照样随包
+        bare, bare_result = self.make(out=self.directory / 'package-no-index', S2A_CHEATS_DIRS=str(cheats))
+        self.assertEqual(sorted(p.name for p in (bare / 'modules').glob('cheat-src.*')),
+                         sorted(['cheat-src.list', f'cheat-src.{build}.txt']), '只有金手指：plan 照跑，原文随包')
+        self.assertIn('金手指原文：1 份随包', bare_result.stdout)
 
     def test_selector_and_execution_failures_preserve_previous_output(self):
         for mode, settings in [('backend',dict(backend='invalid')),('missing',dict(S2A_REWRITER_C=str(self.directory/'absent'))),
