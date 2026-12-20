@@ -97,10 +97,8 @@ int nvn_plat_flag(const char *name, int dflt);
 // 宿主回放用例 t_nvn_replay 编 Android 笔数以覆盖提交边界；t_nvn_replay_split300 不带该宏，核非安卓缺省 300。
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
 #define NVK_SPLIT_DRAWS_DEFAULT 64
-#define NVK_JIT_KICK_DEFAULT 1
 #else
 #define NVK_SPLIT_DRAWS_DEFAULT 300
-#define NVK_JIT_KICK_DEFAULT 0
 #endif
 #define NVK_SPLIT_IDLE_DEFAULT 0
 

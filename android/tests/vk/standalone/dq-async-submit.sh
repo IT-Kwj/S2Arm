@@ -38,7 +38,7 @@ src=(
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
     "${inc[@]}" "${src[@]}" \
-    -Wl,--wrap=vkQueueSubmit \
+    -Wl,--wrap=vkQueueSubmit,--wrap=pthread_cond_timedwait \
     -Wl,--wrap=vkBeginCommandBuffer \
     -Wl,--wrap=vkResetCommandPool \
     -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
@@ -57,7 +57,7 @@ for queue in dq0 dq1 dq1-batched; do
     dq=${queue:2:1}
     opts=()
     if [ "$queue" = dq1-batched ]; then opts=(S2A_TEST_DQ_BATCH=1); fi
-    for mode in on off; do
+    for mode in on off reject closing; do
         log="$out/${mode}-${queue}.log"
         env "${opts[@]}" timeout 60 "$out/test" "$mode" "$dq" > "$log" 2>&1 || { cat "$log"; exit 1; }
         if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then

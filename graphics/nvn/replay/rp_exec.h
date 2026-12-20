@@ -211,7 +211,6 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_SUB_PRE_NS, RP_PERF_SUB_EXEC_NS, RP_PERF_SUB_POST_NS, RP_PERF_WAIT_ALREADY_N, RP_PERF_GPU_BUSY_NS,   // 提交三段耗时 / 进等待时已完成 / GPU 忙区间
        RP_PERF_WAIT_FAKED_N,   // 实验开关 nvk_sync_lag 下「没真等」的等待次数（量重叠上限用，画面可能错）
        RP_PERF_SPLIT_IDLE,     // 显卡空着时提早交的段数（nvk_split_idle）
-       RP_PERF_JIT_ARM, RP_PERF_JIT_HELD,   // 准时开工（nvk_jit_kick）：预测推迟首个交段的提交数 / 其中真的推迟过交段的提交数
        RP_PERF_SPLIT_PASS,     // 显卡空着时在通道中间交的段数（nvk_split_pass）
        RP_PERF_SPLIT_PASS_FB,  // 想在通道中间交、被后端挡住没交的合计次数（兼容旧读数口径）
        RP_PERF_SPLIT_PASS_BLK_FB, RP_PERF_SPLIT_PASS_BLK_XFB, RP_PERF_SPLIT_PASS_BLK_OTHER,
