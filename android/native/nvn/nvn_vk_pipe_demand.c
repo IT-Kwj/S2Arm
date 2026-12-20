@@ -403,7 +403,7 @@ void nvn_vk_pipe_demand_test_unlock_lifecycle(void) {
 #endif
 
 static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
-                    const uint8_t *variant_sha, nvn_gpu_pipe *cached, int urgent, int *fresh) {
+                    const uint8_t *variant_sha, nvn_gpu_pipe *cached, int urgent, int try_cached, int *fresh) {
     if (cached) *cached = NULL;
     if (fresh) *fresh = 0;
     urgent = urgent && !variant_sha;   // 冷片段变体从不进优先队
@@ -454,9 +454,9 @@ static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     if (j->used) { nvk_pp_abandon(&g_pp, h); pthread_mutex_unlock(&g_life_mu); return NVK_DEMAND_NONE; }
     const uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
 
-    // 仅本配方首次成为 BUILDER 时在 g_life_mu 锁外探测驱动 VkPipelineCache；
+    // 仅本配方首次成为 BUILDER 且允许同步探测时在 g_life_mu 锁外探测驱动 VkPipelineCache；
     // 已在途的后续重复 kick 在上面 FOLLOW 分支直接计 dedup 返回 PENDING，绝不重复探测。
-    if (!variant_sha && nvn_vk_pipe_try_cached) {
+    if (try_cached && !variant_sha && nvn_vk_pipe_try_cached) {
         pthread_mutex_unlock(&g_life_mu);
         nvn_gpu_pipe hit = NULL;
         int cached_ok = nvn_vk_pipe_try_cached(d, prog_identity, &hit);
@@ -515,18 +515,22 @@ static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
 }
 
 int nvn_vk_pipe_demand_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached) {
-    return dem_kick(d, prog_identity, NULL, cached, 0, NULL);
+    return dem_kick(d, prog_identity, NULL, cached, 0, 1, NULL);
 }
 
 int nvn_vk_pipe_demand_kick_urgent(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached, int *fresh) {
-    return dem_kick(d, prog_identity, NULL, cached, 1, fresh);
+    return dem_kick(d, prog_identity, NULL, cached, 1, 1, fresh);
+}
+
+int nvn_vk_pipe_demand_kick_peek(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached, int *fresh) {
+    return dem_kick(d, prog_identity, NULL, cached, 0, 0, fresh);
 }
 
 uint64_t nvn_vk_pipe_demand_urgent_ups(void) { return atomic_load_explicit(&g_urgent_ups, memory_order_relaxed); }
 
 int nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
                                 const uint8_t variant_sha[32], nvn_gpu_pipe *cached) {
-    return variant_sha ? dem_kick(d, prog_identity, variant_sha, cached, 0, NULL) : NVK_DEMAND_NONE;
+    return variant_sha ? dem_kick(d, prog_identity, variant_sha, cached, 0, 0, NULL) : NVK_DEMAND_NONE;
 }
 
 // 只给单测看队里状态：产品不调它（它按「去句柄描述 + 身份」交回，不核着色器，同身份换程序时会交回旧管线，产品路径用 kick / wait 加交回核对）

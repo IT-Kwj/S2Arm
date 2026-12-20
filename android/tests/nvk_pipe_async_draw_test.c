@@ -16,9 +16,11 @@
 #define nvn_gpu_draw fixture_draw
 #define nvn_gpu_cpipe_get fixture_cpipe_get
 #define nvn_prog_snap_get fixture_prog_snap_get
+#define rp_shader_resolve fixture_shader_resolve
 #define rp_shader_resolve_compute fixture_resolve_compute
 #include "../../graphics/nvn/tests/t_nvn_replay.c"
 #undef rp_shader_resolve_compute
+#undef rp_shader_resolve
 #undef nvn_prog_snap_get
 #undef nvn_gpu_cpipe_get
 #undef nvn_gpu_draw
@@ -408,6 +410,8 @@ int rp_shader_peek(const struct rp_state *S, const struct rp_shader_req *q, cons
 // 取库替身（nvk_shader.c rp_shader_peek_fetch 的合同）：「离线库里有」（g_lib_has）就在另一条线程上回调 done(ctx, 程序)，没有回调 NULL；
 //   真解析替身 rp_shader_resolve 给的也是 g_fprog（= 回放到这笔时按「已发布」命中的那份）
 static int g_lib_has = 1; static int g_fetch_calls; static _Atomic int g_fetch_done;   // 取库替身：交了几笔 / 回调跑完几笔
+static _Atomic int g_fetch_busy;
+int rp_shader_peek_fetch_busy(void) { return atomic_load(&g_fetch_busy); }
 struct fake_fetch { void (*done)(void *, const struct rp_prog *); void *ctx; int has; };
 static void *fake_fetch_main(void *a) { struct fake_fetch f = *(struct fake_fetch *)a; free(a); sleep_ms(2); f.done(f.ctx, f.has ? &g_fprog : NULL); atomic_fetch_add(&g_fetch_done, 1); return NULL; }
 int rp_shader_peek_fetch(const struct rp_state *S, const struct rp_shader_req *q, void (*done)(void *, const struct rp_prog *), void *ctx) {
@@ -421,6 +425,17 @@ static uint64_t g_aq_fake[16]; static int g_naq_fake;
 int nvn_aq_peek(uint64_t *out, int cap) { int n = g_naq_fake < cap ? g_naq_fake : cap; memcpy(out, g_aq_fake, (size_t)n * sizeof *out); return n; }
 uint64_t rp_peek_count(int c);   // rp_peek.inc 读数：6 踢出、7 后端已有、8 在建、9 程序不在手、18 交后台取库、100 取库后踢出、101 取库回调 NULL
 void rp_peek_submit(const uint64_t *h, int n);
+void rp_peek_on_shader_miss(void);
+static int g_miss_trigger, g_miss_seen_kicks;
+int rp_shader_resolve(const struct rp_shader_req *q, const struct rp_prog **out) {
+    if (g_miss_trigger == 1) {
+        g_miss_trigger = 2;
+        const uint64_t k0 = rp_peek_count(6);
+        rp_peek_on_shader_miss();
+        g_miss_seen_kicks = (int)(rp_peek_count(6) - k0);
+    }
+    return fixture_shader_resolve(q, out);
+}
 static void peek_prog(void) {   // 同 q_env 的程序（不带属性、不带绑定、写全部颜色分量），有内容身份才走首遇异步
     pthread_mutex_lock(&g_bmu);
     memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_INLINE_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX;
@@ -625,7 +640,9 @@ static void c_peek_dss(void) {
 //     建管线 worker 全程暂停，两条照样建成发布、「取库线程当场建成」计 2（不排在 worker 后面）。回放到这两笔时程序已发布、管线已建，
 //     不自己建、不接手。库里没有 → 回调 NULL，不踢。负对照 S2A_PA_NEG=peek_fetch（推演不取库）：踢出数与「没自己建」都红；
 //     S2A_PA_NEG=peek_build（取到后只踢不建，修前）：worker 停着就发布不了，「取库线程建成」红
-static void c_peek_fetch(void) {
+// 有积压时同样踢出两笔，但等到专职 worker 恢复才发布。按回调完成计数检查，不能靠等几毫秒猜。
+static void c_peek_fetch(int busy) {
+    atomic_store(&g_fetch_busy, busy);
     CASE_BEGIN(); g_peek = 1; session_begin(); peek_open_window();
     stream s = {0}; peek_prog();
     g_pk_c8 = mk_tex(241, 0x100000, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
@@ -642,12 +659,13 @@ static void c_peek_fetch(void) {
     const uint64_t h = (uint64_t)(uintptr_t)s.b;
     rp_peek_submit(&h, 1);
     const uint64_t fetched = rp_peek_count(18) - f0;
-    while (rp_peek_count(100) + rp_peek_count(101) - kf0 - nl0 < fetched) sleep_ms(1);   // 按事件等回调全部回来
-    for (int i = 0; i < 5000 && rp_peek_count(104) - b0 < 2; i++) sleep_ms(1);   // 回调先计踢出再当场建：建成计数稍后到（worker 停着，修前永远到不了）
+    while (atomic_load(&g_fetch_done) < g_fetch_calls) sleep_ms(1);
+    atomic_store(&g_fetch_busy, 0);
     const uint64_t built_here = rp_peek_count(104) - b0, pub_paused = demand_published() - p0;
     nvn_vk_pipe_demand_test_worker_pause(0);
-    printf("推演取库：worker 暂停期间取库线程当场建成 %llu 条、发布 %llu 条（读数）\n", (unsigned long long)built_here, (unsigned long long)pub_paused);
-    CHECK(built_here == 2 && pub_paused >= 2);
+    printf("推演取库 busy=%d：worker 暂停期间取库线程当场建成 %llu 条、发布 %llu 条（读数）\n", busy, (unsigned long long)built_here, (unsigned long long)pub_paused);
+    if (busy) CHECK(built_here == 0 && pub_paused == 0);
+    else CHECK(built_here == 2 && pub_paused >= 2);
     g_peek_prog = 1;
     printf("推演取库：交后台 %llu 笔、取到后踢出 %llu、取不到 %llu（读数）\n", (unsigned long long)fetched, (unsigned long long)(rp_peek_count(100) - kf0), (unsigned long long)(rp_peek_count(101) - nl0));
     CHECK(fetched == 2 && rp_peek_count(100) == kf0 + 2);         // 两笔都交了后台、取到后都踢出
@@ -669,6 +687,20 @@ static void c_peek_fetch(void) {
     session_end(); g_peek = 0; g_claim_override = 0; CASE_END("首遇推演：程序不在手交后台取库，取到后求配方踢出；库里没有不踢");
 }
 
+// P7) 前台现编前触发推演（rp_peek_on_shader_miss）：第一笔在 rp_shader_resolve 里触发，跳过第一笔自身，把同次提交后面的第 2、3 笔立刻踢给后台
+static void c_peek_shader_miss(void) {
+    CASE_BEGIN(); g_peek = 1; g_claim_override = 1; session_begin();
+    stream s = {0}; peek_stream(&s);
+    nvn_be_set_frame(2);
+    g_miss_trigger = 1; g_miss_seen_kicks = 0;
+    const uint64_t k0 = rp_peek_count(6);
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    printf("着色器现编前推演：第一笔解析内踢出 %d 条，累计踢出 %llu 条（读数）\n", g_miss_seen_kicks, (unsigned long long)(rp_peek_count(6) - k0));
+    CHECK(g_miss_trigger == 2);
+    CHECK(g_miss_seen_kicks == 2);   // 第 1 笔自身被 skip_first 跳过，只提前踢出后面的第 2、3 笔
+    g_miss_trigger = 0; session_end(); g_peek = 0; g_claim_override = 0;
+    CASE_END("首遇推演：前台现编前触发推演跳过当前绘制，提前并行踢出同提交后续配方");
+}
 // 可跳（期望 2 笔）：闸一直扣着，这笔必等满单项上限后跳过，放闸交 session_end。原先定时 80 ms 放闸，
 //   赌「20 ms 的单项等待一定在 80 ms 前回来」：负载高时等待被拖过 80 ms，闸已放、后台建好，这笔就画了（12-11 main 42c8e2adf 门禁红 draws=3、复跑绿）。
 //   不可跳（期望 3 笔）：等到就放（open_on_wait），不赌定时线程不晚过 unsafe 上限
@@ -688,7 +720,7 @@ static void c_reflect(int proof, int expected_draws) {
 }
 
 // P7) 单次大提交：一次提交里 N 笔各一条新配方（混合因子两两组合 × 三角形 / 线），远超一次推演的踢出上限（PK_KICK_MAX 64）、
-//     取库上限（PK_FETCH_MAX 32）。同一次提交里每次接手当场建之前，推演从上次截断处接着推，整次提交的配方都踢给后台 / 交后台取库。
+//     取库上限（PK_FETCH_MAX 128）。同一次提交里每次接手当场建之前，推演从上次截断处接着推，整次提交的配方都踢给后台 / 交后台取库。
 //     12-17 真机：一次提交 131 条新管线，推演一帧只推一次，截断后整次提交不再续推，提交线程串行建 83 秒。
 //     fetch = 1：推演时程序都不在手（本局第一次出现），走交后台取库、取到后踢出（同真机那帧：程序不在手 190 笔）。
 //     读数判：推演踢出（取库：交后台取库）至少 N − 8 笔——修前一帧至多推两次（提交开头 + 第一次接手）= 两批。
@@ -901,7 +933,7 @@ int main(int argc, char **argv) {
         g_item_ms = 30; g_frame_ms = 100; g_unsafe_ms = 300;
         c_steady_skip(); c_same_ident_new_shaders(); c_first_frame_waits(); c_ssbo_waits(); c_occl_waits(); c_tf_not_fu_skip(); c_frame_budget(); c_stuck_cap(); c_stop_discards();
         c_claim(-1); c_claim(1); c_claim(0);
-        c_peek_three(); c_peek_identical(); c_peek_superset(); c_peek_queued(); c_peek_dss(); c_peek_fetch();
+        c_peek_three(); c_peek_identical(); c_peek_superset(); c_peek_queued(); c_peek_dss(); c_peek_fetch(0); c_peek_fetch(1); c_peek_shader_miss();
         c_peek_big_submit(0); c_peek_big_submit(1);
         c_peek_compute(0); c_peek_compute(1); c_peek_compute(2); c_peek_cs_retry();
     }

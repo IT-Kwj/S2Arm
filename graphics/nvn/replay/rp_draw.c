@@ -110,9 +110,12 @@ static uint64_t afbc_generation(void) {
 // 弱链接[replay]：nvn_vk_pipe_demand_kick
 // 弱链接[replay]：nvn_vk_pipe_demand_claim
 // 弱链接[replay]：nvn_vk_pipe_demand_kick_urgent
+// 弱链接[replay]：nvn_vk_pipe_demand_kick_peek
 // 弱链接[replay]：nvn_vk_pipe_demand_urgent_ups
+// 弱链接[replay]：s2a_guest_read_prep
 // 弱链接[replay]：rp_shader_peek
 // 弱链接[replay]：rp_shader_peek_fetch
+// 弱链接[replay]：rp_shader_peek_fetch_busy
 // 弱链接[replay]：rp_shader_peek_fetch_stats
 // 弱链接[replay]：rp_shader_peek_compute
 // 弱链接[replay]：rp_shader_peek_compute_stats（两个都由 gfx_plat/nvk_shader.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链 nvk_shader.c 的单测：b2t-source、replay-land-bound 等回放独立夹具、tests/rp_draw_same_test.sh 等）
@@ -264,8 +267,10 @@ int  nvn_vk_pipe_demand_kick(const nvn_gpu_pipe_desc *, const uint8_t[32], nvn_g
 int  nvn_vk_pipe_demand_wait(const nvn_gpu_pipe_desc *, const uint8_t[32], uint32_t, nvn_gpu_pipe *, char *, size_t) __attribute__((weak));
 int  nvn_vk_pipe_demand_claim(const nvn_gpu_pipe_desc *, const uint8_t[32], nvn_gpu_pipe *, char *, size_t) __attribute__((weak));
 int  nvn_vk_pipe_demand_kick_urgent(const nvn_gpu_pipe_desc *, const uint8_t[32], nvn_gpu_pipe *, int *) __attribute__((weak));
+int  nvn_vk_pipe_demand_kick_peek(const nvn_gpu_pipe_desc *, const uint8_t[32], nvn_gpu_pipe *, int *) __attribute__((weak));
 int  rp_shader_peek(const struct rp_state *, const struct rp_shader_req *, const struct rp_prog **) __attribute__((weak));
 int  rp_shader_peek_fetch(const struct rp_state *, const struct rp_shader_req *, void (*)(void *, const struct rp_prog *), void *) __attribute__((weak));
+int  rp_shader_peek_fetch_busy(void) __attribute__((weak));
 void rp_shader_peek_fetch_stats(uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
 int  rp_shader_peek_compute(const struct rp_state *, void (*)(void *, const struct rp_prog *), void *, rp_cs_claim_fn) __attribute__((weak));
 void rp_shader_peek_compute_stats(uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));

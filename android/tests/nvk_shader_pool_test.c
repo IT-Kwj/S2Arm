@@ -52,7 +52,8 @@ void nvk_shader_last_test_put(uint64_t key, const struct rp_prog *prog);
 const struct rp_prog *nvk_shader_last_test_find(uint64_t key);
 void nvk_shader_last_test_drop(void);
 
-static int checks, failures, compiler_calls, diag_enabled, diag_lines, diag_queries;
+static _Atomic int checks, failures;   // 取库线程的编译替身也会与提交线程同时 CHECK
+static int compiler_calls, diag_enabled, diag_lines, diag_queries;
 static int trace_on, trace_begin_count, trace_end_count;
 static uint32_t trace_stage; static int trace_submit, trace_warm, trace_success; static uint8_t trace_id[32];
 int s2a_direct_diag_enabled(void) { return trace_on; }
@@ -4054,9 +4055,52 @@ static int peek_live_test(void) {
     atomic_store(&pk_reject, 0);
     const int sub0 = atomic_load(&pk_on_submit);
     CHECK(rp_shader_resolve(&q, &p) == 0 && p && atomic_load(&pk_on_submit) == sub0 + 1, "after a background reject the submit thread compiles G itself");
+    // 4b) 同程序多 PSO 订阅扇出：同一份未编译程序连续交 3 个推演取库回调 → 只现编 1 次，3 个回调全部拿到同一有效程序
+    {
+        struct rp_shader_req qh = {.prim = 4, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA16F}};
+        const int calls_h0 = atomic_load(&pk_calls);
+        atomic_store(&pk_block, 1); atomic_store(&pk_release, 0);
+        struct pk_done sub[3] = {{0}};
+        CHECK(rp_shader_peek_fetch(&rp_S, &qh, pk_cb, &sub[0]) == 0, "multi-sub: primary H queued");
+        CHECK(rp_shader_peek_fetch(&rp_S, &qh, pk_cb, &sub[1]) == 0, "multi-sub: follower H#1 attached while queued/inflight");
+        { const uint64_t t0 = pk_now_ms(); while (atomic_load(&pk_calls) == calls_h0 && pk_now_ms() - t0 < 2000) usleep(1000); }
+        CHECK(rp_shader_peek_fetch(&rp_S, &qh, pk_cb, &sub[2]) == 0, "multi-sub: follower H#2 attached while inflight");
+        atomic_store(&pk_release, 1);
+        for (int i = 0; i < 3; i++)
+            CHECK(pk_wait(&sub[i], 4000) && sub[i].p, "multi-sub: callback %d received published program (done=%d p=%p)", i, atomic_load(&sub[i].done), (const void *)sub[i].p);
+        CHECK(sub[0].p && sub[1].p == sub[0].p && sub[2].p == sub[0].p, "multi-sub: all 3 subscribers share the same published rp_prog");
+        CHECK(atomic_load(&pk_calls) == calls_h0 + 1, "multi-sub: program compiled exactly once across 3 subscribers (calls=%d want=%d)", atomic_load(&pk_calls), calls_h0 + 1);
+        atomic_store(&pk_block, 0);
+    }
+    // 4c) 推演独立副本（S != &rp_S）上一次 miss 身份缓存：rp_shader_peek 返回 1 后紧接 rp_shader_peek_fetch 正确发布且与真解析同程序
+    {
+        static struct rp_state local_s;
+        memcpy(&local_s, &rp_S, sizeof local_s);
+        local_s.color.alpha_func = 1;
+        rp_S.color.alpha_func = 1;
+        const struct rp_prog *pp = NULL, *rp2 = NULL;
+        CHECK(rp_shader_peek(&local_s, &q, &pp) == 1 && !pp, "last-miss cache: peek on non-rp_S returns 1");
+        struct pk_done lc = {0};
+        CHECK(rp_shader_peek_fetch(&local_s, &q, pk_cb, &lc) == 0 && pk_wait(&lc, 3000) && lc.p, "last-miss cache: peek_fetch publishes valid program");
+        CHECK(rp_shader_resolve(&q, &rp2) == 0 && rp2 == lc.p, "last-miss cache: replay resolve hits exact same published program");
+    }
+    // 4d) 订阅者在后台拒收时必须收到 NULL（不泄漏不挂死）
+    {
+        struct rp_shader_req qr = {.prim = 4, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA32F}};
+        atomic_store(&pk_reject, 1); atomic_store(&pk_block, 1); atomic_store(&pk_release, 0);
+        struct pk_done rsub[2] = {{0}};
+        const int calls_r0 = atomic_load(&pk_calls);
+        CHECK(rp_shader_peek_fetch(&rp_S, &qr, pk_cb, &rsub[0]) == 0, "multi-sub reject: primary queued");
+        { const uint64_t t0 = pk_now_ms(); while (atomic_load(&pk_calls) == calls_r0 && pk_now_ms() - t0 < 2000) usleep(1000); }
+        CHECK(rp_shader_peek_fetch(&rp_S, &qr, pk_cb, &rsub[1]) == 0, "multi-sub reject: follower attached while inflight");
+        atomic_store(&pk_release, 1);
+        CHECK(pk_wait(&rsub[0], 3000) && !rsub[0].p, "multi-sub reject: primary gets NULL");
+        CHECK(pk_wait(&rsub[1], 3000) && !rsub[1].p, "multi-sub reject: follower gets NULL without leak");
+        atomic_store(&pk_reject, 0); atomic_store(&pk_block, 0);
+    }
     // 5) 逐项耗时读数：换局打一行
     rp_shader_reset();
-    CHECK(strstr(last_fupar, "推演取库线程 3 条") && strstr(last_fupar, "被拒交回提交线程 1 份") && strstr(last_fupar, "等满 300 毫秒放弃 1 次"),
+    CHECK(strstr(last_fupar, "推演取库线程 3 条") && strstr(last_fupar, "被拒交回提交线程 2 份") && strstr(last_fupar, "等满 300 毫秒放弃 1 次"),
           "首遇并行 readout line at reset: %s", last_fupar);
     nvk_shader_stop(); s2a_source_clear();
     printf("peek-live checks=%d failures=%d\n", checks, failures);
@@ -4405,6 +4449,12 @@ void shader_input_sig_advance_registry(void) { fake_reg_generation++; }
 #endif
 
 int main(int argc, char **argv) {
+#ifdef S2A_TEST_PEEK_QUEUE
+    if (argc == 2 && !strcmp(argv[1], "--peek-queue")) {
+        extern int shader_peek_queue_test(void);
+        return shader_peek_queue_test();
+    }
+#endif
 #ifdef S2A_TEST_INPUT_SIG
     if (argc == 2 && !strcmp(argv[1], "--input-sig")) {
         extern int shader_input_sig_test(void);

@@ -128,6 +128,7 @@ int rp_shader_peek(const struct rp_state *S, const struct rp_shader_req *q, cons
 //   不现编），建好按身份发布，再在那条后台线程上调 done(ctx, 程序)（取不到 / 换代给 NULL）。done 期间程序有借用，回调返回后不许再用它。
 //   0 = 已交后台（done 一定会被调且只调一次）；非 0 = 没交（已发布 / 在途 / 算不出身份 / 队列满），done 不会被调。线程：[提交]
 int rp_shader_peek_fetch(const struct rp_state *S, const struct rp_shader_req *q, void (*done)(void *ctx, const struct rp_prog *p), void *ctx);
+int rp_shader_peek_fetch_busy(void);   // 仍有待取或待通知任务；不计已出队的回调
 void rp_shader_peek_fetch_stats(uint64_t *got, uint64_t *miss, uint64_t *full);   // 读数：后台取到 / 取不到 / 队列满没交的次数（累计）
 // 推演（计算）：状态 S 下这次派发会取到的计算程序（在手的、不在手的都交推演取库线程；不在手的按预热取法取库、取不到就地现编（nvk_peek_live）后发布），
 //   取到后在那条线程上借给 done（NULL = 取不到）。只读回放状态。0 = 交上，-1 = 没交。安卓 / 鸿蒙实现（nvk_shader.c）

@@ -53,6 +53,9 @@ def main():
         # 新版 glibc 里 realpath 不算在 _POSIX_C_SOURCE 200809 的可见集里）。宏只加在测试侧、只加给非 macOS：
         # 这两个文件还要给 NDK 和苹果宿主编，在源文件里定义会改变 macOS 上的可见声明。
         base.append('-D_GNU_SOURCE')
+    if sys.argv[1:2] == ['--tsan']:
+        sys.argv.pop(1)
+        base += ['-fsanitize=thread', '-fno-omit-frame-pointer', '-g']
     base += ['-I'+str(p) for p in inc]
     original = native/'gfx_plat/nvk_shader.c'
 
@@ -61,6 +64,14 @@ def main():
         src = [ROOT/'android/tests/nvk_shader_pool_test.c', source, *(extra_libs if extra_libs is not None else libs)]
         host_link.run(base + list(extra_flags) + [str(p) for p in src] + [strip, '-lm', '-o', str(exe)], check=True, timeout=60)
         return subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=30, env=env)
+
+    if sys.argv[1:] in ([], ['--peek-queue']):
+        result = run('peek-queue', ROOT/'android/tests/nvk_shader_peek_queue_test.c',
+                     args=('--peek-queue',), extra_flags=['-DS2A_TEST_PEEK_QUEUE'])
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        if result.returncode or sys.argv[1:]:
+            return result.returncode
 
     if len(sys.argv) >= 2 and sys.argv[1] == '--input-sig':
         mode = sys.argv[2:]
@@ -648,7 +659,7 @@ void main() {{
         # 首遇并行的负对照（--peek-live 的合同各自必须红在对应那条断言上）
         text = original.read_text()
         mutants = [
-            ('one-thread', '        const unsigned want = peek_threads_want();', '        const unsigned want = peek_threads_want() ? 1u : 1u;',
+            ('one-thread', 'const unsigned want = peek_threads_want();', 'const unsigned want = peek_threads_want() ? 1u : 1u;',
              'three programs compile at the same time on three peek threads'),
             ('no-cap', '        if (cap && mono_ms() - t0 >= cap) {', '        if (0) {',
              'submit thread gives up F after the 300 ms cap'),
