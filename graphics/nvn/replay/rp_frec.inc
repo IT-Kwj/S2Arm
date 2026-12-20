@@ -492,7 +492,7 @@ void nvn_frec_present(const tex_t *t, double period, const int crop[4]) {
       struct frec_gt gt = {0}; gt.f = fopen(gp, "wb"); uint32_t mg = FREC_MAGIC;
       if (!gt.f || frec_w(gt.f, &mg, 4)) frec_fail("只在 GPU 上的贴图 打开 pending-gputex.bin");
       else { void rp_read_texels_lock_held(int held);
-             rp_read_texels_lock_held(1); nvn_be_read_texels_linear_gpu(1);   // 线性、内容只在 GPU 上的也要读得回（诊断读回，游戏路径照旧拒）
+             rp_read_texels_lock_held(1); nvn_be_read_texels_linear_gpu(1);   // 线性、内容只在 GPU 上的也要读得回（与游戏线程读回同一路径，开关保留兼容）
              rp_res_gpu_tex_each(frec_gputex_cb, &gt);
              nvn_be_read_texels_linear_gpu(0); rp_read_texels_lock_held(0);   // 这里由 nvn_frec_present 调、已持提交锁
              if (fclose(gt.f)) gt.e = -1;
