@@ -74,6 +74,7 @@ struct TouchLayoutEditorView: View {
         .foregroundStyle(.white).preferredColorScheme(.dark)
         .sensoryFeedback(.selection, trigger: model.stepCount)
         .sensoryFeedback(.warning, trigger: model.rejectCount)
+        .sensoryFeedback(.alignment, trigger: model.snapCount)
     }
 
     /// The column beside the preview held sideways: about a third of the width, never narrower than the buttons need.
@@ -199,6 +200,17 @@ struct TouchLayoutEditorView: View {
                 }
             }
         }
+        // 吸附对齐线（#3323）：竖 / 横贯穿编辑区，细、主题强调色 80%，松手即消失。
+        let guides = model.snapGuides
+        let guideColor = ShellPalette.cream.opacity(0.8)
+        if let x = guides.lineX {
+            var path = Path(); path.move(to: CGPoint(x: x, y: 0)); path.addLine(to: CGPoint(x: x, y: screen.size.height))
+            context.stroke(path, with: .color(guideColor), lineWidth: 1 / k)
+        }
+        if let y = guides.lineY {
+            var path = Path(); path.move(to: CGPoint(x: 0, y: y)); path.addLine(to: CGPoint(x: screen.size.width, y: y))
+            context.stroke(path, with: .color(guideColor), lineWidth: 1 / k)
+        }
     }
 
     private enum Highlight { case none, chosen, refused }
@@ -262,7 +274,7 @@ struct TouchLayoutEditorView: View {
                 guard var d = drag else { return }
                 d.travelled = max(d.travelled, hypot(value.translation.width, value.translation.height))
                 if d.travelled < 4 { drag = d; return }   // a tap chooses the control and moves nothing
-                let result = model.dragTo(d.control, from: d.start, by: t)
+                let result = model.dragTo(d.control, from: d.start, by: t, snap: 8 / k, release: 12 / k)
                 d.refused = result.kept ? nil : result.offset
                 drag = d
             }
