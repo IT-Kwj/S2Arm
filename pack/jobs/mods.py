@@ -35,19 +35,20 @@ def _safe_name(s):
     return s[:80]
 
 
-def _unpack(src, work):
-    """zip → 解到 work；文件夹 → 原样用。逃出目录 / 符号链接 / 超量 → 报错"""
+def _unpack(src, work, shown=None):
+    """zip → 解到 work；文件夹 → 原样用。逃出目录 / 符号链接 / 超量 → 报错（报给玩家的名字用 shown，缺省 = 文件名）"""
     src = Path(src)
+    shown = shown or src.name
     if src.is_dir():
         return src
     if not src.is_file() or not zipfile.is_zipfile(src):
-        raise Failure("mod 要选 zip 压缩包或文件夹（7z / rar 先解压成文件夹再导入）：%s" % src.name, code="job_failed")
+        raise Failure("mod 要选 zip 压缩包或文件夹（7z / rar 先解压成文件夹再导入）：%s" % shown, code="job_failed")
     out = Path(work) / "z"
     total = 0
     with zipfile.ZipFile(src) as z:
         infos = z.infolist()
         if len(infos) > MAX_FILES:
-            raise Failure("这个压缩包文件太多（超过 %d 个）：%s" % (MAX_FILES, src.name), code="job_failed")
+            raise Failure("这个压缩包文件太多（超过 %d 个）：%s" % (MAX_FILES, shown), code="job_failed")
         for i in infos:
             name = i.filename.replace("\\", "/")
             parts = [p for p in name.split("/") if p not in ("", ".")]
@@ -57,7 +58,7 @@ def _unpack(src, work):
                 continue
             total += i.file_size
             if total > MAX_BYTES:
-                raise Failure("这个压缩包解开超过 16 GB：%s" % src.name, code="job_failed")
+                raise Failure("这个压缩包解开超过 16 GB：%s" % shown, code="job_failed")
             dst = out.joinpath(*parts)
             if i.is_dir():
                 make_dirs(dst)
@@ -141,25 +142,39 @@ def _find(root, gid):
 def import_paths(c, game, paths):
     """玩家导入（zip 或文件夹，可多选）：每个 mod 根存成 mods/<名字>/romfs（资源替换，起局叠上）与 mods/<名字>/exefs（代码补丁 pchtxt / IPS，
     下次出包 / S 级升级时编进程序，code_index）；同名整份替换。→ {imported: [名字], notes: [说明]}。一个都没找到 = 报错（说清要什么结构）"""
-    gid = game["id"].upper()
-    home = mods_dir(c, gid)
+    return import_into(mods_dir(c, game["id"].upper()), game["id"], paths, c.private)
+
+
+def import_into(home, gid, paths, scratch, code=True, names=None):
+    """import_paths 的本体，直接给这款的 mods/（home）与同盘临时目录的父目录（scratch）：不经桌面作业的游戏文件夹约定，
+    别的出包端（鸿蒙 App 内，pack/targets/ohos/cli.py mods）用同一份。code=False：这一端出包不编 mod 里的代码补丁，exefs 不收、报一句。
+    names：与 paths 一一对应的玩家看到的文件 / 文件夹名（App 经文件描述符交来的路径是 /proc/self/fd/<n>，起名和报错都按它）"""
+    gid = gid.upper()
+    home = Path(home)
     make_dirs(home)
     imported, notes = [], []
-    for raw in paths:
+    for i, raw in enumerate(paths):
         src = Path(raw)
-        base = _safe_name(src.stem if src.is_file() else src.parent.name if src.name.lower() in ("romfs", "exefs") else src.name)
-        with tempfile.TemporaryDirectory(dir=c.private) as work:
-            root = _unpack(src, work)
+        shown = Path(names[i]) if names else src
+        base = _safe_name(shown.stem if src.is_file() else shown.parent.name if shown.name.lower() in ("romfs", "exefs") else shown.name)
+        with tempfile.TemporaryDirectory(dir=scratch) as work:
+            root = _unpack(src, work, shown.name)
             found, why = _find(root, gid)
             notes += why
             if not found:
                 if why:
                     raise Failure("；".join(why), code="job_failed")
                 if _whole_program(root):   # exefs/ 里只有整份游戏程序（main / subsdk / main.npdm 等）、没有补丁：直说不支持（D-P4F5）
-                    raise Failure("「%s」是整份替换游戏程序的 mod，S2Arm 不支持：S2Arm 出包时要改写游戏程序，只能把 exefs/ 里的 pchtxt / IPS 补丁编进去；资源替换类（romfs/）照常能用。" % src.name, code="job_failed")
-                raise Failure("「%s」里没找到 mod：资源替换要带 romfs/（如 atmosphere/contents/%s/romfs），代码补丁要带 exefs/ 里的 pchtxt / IPS（或 atmosphere/exefs_patches/<名字>/）。" % (src.name, gid), code="job_failed")
+                    raise Failure("「%s」是整份替换游戏程序的 mod，S2Arm 不支持：S2Arm 出包时要改写游戏程序，只能把 exefs/ 里的 pchtxt / IPS 补丁编进去；资源替换类（romfs/）照常能用。" % shown.name, code="job_failed")
+                raise Failure("「%s」里没找到 mod：资源替换要带 romfs/（如 atmosphere/contents/%s/romfs），代码补丁要带 exefs/ 里的 pchtxt / IPS（或 atmosphere/exefs_patches/<名字>/）。" % (shown.name, gid), code="job_failed")
             for label, rd, cd, target in found:
                 name = _safe_name(base if len(found) == 1 or not label else "%s - %s" % (base, label.replace("/", " - ")))
+                if cd and not code:
+                    if not rd:
+                        notes.append("「%s」只带代码补丁（exefs），这里不收" % name)
+                        continue
+                    notes.append("「%s」带的代码补丁（exefs）这里不收，只导入资源替换（romfs）" % name)
+                    cd = None
                 if target and not name.upper().endswith(target):
                     name = f"{name[:80 - len(target) - 1]}-{target}"
                 code = _code_files(cd) if cd else []
@@ -183,6 +198,8 @@ def import_paths(c, game, paths):
                         layout.remove_tree(old)
                 tmp.rename(dst)
                 imported.append(name)
+    if not imported and not code and paths:   # 只带代码补丁、这一端又不收：一份都没导入就直说
+        raise Failure("；".join(notes) or "没找到资源替换（romfs/）", code="job_failed")
     return dict(imported=imported, notes=notes)
 
 
@@ -202,8 +219,12 @@ def _folders(home):
 
 def listing(c, game):
     """→ [{name, enabled, files, bytes}]（按叠加顺序：名字升序；关着的照列，enabled 为假）"""
+    return listing_at(mods_dir(c, game["id"].upper(), create=False))
+
+
+def listing_at(home):
     out = []
-    for name, (d, on) in sorted(_folders(mods_dir(c, game["id"].upper(), create=False)).items()):
+    for name, (d, on) in sorted(_folders(Path(home)).items()):
         roots = [p for p in layout.entries(d) if p.is_dir() and not p.is_symlink() and
                  (p.name == "romfs" or (p.name.startswith("romfs.") and GID_RE.fullmatch(p.name[6:])))]
         files = [f for root in roots for f in layout.entries(root, recursive=True) if f.is_file()]
@@ -212,7 +233,11 @@ def listing(c, game):
 
 
 def remove(c, game, names):
-    have = _folders(mods_dir(c, game["id"].upper(), create=False))
+    remove_at(mods_dir(c, game["id"].upper(), create=False), names)
+
+
+def remove_at(home, names):
+    have = _folders(Path(home))
     for n in names:
         if n not in have:
             raise Failure("没有这个 mod：%s。" % n, code="job_failed")
@@ -221,9 +246,13 @@ def remove(c, game, names):
 
 def set_enabled(c, game, want):
     """{名字: 真 / 假} → 改名在 <名字> 与 .off-<名字> 之间切换（下次开始游戏生效；装到 iPhone 时机上跟着增删）"""
+    set_enabled_at(mods_dir(c, game["id"].upper(), create=False), want)
+
+
+def set_enabled_at(home, want):
     if not isinstance(want, dict) or not all(isinstance(v, bool) for v in want.values()):
         raise Failure("mod 开关格式不对。", code="job_failed")
-    home = mods_dir(c, game["id"].upper(), create=False)
+    home = Path(home)
     have = _folders(home)
     for n, on in want.items():
         if n not in have:
