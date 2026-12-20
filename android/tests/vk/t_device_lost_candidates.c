@@ -25,7 +25,8 @@ static atomic_int arm_submit, arm_fence;
 static atomic_int returned_loss, gs_writebacks, loss_reports, correct_site, observed, pending, uncertain;
 static atomic_int graphics_lib, graphics_live, compute_live, retired_prev, retired_header, non_candidates, bad_digest, recorded_tail, truncation;
 static atomic_int callbacks[4];
-static atomic_int fault_queries, fault_addresses, fault_vendor_codes;
+static atomic_int fault_queries, fault_addresses, fault_vendor_codes, fault_direct;
+static int nocount;   // nocount 档：只取计数回 -2（#3323 Pura X 驱动的样子），实现要按容量直接取一次
 static char compute_digest[65], vertex_digest[65];
 
 static nvn_gpu_err err;
@@ -38,6 +39,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL fixture_fault_info(VkDevice device, VkDevi
                                                          VkDeviceFaultInfoEXT *info) {
     REQUIRE(device == device_handle && counts->sType == VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT);
     atomic_fetch_add(&fault_queries, 1);
+    if (!info && nocount) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (!info) {
         counts->addressInfoCount = 1;
         counts->vendorInfoCount = 1;
@@ -121,6 +123,7 @@ void nvn_plat_log(int level, const char *cat, const char *line) {
     if (!line) return;
     if (strstr(line, "address=0xabc123 precision=8")) atomic_fetch_add(&fault_addresses, 1);
     if (strstr(line, "code=0xdecaf data=0xbeef")) atomic_fetch_add(&fault_vendor_codes, 1);
+    if (strstr(line, "addresses=1/? vendor=1/?") && strstr(line, "direct=1")) atomic_fetch_add(&fault_direct, 1);
     if (strstr(line, "device-lost first ")) {
         atomic_fetch_add(&loss_reports, 1);
         const char *site = mode == SUBMIT_LOSS ? "site=queue-submit signal=3 " : "site=wait-fence signal=2 ";
@@ -249,6 +252,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[4], "submit")) mode = SUBMIT_LOSS;
     else if (!strcmp(argv[4], "concurrent")) mode = CONCURRENT_SUBMIT;
     else if (!strcmp(argv[4], "truncate")) mode = TRUNCATE;
+    else if (!strcmp(argv[4], "nocount")) { mode = FENCE_LOSS; nocount = 1; }
     else REQUIRE(0);
     struct s2a_vk_device device;
     char why[256] = "";
@@ -308,9 +312,9 @@ int main(int argc, char **argv) {
 
     unsigned failures = 0;
     const int has_fault = mode != CONCURRENT_SUBMIT;
-    if (fault_queries != 2 * has_fault || fault_addresses != has_fault || fault_vendor_codes != has_fault) {
-        printf("FAIL: driver fault queries/address/vendor expected %d/%d/%d got %d/%d/%d\n",
-               2 * has_fault, has_fault, has_fault, fault_queries, fault_addresses, fault_vendor_codes);
+    if (fault_queries != 2 * has_fault || fault_addresses != has_fault || fault_vendor_codes != has_fault || fault_direct != nocount) {
+        printf("FAIL: driver fault queries/address/vendor/direct expected %d/%d/%d/%d got %d/%d/%d/%d\n",
+               2 * has_fault, has_fault, has_fault, nocount, fault_queries, fault_addresses, fault_vendor_codes, fault_direct);
         failures++;
     }
     if (atomic_load(&gs_writebacks)) {

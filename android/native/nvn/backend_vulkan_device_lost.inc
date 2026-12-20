@@ -103,14 +103,17 @@ static void loss_retire_locked(struct nvn_gpu_vk *vk, const struct vk_segment *s
 static void loss_driver_info(const struct s2a_vk_device *dev) {
     if (!dev->get_device_fault_info) return;
     char line[256];
+    enum { max_rows = 16 };
     VkDeviceFaultCountsEXT counts = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
     VkResult r = dev->get_device_fault_info(dev->device, &counts, NULL);
-    if (r != VK_SUCCESS) {
-        snprintf(line, sizeof line, "device-lost driver fault counts failed result=%d", (int)r);
+    // 只取计数失败（#3323 Pura X：-2，规范里这个函数不该回它）：不放弃，按 16 条容量直接取一次——
+    //   规范允许不先取计数、直接给容量，多出来的回 VK_INCOMPLETE。总数此时不知道，日志里记「?」
+    const int direct = r != VK_SUCCESS;
+    if (direct) {
+        snprintf(line, sizeof line, "device-lost driver fault counts failed result=%d；按 %d 条容量直接取一次", (int)r, (int)max_rows);
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
-        return;
+        counts = (VkDeviceFaultCountsEXT){.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT, .addressInfoCount = max_rows, .vendorInfoCount = max_rows};
     }
-    enum { max_rows = 16 };
     VkDeviceFaultAddressInfoEXT addresses[max_rows];
     VkDeviceFaultVendorInfoEXT vendors[max_rows];
     const uint32_t total_addresses = counts.addressInfoCount, total_vendors = counts.vendorInfoCount;
@@ -125,8 +128,10 @@ static void loss_driver_info(const struct s2a_vk_device *dev) {
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
         return;
     }
-    snprintf(line, sizeof line, "device-lost driver fault addresses=%u/%u vendor=%u/%u incomplete=%d",
-             counts.addressInfoCount, total_addresses, counts.vendorInfoCount, total_vendors, r == VK_INCOMPLETE);
+    if (direct) snprintf(line, sizeof line, "device-lost driver fault addresses=%u/? vendor=%u/? incomplete=%d direct=1",
+                         counts.addressInfoCount, counts.vendorInfoCount, r == VK_INCOMPLETE);
+    else snprintf(line, sizeof line, "device-lost driver fault addresses=%u/%u vendor=%u/%u incomplete=%d",
+                  counts.addressInfoCount, total_addresses, counts.vendorInfoCount, total_vendors, r == VK_INCOMPLETE);
     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
     for (uint32_t i = 0; i < counts.addressInfoCount && i < max_rows; i++) {
         snprintf(line, sizeof line, "device-lost driver type=%d address=0x%llx precision=%llu",
