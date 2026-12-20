@@ -1404,6 +1404,25 @@ static void t11b_clear_att_image_outside(const char *dir) {
     nvn_gpu_view_release(ov); nvn_gpu_view_release(dv);
     nvn_gpu_tex_release(out); nvn_gpu_tex_release(ds);
     nvn_gpu_buf_release(vb, NULL, NULL); nvn_gpu_buf_release(rb, NULL, NULL); nvn_gpu_buf_release(rbd, NULL, NULL);
+    // 3D 附件（#3323）：传输清图只能按整级清，期望按 Vulkan 规范手写——整卷视图可外清；第 1 片 / 第 0 片的二维切片视图都不可外清
+    //   （深度 4 > 1，清第 0 片也会连带清掉其余 3 片），交回通道清
+    nvn_gpu_tex vol = make_tex_target(4, 4, 4, NVN_TEXTURE_TARGET_3D, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED);
+    if (vol) {
+        nvn_gpu_view whole = make_view(vol), slice[2] = {NULL, NULL};
+        for (int z = 0; z < 2; z++) {
+            view_t sv; memset(&sv, 0, sizeof sv);
+            sv.set_target = 1; sv.target = NVN_TEXTURE_TARGET_2D; sv.set_layers = 1; sv.min_layer = (uint16_t)(1 - z); sv.nlayers = 1;
+            nvn_gpu_err se = {0};
+            nvn_gpu_rc sr = nvn_gpu_view_create(vol, &sv, &slice[z], &se);
+            CHECK(OK(sr) && slice[z], "3D 第 %d 片切片视图：%d %s", 1 - z, sr.code, se.why);
+        }
+        CHECK(whole && nvn_gpu_clear_att_image_ok(whole, 0), "clear_att_image：3D 整卷视图应可外清");
+        CHECK(slice[0] && !nvn_gpu_clear_att_image_ok(slice[0], 0), "clear_att_image：3D 第 1 片切片不应外清（baseArrayLayer 越界）");
+        CHECK(slice[1] && !nvn_gpu_clear_att_image_ok(slice[1], 0), "clear_att_image：3D 第 0 片切片不应外清（会连带清掉其余深度片）");
+        for (int z = 0; z < 2; z++) if (slice[z]) nvn_gpu_view_release(slice[z]);
+        if (whole) nvn_gpu_view_release(whole);
+        nvn_gpu_tex_release(vol);
+    }
 }
 
 // 宿主尺寸（host_w/h，#2919）：逻辑 64x48、存储 40x30 的 RGBA8 贴图；info 报存储尺寸，外清后按 40x30 读回全红。

@@ -16178,6 +16178,13 @@ int nvn_gpu_clear_att_image_ok(nvn_gpu_view vh, uint32_t aspects) {
     if (v->nvn_format != t->nvn_format) return 0;
     if (nvn_vk_format_is_compressed(t->format)) return 0;
     if (!(t->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
+    // 3D 图：传输清图只能按整级清（baseArrayLayer 只能是 0、layerCount 1，一清就是这一级的全部深度片）。附件常是 3D 的二维切片视图
+    //   （base_layer = 片号），照搬成 baseArrayLayer = 片号是越界的非法调用（#3323 安卓校验层 VUID-vkCmdClearColorImage-baseArrayLayer-01472，
+    //   32x32x32 的 3D 附件清第 1 片），要清的那片也没清到。只收「这一级整卷」的视图，切片交回通道清（view_attachment 建切片附件）
+    if (t->target == NVN_TEXTURE_TARGET_3D) {
+        const uint32_t d = t->depth >> v->base_level ? t->depth >> v->base_level : 1;
+        if (v->base_layer != 0 || (v->type != VK_IMAGE_VIEW_TYPE_3D && d != 1)) return 0;
+    }
     const int ds = nvn_vk_format_is_depth(t->format) != 0;
     if (!aspects) return !ds;
     if (!ds || (aspects & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) return 0;
