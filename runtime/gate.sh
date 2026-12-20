@@ -185,14 +185,23 @@ run_groups() {   # run_groups <键…>：前置建一次 → 非 SER 组按上�
   fi
   q=$(printf '%s\n' "$@"); [ -s "$TF" ] && q=$(awk 'NR == FNR { t[$2] = $1; next } { print (($1 in t) ? t[$1] : 99999), FNR, $1 }' "$TF" - <<< "$q" | sort -k1,1nr -k2,2n | awk '{ print $3 }')
   left=(); for k in $q; do case $SER in *" $k "*) continue;; esac; [ -f "$OUT/$k.rc" ] || left+=("$k"); done
+  # 等待型组不占核位（12-20 门禁提速）：最近至多 5 次记账（${LG}）每次核秒 ÷ 墙钟都 < 0.2 的组（单测大半时间在睡 / 等超时 / 等别的线程），
+  #   派发时不计入 J 个核位，另有 J 个位只给它们；其余组照旧一组一位。没有记账的组按占核算。核位是这一步分到的核（S2A_CPU_GATE），
+  #   等待型组同时多跑几个，墙钟降、核时间不多占（实测全量 4 位时这类组墙钟合计约 130 组秒、核约 24 核秒）
+  local -A wg=() wp=(); local nc nw p
+  [ -n "$LG" ] && [ -s "$LG" ] && while read -r k; do wg[$k]=1; done < <(tail -n 20000 "$LG" 2> /dev/null | awk -F '\t' '
+    NF >= 5 && $4 > 0 && $5 ~ /^[0-9.]+$/ && $3 !~ /^_/ { r[$3, n[$3]++ % 5] = $5 / $4 }
+    END { for (g in n) { m = n[g] < 5 ? n[g] : 5; ok = 1; for (i = 0; i < m; i++) if (r[g, i] >= 0.2) ok = 0; if (ok) print g } }')
   # 按上面的顺序派：前置没建完时跳过用前置的组（留在原位，建完后按原顺序接着派）
   while [ ${#left[@]} -gt 0 ] || [ -z "$pd" ]; do
     [ -z "$pd" ] && [ -f "$OUT/_prereq.rc" ] && { prereq_finish "$@"; pd=1; }
-    i=$((J - $(jobs -rp | wc -l))); nl=()
+    nc=0; nw=0; for p in $(jobs -rp); do if [ -n "${wp[$p]:-}" ]; then nw=$((nw + 1)); else nc=$((nc + 1)); fi; done
+    nl=()
     for k in "${left[@]}"; do
       if [ -f "$OUT/$k.rc" ]; then continue; fi
-      if [ $i -le 0 ] || { [ -z "$pd" ] && uses_pre "$k"; }; then nl+=("$k"); continue; fi
-      exec_group "$k" & i=$((i - 1))
+      if [ -z "$pd" ] && uses_pre "$k"; then nl+=("$k"); continue; fi
+      if [ -n "${wg[$k]:-}" ]; then [ $nw -lt "$J" ] || { nl+=("$k"); continue; }; exec_group "$k" & wp[$!]=1; nw=$((nw + 1))
+      else [ $nc -lt "$J" ] || { nl+=("$k"); continue; }; exec_group "$k" & nc=$((nc + 1)); fi
     done; left=("${nl[@]}")
     [ ${#left[@]} -gt 0 ] || [ -z "$pd" ] || break
     wait -n 2> /dev/null || sleep 0.2
