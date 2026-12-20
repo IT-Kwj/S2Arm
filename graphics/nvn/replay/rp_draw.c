@@ -249,6 +249,8 @@ int rp_rec_on_default(void) { return rp_rec_cur == &g_rec_def; }
 #define g_pipe     (R->pipe)
 #define g_pipe_cmd (R->pipe_cmd)
 #define g_pipe_seg (R->pipe_seg)
+// 通道层录了计算派发（rp_pass.c 转换影子）：后端的当前管线换成了计算管线，下一笔绘制的管线与绑定全部重发（同 vac_dispatch）
+void rp_draw_pipe_lost(void) { struct rp_rec *const R = rp_rec_cur; g_pipe = NULL; g_pipe_cmd = NULL; g_pipe_seg = 0; rp_dirty_all(); }
 static int g_layer_iter; static uint32_t g_layer_cur;   // 选层折叠逐层画：正在逐层重画 / 当前层（rp_draw）；单笔私有，暂留全局（未进 rp_rec）
 static uint64_t g_draws, g_skips, g_dispatches;   // 计数：上屏线程也读，保持全局
 #define g_prim   (R->prim)

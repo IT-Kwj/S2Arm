@@ -439,12 +439,16 @@ void nvn_gpu_samp_release(nvn_gpu_samp s) { g_samp_releases++; free(s); }
 static uint32_t g_caps_stor[4];   // 用例：这些格式在替身设备上也能当存储图像（默认只有 RGBA8）
 static uint32_t g_caps_nosample = ~0u;   // 用例：这个格式在替身设备上不能直接采样（后端走计算解码的 BC 格式，能力位回 0）
 static uint32_t g_caps_readback[4] = {NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA_DXT1};   // 带 NVN_GPU_FMT_READBACK 的格式（用例可改）
+static uint32_t g_caps_norender = ~0u;   // 用例：这个格式在替身设备上不能当颜色附件（FMT_RENDER 去掉；Maleoon 916 的 RGBA8SN）
 static uint32_t g_caps_nofilter = ~0u, g_caps_noblend = ~0u;   // #1072：这个格式在替身设备上不能线性过滤 / 不能混合（FMT_FILTER / FMT_BLEND 去掉）
 uint32_t nvn_gpu_format_caps(uint32_t f) { if (f == g_caps_nosample) return 0;
     uint32_t c = f == NVN_FORMAT_RGBA8 ? NVN_GPU_FMT_SAMPLE | NVN_GPU_FMT_RENDER | NVN_GPU_FMT_STORAGE | NVN_GPU_FMT_BLEND : f == NVN_FORMAT_R16 || f == NVN_FORMAT_RG32UI || f == NVN_FORMAT_RGBA32UI || f == NVN_FORMAT_RGBA32F || f == NVN_FORMAT_RGBA16UI ? NVN_GPU_FMT_SAMPLE | NVN_GPU_FMT_RENDER : NVN_GPU_FMT_SAMPLE;
     for (int k = 0; k < 4; k++) if (g_caps_stor[k] && f == g_caps_stor[k]) c = NVN_GPU_FMT_SAMPLE | NVN_GPU_FMT_STORAGE;   // 用例指定的存储图像格式
     if (f == NVN_FORMAT_DEPTH24_STENCIL8) c |= NVN_GPU_FMT_DEPTH;
     c |= NVN_GPU_FMT_FILTER;
+    // 非压缩、非深度、存储不展开的颜色格式一律能当颜色附件（同常见真设备；回放层 slot_kind 按它判挂不挂）。用例用 g_caps_norender 去掉一种
+    { nvn_fmt_info fi; if (nvn_fmt_info_of(f, &fi) && fi.bw == 1 && fi.bh == 1 && !fi.depth && !fi.stencil && !fi.expand) c |= NVN_GPU_FMT_RENDER; }
+    if (f == g_caps_norender) c &= ~(uint32_t)NVN_GPU_FMT_RENDER;
     if (f == g_caps_nofilter) c &= ~(uint32_t)NVN_GPU_FMT_FILTER;
     if (f == g_caps_noblend) c &= ~(uint32_t)NVN_GPU_FMT_BLEND;
     for (int k = 0; k < 4; k++) if (g_caps_readback[k] && f == g_caps_readback[k]) c |= NVN_GPU_FMT_READBACK;
@@ -8799,6 +8803,46 @@ static void t_pass_bc_shadow(void) {
     pass_fresh();
 }
 
+// 视图格式在设备上不能当颜色附件（12-20 Maleoon 916：RGBA8SN 没有 COLOR_ATTACHMENT，原先照样挂上去，校验层报 02648 / 00877）：
+//   8 位有符号归一走转换影子——影子是同分量数的半精度格式，通道前 基底 → 缓冲 A → 换算 → 缓冲 B → 影子，通道后反过来；
+//   别的不能渲染的颜色格式当空槽具名记账（color_target_unrenderable），不再把它挂成附件。
+// 期望值手算：8x4 的 RGBA8SN → 影子 RGBA16F 8x4；基底一行 8×4 = 32 字节、整张 128；影子一行 8×4×2 = 64、整张 256。
+//   分量 8×4×4 = 128 个：写影子一字两分量 → 64 字，写基底一字四分量 → 32 字；都 ≤ 256 → 各派发 1x1x1。
+//   每次换算前后各一道全屏障（位 0）：一个通道 4 道。
+static void t_pass_unrenderable_shadow(void) {
+    pass_fresh(); g_ntb = 0; g_gdraws = 0; g_caps_norender = NVN_FORMAT_RGBA8SN;
+    const int nd0 = g_ndisp, dip0 = g_disp_in_pass;
+    tex_t a = mk_tex(71, 0, NVN_FORMAT_RGBA8SN, 8, 4, 1, 0);
+    // ① 不清除直接画：转换影子挂上，基底不当附件
+    stream s = {0}; q_env(&s); put_set_rt_v(&s, &a, NULL); q_draw(&s); end(&s);
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    nvn_gpu_tex sh = g_npd >= 1 && g_pd[0].color[0].view ? g_pd[0].color[0].view->of : NULL;
+    CHECK(g_gdraws == 1 && g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_LOAD);
+    CHECK(sh && sh->d.d.format == NVN_FORMAT_RGBA16F && sh->d.d.width == 8 && sh->d.d.height == 4 && (sh->d.usage & NVN_GPU_TEX_RENDER));
+    nvn_gpu_tex base = g_ntb > 0 ? g_tb[0].t : NULL;
+    CHECK(base && base != sh && base->d.d.format == NVN_FORMAT_RGBA8SN);
+    CHECK(g_ntb == 4 && g_tb[0].to_tex == 0 && g_tb[0].t == base && g_tb[0].w == 8 && g_tb[0].h == 4 && g_tb[0].row == 32 && g_tb[0].img == 128);   // 基底 → A
+    CHECK(g_tb[1].to_tex == 1 && g_tb[1].t == sh && g_tb[1].row == 64 && g_tb[1].img == 256 && g_tb[1].begun == 0);                                   // B → 影子
+    CHECK(g_tb[2].to_tex == 0 && g_tb[2].t == sh && g_tb[2].row == 64 && g_tb[2].img == 256 && g_tb[2].ended == 1);                                   // 影子 → B
+    CHECK(g_tb[3].to_tex == 1 && g_tb[3].t == base && g_tb[3].row == 32 && g_tb[3].img == 128);                                                        // A → 基底
+    CHECK(g_ndisp == nd0 + 2 && g_disp_in_pass == dip0 && g_disp[0] == 1 && g_disp[1] == 1 && g_disp[2] == 1);
+    { int zero = 0; for (int k = 0; k < g_nbar && k < 8; k++) zero += g_bar[k].bits == 0; CHECK(zero >= 4); }
+    CHECK(nvn_unimpl_kinds() == 0);
+    // ② 能渲染的设备（不去 RENDER）：照常直接挂基底，不建影子、不拷、不派发
+    pass_fresh(); g_ntb = 0; g_caps_norender = ~0u;
+    const int nd1 = g_ndisp;
+    stream s2 = {0}; q_env(&s2); put_set_rt_v(&s2, &a, NULL); q_draw(&s2); end(&s2);
+    submit1(&s2); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_npd == 1 && g_pd[0].color[0].view && g_pd[0].color[0].view->of->d.d.format == NVN_FORMAT_RGBA8SN && g_ntb == 0 && g_ndisp == nd1);
+    // ③ 不能渲染、也不是 8 位有符号归一：当空槽具名记账，不挂成附件
+    pass_fresh(); g_ntb = 0; g_caps_norender = NVN_FORMAT_RGBA16F;
+    tex_t f = mk_tex(72, 0, NVN_FORMAT_RGBA16F, 8, 4, 1, 0);
+    stream s3 = {0}; q_env(&s3); put_set_rt_v(&s3, &f, NULL); q_draw(&s3); end(&s3);
+    submit1(&s3); fake_complete(NVN_GPU_DONE_OK);
+    { int attached = 0; for (int k = 0; k < g_npd; k++) if (g_pd[k].color[0].view) attached = 1; CHECK(!attached && nvn_unimpl_count("pass", "color_target_unrenderable") >= 1); }
+    g_caps_norender = ~0u; pass_fresh();
+}
+
 // 三维的块压缩基底当渲染目标（#773；对照 nvn_mtl.m bcrt_attach 的 z = depthPlane）：一个深度切片一个通道，同一套影子，影子仍是二维。
 // 视图的层号在三维贴图上是深度切片，原样当基底拷贝的 layer（后端在三维贴图上把它转成 zoffset、depth 1，见 android/tests/vk 的 C86c）。
 // 期望值手算：64x32x4 的 BC1（一块 4x4、8 字节）配 RG32UI → 影子 16x8、一个像素 8 字节 → 行 128、整张 1024；视图切片 2、第 0 级 →
@@ -17031,6 +17075,7 @@ int main(int argc, char **argv) {
     CASE(t_pass_no_attachment);
     CASE(t_pass_noatt_no_vp);
     CASE(t_pass_bc_shadow);
+    CASE(t_pass_unrenderable_shadow);
     CASE(t_pass_bc_shadow_3d);
     CASE(t_autoflush);
     CASE(t_split_pass);
