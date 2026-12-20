@@ -40,6 +40,23 @@ def write_nacp(data):
 
 
 class SynthNacpTest(unittest.TestCase):
+    def test_folder_name_tags_are_not_the_title(self):
+        # #3346：没带控制分区的导出目录名。手算：程序号、版本是括号标签；括号外有字就是标题，没有就用程序号
+        tid = 0x04007EF01F8AE000
+        cases = [
+            ('[v1.1.1][04007EF01F8AE000][简繁中文]', ('04007EF01F8AE000', '1.1.1')),
+            ('某游戏 [04007ef01f8ae000][v1.0.2]', ('某游戏', '1.0.2')),
+            ('某游戏_【1.2】', ('某游戏', '1.2')),
+            ('某游戏', ('某游戏', '')),
+        ]
+        for folder, want in cases:
+            self.assertEqual(ns2_dump.folder_title(folder, tid), want, folder)
+
+    def test_synthesized_display_version_from_folder(self):
+        n = ns2_dump.synth_nacp(TID, 'x', (), '1.1.1')
+        self.assertEqual(n[0x3060:0x3070].split(b'\0')[0], b'1.1.1')
+        self.assertEqual(ns2_dump.synth_nacp(TID, 'x')[0x3060:0x3070].split(b'\0')[0], b'?')   # 没有版本标签：照旧「?」
+
     def test_synthesized_nacp_has_application_id_for_both_android_readers(self):
         p = write_nacp(ns2_dump.synth_nacp(TID, 'x'))
         self.assertEqual(game_apk.nacp_info(p)[0], TITLE)
