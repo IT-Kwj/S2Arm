@@ -10,7 +10,7 @@ if [ -n "${S2A_RUFF:-}" ]; then RUFF=("$S2A_RUFF")
 elif [ -n "${S2A_PY:-}" ] && [ -x "$(dirname "$S2A_PY")/ruff" ]; then RUFF=("$(dirname "$S2A_PY")/ruff")   # 门禁机钉版 venv（tools/remote.sh 给 S2A_PY）
 elif command -v ruff > /dev/null; then RUFF=(ruff)
 elif command -v uvx > /dev/null; then RUFF=(uvx "ruff==$VER")
-else echo "【红】没有 ruff：pip install ruff==${VER}，或设 S2A_RUFF 指向它"; exit 1; fi
+else echo "环境未就绪：没有 ruff（pip install ruff==${VER}，或设 S2A_RUFF 指向它）"; exit 75; fi   # 缺工具是这台机器的事，不是代码红：退 75 让门禁换台重派
 check() { "${RUFF[@]}" check --no-cache --config ruff.toml --select F821,F822,F823 --per-file-ignores tests/fake_app.py:F821 --per-file-ignores tests/quality_check_test.py:F821 --output-format concise "$@"; }
 # 负对照：夹具里的未定义名必须被报出来，判据没失效
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
