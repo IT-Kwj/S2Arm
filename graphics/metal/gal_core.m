@@ -1560,12 +1560,18 @@ static void cb3_done_wait(uint64_t fence) {
 }
 static void gal_wait_acc_(uint64_t fence, uint64_t *acc);
 static void gal_wait_acc(uint64_t fence, uint64_t *acc) { gal_wait_acc_(fence, acc); if (fence && g_gal_be != GAL_BE_MTL4) cb3_done_wait(fence); }
+// 此刻 CPU 正在等的主栅栏号（没在等为 0）。单测拿它判「读线程确已堵在等 GPU」再放行，不按计时猜（12-20：t_rbsync ④ 原先 500 次 usleep(1 ms) 后放，
+//   门禁低 QoS 下每次睡眠被加定时器松弛，叠到 4–23 秒，3 秒卡死保护先触发，退 86）
+static _Atomic uint64_t g_waiting_fence;
+uint64_t gal_waiting_fence(void) { return atomic_load(&g_waiting_fence); }
 static void gal_wait_acc_(uint64_t fence, uint64_t *acc) {
     if (!fence || g_gev.signaledValue >= fence) return;
     GP_SCOPE(GP_WAIT);
     uint64_t t0 = mach_absolute_time();
+    atomic_store(&g_waiting_fence, fence);
     for (int ms = 0; ![g_gev waitUntilSignaledValue:fence timeoutMS:200]; ms += 200) {
         if (ms + 200 >= GAL_STALL_MS) { gal_gpu_stall_exit(g_gev, "栅栏", fence, g_gev.signaledValue); break; } }   // iPhone 上等到才返回
+    atomic_store(&g_waiting_fence, 0);
     { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); uint64_t ns = (mach_absolute_time() - t0) * tb.numer / tb.denom;
       __atomic_fetch_add(acc, ns, __ATOMIC_RELAXED); wait_site_note(ns, acc == &g_wait_ns_total); }
 }
