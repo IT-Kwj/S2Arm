@@ -4,6 +4,7 @@
 // B2T replay, Vulkan transfers and all pixel reads use their production implementations.
 #define main dispatch_barrier_main
 #include "t_replay_dispatch_barrier.c"
+#include "vk_die.h"
 #undef main
 
 static tex_t texture;
@@ -115,7 +116,7 @@ int main(int argc, char **argv) {
     rp_draw_reset();
     rp_buf_reset();
     nvn_gpu_shader_release(prog.sh[0]);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
     return control_errors || source_errors;
 }

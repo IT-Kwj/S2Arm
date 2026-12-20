@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
     if (cmds_mode) {
         cmds_rule();
         resets.active = 0;
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         REQUIRE(!s2a_vk_device_destroy(&device, 1));
         printf("cmdpool-release failures=%u\n", failures);
         return failures ? 1 : 0;
@@ -275,7 +275,7 @@ int main(int argc, char **argv) {
            f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
     probe_failed_begin(&device, 1);
     probe_failed_begin(&device, 0);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
     printf("cmdpool-release failures=%u\n", failures);
     return failures ? 1 : 0;

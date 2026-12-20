@@ -272,7 +272,7 @@ int main(int argc, char **argv) {
     }
     nvn_gpu_shader_release(vs);
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
     // Reopen once to verify close teardown + session restart leave zero stale counts.
     if (open_backend()) {
         const struct nan_src_stats reopened = read_nan_src_stats();
@@ -280,7 +280,7 @@ int main(int argc, char **argv) {
               "reopened session stats zero: live=%llu bytes=%llu alloc=%llu freed=%llu",
               (unsigned long long)reopened.live, (unsigned long long)reopened.bytes,
               (unsigned long long)reopened.alloc, (unsigned long long)reopened.freed);
-        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "reopen close: %s", err.why);
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "reopen close: %s", err.why);
     }
     s2a_vk_device_destroy(&g_dev, 1);
     printf("float-blend-nan: failures=%d\n", g_fail);

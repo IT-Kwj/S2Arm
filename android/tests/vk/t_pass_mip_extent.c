@@ -169,7 +169,7 @@ static void check_pass_prof_toggle(void) {
         nvn_gpu_view_release(view);
     }
     if (tex) nvn_gpu_tex_release(tex);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "toggle: close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "toggle: close: %s", err.why);
     pass_prof = env_prof;
     printf("pass profile toggle off/on/off lines=%u\n", pass_prof_lines);
 }
@@ -189,7 +189,7 @@ int main(void) {
             if (!open_backend()) return 2;
             check_attachment(formats[f], sizes[s][0], sizes[s][1]);
             nvn_gpu_err err = {0};
-            CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+            CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
         }
     }
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");

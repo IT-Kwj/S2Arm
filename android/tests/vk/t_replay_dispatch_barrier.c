@@ -199,7 +199,7 @@ int main(int argc,char **argv){
  printf("dispatch-barrier mode=%s readback w[64+i]==i*6 mismatches=%u (w[65]=%u w[127]=%u) barriers_before_dispatch=%d barriers_between_dispatches=%d dirtylog_reads=%u dq=%d vkcmd=%s\n",arm,bad,w[65],w[127],before,between,log_reads,dq_mode,seq);
  for(int k=0;k<nw;k++)rp_buf_gpu_write_land(wkey[k],wid[k],0);
  rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);
- GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));
+ GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));
  return bad?1:0;
 }
 

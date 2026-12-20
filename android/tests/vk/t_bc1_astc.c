@@ -62,7 +62,7 @@ static int check_snapshot_caps(void) {
               "BC1 snapshot default caps BC=%u ASTC=%u timing=%d expected=%d got=%d",
               cases[i].bc, cases[i].astc, cases[i].timing, cases[i].snapshot, snapshot);
         nvn_gpu_err err = {0};
-        const int closed = OK(nvn_gpu_close(5000000000ull, &err));
+        const int closed = OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         CHECK(closed, "BC1 snapshot caps close: %s", err.why);
         if (!closed) return 0;
     }
@@ -584,7 +584,7 @@ static int run_cold(const char *shaders) {
     }
     if (sampler) nvn_gpu_samp_release(sampler);
     if (shader) nvn_gpu_shader_release(shader);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "BC1 cold fixture close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "BC1 cold fixture close: %s", err.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "BC1 cold fixture device destroy");
     printf("BC1 cold cases=%zu failures=%d carrier=%d\n", sizeof cases / sizeof cases[0], g_fail, probe_astc);
     return g_fail ? 1 : 0;
@@ -661,7 +661,7 @@ int main(int argc, char **argv) {
     nvn_gpu_buf_release(in, NULL, NULL);
     nvn_gpu_shader_release(shader);
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "BC1 ASTC fixture close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "BC1 ASTC fixture close: %s", err.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "BC1 ASTC fixture device destroy");
     printf("BC1 ASTC shader failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

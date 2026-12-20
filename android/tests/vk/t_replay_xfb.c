@@ -6,6 +6,7 @@
 //   段 2：Begin（从头写）→ 画 3..5 → Pause；段 3：Resume → 画 0..2（跨命令段从段 2 停下处接着写）
 //   段 4：End → DrawTransformFeedback（计数地址 = 控制缓冲槽 0，步长 16）：画 96 / 16 = 6 个点（xfb_points.vert：第 i 个点落在第 i 列）
 #include "rp_exec.h"
+#include "vk_die.h"
 #include "replay_pass_barrier_fixture.h"
 #include "replay_single_layer_fixture.h"
 #include "rp_state.h"
@@ -201,7 +202,7 @@ int main(int argc,char **argv){
  if(emitted!=8||skipped||tf_reg<3){fprintf(stderr,"FAIL: draws emitted %u (want 8), transform_feedback_active skips %u, writeback registrations %u (want >= 3)\n",emitted,skipped,tf_reg);bad++;}
  rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prognx.sh[0]);nvn_gpu_shader_release(prog7.sh[0]);nvn_gpu_shader_release(prog9.sh[0]);nvn_gpu_shader_release(progp.sh[0]);nvn_gpu_buf_release(pb,NULL,NULL);nvn_gpu_shader_release(prog7.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);
  int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);
- GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));
+ GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));
  printf("%s replay transform feedback: %u bad entries, draws %u, writeback registrations %u, Begin/End calls %u with null counter buffers %u, unbound counter slots %u\n",bad?"FAIL":"PASS",bad,emitted,tf_reg,tf_ctr_calls,tf_ctr_null,tf_ctr_unbound);
  return bad?1:0;
 }

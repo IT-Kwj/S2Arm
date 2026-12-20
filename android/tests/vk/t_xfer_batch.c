@@ -382,7 +382,7 @@ int main(int argc, char **argv) {
     nvn_gpu_shader_release(cs);
     nvn_gpu_shader_release(fs);
     nvn_gpu_shader_release(vs);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     s2a_vk_device_destroy(&dev, 1);
     return g_failures ? 1 : 0;
 }

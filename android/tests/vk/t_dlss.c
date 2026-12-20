@@ -431,7 +431,7 @@ int main(void) {
     rp_buf_reset();
     nvn_gpu_buf_release(readback, NULL, NULL);
     for (int k = 0; k < NT; k++) { nvn_gpu_view_release(host_view[k]); nvn_gpu_tex_release(host_tex[k]); }
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
     printf("t_dlss：9 臂，%u 处红\n", failures);
     return failures ? 1 : 0;

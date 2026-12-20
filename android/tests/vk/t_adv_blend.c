@@ -89,7 +89,7 @@ int main(int argc,char **argv) {
     float worst=0;const int ok=match(px,want,&worst);
     printf("adv-blend %s: px0 (%.6f, %.6f, %.6f, %.6f) want (%.6f, %.6f, %.6f, %.6f) worst |d| %.2e -> %s\n",argv[3],
            px[0][0],px[0][1],px[0][2],px[0][3],want[0],want[1],want[2],want[3],worst,neg?(ok?"FAIL（反证没抓到）":"PASS（反证：源色原样写与期望不等）"):(ok?"PASS":"FAIL"));
-    GPU(nvn_gpu_close(5000000000ull,&err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
     REQUIRE(!s2a_vk_device_destroy(&device,1));
     return neg?ok:!ok;
 }

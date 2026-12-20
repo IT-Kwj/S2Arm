@@ -495,7 +495,7 @@ int main(int argc, char **argv) {
     case_cap_autoflush(expect_on);
     case_ordering_and_abort();
 
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     s2a_vk_device_destroy(&dev, 1);
     printf("desw-batch mode=%s dq=%d cases=5 failures=%u\n", mode, g_dq_mode, g_failures);
     return g_failures ? 1 : 0;

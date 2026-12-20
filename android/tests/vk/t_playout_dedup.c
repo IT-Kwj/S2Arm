@@ -678,7 +678,7 @@ int main(int argc, char **argv) {
     const uint64_t recorded = nvn_vk_dbg_dq_recs();
     CHECK(getenv("S2A_TEST_NVK_DQ") ? recorded > 0 : recorded == 0, "DQ fixture reached expected recording path");
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close playout fixture: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close playout fixture: %s", err.why);
 
     uint64_t st[7] = {0};
     nvn_vk_playout_stats(st);

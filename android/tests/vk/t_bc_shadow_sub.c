@@ -340,7 +340,7 @@ static void test_retirement_safety_and_recycle(void) {
 
 static void test_fallback_off(void) {
     nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close before off: %s", e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close before off: %s", e.why);
     g_sub_override = 0;
     CHECK(open_backend(), "reopen with nvk_bc_shadow_sub=0");
     nvn_vk_dbg_bc_shadow_sub_stat(NULL, 1);
@@ -382,7 +382,7 @@ int main(void) {
     test_fallback_off();
 
     nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close: %s", e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close: %s", e.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("BC shadow-sub failures=%d\n", g_fail);
     printf("%s t_bc_shadow_sub：%s\n", g_fail ? "✗" : "✓", g_fail ? "有不通" : "全过");

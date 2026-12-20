@@ -193,7 +193,7 @@ static void case_disjoint_2d_array(const char *dir, int mode) {
         nvn_gpu_view_release(varr[i]); nvn_gpu_buf_release(rbarr[i], NULL, NULL);
     }
     nvn_gpu_tex_release(tarr);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
 }
 
 static void case_3d_slices(const char *dir, int mode) {
@@ -234,7 +234,7 @@ static void case_3d_slices(const char *dir, int mode) {
            mode, (unsigned long long)st[0], (unsigned long long)st[1], (unsigned long long)st[2], (unsigned long long)st[4], bad);
     for (int z = 0; z < PO_3D_D; z++) nvn_gpu_view_release(v3d[z]);
     nvn_gpu_tex_release(t3d); nvn_gpu_buf_release(rb, NULL, NULL);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
 }
 
 static void case_hazards(const char *dir) {
@@ -388,7 +388,7 @@ static void case_hazards(const char *dir) {
     nvn_gpu_buf_release(rbd, NULL, NULL); nvn_gpu_buf_release(rbe, NULL, NULL);
     nvn_gpu_view_release(vf); nvn_gpu_view_release(vg); nvn_gpu_tex_release(tf); nvn_gpu_tex_release(tg);
     nvn_gpu_buf_release(rbg, NULL, NULL);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
 }
 
 int main(int argc, char **argv) {

@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
     run_arm(argv[1], "image_tbuf_rmw.comp", 516, 0);
     run_arm(argv[1], "image_tbuf_atomic.comp", 772, 1);
     for (int k = 0; k < 3; k++) if (progs[k].sh[0]) nvn_gpu_shader_release(progs[k].sh[0]);
-    nvn_gpu_err err = {0}; CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
+    nvn_gpu_err err = {0}; CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
     printf("IMAGE_TBUF replay: 3 arms, failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }
 

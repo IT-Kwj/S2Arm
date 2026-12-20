@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
     CHECK(!unexpected, "wrong stage, late report, or idle report");
     nvn_gpu_buf_release(buf, NULL, NULL);
     if (shader) nvn_gpu_shader_release(shader);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
     CHECK(nvn_vk_dbg_dq_hitch_on() == hitch, "watchdog close preserves hitch");
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy");
     return g_fail ? 1 : 0;

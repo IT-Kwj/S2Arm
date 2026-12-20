@@ -321,19 +321,19 @@ int main(int argc, char **argv) {
     printf("FB delayed/reopen, format list and usage, metadata and WSI fallback, layered variants; DQ records=%llu\n",
            (unsigned long long)recorded);
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close imageless fixture: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close imageless fixture: %s", err.why);
     if (!g_fail) {
         const int opened = open_backend();
         CHECK(opened, "reopen backend for the C197 cache fixture");
         if (opened) {
             c197_pass_cache(!ordinary && g_dev.imageless_framebuffer_enabled);
-            CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close C197 cache fixture: %s", err.why);
+            CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close C197 cache fixture: %s", err.why);
         }
     }
     if (c201_open_backend()) {
         c201_fb_scan(0);
         c201_fb_scan(1);
-        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close ordinary FB reverse index fixture: %s", err.why);
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close ordinary FB reverse index fixture: %s", err.why);
     } else CHECK(0, "reopen backend for ordinary FB reverse index fixture");
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy imageless fixture device");
     printf("imageless framebuffer fixture failures=%d\n", g_fail);

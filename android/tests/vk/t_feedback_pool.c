@@ -67,7 +67,7 @@ static void open_session(struct s2a_vk_device *dev,const char *dir,int mb){
 }
 static void close_session(void){
     nvn_gpu_samp_release(g_samp);nvn_gpu_shader_release(g_vs);nvn_gpu_shader_release(g_fs);
-    GPU(nvn_gpu_close(5000000000ull,&err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
 }
 static struct target make_target(unsigned w,unsigned h){
     struct target t={0};t.w=w;t.h=h;

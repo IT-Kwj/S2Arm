@@ -8,7 +8,6 @@
 #undef main
 
 enum { COLD = 320, BYTES = 65536, TRACE_MAX = 1024 };
-static const uint64_t TIMEOUT_NS = 5000000000ull;
 static int pool_disabled, tracking, force_dedicated, force_big_align;
 static int fail_big_alloc, fail_big_map, fail_bind;
 static unsigned forced_type = UINT32_MAX, actual_type = UINT32_MAX;
@@ -184,7 +183,7 @@ static void wait_retire(int expected) {
 
 static void close_check(void) {
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(TIMEOUT_NS, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
     printf("bufsub close allocs=%u maps=%u unmaps=%u frees=%u live_bindings=%u\n", allocs, maps, unmaps, frees, nbindings);
     trace_require(allocs == frees && maps == unmaps && nbindings == 0, "close leaked storage");
 }
@@ -302,7 +301,7 @@ int main(int argc, char **argv) {
     trace_require(hold && nvn_gpu_buf_cpu(hold) != hole, "recorded span reused before GPU completion");
     nvn_gpu_err err = {0};
     CHECK(OK(nvn_gpu_cmd_commit(cmd, 1, on_done, NULL, &err)), "commit: %s", err.why);
-    CHECK(OK(nvn_gpu_fence_wait(1, TIMEOUT_NS, &err)), "wait: %s", err.why);
+    CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err)), "wait: %s", err.why);
     wait_retire(2);
     trace_require(!memcmp(nvn_gpu_buf_cpu(b[8]), init, BYTES), "byte-exact GPU copy");
     trace_require((nvn_vk_dbg_dq_recs() > dq_before) == !!getenv("S2A_TEST_NVK_DQ"), "DQ mode");

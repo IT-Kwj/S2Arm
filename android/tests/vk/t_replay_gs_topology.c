@@ -294,7 +294,7 @@ int main(int argc, char **argv) {
             nvn_gpu_shader_release(vs);
         }
         nvn_gpu_err err = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close no-GS session");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close no-GS session");
         CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy no-GS device");
         if (!g_fail) puts("PASS no GS capability: hardware shader rejected");
         return g_fail ? 1 : 0;
@@ -328,7 +328,7 @@ int main(int argc, char **argv) {
     nvn_gpu_shader_release(triangles);
     nvn_gpu_shader_release(lines);
     nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close GS topology session");
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close GS topology session");
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy GS topology device");
     return g_fail ? 1 : 0;
 }

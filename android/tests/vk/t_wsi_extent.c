@@ -462,7 +462,7 @@ int main(int argc, char **argv) {
         const int result = single_pass_matrix();
         nvn_gpu_view_release(source); nvn_gpu_tex_release(tex);
         nvn_gpu_view_release(srgb_source); nvn_gpu_tex_release(srgb_tex);
-        GPU(nvn_gpu_close(5000000000ull, &error));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &error));
         REQUIRE(!s2a_vk_device_destroy(&device, 1));
         return result;
     }
@@ -497,7 +497,7 @@ int main(int argc, char **argv) {
     pretransform_case("mirror-identity", VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_BIT_KHR, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, 1);
     nvn_gpu_view_release(source); nvn_gpu_tex_release(tex);
     nvn_gpu_view_release(srgb_source); nvn_gpu_tex_release(srgb_tex);
-    GPU(nvn_gpu_close(5000000000ull, &error)); REQUIRE(!s2a_vk_device_destroy(&device, 1));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &error)); REQUIRE(!s2a_vk_device_destroy(&device, 1));
     printf("wsi-extent cases=%u failures=%u real_presents=%u\n", cases, failures, presented);
     printf("wsi-pixels cases=%u bad=%u\n", pixel_cases, pixel_bad);
     return failures || pixel_bad || pixel_cases != 13 ? 1 : 0;

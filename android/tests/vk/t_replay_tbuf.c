@@ -164,7 +164,7 @@ int main(int argc, char **argv) {
     }
     rp_buf_reset(); nvn_gpu_shader_release(prog.sh[0]); nvn_gpu_shader_release(prog.sh[1]); free(vsm); free(fsm);
     nvn_gpu_view_release(target_view); nvn_gpu_tex_release(output); nvn_gpu_buf_release(rb, NULL, NULL);
-    nvn_gpu_err err = {0}; CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
+    nvn_gpu_err err = {0}; CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
     printf("TBUF replay: expected 9,13,4,255 on 16 pixels, failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }
 

@@ -6,6 +6,7 @@
 //   第 2i+1 个与第 80 个起保持初值；位置输出 (0, 0, 0.5, 1)。三档：不带索引（顺序索引 0..39）、带索引（索引倒序、前面垫 2 个 u32，
 //   geometry_counts.w = 2）、负对照（同样绑好、不派发 → 客体缓冲全是初值）。本机 macOS 没有 Vulkan 驱动：只在 lavapipe 容器 / 真机跑。
 #include "nvn_backend.h"
+#include "vk_die.h"
 #include "vk_device.h"
 #include "nvn_plat_vk.h"
 #include "rp_vac.h"
@@ -147,7 +148,7 @@ int main(int argc, char **argv) {
         } else failures += run_atomic(ap, "neg_noguard", 40, 3, 0) != 1;      // 负对照：没有越界保护必多计
         nvn_gpu_shader_release(ash); free(aw);
     }
-    GPU(nvn_gpu_close(5000000000ull, &error)); REQUIRE(!s2a_vk_device_destroy(&device, 1));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &error)); REQUIRE(!s2a_vk_device_destroy(&device, 1));
     printf("vertex store split cases=%u failures=%u\n", cases, failures);
     return failures ? 1 : 0;
 }

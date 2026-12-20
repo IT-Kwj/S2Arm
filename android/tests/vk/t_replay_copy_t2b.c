@@ -148,7 +148,7 @@ int main(void) {
     memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "nvn-replay-t2b-test";
     if (!open_backend()) return 1;
     run_rgba(); run_3d(); run_bc1(); run_1d_array(); nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close: %d %s", e.rc.code, e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close: %d %s", e.rc.code, e.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("%s replay T2B: RGBA, BC1 and R32F, failures=%d\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;

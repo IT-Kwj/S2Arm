@@ -456,7 +456,7 @@ int main(int argc, char **argv) {
     rp_res_reset();
     if (shader) nvn_gpu_shader_release(shader);
     if (sampler) nvn_gpu_samp_release(sampler);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "AFBC close: %s", e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "AFBC close: %s", e.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("AFBC_RESULT failures=%d\n", g_fail);
     return g_fail != 0;

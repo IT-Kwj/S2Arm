@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 16; i++) { const uint8_t green[4] = {0,255,0,255}; const uint8_t *v = buf_cpu(rb) + 4*i;
         CHECK(!memcmp(v, green, 4), "core pixel %d got %u,%u,%u,%u", i, v[0],v[1],v[2],v[3]); }
     rp_shader_reset(); nvn_gpu_view_release(target_view); nvn_gpu_tex_release(tex); nvn_gpu_buf_release(rb, NULL, NULL);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close core session"); s2a_vk_device_destroy(&g_dev, 1);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close core session"); s2a_vk_device_destroy(&g_dev, 1);
     free(request_data); free(result_data); free(profile_data);
     printf("core Maxwell GS: 16 pixels, failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }

@@ -586,7 +586,7 @@ int main(int argc, char **argv) {
         nvn_vk_pipe_demand_stop();
         nvn_gpu_shader_release(vs1);
         nvn_gpu_shader_release(fs1);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         s2a_vk_device_destroy(&dev1, 1);
         free(vspv);
         free(fspv);
@@ -610,7 +610,7 @@ int main(int argc, char **argv) {
     nvn_vk_pipe_demand_stop();
     nvn_gpu_shader_release(vs1);
     nvn_gpu_shader_release(fs1);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     s2a_vk_device_destroy(&dev1, 1);
 
     // ---- Session 2: 重开新会话加载同一盘上 VkPipelineCache（内存表全空） ----
@@ -762,7 +762,7 @@ int main(int argc, char **argv) {
     nvn_vk_pipe_demand_stop();
     nvn_gpu_shader_release(vs2);
     nvn_gpu_shader_release(fs2);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     s2a_vk_device_destroy(&dev2, 1);
     free(vspv);
     free(fspv);

@@ -488,7 +488,7 @@ int main(int argc, char **argv) {
     nvn_gpu_buf_release(vb_high, NULL, NULL);
     nvn_gpu_buf_release(vb_low, NULL, NULL);
     nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close: %s", e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close: %s", e.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("pass-area Vulkan cases=9 failures=%d granularity_calls=%u\n", g_fail, gran_calls);
     return g_fail ? 1 : 0;

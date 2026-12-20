@@ -215,7 +215,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     cases++;failures+=bad;
     rp_pass_reset();rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);
     for(int i=0;i<2+depth;i++){nvn_gpu_view_release(views[i]);nvn_gpu_tex_release(images[i]);}
-    nvn_gpu_buf_release(readback,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+    nvn_gpu_buf_release(readback,NULL,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
 }
 int main(int argc,char **argv) {
     if(argc!=3)return 2;

@@ -220,7 +220,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
         REQUIRE(rc.code == NVN_GPU_E_ARG && strstr(err.why,"clear_rect"));
     }
     nvn_gpu_view_release(att); nvn_gpu_tex_release(image);
-    nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));
+    nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
     REQUIRE(observed_early_destroy==0);
 }
 int main(int argc,char **argv) {

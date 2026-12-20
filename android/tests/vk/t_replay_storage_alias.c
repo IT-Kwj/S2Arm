@@ -244,7 +244,7 @@ int main(int argc,char **argv) {
     volume_case_x(argv[1],"RG3D",1,0,0,1,1,0); // 同上，且贴图本身格式不能当存储、经改格式视图写
     volume_case_x(argv[1],"RGBA2D",0,1,0,1,0,1); // 写者不带图像标志、在虚拟池里（2D，格式本身可存储：只核虚拟池不挡换底）
     nvn_gpu_err e={0};
-    CHECK(OK(nvn_gpu_close(5000000000ull,&e)),"close");
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS,&e)),"close");
     s2a_vk_device_destroy(&g_dev,1);
     printf("replay storage alias failures=%d\n",g_fail);
     return g_fail!=0;

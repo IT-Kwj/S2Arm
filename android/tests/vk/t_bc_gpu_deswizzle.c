@@ -323,7 +323,7 @@ int main(int argc, char **argv) {
     }
     if (sampler) nvn_gpu_samp_release(sampler);
     if (shader) nvn_gpu_shader_release(shader);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close: %s", e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close: %s", e.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("bc-gpu-deswizzle: failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

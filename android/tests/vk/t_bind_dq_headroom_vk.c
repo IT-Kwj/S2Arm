@@ -88,7 +88,7 @@ static void open_dev_session(struct s2a_vk_device *dev) {
 }
 
 static void close_dev_session(void) {
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 static void case1_default_headroom(struct s2a_vk_device *dev) {

@@ -780,7 +780,7 @@ int main(int argc, char **argv) {
 
         run_draw_sequence("cache-step", cs_spv, cs_n);
         nvn_gpu_err ce = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "cache-step close");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "cache-step close");
         s2a_vk_device_destroy(&g_dev, 1);
         free(vs_spv); free(fa_spv); free(fb_spv); free(cs_spv);
         printf("libpack dynset cache-step (dynset=%d loaded=%d loaded_bytes=%zu persistent=%d warm=%d): failures=%d\n",
@@ -853,7 +853,7 @@ int main(int argc, char **argv) {
         nvn_gpu_view_release(g_tex_views[0]); nvn_gpu_view_release(target_view);
         nvn_gpu_tex_release(t0); nvn_gpu_tex_release(rt);
         nvn_gpu_err ce = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "diag-flip close");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "diag-flip close");
         unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
         unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;
         unsigned long long ndyn = 0, co_stc = 0, mh = 0, mm = 0, rec_ns = 0, rec_cnt = 0;
@@ -895,7 +895,7 @@ int main(int argc, char **argv) {
                 CHECK(open_backend(), "%s open", tag);
                 run_draw_sequence(tag, cs_spv, cs_n);
                 nvn_gpu_err ce = {0};
-                CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", tag);
+                CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "%s close", tag);
                 if (g_flag_ddiag) {
                     unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
                     unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;
@@ -1011,7 +1011,7 @@ int main(int argc, char **argv) {
         nvn_gpu_view_release(g_tex_views[0]); nvn_gpu_view_release(target_view);
         nvn_gpu_tex_release(t0); nvn_gpu_tex_release(rt);
         nvn_gpu_err ce = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "oom-no-mark-bad close");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "oom-no-mark-bad close");
         s2a_vk_device_destroy(&g_dev, 1);
         free(vs_spv); free(fa_spv); free(fb_spv); free(cs_spv);
         printf("libpack dynset oom-no-mark-bad: failures=%d\n", g_fail);
@@ -1037,7 +1037,7 @@ int main(int argc, char **argv) {
             uint32_t got = nvn_vk_lp_dynset_limit();
             CHECK(got == cases[i].want, "%s limit got=%u want=%u", cases[i].name, got, cases[i].want);
             nvn_gpu_err ce = {0};
-            CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", cases[i].name);
+            CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "%s close", cases[i].name);
         }
         if (argc == 3) {
             s2a_vk_device_destroy(&g_dev, 1);
@@ -1067,7 +1067,7 @@ int main(int argc, char **argv) {
                 CHECK(open_backend(), "%s open", tag);
                 run_draw_sequence(tag, cs_spv, cs_n);
                 nvn_gpu_err ce = {0};
-                CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", tag);
+                CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "%s close", tag);
                 if (g_flag_ddiag) {
                     unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
                     unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;

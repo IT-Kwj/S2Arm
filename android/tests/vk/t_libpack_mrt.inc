@@ -41,7 +41,7 @@ static int test_mrt(int compatible) {
     nvn_gpu_buf_release(pixels,NULL,NULL);
     for (int i=0;i<4;i++) { nvn_gpu_view_release(views[i]); nvn_gpu_tex_release(tex[i]); }
     rp_shader_reset();
-    CHECK(OK(nvn_gpu_close(5000000000ull,&err)),"close MRT session"); s2a_vk_device_destroy(&g_dev,1);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS,&err)),"close MRT session"); s2a_vk_device_destroy(&g_dev,1);
     if (check_slot0) printf("libpack MRT adapter: pixels=64 compiler=%d failures=%d\n", compile_calls, g_fail);
     else printf("libpack MRT compatible=%d compiler=%d integer_pixels=48 failures=%d\n",compatible,compile_calls,g_fail);
     return g_fail!=0;

@@ -2,6 +2,7 @@
 // Copyright 2026 S2Arm contributors
 #define main zero_attr_fixture_main
 #include "t_replay_zero_attr.c"
+#include "vk_die.h"
 #undef main
 
 enum { TARGET_W = 64, TARGET_H = 64, TARGET_BYTES = TARGET_W * TARGET_H * 4 };
@@ -160,7 +161,7 @@ int main(int argc, char **argv) {
     nvn_gpu_shader_release(prog.sh[1]);
     nvn_gpu_view_release(target_view);
     nvn_gpu_tex_release(tex);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(!s2a_vk_device_destroy(&dev, 1));
     printf("DRAW_CAPS failures=%u\n", failures);
     return failures != 0;

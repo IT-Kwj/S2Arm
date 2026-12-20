@@ -153,7 +153,7 @@ static void env_fini(struct cut_env *e) {
     nvn_gpu_tex_release(e->img); nvn_gpu_tex_release(e->src);
     nvn_gpu_buf_release(e->rb, NULL, NULL);
     nvn_gpu_shader_release(e->vs); nvn_gpu_shader_release(e->fs);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 // case_id: 0 = occl-cut (N=3 + M=2), 1 = occl-cut-pending (N=0 pending + M=2), 2 = occl-cut-fbcont (反馈续段槽 + 跨段切)

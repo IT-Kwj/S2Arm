@@ -260,7 +260,7 @@ int main(void) {
     nvn_gpu_view_release(v);nvn_gpu_tex_release(t);
     idle_sig_case(sf, &ticket);
     // 不 detach：close 持 g_mu，仍须收掉带中间图的面，不能递归拿锁。
-    CHECK(OK(nvn_gpu_close(5000000000ull,&e)),"close grayscale session");
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS,&e)),"close grayscale session");
     CHECK(!encoded_image && encoded_created == total_encoded && encoded_destroyed == total_encoded,
           "encoding target after close: expected %u/%u, got %u/%u",
           total_encoded, total_encoded, encoded_created, encoded_destroyed);
@@ -268,7 +268,7 @@ int main(void) {
            force_two_pass ? "0" : "default", before_easu, encoded_created, encoded_destroyed);
     CHECK(open_backend(),"reopen lifecycle session");
     c71_present();
-    CHECK(OK(nvn_gpu_close(5000000000ull,&e)),"close %s",e.why);s2a_vk_device_destroy(&g_dev,1);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS,&e)),"close %s",e.why);s2a_vk_device_destroy(&g_dev,1);
     printf("PRESENT_RESULT cases=%u pixels=%llu bad=%llu API_failures=%d\n",probe_cases,(unsigned long long)probe_pixels,(unsigned long long)probe_bad,g_fail);
     return g_fail||probe_bad?1:0;
 }

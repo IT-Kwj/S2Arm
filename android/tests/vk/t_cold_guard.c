@@ -421,7 +421,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 3; i++) nvn_gpu_shader_release(fs[i]);
     nvn_gpu_shader_release(vs);
     nvn_gpu_shader_release(cs);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(!s2a_vk_device_destroy(&dev, 1));
     printf("cold-guard failures=%u\n", bad);
     return bad != 0;

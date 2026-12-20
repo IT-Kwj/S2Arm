@@ -5,6 +5,7 @@
 #define rp_view_for dispatch_fixture_view_for
 #define rp_storage_srgb_alias dispatch_fixture_storage_srgb_alias
 #include "t_replay_dispatch_barrier.c"
+#include "vk_die.h"
 #undef rp_storage_srgb_alias
 #undef rp_view_for
 #undef main
@@ -70,6 +71,6 @@ int main(int argc, char **argv) {
     uint64_t dq_records = nvn_vk_dbg_dq_recs();
     printf("replay_spill dq=%d dq_records=%llu\n", dq_mode, (unsigned long long)dq_records);
     REQUIRE(dq_mode == 1 ? dq_records > 0 : dq_mode == 0 && dq_records == 0);
-    GPU(nvn_gpu_close(5000000000ull, &err)); REQUIRE(!s2a_vk_device_destroy(&d, 1));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)); REQUIRE(!s2a_vk_device_destroy(&d, 1));
     return bad ? 1 : 0;
 }

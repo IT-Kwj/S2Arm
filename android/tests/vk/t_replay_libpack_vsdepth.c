@@ -577,7 +577,7 @@ int main(int argc, char **argv) {
         nvn_gpu_view_release(color_view); nvn_gpu_view_release(depth_view);
         nvn_gpu_tex_release(ctex); nvn_gpu_tex_release(dtex);
         nvn_gpu_err e = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "zremap: close session");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "zremap: close session");
         s2a_vk_device_destroy(&g_dev, 1);
         free(vs_spv); free(fs_spv);
         printf("libpack zremap: failures=%d\n", g_fail);
@@ -597,7 +597,7 @@ int main(int argc, char **argv) {
         nvn_gpu_view_release(color_view); nvn_gpu_view_release(depth_view);
         nvn_gpu_tex_release(ctex); nvn_gpu_tex_release(dtex);
         nvn_gpu_err e = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close clip control session");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close clip control session");
         s2a_vk_device_destroy(&g_dev, 1);
         free(vs_spv); free(fs_spv);
         printf("libpack clip control: failures=%d\n", g_fail);
@@ -610,7 +610,7 @@ int main(int argc, char **argv) {
         nvn_gpu_tex_release(ctex); nvn_gpu_tex_release(dtex);
         rp_draw_reset(); rp_shader_reset();
         nvn_gpu_err err = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "warm depth: close session");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "warm depth: close session");
         s2a_vk_device_destroy(&g_dev, 1);
         free(vs_spv); free(fs_spv);
         return g_fail ? 1 : 0;
@@ -649,7 +649,7 @@ int main(int argc, char **argv) {
         CHECK(f == 0.5f, "vs-only depth %d got %g want 0.5", i, (double)f); }
     nvn_gpu_buf_release(rbc, NULL, NULL); nvn_gpu_buf_release(rbd, NULL, NULL);
     nvn_gpu_view_release(color_view); nvn_gpu_view_release(depth_view); nvn_gpu_tex_release(ctex); nvn_gpu_tex_release(dtex);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
     free(vs_spv); free(fs_spv);
     printf("libpack vs-only depth: failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }

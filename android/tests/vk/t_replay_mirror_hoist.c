@@ -274,7 +274,7 @@ int main(int argc, char **argv) {
 
     if (alias) {
         test_aligned_aliases();
-        CHECK(OK(nvn_gpu_close(5000000000ull, &test_err)), "backend close failed: %s", test_err.why);
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &test_err)), "backend close failed: %s", test_err.why);
         CHECK(!s2a_vk_device_destroy(&g_dev, 1), "device destroy failed");
         return g_fail ? 1 : 0;
     }
@@ -350,7 +350,7 @@ int main(int argc, char **argv) {
     nvn_be_pool_del(guest);
     nvn_dirty_remove_range(guest);
     free(guest);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &test_err)), "backend close failed: %s", test_err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &test_err)), "backend close failed: %s", test_err.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "device destroy failed");
     return g_fail ? 1 : 0;
 }

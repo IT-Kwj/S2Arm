@@ -301,7 +301,7 @@ int main(int argc, char **argv) {
         const int dq = getenv("S2A_TEST_NVK_DQ") != NULL;
         const unsigned long long records = nvn_vk_dbg_dq_recs();
         CHECK((records != 0) == dq, "ASTC scratch DQ=%d records=%llu", dq, records);
-        if (!OK(nvn_gpu_close(5000000000ull, &err))) {
+        if (!OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err))) {
             fprintf(stderr, "ASTC scratch close: %s\n", err.why);
             return 2;
         }
