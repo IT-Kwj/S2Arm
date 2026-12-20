@@ -652,7 +652,7 @@ static void wt_bucket(int k, uint64_t ns) { int b = ns < 1000 ? 0 : ns < 10000 ?
 static _Atomic int g_t_hostwakes; int s2a_test_host_wakes(void) { return atomic_load(&g_t_hostwakes); }
 void (*s2a_test_wake_pending)(void);   // 状态改完、宿主唤醒还没发的那一小段
 void (*s2a_test_wake_sent)(void);      // 宿主唤醒已发、发的一方还没从调用里出来的那一小段
-void s2a_test_wl_cap(uint64_t ns);
+uint64_t s2a_test_wl_cap(uint64_t ns);
 void s2a_test_stop_flag(void) { extern int (*s2a_test_boundary(void))(void); g_stop_boundary = s2a_test_boundary(); atomic_store(&g_session_stop, 1); }
 int s2a_test_exited(uint32_t h);
 #endif
@@ -4304,7 +4304,7 @@ void *s2a_thread_tlr(void) { thr_t *t = thread_current_or_null(); return t ? t->
 #ifdef S2A_UNIT_TEST
 // t_thread ⑨：线程此刻持有的虚拟核（-1 = 未持有；句柄无效 -2）
 int s2a_test_blocked(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = t && t->wkind; pthread_mutex_unlock(&G); return b; }   // 该线程此刻在等待队列里（已阻塞）
-void s2a_test_wl_cap(uint64_t ns) { g_wl_cap_ns = ns; }
+uint64_t s2a_test_wl_cap(uint64_t ns) { const uint64_t o = g_wl_cap_ns; g_wl_cap_ns = ns; return o; }   // 回原值：单测改完要放回去
 uint64_t s2a_test_wl_capped(void) { return atomic_load(&g_wl_capped); }
 int s2a_test_exited(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = !t || t->exited; pthread_mutex_unlock(&G); return b; }
 int s2a_test_held_core(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int c = t ? t->held_core - 1 : -2; pthread_mutex_unlock(&G); return c; }
