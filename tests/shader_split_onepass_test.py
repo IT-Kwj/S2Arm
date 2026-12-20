@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="s2a-ss1p-") as d:
     os.environ["DM_GAME"] = str(prof)
     prog = Path(d) / "progress.tsv"; os.environ["S2A_PROGRESS"] = str(prog)
     import shader_split as ss, romfs_list
-    ss.CHUNK = 1 << 20
+    ss.CHUNK = ss.onepass.CHUNK = 1 << 20   # one_pass 读的是共用模块 tools/onepass.py 的 CHUNK
     N = 3 * ss.CHUNK + 777
     data = bytearray(N)
     data[ss.CHUNK - 3:ss.CHUNK + 5] = b"BNSH\0\0\0\0"      # 跨第一、二块边界
@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix="s2a-ss1p-") as d:
         try: return int(Path('/proc/self/statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE')
         except OSError: return int(__import__('subprocess').run(['ps', '-o', 'rss=', '-p', str(os.getpid())], capture_output=True, text=True).stdout) * 1024
     if True:
-        ss.CHUNK = 8 << 20; big = Path(d) / "huge.bin"; blk = b"\x5a" * (1 << 20)
+        ss.CHUNK = ss.onepass.CHUNK = 8 << 20; big = Path(d) / "huge.bin"; blk = b"\x5a" * (1 << 20)
         with big.open("wb") as w:
             for _ in range(256): w.write(blk)
         hm = ss.map_big(str(big))
