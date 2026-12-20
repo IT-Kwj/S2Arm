@@ -125,7 +125,8 @@ public final class PackPayload {
     /**
      * 出包 guest 进程的变量（PackEnv 给的 PATH / HOME / TMPDIR / 跳板变量之外）。每个都有本仓的读取点：
      * pack/targets/android/package.py 的设备端白名单（PERL5LIB / S2A_PY / S2A_PYTHON / S2A_NX_UNPACK /
-     * S2A_ANDROID_ENGINE / S2A_MEM_* / S2A_ROOTS_LEAN / DSX_LIB / S2A_PREBUILT_TOOLS）、pack/oneclick/oneclick.sh（S2A_PY、
+     * S2A_ANDROID_ENGINE / S2A_MEM_* / S2A_ROOTS_LEAN / DSX_LIB / S2A_PREBUILT_TOOLS / S2A_ANDROID_FETCH_BANNER）、
+     * package.py 进程里 pack/banner_fetch.py 取商店横图要的 SSL_CERT_FILE、pack/oneclick/oneclick.sh（S2A_PY、
      * 读取器 apphost 要 DOTNET_ROOT、有 S2A_PREBUILT_TOOLS + S2A_NX_UNPACK 就不找 SDK）、pack/roots.sh（设备端设 S2A_ROOTS_LEAN=1）、
      * tools/cores.sh 与 dsh Build.cs（S2A_MEM_TOTAL_GB / S2A_MEM_AVAIL_MB 覆盖）、payload-tools/fix_globalization.py
      * （rootfs 没有 ICU）、pack/jobs/core.py（作业进程 PYTHONUNBUFFERED=1，逐行出进度）。
@@ -153,6 +154,10 @@ public final class PackPayload {
         v.put("S2A_ANDROID_ENGINE", new File(s2a(), "Binaries/Android/engine").getPath());
         v.put("DSX_LIB", new File(prepare(), "dsh_vklib/libdsx.so").getPath());
         v.put("S2A_ROOTS_LEAN", "1");
+        // 手机出包补取商店横图（#3151 第 3 项）：guest 不 chroot，Python 默认找的是安卓的 /etc/ssl/certs（没有这个文件），
+        //   把 CA 包指到环境包 rootfs 自带的那份，pack/banner_fetch.py 的 HTTPS 才验得了证书
+        v.put("S2A_ANDROID_FETCH_BANNER", "1");
+        v.put("SSL_CERT_FILE", new File(rf, "etc/ssl/certs/ca-certificates.crt").getPath());
         v.put("S2A_MEM_TOTAL_GB", Long.toString(memTotalGb));
         v.put("S2A_MEM_AVAIL_MB", Long.toString(memAvailMb));
         v.put("S2A_NCPU", Integer.toString(Math.max(1, Math.min(cores, MAX_LANES))));
