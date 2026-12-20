@@ -716,10 +716,6 @@ static int rw_readable(uintptr_t a) {   // a 这一刻可读；信号里调
     }
     return 0;
 }
-static int rw_in_range(uintptr_t a) {   // a 在某个现存跟踪范围里；信号里调
-    for (int i = 0, n = atomic_load(&g_nr); i < n; i++) { range_t *c = rg(i); if (live_at(i) && a >= c->base && a < c->end) return 1; }
-    return 0;
-}
 // 把第 lo..hi 页按协议认领后改保护：arm = 1 设 PROT_NONE，2 设只读（写陷阱），0 按认领到的状态恢复。连续同状态的页一次 mprotect，再把状态还回去
 static int rw_protect(range_t *r, uintptr_t lo, uintptr_t hi, int arm) {
     for (uintptr_t k = lo; k <= hi; ) {
