@@ -262,7 +262,7 @@ static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program
     struct s2a_jv bindings;
     if (!s2a_jv_obj_find(content, "bindings", &bindings) && s2a_jv_is_array(bindings)) {
         int rc = parse_binding_list(bindings, v2, out->stage, out->bindings, &out->binding_count, FD_MAX_BINDINGS,
-                                    "program", "support 1 + 3x(18+16+64+16)", why, why_size);
+                                    "program", "support 1 + 3x(18+32+64+16)", why, why_size);
         if (rc) return rc;
     }
 
@@ -318,7 +318,7 @@ static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *s
             // 少绑一个资源（错阴影 / 缺贴图），没有红行，是这类问题里最难查的一种。
             // 守卫必须放在取 dst 之前——`dst = &list[count]` 在 count==cap 时已经越界，
             // 紧随其后的 memset 会改写结构体里 binding_count 本身（复现过：17 条 → count 变 1）。
-            // FD_MAX_BINDINGS 现在是 producer 合同上限（support 1 + vs/fs/gs 各 18+16+64+16 = 343）：
+            // FD_MAX_BINDINGS 现在是 producer 合同上限（support 1 + vs/fs/gs 各 18+32+64+16 = 391）：
             // 越过它就是结果损坏/合同被违反，不是“再把数组调大”能掩盖的事。
             char msg[224];
             snprintf(msg, sizeof msg,
@@ -629,14 +629,14 @@ static int parse_vertex_compute(struct s2a_jv vcs, int v2, struct fd_program *ou
         return fail(why, why_size, "vertexCompute vertexBufferTextureBinding is not an unsigned integer, overlaps the index buffer texture or runs past 0..63");
     // 号的范围：vb_info 不能占 support 的 0 号，三个都在单阶段描述符上限内（FD_STAGE_MAX_*）；每顶点输出按 32 位字、不超过合同上限
     if (!vc->info_binding || vc->info_binding > FD_STAGE_MAX_UNIFORMS) return fail(why, why_size, "vertexCompute vertexInfoBinding outside 1..18");
-    if (vc->output_binding >= FD_STAGE_MAX_STORAGE) return fail(why, why_size, "vertexCompute vertexOutputBinding outside 0..15");
+    if (vc->output_binding >= FD_STAGE_MAX_STORAGE) return fail(why, why_size, "vertexCompute vertexOutputBinding outside 0..31");
     if (vc->index_binding >= FD_STAGE_MAX_TEXTURES) return fail(why, why_size, "vertexCompute indexBufferTextureBinding outside 0..63");
     if (!vc->output_bytes || (vc->output_bytes & 3u) || vc->output_bytes > FD_VC_MAX_OUTPUT_BYTES)
         return fail(why, why_size, "vertexCompute outputBytesPerVertex is zero, not word aligned or over 1024");
     if (s2a_jv_obj_find(vcs, "bindings", &bindings) || !s2a_jv_is_array(bindings)) return fail(why, why_size, "vertexCompute bindings are missing");
     struct fd_stage stages[FD_MAX_STAGES]; memset(stages, 0, sizeof stages); stages[0] = vc->stage;   // 贴图 / 图像按计算版 SPIR-V 证明（借用，不另占）
     int rc = parse_binding_list(bindings, v2, stages, vc->bindings, &vc->binding_count, FD_VC_MAX_BINDINGS,
-                                "vertexCompute", "support 1 + 18+16+64+16", why, why_size);
+                                "vertexCompute", "support 1 + 18+32+64+16", why, why_size);
     if (rc) return rc;
     vc->stage.spirv_bytes = stages[0].spirv_bytes;   // 池表哨兵在借用的副本上就地降成逻辑寻址（同一块缓冲），长度会变：写回
     const uint32_t reserved[3][2] = { {0, vc->info_binding}, {1, vc->output_binding}, {2, vc->index_binding} };

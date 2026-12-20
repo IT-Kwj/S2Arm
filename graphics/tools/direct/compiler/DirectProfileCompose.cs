@@ -22,8 +22,10 @@ namespace S2A.DirectCompiler
         private const string ClosureCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+:";
 
         // 首版执行层的固定 descriptor 上限（与后端的 pipeline layout 同源）。
+        // 存储缓冲：翻译器 ResourceManager 每阶段最多 32 个槽（NVN 存储缓冲表 16 + 计算阶段的 UBO 指针表 16），
+        //   首版把上限写成 16 会把后半张表（以及整池标记 / 共享内存溢出缓冲）一起挡成 RESOURCE_LIMIT。
         private const uint MaxUniformBuffersPerStage = 18;
-        private const uint MaxStorageBuffersPerStage = 16;
+        private const uint MaxStorageBuffersPerStage = 32;
         private const uint MaxTexturesPerStage = 64;
         private const uint MaxImagesPerStage = 16;
 

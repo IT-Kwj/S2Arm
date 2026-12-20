@@ -4,9 +4,9 @@
 // 不解析、不报错——同一份程序少绑一个资源，画面上只表现为错阴影/缺贴图，没有红行，最难查。
 //
 // 上限的由来：旧 cap=16 是数组随手定的，与合同无关——8E Wonder 一份合法程序就有 17 条（op=26
-// 拒画 → SIGABRT）。新 cap=229 = producer 合同上限：DirectShaderCompiler 图形程序固定 vs+fs
-// 两阶段，每阶段至多 18 uniform + 16 storage + 64 texture + 16 image，再加 1 条全程序共享的
-// support binding：1 + 2×(18+16+64+16) = 229。越过它就是结果损坏，继续准确失败。
+// 拒画 → SIGABRT）。cap=391 = producer 合同上限：DirectShaderCompiler 图形程序固定 vs+fs+gs
+// 三阶段，每阶段至多 18 uniform + 32 storage + 64 texture + 16 image，再加 1 条全程序共享的
+// support binding：1 + 3×(18+32+64+16) = 391。越过它就是结果损坏，继续准确失败。
 //
 // 用法：nvn_vk_program_binding_cap_test <cap|truncate>；退出 0 = 该 case 通过。
 #include <stdio.h>
@@ -105,7 +105,7 @@ static int case_cap(void) {
 
     rc = parse_graphics(FD_MAX_BINDINGS + 1, &count, why, sizeof why);
     printf("  graphics %d bindings（上限+1）: rc=%d count=%d why=%s\n", FD_MAX_BINDINGS + 1, rc, count, rc ? why : "-");
-    if (rc == 0 || !strstr(why, "refusing to drop bindings") || !strstr(why, "cap is 343")) bad = 1;
+    if (rc == 0 || !strstr(why, "refusing to drop bindings") || !strstr(why, "cap is 391")) bad = 1;
 
     rc = parse_compute(65, &count, why, sizeof why);
     printf("  compute 65 bindings（旧常量 64 已不是判据）: rc=%d count=%d why=%s\n", rc, count, rc ? why : "-");
