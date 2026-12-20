@@ -354,7 +354,9 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
         // 4：整池数组（v2 结果：贴图池 8448 项 + 采样器池 1280 项，#1594 片 8）；5：同样 8448 项但不带 pool 的普通数组（计算侧仍不接，ARRAY_UNSUPPORTED）；
         // 6：带 pool 但池长只有 1（形状不对，整份拒，走 compute_program_parse_failed 而不是 ARRAY_UNSUPPORTED）
         // 7：贴图字在游戏常量缓冲里的常量采样器（uboSlot 2 / uboOffset 160 / 池下标 260，#1594 片 10）；
-        // 8：同一个计算程序三项（两个 UBO 形态 + 一个 c2 形态 slot 100 / 池下标 259）；9：UBO 形态但没有 constSampler（组合句柄：TEXU + SAMPU 读同一字）
+        // 8：同一个计算程序三项（两个 UBO 形态 + 一个 c2 形态 slot 100 / 池下标 259）；9：UBO 形态但没有 constSampler（平铺组合句柄：TEXU + SAMPU 读同一字）；
+        // 10：同 9 的 uboHandle 对象 + sampler{source:"ubo"} 写法（分离句柄的 D-H78E 结果，真机计算着色器给这一种）；
+        // 11：poolMark（编译器插的整池已读标记，无客体来源，按 PMARK 自持缓冲）
         const char *bindings = fake_cs_success == 4 ?
             "[{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":0,\"count\":8448,\"pool\":\"texture\"},"
             "{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":1,\"count\":1280,\"pool\":\"sampler\"}]" :
@@ -370,9 +372,15 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
             "{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":2,\"slot\":100,\"count\":1,\"constSampler\":259}]" :
             fake_cs_success == 9 ?
             "[{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":0,\"count\":1,\"uboSlot\":2,\"uboOffset\":160}]" :
+            fake_cs_success == 10 ?
+            "[{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":0,\"count\":1,"
+            "\"uboHandle\":{\"slot\":2,\"offset\":160,\"pair\":{\"slot\":3,\"offset\":164,\"sid\":false}},"
+            "\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":2,\"offset\":160,\"pair\":{\"slot\":3,\"offset\":164,\"sid\":false}}}}]" :
+            fake_cs_success == 11 ?
+            "[{\"stage\":\"cs\",\"kind\":\"poolMark\",\"set\":1,\"binding\":0,\"count\":1}]" :
             "[{\"stage\":\"cs\",\"kind\":\"storage\",\"set\":1,\"binding\":0,\"count\":1,\"rw\":true,\"cbSlot\":0,\"cbOffset\":784,\"nvnSlot\":0},"
             "{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":0,\"slot\":72,\"count\":1}]";
-        const int ver = fake_cs_success >= 4 ? 2 : 1;   // 4..9 是 v2 结果（pool / constSampler 字段只在 v2 里有合同）
+        const int ver = fake_cs_success >= 4 ? 2 : 1;   // 4..11 是 v2 结果（pool / constSampler / 分离句柄字段只在 v2 里有合同）
         char result[8192];
         int n = snprintf(result, sizeof result, "{\"schema\":\"s2a-direct-program-v%d\",\"content\":{\"contract\":\"s2a-direct-program-content-v%d\",\"kind\":\"compute\",\"hasUnalignedStorageBuffer\":false,\"c0Reads\":[],\"supportReads\":[],\"supportLayout\":{\"requiredSize\":16},\"stages\":[{\"stage\":\"cs\",\"spirv\":\"%s\"}],\"bindings\":%s}}", ver, ver, code, bindings);
         CHECK(n > 0 && (size_t)n < sizeof result, "compute result fixture fits");
@@ -2743,9 +2751,11 @@ static void compute_pool_test(void) {
 //   src_reg2 = 0（usrc 表下标）、只给计算阶段；程序 usrc 表一项：贴图字 {UBO 2, +160}、采样器 SAMPI + 池下标 260 + samp_pool = 1；着色器装载 1 次，没有解析失败记账。
 //   8：同一个计算程序三项（两个 UBO 形态 + 一个 c2 形态 slot 100 / 池下标 259）→ UBO 两项 src_reg2 = 0 / 1、usrc 两项各取各的（UBO 3 +164 / 池下标 262），
 //   c2 形态仍是 NVN_RB_TEX（贴图槽 133，src_reg2 = 标记位 | 259），不进 usrc 表。
-//   9：UBO 形态但没有 constSampler（组合句柄在游戏 UBO 里，计算侧不接）→ 整份拒，走 compute_program_parse_failed，不装载。
+//   9：UBO 形态但没有 constSampler（平铺组合句柄在游戏 UBO 里：TEXU + SAMPU 读同一字）；
+//   10：同 9 的 uboHandle 对象 + sampler{source:"ubo"} 写法（真机 Switch 2 计算着色器结果；贴图字与采样器字各有 pair）；
+//   11：poolMark（kind 5，无客体来源，布局 PMARK 自持缓冲）。
 static void compute_ubo_const_sampler_test(void) {
-    for (int mode = 7; mode <= 9; ++mode) {
+    for (int mode = 7; mode <= 11; ++mode) {
         rp_state_reset(); rp_shader_reset(); nvn_unimpl_reset(); source(); bind_pools(100); separate_fixture = 1; last_red[0] = 0;
         fake_cs_success = mode; cs_loads = 0;
         const struct rp_prog *p = NULL;
@@ -2776,7 +2786,7 @@ static void compute_ubo_const_sampler_test(void) {
                 CHECK(c->src_kind == NVN_RB_TEX && c->src_reg == 133 && c->src_reg2 == (uint16_t)(NVN_GPU_SAMP2_CONST | 259u),
                       "the c2 constant sampler entry of the same program stays a plain TEX entry (not in the usrc table)");
             }
-        } else {
+        } else if (mode == 9) {
             CHECK(rc == 0 && p && p->is_compute && p->nent[0] == 1 && cs_loads == 1 &&
                   nvn_unimpl_count("shader", "compute_program_parse_failed") == 0,
                   "compute UBO combined handle fixture loads with one layout entry (rc=%d loads=%d red=%s)", rc, cs_loads, last_red);
@@ -2788,6 +2798,30 @@ static void compute_ubo_const_sampler_test(void) {
                 CHECK(p->nusrc == 1 && p->usrc[0].tex.reg == 2 && p->usrc[0].tex.off == 160 && !p->usrc[0].tex.sid &&
                       p->usrc[0].samp_kind == NVN_RB_SAMPU && p->usrc[0].samp.reg == 2 && p->usrc[0].samp.off == 160,
                       "compute combined UBO usrc reads texture and sampler from the same word (SAMPU)");
+            }
+        } else if (mode == 10) {
+            CHECK(rc == 0 && p && p->is_compute && p->nent[0] == 1 && cs_loads == 1 &&
+                  nvn_unimpl_count("shader", "compute_program_parse_failed") == 0,
+                  "compute uboHandle+sampler UBO object fixture loads with one layout entry (rc=%d loads=%d red=%s)", rc, cs_loads, last_red);
+            if (rc == 0 && p && p->nent[0] == 1) {
+                const nvn_gpu_layout_ent *t = &p->ent[0][0];
+                CHECK(t->src_kind == NVN_RB_TEXU && t->cls == NVN_GPU_RES_TEX_SAMP && t->count == 1 && t->src_reg == 2 && t->src_off == 160 &&
+                      t->src_reg2 == 0 && t->stages == (1u << NVN_GPU_SH_CS),
+                      "compute uboHandle object maps to TEXU + usrc[0]");
+                CHECK(p->nusrc == 1 && p->usrc[0].tex.reg == 2 && p->usrc[0].tex.off == 160 && p->usrc[0].tex.pair == 1 &&
+                      p->usrc[0].tex.pair_reg == 3 && p->usrc[0].tex.pair_off == 164 && !p->usrc[0].tex.pair_sid &&
+                      p->usrc[0].samp_kind == NVN_RB_SAMPU && p->usrc[0].samp.reg == 2 && p->usrc[0].samp.off == 160 &&
+                      p->usrc[0].samp.pair == 1 && p->usrc[0].samp.pair_reg == 3 && p->usrc[0].samp.pair_off == 164 && !p->usrc[0].samp.pair_sid,
+                      "compute uboHandle object usrc keeps text word, sampler word and both pairs (SAMPU)");
+            }
+        } else {
+            CHECK(rc == 0 && p && p->is_compute && p->nent[0] == 1 && cs_loads == 1 &&
+                  nvn_unimpl_count("shader", "compute_program_parse_failed") == 0,
+                  "compute poolMark fixture loads with one layout entry (rc=%d loads=%d red=%s)", rc, cs_loads, last_red);
+            if (rc == 0 && p && p->nent[0] == 1) {
+                const nvn_gpu_layout_ent *t = &p->ent[0][0];
+                CHECK(t->src_kind == NVN_RB_PMARK && t->cls == NVN_GPU_RES_SSBO && t->count == 1 && t->stages == (1u << NVN_GPU_SH_CS) &&
+                      t->access == NVN_GPU_ACC_R, "compute poolMark maps to PMARK read-only SSBO entry");
             }
         }
     }

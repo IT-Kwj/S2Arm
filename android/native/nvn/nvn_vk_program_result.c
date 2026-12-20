@@ -1041,7 +1041,13 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
             struct s2a_jv tmp;
             const int has_samp_key = !s2a_jv_obj_find(b, "samp_slot", &tmp);
             const int has_ubo_flat = !s2a_jv_obj_find(b, "uboSlot", &tmp) || !s2a_jv_obj_find(b, "uboOffset", &tmp);
-            if (dst->kind == 2 && !has_csamp && !has_samp_key && has_ubo_flat) {
+            // 游戏 UBO 里的贴图句柄：平铺写法（uboSlot/uboOffset，可带 constSampler 由 compute_const_sampler 核）或
+            //   uboHandle 对象写法（D-H78E 分离句柄，另带 sampler 对象；同图形阶段 ubo_texture_parse）。实际 Switch 2 计算着色器
+            //   给的是后者，之前没调 ubo_texture_parse，整份被「no reflected guest slot」拒、每帧计算派发全跳过。
+            const int has_ubo_handle = !s2a_jv_obj_find(b, "uboHandle", &tmp);
+            const int has_sampler = !s2a_jv_obj_find(b, "sampler", &tmp);
+            //   对象写法只接带 sampler 的采样贴图（编译器对 buffer-texture 不写 sampler，那种组合仍按未接拒）。
+            if (dst->kind == 2 && !has_csamp && !has_samp_key && (has_ubo_flat || (has_ubo_handle && has_sampler))) {
                 if (ubo_texture_parse(b, dst, why, why_size)) CS_FAIL("compute texture ubo source is invalid");
             }
             const int c2_array = dst->kind == 2 && !dst->tex_ubo && !has_csamp && !has_samp_key && dst->slot == 0 && count_v > 1;
@@ -1049,7 +1055,8 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
                 CS_FAIL("compute descriptor arrays are unsupported");
             if (!has_pool && dst->kind == 2 && !has_csamp && (dst->tex_ubo || c2_array)) dst->count = (uint16_t)count_v;
         }
-        if (!dst->is_support && dst->kind != 1 && dst->kind != 4 && dst->slot < 0 && !csamp_ubo && !dst->tex_ubo) {
+        // poolMark（kind 5）是编译器 S2APoolReadMark 插的整池已读标记缓冲：没有客体来源（回放绑自持的那块），同 spill。
+        if (!dst->is_support && dst->kind != 1 && dst->kind != 4 && dst->kind != 5 && dst->slot < 0 && !csamp_ubo && !dst->tex_ubo) {
             struct s2a_jv tmp;
             char message[240];
             snprintf(message, sizeof message,
