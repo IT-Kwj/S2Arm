@@ -102,7 +102,7 @@ class DirectTargetOptional(JobCase):
         with patch.object(self.c, "diagnostic") as diag:
             ipa.base_pipelines_note(self.c, root, [dict(gpuArch="applegpu_g19p", os=27, model="A20"), dict(gpuArch="applegpu_g18p", os=26, model="A19")], 0, "default", win=True)
             self.assertEqual([x.args[0] for x in diag.call_args_list],
-                             ["这次没带上 iOS 27 的随包管线：这台电脑的 Metal 开发工具版本不支持",
+                             ["这次没带上 iOS 27 的随包管线：这台电脑的 Metal 开发工具还不支持这个系统版本，这些设备首次进游戏时会现编画面、卡一会儿；要完整的随包管线，请用 Mac 或 Linux 出包",
                               "随包管线按常见机型出了：iOS 26: A19；你的设备不在其中的话，首次遇到的画面会现编"])
         (root / ".stage_direct_cpso.count").unlink()
         with patch.object(self.c, "diagnostic") as diag:   # Mac 上要的都出了：不说
@@ -147,7 +147,7 @@ class DirectTargetOptional(JobCase):
         with patch.object(self.c, "diagnostic") as diag:
             ipa.base_pipelines_note(self.c, root, tg, 0, "paired", win=True)
             self.assertEqual([x.args[0] for x in diag.call_args_list],
-                             ["这次没带上 iOS 27 的随包管线：这台电脑的 Metal 开发工具版本不支持", "这次没带上 iOS 26 的随包管线：出包时没编成"])
+                             ["这次没带上 iOS 27 的随包管线：这台电脑的 Metal 开发工具还不支持这个系统版本，这些设备首次进游戏时会现编画面、卡一会儿；要完整的随包管线，请用 Mac 或 Linux 出包", "这次没带上 iOS 26 的随包管线：出包时没编成"])
         for v in ("ios27", "ios26"): (d / f"pipelines.{v}/pabc.mtl4archive").write_bytes(b"x")
         cnt.write_text("pipelines.ios27\t23\t23\npipelines.ios26\t坏\n")
         with patch.object(self.c, "diagnostic") as diag:   # 出全的、读不出的：不说
