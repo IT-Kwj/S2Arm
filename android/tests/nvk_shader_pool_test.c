@@ -132,7 +132,9 @@ const char *nvn_plat_dir(int which) {
     return which == NVN_PLAT_DIR_CACHE ? (o ? o : getenv("S2A_PW_TEST_DIR")) : NULL;
 }
 static int fixture_warm_nowindow, fixture_warm_capture, fixture_no_libpack;
+static int fixture_no_disk_cache;   // 只关程序盘缓存（句柄坐标缓存不看这个开关）
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "no_disk_cache") && fixture_no_disk_cache) return 1;
     if (!strcmp(name, "nvk_prog_warm_fast") && fixture_note_off) return 0;
     if (!strcmp(name, "nvk_prog_canon_key") && fixture_canon_off) return 0;
     if (!strcmp(name, "nvk_hitch_log") && fixture_canon_hitch) return 1;
@@ -2406,10 +2408,13 @@ static void graphics_ubo_len_learn_test(void) {
 // 学到的句柄坐标跨局落盘（<direct-cache>/ubo-handles-v2.bin）要原样带回双槽分离的打包坐标：handle 用到第 28 位、cbufSlot 用到第 16 位，
 //   旧格式（16 位字号 + 8 位槽号）存不下。第一局：报缺 → 学 → 当场重编（2 次编译）并落盘；换局清表后：
 //   第一份请求就带这份坐标（1 次编译）。期望值来自打包规则本身，不跑被测实现就算得出。
+//   程序盘缓存在本用例里关掉：第一局编好的程序会异步写进同一目录（s2a_program_cache_store_async），写完得早，
+//   第二局就直接读盘取到程序、一次都不编（calls=0），这条断言看不到请求而时红时绿（12-19 门禁 shader-modes 先红后绿）。
 static void graphics_ubo_sep_cache_test(void) {
     char dir[] = "/tmp/s2a-ubo-cache-XXXXXX";
     if (!mkdtemp(dir)) { CHECK(0, "ubo cache: temp dir"); return; }
     setenv("S2A_DIRECT_CACHE_DIR", dir, 1);
+    fixture_no_disk_cache = 1;
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     uint8_t keys[2][8]; for (unsigned st = 0; st < 2; st++) gs_source(st, 0, keys[st]);
     memset(&gs_program, 0, sizeof gs_program); gs_program.magic = MAGIC('P','R','O','G');
@@ -2436,7 +2441,7 @@ static void graphics_ubo_sep_cache_test(void) {
     rp_shader_reset(); compiler_calls = 0; captured[0] = 0;   // 换局：内存表清空、落盘的那份下一次种回来
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1 && strstr(captured, pat),
           "ubo cache: session 2 carries the packed coordinate from disk in its first request (calls=%d)", compiler_calls);
-    unsetenv("S2A_DIRECT_CACHE_DIR"); unlink(path); rmdir(dir);
+    unsetenv("S2A_DIRECT_CACHE_DIR"); unlink(path); rmdir(dir); fixture_no_disk_cache = 0;
     fake_ubo_sep_missing = 0; fake_gs_success = 0; fake_gs_result_mode = 0; separate_fixture = 0; fake_reg_changes = 1;
     memset(&rp_S.ubo[1][0], 0, sizeof rp_S.ubo[1][0]); memset(&rp_S.ubo[1][1], 0, sizeof rp_S.ubo[1][1]);
     rp_shader_reset(); rp_state_reset();
