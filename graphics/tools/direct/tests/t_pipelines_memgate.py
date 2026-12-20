@@ -8,6 +8,9 @@
 #   ④ 实测超估值回写：估值由底数定的那份实测 900 → 底数抬到 900；由系数定的那份（0.5 MB 位码、估 起步系数 / 2）实测 3000 → 系数抬到 6000；
 #      回写 <缓存>/mem_fit.json，同一缓存新开的放行读到 900 / 6000；文件里已有更高的值不被压低；
 #   ⑤ run_tt 量到子孙进程：假工具（shell）起一个写满 300 MB 的子进程、等它退出 → 本线程峰值 ≥ 250 MB（进程本身只有几 MB）；
+#   ⑦ 不越过排在前面、还开不了编的大份（直接问放行判定，不靠线程时序）：预算 1000，在编 480，依次排队 小A、大B（估 600）、小C：
+#      此刻只放 A（C 若只给排头 A 留位，480+160+160 ≤ 1000 会越过 B）；A 开编后在编 640 → 都不放；在编 320 → 放 B；B 开编后在编 760 → 放 C
+#      （③ 偶发红就是这个：负载高时几份同时编完，B 后面的小份越过 B，大的开编前开过编的小份到 37）
 #   ⑥ 超时被整组杀的那份（上限改 1 秒、假工具睡 30 秒）→ 退 124、峰值记「量不到」（None），不拿它几 MB 的自身常驻去校估值。
 import os, sys, tempfile, threading, time, json
 from pathlib import Path
@@ -103,6 +106,16 @@ with tempfile.TemporaryDirectory() as d:
     cs.TT_TIMEOUT = 1
     rc, _ = cs.run_tt([str(slow), 'x', str(d / 'slow.mtl4-json'), '-o', 'out'], dict(os.environ), d / 'slow.log')
     ck(f'⑥ 超时：退出 {rc}（期望 124）、峰值 {cs._PEAK.mb}（期望 None）', rc == 124 and cs._PEAK.mb is None)
+
+g = cs.MemGate('base', budget=1000)   # 直接摆状态问放行判定：不靠线程唤醒先后（Linux 上唤醒按等待先后、几乎碰不到越位，Mac 高负载才露）
+A, B, C = [160.0], [600.0], [160.0]
+def at(used, live, q):
+    g.used, g.live, g.queue = used, live, list(q)
+    return ''.join(n for n, x in zip('ABC', (A, B, C)) if any(y is x for y in q) and g._ok(x, x[0]))
+r1 = at(480, 3, (A, B, C)); r2 = at(640, 4, (B, C)); r3 = at(320, 2, (B, C)); r4 = at(760, 2, (C,))
+g.used, g.live, g.queue = 0.0, 0, []
+ck(f'⑦ 不越过排在前面的大份：此刻可开编 在编480排A大B小C→{r1 or "无"}（期望 A）、在编640排B小C→{r2 or "无"}（期望 无）、'
+   f'在编320排B小C→{r3 or "无"}（期望 B）、在编760排C→{r4 or "无"}（期望 C）', (r1, r2, r3, r4) == ('A', '', 'B', 'C'))
 
 print(f't_pipelines_memgate：{n} 项，失败 {fail}')
 sys.exit(1 if fail else 0)

@@ -412,11 +412,18 @@ class MemGate:
         return max(self.floor, self.k * nbytes / 1048576)
 
     def _ok(self, me, e):
+        """按排队先后放行：排在前面、此刻放得下的先开编；放不下的给它留出位置（取前面最大的一份，封顶预算），后面的只能在留位之外开编。
+        只给排头留位时，排头是小份、第二位是大份，后面的小份会越过大份（负载高时几份同时编完尤甚），大份被拖到很后面"""
         if not self.live:
             return self.queue[0] is me
-        if self.queue[0] is me:
-            return self.used + e <= self.budget
-        return self.used + e + min(self.queue[0][0], self.budget) <= self.budget
+        res = 0.0
+        for x in self.queue:
+            if x is me:
+                return self.used + e + res <= self.budget
+            if self.used + x[0] + res <= self.budget:
+                return False   # 前面有放得下的：它先开编，开完 notify_all 再轮到这里
+            res = max(res, min(x[0], self.budget))
+        return False
 
     def run(self, nbytes, fn):
         """估值放得下才调 fn()（里面跑 metal-tt）；编完按本线程量到的峰值校估值"""
