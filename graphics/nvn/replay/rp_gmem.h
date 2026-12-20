@@ -16,7 +16,7 @@ struct gm_piece {
 };
 struct gm_slot {
     nvn_gpu_buf buf;
-    uint64_t capacity, used, fence, sub, epoch, dirty, cpu_gen, buf_gen, mapping;
+    uint64_t capacity, used, fence, sub, epoch, dirty, cpu_gen, buf_gen, mapping, wmark;   // wmark：上次同步完的写入记号（rp_write_mark，只给计数用）
     int count, unarmed;
     struct gm_piece *pieces;
 };
@@ -114,9 +114,31 @@ static struct gm_slot *gm_take(void) {
     return free_slot;
 }
 
+// 计数（只读，不改行为）：一片为什么被整片重拷。各原因独立计（一次拷可同时有多个原因）；
+// 「只因全局代号」= 首次 / 未布防 / 映射变 / 脏页 / 区间写都不成立，单凭 rp_cpu_write_gen 或 rp_buf_epoch 变了就整片重拷。每 5 秒一行。
+enum { GMS_CALL, GMS_EVAL, GMS_COPY, GMS_COPY_B, GMS_FIRST, GMS_UNARMED, GMS_MAP, GMS_CPUGEN, GMS_GEN, GMS_DIRTY, GMS_TOUCH,
+       GMS_GLOBAL, GMS_GLOBAL_B, GMS_GPU, GMS_GPU_B, GMS_N };
+static uint64_t gms[GMS_N], gms_at;
+static void gms_flush(void) {
+    const uint64_t now = rp_fu_now();
+    if (!gms_at) { gms_at = now; return; }
+    if (now - gms_at < 5000000000ull) return;
+    char b[400];
+    snprintf(b, sizeof b, "池表同步 %.1f 秒：调用 %llu 次、看片 %llu 次、整片重拷 %llu 次 %.1f MB（首次 %llu 未布防 %llu 映射变 %llu CPU写代号 %llu 缓冲代号 %llu 脏页 %llu 区间写 %llu）；"
+             "其中只因全局代号 %llu 次 %.1f MB；GPU 在途拷 %llu 次 %.1f MB", (double)(now - gms_at) / 1e9,
+             (unsigned long long)gms[GMS_CALL], (unsigned long long)gms[GMS_EVAL], (unsigned long long)gms[GMS_COPY], (double)gms[GMS_COPY_B] / 1048576.0,
+             (unsigned long long)gms[GMS_FIRST], (unsigned long long)gms[GMS_UNARMED], (unsigned long long)gms[GMS_MAP], (unsigned long long)gms[GMS_CPUGEN],
+             (unsigned long long)gms[GMS_GEN], (unsigned long long)gms[GMS_DIRTY], (unsigned long long)gms[GMS_TOUCH],
+             (unsigned long long)gms[GMS_GLOBAL], (double)gms[GMS_GLOBAL_B] / 1048576.0, (unsigned long long)gms[GMS_GPU], (double)gms[GMS_GPU_B] / 1048576.0);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b);
+    memset(gms, 0, sizeof gms); gms_at = now;
+}
+
 static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
     uint64_t dirty = nvn_dirty_now(), mapping = nvn_dirty_mapping_generation();
     uint64_t gen = rp_buf_epoch(), cpu_gen = rp_cpu_write_gen;
+    const uint64_t wmark = rp_write_mark();
+    gms[GMS_CALL]++; gms_flush();
     if (!first && !s->unarmed && dirty == s->dirty && mapping == s->mapping && gen == s->buf_gen &&
         cpu_gen == s->cpu_gen && !nvn_dirty_tracking_unreliable()) return NULL;
     int unarmed = 0;
@@ -130,13 +152,22 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
         if (rp_buf_gpu_pending(a, size)) {
             if (!first && !v->unarmed && gen == s->buf_gen && cpu_gen == s->cpu_gen && mapping == s->mapping &&
                 !nvn_dirty_since(src, size, s->dirty)) continue;
+            gms[GMS_GPU]++; gms[GMS_GPU_B] += size;
             nvn_gpu_buf buf; uint64_t off;
             rp_pass_flush(c);
             if (!rp_buf_resolve(c, a, size, &buf, &off) || (off & 3)) return "pool_map_gpu_unresolved";
             nvn_gpu_copy_buf(c, buf, off, s->buf, v->offset, size);
             v->unarmed = 0;   // 镜像的登记和回写会推进 rp_buf_epoch，落地后再从 CPU 取数。
-        } else if (first || v->unarmed || mapping != s->mapping || cpu_gen != s->cpu_gen ||
+        } else if ((++gms[GMS_EVAL], first) || v->unarmed || mapping != s->mapping || cpu_gen != s->cpu_gen ||
                    gen != s->buf_gen || nvn_dirty_since(src, size, s->dirty)) {
+            {   // 计数：各原因独立判一遍（脏页与区间写在非首次时才有意义）
+                const int dg = !first && nvn_dirty_since(src, size, s->dirty), tw = !first && s->wmark && rp_write_touched(s->wmark, a, size);
+                const int loc = first || v->unarmed || mapping != s->mapping || dg || tw;
+                gms[GMS_COPY]++; gms[GMS_COPY_B] += size;
+                gms[GMS_FIRST] += first != 0; gms[GMS_UNARMED] += v->unarmed != 0; gms[GMS_MAP] += mapping != s->mapping;
+                gms[GMS_CPUGEN] += cpu_gen != s->cpu_gen; gms[GMS_GEN] += gen != s->buf_gen; gms[GMS_DIRTY] += dg; gms[GMS_TOUCH] += tw;
+                if (!loc) { gms[GMS_GLOBAL]++; gms[GMS_GLOBAL_B] += size; }
+            }
             // 只有重新保护过的页才保证后续写入推进脏页代号。未跟踪、并发解保护或缺少钩子时，
             // 下一笔仍需取新快照，不能因为全局代号没变就复用这一片。
             v->unarmed = !nvn_dirty_protect_armed || !nvn_dirty_protect_armed(src, (size_t)size);
@@ -153,7 +184,7 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
             free(tmp);
         }
     }
-    s->unarmed = unarmed; s->dirty = dirty; s->mapping = mapping; s->buf_gen = gen; s->cpu_gen = cpu_gen;
+    s->unarmed = unarmed; s->dirty = dirty; s->mapping = mapping; s->buf_gen = gen; s->cpu_gen = cpu_gen; s->wmark = wmark;
     return NULL;
 }
 
