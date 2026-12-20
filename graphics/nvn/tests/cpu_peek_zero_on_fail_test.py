@@ -60,10 +60,12 @@ if r:
     ck(f"① 整段可读：返回 1、dst = 源（读到 {r.get('1')}）", r.get("1") == (1, 1))
     ck(f"② 整段不可访问：返回 0、dst 全 0（读到 {r.get('2')}）", r.get("2") == (0, 1))
     ck(f"③ 后半不可访问：返回 0、dst 全 0（读到 {r.get('3')}）", r.get("3") == (0, 1))
+print("【负对照开始】", flush=True)
 mut, n = re.subn(r"if \(!ok\) memset\(dst, 0, bytes\);", "", src)
 ck("负对照变异体生成（去掉失败清零）", n == 1)
 if n == 1:
     m = run(mut)
     ck(f"④ 负对照：去掉失败清零后 ② 判红（变异体读到 {m and m.get('2')}）", m is not None and m.get("2") != (0, 1))
+print("【负对照结束】", flush=True)
 print("全部通过" if not bad else f"有 {bad} 项红")
 sys.exit(1 if bad else 0)

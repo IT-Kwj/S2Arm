@@ -80,11 +80,13 @@ r = run(body) if body else None
 ck("编译并跑起", r is not None)
 if r:
     for k, w in WANT.items(): ck(f"{k}：期望「{w}」读到「{r.get(k)}」", r.get(k) == w)
+print("【负对照开始】", flush=True)
 m1, n1 = re.subn(r"\n        prev->fence = s->fence;", "", body or "")
 r1 = run(m1) if n1 == 1 else None
 ck(f"⑥ 负对照一：删栅栏延长 → fence 红（变异体读到「{r1 and r1.get('fence')}」）", r1 is not None and r1.get("fence") != WANT["fence"])
 m2, n2 = re.subn(r"if \(rl && rs \+ rl == pv->offset && rd \+ rl == v->offset\)", "if (0)", body or "")
 r2 = run(m2) if n2 == 1 else None
 ck(f"⑥ 负对照二：恒不并段 → cp 红（变异体读到「{r2 and r2.get('cp')}」）", r2 is not None and r2.get("cp") != WANT["cp"])
+print("【负对照结束】", flush=True)
 print("全部通过" if not bad else f"有 {bad} 项红")
 sys.exit(1 if bad else 0)

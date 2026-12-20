@@ -87,6 +87,7 @@ ck("编译并跑起", r is not None)
 if r:
     for k, w in WANT.items(): ck(f"例 {k}：期望「{w}」读到「{r.get(k)}」", r.get(k) == w)
 e = structure(src); ck("⑦ 结构：" + ("；".join(e) if e else "整片不看全局代号、含不可靠回退、先布防后读、GPU 在途分支判据不变"), not e)
+print("【负对照开始】", flush=True)
 mf, n = re.subn(r"rhi\[nr\] = d \? hi : lo;", "rhi[nr] = hi;", f or "")
 ck("负对照一生成", n == 1)
 mr = run(mf) if n == 1 else None
@@ -95,5 +96,6 @@ arm_line = "            v->unarmed = !nvn_dirty_protect_armed || !nvn_dirty_prot
 ms = src.replace(arm_line, "", 1)
 ms = ms.replace("                if (why) return why;\n            }\n        }\n    }\n", "                if (why) return why;\n            }\n" + arm_line + "        }\n    }\n", 1)
 ck(f"⑧ 负对照二：布防挪到拷贝之后 → ⑦ 红", ms != src and bool(structure(ms)))
+print("【负对照结束】", flush=True)
 print("全部通过" if not bad else f"有 {bad} 项红")
 sys.exit(1 if bad else 0)
