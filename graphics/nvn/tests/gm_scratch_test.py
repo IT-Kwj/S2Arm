@@ -63,8 +63,10 @@ for name in ("gm_copy_run", "gm_prepare"):
     ck(f"③ {name} 里 malloc 只有 gm_ranges 一次性分配", bool(b) and all("gm_ranges = malloc" in l for l in b.splitlines() if re.search(r"\bmalloc\(", l)))
 rs = fn("gm_reset")
 ck("③ gm_reset 释放 gm_ranges / gm_tmp 并清容量", all(x in rs for x in ("free(gm_ranges)", "free(gm_tmp)", "gm_tmp_cap = 0")))
+print("【负对照开始】", flush=True)
 m, n = re.subn(r"if \(n > gm_tmp_cap\)", "if (1)", body)
 r2 = run(m) if n == 1 else None
 ck(f"④ 负对照：恒 realloc → re 红（变异体读到「{r2 and r2.get('re')}」）", r2 is not None and r2.get("re") != WANT["re"])
+print("【负对照结束】", flush=True)
 print("全部通过" if not bad else f"有 {bad} 项红")
 sys.exit(1 if bad else 0)
