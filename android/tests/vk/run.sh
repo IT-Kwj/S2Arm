@@ -1303,6 +1303,10 @@ if ! grep -q "C697f 3D BC 按切片号上传：已核对" "$out/log"; then
     echo "【红】没跑到 C697f（缓冲 → 3D BC 现解贴图按切片号上传）" >&2
     exit 1
 fi
+if ! grep -q "C697g 3D BC CPU 上传按切片号：已核对" "$out/log"; then
+    echo "【红】没跑到 C697g（CPU 字节 → 3D BC 现解贴图按切片号上传）" >&2
+    exit 1
+fi
 if ! grep -q "C206 段内已引用句柄备忘：重复引用只记一次 / release 之后再用照样报错且报错的不进备忘 / 无关 release 作废备忘 / 归还次数对得上 / 新段不继承旧段的备忘 / 并发无竞争，缺省与对照两档已核对" "$out/log"; then
     echo "【红】没跑到 C206（段内已引用句柄备忘：重复引用只记一次、release 之后再用照样报错且报错的不进备忘、无关 release 作废备忘、归还次数对得上、新段不继承旧段的备忘、并发无竞争）" >&2
     exit 1
