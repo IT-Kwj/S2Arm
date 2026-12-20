@@ -2407,6 +2407,34 @@ static void c697f_bc_3d_slice_from_buf(void) {
     printf("C697f 3D BC 按切片号上传：已核对\n");
 }
 
+// C697g：CPU 字节 → 3D BC 现解贴图（nvn_gpu_tex_upload），同样按 NVN 的写法把切片号放在 layer 里（#3345：32×32×32、layers 1 的 BC 贴图
+//   按 layer 1 从 CPU 上传）。期望：提交成功；回读压缩影子，第 1 切片是传进去的 32 字节，第 0 切片没被写到、仍是全零。
+//   修前这条入口没有 C697f 那样把 layer 改成切片号，按数组层判「层越界」，commit 报 E_ARG（真机上之后整局上不了屏）。
+static void c697g_bc_3d_slice_host_upload(void) {
+    static const uint8_t blue[32] = {0x1f,0,0x1f,0,0,0,0,0, 0x1f,0,0x1f,0,0,0,0,0, 0x1f,0,0x1f,0,0,0,0,0, 0x1f,0,0x1f,0,0,0,0,0};
+    nvn_gpu_tex_desc td = {0}; td.d.target = NVN_TEXTURE_TARGET_3D; td.d.format = NVN_FORMAT_RGBA_DXT1;
+    td.d.width = td.d.height = 8; td.d.depth = 2; td.d.levels = 1; td.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD;
+    nvn_gpu_tex bc = NULL; nvn_gpu_err e = {0}; nvn_gpu_rc rc = nvn_gpu_tex_create(&td, &bc, &e);
+    CHECK(OK(rc) && bc, "C697g 建 3D 图：%d %s", rc.code, e.why); if (!bc) return;
+    nvn_gpu_buf s0 = make_buf(32, NVN_GPU_MEM_SHARED, NULL), s1 = make_buf(32, NVN_GPU_MEM_SHARED, NULL);
+    if (!s0 || !s1) { nvn_gpu_tex_release(bc); return; }
+    memset(buf_cpu(s0), 0xEE, 32); memset(buf_cpu(s1), 0xEE, 32);
+    NVNcopyRegion whole = {0, 0, 0, 8, 8, 1};
+    nvn_gpu_cmd c = begin_cmd();
+    nvn_gpu_tex_upload(c, bc, 0, 1, &whole, blue, 16, 32);
+    nvn_gpu_copy_tex_buf(c, bc, 0, 0, &whole, s0, 0, 16, 32);
+    nvn_gpu_copy_tex_buf(c, bc, 0, 1, &whole, s1, 0, 16, 32);
+    rc = nvn_gpu_cmd_commit(c, 91, on_done, NULL, &e); CHECK(OK(rc), "C697g CPU → 3D BC 第 1 切片应接受：%d %s", rc.code, e.why);
+    CHECK(OK(nvn_gpu_fence_wait(91, 5000000000ull, &e)), "C697g wait：%s", e.why);
+    if (OK(rc)) {
+        static const uint8_t zero[32] = {0};
+        CHECK(memcmp(buf_cpu(s1), blue, 32) == 0, "C697g 第 1 切片回读不是传进去的字节（首字节 %02x）", buf_cpu(s1)[0]);
+        CHECK(memcmp(buf_cpu(s0), zero, 32) == 0, "C697g 第 0 切片被写到了（首字节 %02x）", buf_cpu(s0)[0]);
+    }
+    nvn_gpu_tex_release(bc); nvn_gpu_buf_release(s0, NULL, NULL); nvn_gpu_buf_release(s1, NULL, NULL);
+    printf("C697g 3D BC CPU 上传按切片号：已核对\n");
+}
+
 // C194：8×8 立方体的一级 mip 是 4×4，两个面分别为纯蓝、纯绿。
 static void c194_bc_cube_mips(void) {
     static const uint8_t blue[8] = {0x1f,0,0x1f,0,0,0,0,0};
@@ -13455,6 +13483,7 @@ int main(int argc, char **argv) {
       c192_bc_order();
       c194_bc_cube_mips();
       c697f_bc_3d_slice_from_buf();        // 现解路径：3D 贴图 layer 当切片
+      c697g_bc_3d_slice_host_upload();     // 同上，CPU 字节上传入口（#3345）
       c697e_bc_small_mip_block_region(1);   // 现解路径（Mali 走这条）
       nvn_gpu_err e72; CHECK(OK(nvn_gpu_close(5000000000ull, &e72)), "C72 compute close：%d %s", e72.rc.code, e72.why);
       if (!open_backend()) return 1;

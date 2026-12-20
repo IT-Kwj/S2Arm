@@ -15622,6 +15622,22 @@ static void stg_headroom_prewarm(void) {
         nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m);
     }
 }
+// 写进 3D 现解（BC）贴图：NVN 把切片号放在 layer 里（与直拷同一口径，#697 Mali：32×32×32、layers 1 的 BC 贴图按 layer 1 进来）。
+//   改写成区域里的 zoffset、layer 归 0，r 指向 r3；不是 3D 原样返回。切片越界报错返回 0。
+//   缓冲 → 贴图（copy_buf_tex_impl）与 CPU 字节上传（nvn_gpu_tex_upload）两条入口都经这里：原先只有前一条改写，
+//   后一条照旧按数组层判「层越界」，那一段提交失败、时间线进失败终态，之后一帧都上不了屏（#3345）。
+static int bc_3d_layer_as_slice(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_tex_s *t, uint32_t *layer,
+                                const NVNcopyRegion **r, NVNcopyRegion *r3) {
+    if (t->target != NVN_TEXTURE_TARGET_3D) return 1;
+    if (*layer >= t->depth) { set_sticky(c, NVN_GPU_E_ARG, "3D 贴图 slice %u 越界（depth=%u）", *layer, t->depth); return 0; }
+    memset(r3, 0, sizeof *r3);
+    if (*r) *r3 = **r;
+    if (r3->depth <= 0) r3->depth = 1;
+    r3->zoffset = (int)*layer;
+    *r = r3; *layer = 0;
+    return 1;
+}
+
 static void copy_buf_tex_impl(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, uint64_t row_bytes, uint64_t image_bytes,
                               nvn_gpu_tex th, uint32_t level, uint32_t layer, const NVNcopyRegion *r, int face, int source_ready) {
     const int depth_f32 = face == COPY_FACE_DEPTH_F32, stencil = face == COPY_FACE_STENCIL;
@@ -15637,14 +15653,7 @@ static void copy_buf_tex_impl(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, uint
         if (c->tb_active) tex_batch_flush(c);
         if (!b) { set_sticky(c, NVN_GPU_E_ARG, "缓冲为空"); return; }
         NVNcopyRegion r3;
-        if (t->target == NVN_TEXTURE_TARGET_3D) {   // 与下面直拷同一口径：3D 贴图的 layer 是切片号（#697 Mali：32×32×32 的 BC 贴图按 layer 1 进来被判「层越界」）
-            if (layer >= t->depth) { set_sticky(c, NVN_GPU_E_ARG, "3D 贴图 slice %u 越界（depth=%u）", layer, t->depth); return; }
-            memset(&r3, 0, sizeof r3);
-            if (r) r3 = *r;
-            if (r3.depth <= 0) r3.depth = 1;
-            r3.zoffset = (int)layer;
-            r = &r3; layer = 0;
-        }
+        if (!bc_3d_layer_as_slice(c, t, &layer, &r, &r3)) return;
         bc_copy_from_buf(c, t, level, layer, r, b, off, row_bytes, image_bytes);
         return;
     }
@@ -16887,7 +16896,16 @@ void nvn_gpu_tex_upload(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32_t
     if (!src) { set_sticky(c, NVN_GPU_E_ARG, "tex_upload src 为空"); return; }
     struct nvn_gpu_tex_s *t = th;
     if (!t) { set_sticky(c, NVN_GPU_E_ARG, "tex_upload 贴图为空"); return; }
-    if (t->bc_decoded) { if (c->desw_n) desw_batch_flush(c); if (c->tb_active) tex_batch_flush(c); bc_upload(c, t, level, layer, r, src, row_bytes, image_bytes); return; }
+    if (t->bc_decoded) {
+        if (c->desw_n) desw_batch_flush(c);
+        if (c->tb_active) tex_batch_flush(c);
+        // 只在 layer 非 0 时改写：layer 0 照旧按区域（NULL = 整个体积；初次上传 rp_res 按 layer 0 + 整深区域一次传完），
+        //   逐片写（rp_buf：区域深 1、片号在 layer）才按片号落到 zoffset
+        NVNcopyRegion r3;
+        if (layer && !bc_3d_layer_as_slice(c, t, &layer, &r, &r3)) return;
+        bc_upload(c, t, level, layer, r, src, row_bytes, image_bytes);
+        return;
+    }
     if (c->bcb_active) bc_batch_flush(c);
     int ebpp = 0;
     int expand = nvn_fmt_expand_target(t->nvn_format, NULL, &ebpp);
