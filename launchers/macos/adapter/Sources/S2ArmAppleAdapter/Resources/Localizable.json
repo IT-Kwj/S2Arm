@@ -9848,6 +9848,18 @@
   "en": "\"{0}\" is empty, skipped"
  },
  {
+  "source": "「{0}」带的代码补丁（exefs）这里不收，只导入资源替换（romfs）",
+  "en": "\"{0}\" also has code patches (exefs); they are not imported here, only the asset replacement (romfs)"
+ },
+ {
+  "source": "没找到资源替换（romfs/）",
+  "en": "No asset replacement (romfs/) found"
+ },
+ {
+  "source": "「{0}」只带代码补丁（exefs），这里不收",
+  "en": "\"{0}\" only has code patches (exefs); not imported here"
+ },
+ {
   "source": "「{0}」带 {0} 份代码补丁：重新打包这款（或 S 级优化升级）后生效",
   "en": "\"{0}\" includes {0} code patch(es): they take effect after you re-pack this game (or run the S-grade upgrade)"
  },

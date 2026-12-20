@@ -74,6 +74,38 @@ class ModsTests(unittest.TestCase):
         self.assertEqual([(m["name"], m["files"], m["code"]) for m in mods.listing(self.c, self.game)], [("Colors - Blue", 1, 1), ("Colors - Red", 1, 0)])
         self.assertEqual((self.t / "lib" / GID / "mods" / "Colors - Blue" / "exefs" / "1.pchtxt").read_bytes(), b"@nsobid-00")
 
+    def test_import_into_home_without_code(self):
+        # 不经桌面游戏文件夹约定、直接给 mods/（鸿蒙 App 内 cli.py mods 用）；code=False（这一端出包不编 mod 代码补丁）：
+        #   Blue 带 romfs + pchtxt → 只收 romfs、exefs/ 不落盘、报「带的代码补丁这里不收」；Fps 只有 pchtxt → 不收、报「只带代码补丁」；
+        #   列表 / 关掉 / 删掉按同一个目录走。整包只有代码补丁 → 报错（一份都没导入）
+        home = self.t / "phone" / "mods"
+        src = self.tree({f"{GID}/Blue/romfs/x.bin": b"12", f"{GID}/Blue/exefs/1.pchtxt": b"@nsobid-00", f"{GID}/Fps/exefs/2.pchtxt": b"@nsobid-01"}, "Pack")
+        r = mods.import_into(home, GID.lower(), [str(src)], self.t / "priv", code=False)
+        self.assertEqual(r["imported"], ["Pack - Blue"])
+        self.assertIn("「Pack - Blue」带的代码补丁（exefs）这里不收，只导入资源替换（romfs）", r["notes"])
+        self.assertIn("「Pack - Fps」只带代码补丁（exefs），这里不收", r["notes"])
+        self.assertFalse((home / "Pack - Blue" / "exefs").exists())
+        self.assertFalse((home / "Pack - Fps").exists())
+        self.assertEqual(mods.listing_at(home), [{"name": "Pack - Blue", "enabled": True, "files": 1, "bytes": 2, "code": 0}])
+        mods.set_enabled_at(home, {"Pack - Blue": False})
+        self.assertEqual([(m["name"], m["enabled"]) for m in mods.listing_at(home)], [("Pack - Blue", False)])
+        self.assertTrue((home / ".off-Pack - Blue" / "romfs" / "x.bin").is_file())
+        mods.remove_at(home, ["Pack - Blue"])
+        self.assertEqual(mods.listing_at(home), [])
+        # names：经文件描述符交来的路径（/proc/self/fd/<n> 这种没有意义的名字），起名与报错按玩家看到的名字
+        z = self.zip({f"atmosphere/contents/{GID}/romfs/a.bin": b"A"}, "17")
+        self.assertEqual(mods.import_into(home, GID, [str(z)], self.t / "priv", code=False, names=["HD 贴图 v2.zip"])["imported"], ["HD 贴图 v2"])
+        bad = self.t / "18"; bad.write_bytes(b"not a zip")
+        with self.assertRaises(Failure) as e:
+            mods.import_into(home, GID, [str(bad)], self.t / "priv", code=False, names=["贴图.7z"])
+        self.assertIn("：贴图.7z", str(e.exception))
+        mods.remove_at(home, ["HD 贴图 v2"])
+        fps = self.tree({f"{GID}/Fps/exefs/2.pchtxt": b"@nsobid-01"}, "OnlyCode")
+        with self.assertRaises(Failure) as e:
+            mods.import_into(home, GID, [str(fps)], self.t / "priv", code=False)
+        self.assertIn("只带代码补丁", str(e.exception))
+        self.assertEqual(list(home.iterdir()), [])   # 什么都没留下（含 .importing- 半成品）
+
     def test_code_only_mod_index_and_digest(self):
         # 只带代码补丁的 mod（60 帧 / 去黑边这类）：exefs/ 与 exefs_patches/<名>/ 都收进 mods/<名>/exefs；README 等别的文件不收。
         # code_index：开着、关着的都进索引（运行时按文件夹在不在开关），路径 = <mod 名>/<文件>；code_digest：内容变才变，开关不变，没有代码补丁 = "-"
