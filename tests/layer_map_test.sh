@@ -13,7 +13,8 @@ H=$(cd "$(dirname "$0")/.." && pwd); M=$H/tools/layer_map.py; T=$(mktemp -d); ba
 trap 'rm -rf "$T"' EXIT
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 o1=$(python3 "$M" check "$H" 2>&1); r1=$?
-ck "① 真仓库全覆盖（${o1##*$'\n'}）" '[ $r1 = 0 ]'
+d1=$(printf '%s\n' "$o1" | grep -a '【红】' | head -3 | tr '\n' ' ')   # 红时把点名到目录 / 文件 / 表的明细带进「不通」行：入车预检只摘「不通」行，只给计数看不出缺哪个文件
+ck "① 真仓库全覆盖（${o1##*$'\n'}）${d1:+：${d1}}" '[ $r1 = 0 ]'
 f() { python3 "$M" which "$1" | cut -f4; }
 w="$(f graphics/nvn/gfx/nvn/x.c) $(f graphics/nvn/gfx/vk/x.m) $(f graphics/nvn/host_adapt.m) $(f runtime/src/host_main.c) $(f runtime/src/loader.c) $(f android/native/nvn/x.c) $(f android/native/plat_android.c) $(f android/app/x.java) $(f pack/ipa.sh) $(f pack/stage_direct.sh) $(f compat/patches/x.patch) $(f docs/x.md)"
 ck "② 最长前缀：${w}" '[ "$w" = "共用层 Metal档 Metal档 终端壳 共用层 直连Vulkan 直连Vulkan 安卓自己 终端壳 共用层 按补丁分类 工具与文档" ]'
