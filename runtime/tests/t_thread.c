@@ -1129,17 +1129,21 @@ static void wp_cases(void) {
     CHECK(early == 99 && src >= 0 && ok == 1 && s2a_test_host_wakes() == b + 1, "插队 存快照：唤醒没发时不判齐 期望 99 → %d；冻结成功 期望 ≥0 → %d；解冻后对方醒 期望 1 → %d；宿主唤醒 期望 1 → %d", early, src, ok, s2a_test_host_wakes() - b);
 #endif
     // 唤醒已发、发的一方还没从宿主调用里出来：对方醒了也不许先回游戏；发完立刻放行。上限只防万一：发的一方一直不出来，对方到点自己走
-    g_case = "先后保证"; { extern void (*s2a_test_wake_sent)(void); void s2a_test_wl_cap(uint64_t); s2a_test_wl_cap(60000000000ull);
+    //   上限改完要放回原值（12-20）：原先 2 ms 留给了后面「插队」两例，满载机器上一次正常的慢出来就被记成「等满上限」判红
+    g_case = "先后保证"; { extern void (*s2a_test_wake_sent)(void); uint64_t s2a_test_wl_cap(uint64_t); const uint64_t cap0 = s2a_test_wl_cap(60000000000ull);
         h = wp_start(1, 1, w, 0); (void)h; ok = wp_until(wp_ret, 1, 10000); CHECK(ok == 1, "先后保证 不插队：对方醒来 期望 1 → %d", ok);
         s2a_test_wake_sent = wp_hook; h = wp_start(1, 1, w, 0); CHECK(wait_flag(&g_wp_in, WAIT_LONG), "先后保证：发信号方没停在「已发、没出来」那一小段里");
         usleep(100000); int held = wp_ret(), bl = s2a_test_blocked(w[0]); atomic_store(&g_wp_go, 1); ok = wp_until(wp_ret, 1, 10000);
         CHECK(held == 0 && !bl && ok == 1, "先后保证：发的一方没出来时对方已醒（还在等 期望 0 → %d）但没回游戏 期望 0 → %d；出来后回游戏 期望 1 → %d", bl, held, ok);
         s2a_test_wl_cap(2000000); h = wp_start(1, 1, w, 0); CHECK(wait_flag(&g_wp_in, WAIT_LONG), "先后保证：第二次没停住"); ok = wp_until(wp_ret, 1, 10000);
-        CHECK(ok == 1 && !atomic_load(&g_wp_go), "先后保证 上限：发的一方一直不出来，对方到点自己回游戏 期望 1 → %d", ok); s2a_test_wake_sent = NULL; atomic_store(&g_wp_go, 1); for (int i = 0; i < 10000 && !s2a_test_exited(h); i++) usleep(1000); }
+        CHECK(ok == 1 && !atomic_load(&g_wp_go), "先后保证 上限：发的一方一直不出来，对方到点自己回游戏 期望 1 → %d", ok); s2a_test_wake_sent = NULL; atomic_store(&g_wp_go, 1); for (int i = 0; i < 10000 && !s2a_test_exited(h); i++) usleep(1000);
+        s2a_test_wl_cap(cap0); }
     g_case = "插队 连发两次"; h = wp_start(2, 2, w, 0); ok = wp_until(wp_ret, 2, 10000); CHECK(ok == 2, "插队 连发两次：醒来 期望 2 → %d", ok);
     g_case = "插队 一次叫醒多个"; h = wp_start(3, 7, w, 0); ok = wp_until(wp_ret, 7, 10000); CHECK(ok == 7 && !g_wp_mu, "插队 条件键一次叫醒 7 个：醒来 期望 7 → %d，锁字 期望 0 → %#x", ok, g_wp_mu);
     h = wp_start(4, 7, w, 1); b = s2a_test_host_wakes(); atomic_store(&g_wp_go, 1); ok = wp_until(wp_ret, 7, 10000); CHECK(ok == 7 && s2a_test_host_wakes() - b == 4, "插队 地址一次叫醒 7 个：醒来 期望 7 → %d，其中攒着发的 期望 %d → %d", ok, 4, s2a_test_host_wakes() - b);
     s2a_test_wake_pending = NULL;
+    { uint64_t s2a_test_wl_cap(uint64_t); const uint64_t now = s2a_test_wl_cap(1000000000ull); s2a_test_wl_cap(now);
+      CHECK(now == 1000000000ull, "插队前 回游戏前等的上限已放回缺省 期望 1000000000 ns → %llu ns", (unsigned long long)now); }
     g_case = "插队 来回一万次"; { extern void wp_pingpong(int *, int *); uint64_t s2a_test_wl_capped(void); uint64_t c0 = s2a_test_wl_capped(); int x = 0, y = 0; wp_pingpong(&x, &y); int c = (int)(s2a_test_wl_capped() - c0);
         CHECK(x == 10000 && y == 10000 && !c, "插队 两条线程用条件键来回一万次：期望 10000 10000 → %d %d；等满上限 期望 0 → %d", x, y, c);
         g_case = "插队 互相叫醒"; extern void wp_mutual(int *, int *); c0 = s2a_test_wl_capped(); wp_mutual(&x, &y); c = (int)(s2a_test_wl_capped() - c0);
