@@ -781,6 +781,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             AggregateType swizzledResultType = texOp.GetVectorType(componentType);
 
             SpvInstruction texel = context.ImageRead(context.TypeVector(imageComponentType, 4), image, pCoords, ImageOperandsMask.MaskNone);
+            if (texOp.Format == TextureFormat.Bgra8Unorm)
+            {
+                texel = SwapRedBlue(context, texel, componentType);
+            }
             SpvInstruction result = GetSwizzledResult(context, texel, swizzledResultType, texOp.Index);
 
             return new OperationResult(componentType, result);
@@ -864,6 +868,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
 
             SpvInstruction texel = context.CompositeConstruct(context.TypeVector(context.GetType(componentType), ComponentsCount), cElems);
+            if (texOp.Format == TextureFormat.Bgra8Unorm)
+            {
+                texel = SwapRedBlue(context, texel, componentType);
+            }
 
             context.ImageWrite(image, pCoords, texel, ImageOperandsMask.MaskNone);
 
@@ -2108,6 +2116,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             IoDefinition ioDefinition = new(StorageKind.Input, ioVariable);
 
             return context.Load(context.GetType(varType), context.Inputs[ioDefinition]);
+        }
+
+        // S2A：BGRA8 家族存储图像按 RGBA8 视图访问时通道顺序互换（读回后 / 写入前各一次 R/B）。
+        private static SpvInstruction SwapRedBlue(CodeGenContext context, SpvInstruction vector, AggregateType componentType)
+        {
+            SpvLiteralInteger[] components = [2, 1, 0, 3];
+            return context.VectorShuffle(context.TypeVector(context.GetType(componentType), 4), vector, vector, components);
         }
 
         private static SpvInstruction GetSwizzledResult(CodeGenContext context, SpvInstruction vector, AggregateType swizzledResultType, int mask)

@@ -769,3 +769,4 @@
 20261218-2232-save-meta-orphan-sweep.patch
 20261218-1417-shader-u64-atomic.patch
 20261220-1158-ampere-warp-host-width.patch
+20261220-2254-bgra-storage-view.patch

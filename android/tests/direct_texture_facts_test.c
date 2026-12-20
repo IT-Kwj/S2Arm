@@ -1,5 +1,5 @@
 // F4.2B 宿主回归：NVN 纹理格式/目标 → 编译器 TextureFormat/SamplerType 的映射。
-// 非 buffer 目标：BC / sRGB / 深度出 "Unknown"，表外整数及 UI2F / I2F 拒绝，避免误当浮点。
+// 非 buffer 目标：BC / 非 BGRA8 的 sRGB / 深度出 "Unknown"，BGRA8 家族出 Bgra8Unorm；表外整数及 UI2F / I2F 拒绝，避免误当浮点。
 #include <stdio.h>
 #include <string.h>
 
@@ -77,7 +77,16 @@ int main(void) {
           "depth: format Unknown");
     CHECK(s2a_nvn_texture_fact(NVN_FORMAT_DEPTH32F_STENCIL8, NVN_TEXTURE_TARGET_2D, 1, &f, why, sizeof why) == 0 && !strcmp(f.format, "Unknown"),
           "depth-stencil: format Unknown");
-    { uint16_t ix = 0; CHECK(s2a_nvn_texture_format_index("Unknown", &ix) == 0 && ix == (uint16_t)(n - 1), "Unknown has an identity index, last in the table (earlier indices unchanged)"); }
+    { uint16_t ix = 0; CHECK(s2a_nvn_texture_format_index("Unknown", &ix) == 0 && ix == 39, "Unknown keeps its stable identity index 39 (earlier indices unchanged)"); }
+    CHECK(s2a_nvn_texture_fact(NVN_FORMAT_BGRA8, NVN_TEXTURE_TARGET_2D, 1, &f, why, sizeof why) == 0 &&
+          !strcmp(f.format, "Bgra8Unorm") && f.normalized == 1, "BGRA8 reports the storage-view format Bgra8Unorm");
+    CHECK(s2a_nvn_texture_fact(NVN_FORMAT_BGRX8, NVN_TEXTURE_TARGET_2D, 1, &f, why, sizeof why) == 0 &&
+          !strcmp(f.format, "Bgra8Unorm"), "BGRX8 shares the BGRA8 family format");
+    CHECK(s2a_nvn_texture_fact(NVN_FORMAT_BGRA8_SRGB, NVN_TEXTURE_TARGET_2D, 1, &f, why, sizeof why) == 0 &&
+          !strcmp(f.format, "Bgra8Unorm"), "BGRA8_SRGB shares the BGRA8 family format");
+    CHECK(s2a_nvn_texture_fact(NVN_FORMAT_BGRX8_SRGB, NVN_TEXTURE_TARGET_2D, 1, &f, why, sizeof why) == 0 &&
+          !strcmp(f.format, "Bgra8Unorm"), "BGRX8_SRGB shares the BGRA8 family format");
+    { uint16_t ix = 0; CHECK(s2a_nvn_texture_format_index("Bgra8Unorm", &ix) == 0 && ix == 40, "Bgra8Unorm is appended after Unknown (new identity index)"); }
     CHECK(s2a_nvn_texture_fact(NVN_FORMAT_RGBA8, NVN_TEXTURE_TARGET_BUFFER, 1, &f, why, sizeof why) != 0,
           "existing runtime producer rejects buffer until execution is connected");
     {

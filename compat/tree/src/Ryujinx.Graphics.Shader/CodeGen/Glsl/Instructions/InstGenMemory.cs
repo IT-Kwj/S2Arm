@@ -110,6 +110,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
                     _ => string.Empty,
                 };
 
+                // S2A：BGRA8 家族按 RGBA8 视图访问，写出前把 R/B 换回（ImageView 的组件映射不作用于存储图像）。
+                if (texOp.Format == TextureFormat.Bgra8Unorm)
+                {
+                    (cElems[0], cElems[2]) = (cElems[2], cElems[0]);
+                }
+
                 Append($"{prefix}vec4({string.Join(", ", cElems)})");
             }
 
@@ -146,6 +152,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
 
                 if (texOp.Inst == Instruction.ImageLoad)
                 {
+                    // S2A：BGRA8 家族按 RGBA8 视图读得的分量是 B,G,R,A，先换回再按掩码取。
+                    if (texOp.Format == TextureFormat.Bgra8Unorm)
+                    {
+                        texCallBuilder.Append(".bgra");
+                    }
                     texCallBuilder.Append(GetMaskMultiDest(texOp.Index));
                 }
             }

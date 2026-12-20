@@ -585,6 +585,28 @@ internal static unsafe class Program
             BinaryPrimitives.WriteUInt64LittleEndian(code.AsSpan((i / 3 * 4 + i % 3 + 1) * 8), ops[i]);
         return code;
     }
+    // SULD / SUST（按分量，Rgba）：InstTable 0xEB0/0xEB2 顶层模式；Dest 0..7、SrcA 8..15、谓词 16..18、Rgba 20..23、
+    //   目的谓词 30..32、Dim 33..35（3 = 2D）、句柄 36..48。源：坐标 R0/R1、数据 R4..R7，二维图像句柄 72（槽 0）。
+    private static ulong SuldRgba(int dest, int srcA, int tid, int dim = 3) =>
+        0xEB08000000000000UL | ((ulong)tid << 36) | ((ulong)dim << 33) | (7UL << 30) | (0xFUL << 20) | (7UL << 16) | ((ulong)srcA << 8) | (uint)dest;
+    private static ulong SustRgba(int src, int srcA, int tid, int dim = 3) =>
+        0xEB28000000000000UL | ((ulong)tid << 36) | ((ulong)dim << 33) | (0xFUL << 20) | (7UL << 16) | ((ulong)srcA << 8) | (uint)src;
+    private static byte[] ComputeImageLoadStoreGuest() => ComputeOps(
+        Fadd32i(0, 0f), Fadd32i(1, 0f), SuldRgba(4, 0, 72), Fadd32i(0, 0f), Fadd32i(1, 0f), SustRgba(4, 0, 72));
+    // OpVectorShuffle 结果分量恰为 [2,1,0,3] 的条数（R/B 互换）。
+    private static int CountRbSwapShuffles(byte[] spv)
+    {
+        uint[] w = MemoryMarshal.Cast<byte, uint>(spv.AsSpan()).ToArray();
+        int n = 0;
+        for (int i = 5; i < w.Length;)
+        {
+            int count = (int)(w[i] >> 16), op = (int)(w[i] & 0xffff);
+            if (count == 0 || i + count > w.Length) throw new InvalidDataException("invalid SPIR-V instruction");
+            if (op == 79 && count >= 9 && w[i + 5] == 2 && w[i + 6] == 1 && w[i + 7] == 0 && w[i + 8] == 3) n++;
+            i += count;
+        }
+        return n;
+    }
 
     private static byte[] ComputeTextureGuest()
     {
@@ -2718,6 +2740,37 @@ internal static unsafe class Program
                 (uint format, bool uintSampled, int images) = StorageImageDecl(doc.RootElement.GetProperty("content").GetProperty("stages")[0]);
                 Check(images == 1 && uintSampled && format == (formatless ? 0u : 33u),
                     $"raw SULD.D of an RG32F image: {(formatless ? "Unknown" : "R32ui")} with uint sampled type (got format {format}, uint {uintSampled}, images {images})");
+            }
+        }
+        // 存储图像格式覆盖：BGRA8 家族贴图（格式事实 Bgra8Unorm）由编译器声明 Rgba8 并在 imageLoad / imageStore 互换 R/B；
+        //   同形 RGBA8 事实仍走无格式声明、不插互换（行为不变）。对应安卓真机 Adreno B8G8R8A8 不能当存储图像（#2662）。
+        {
+            string reqJson(string format) =>
+                "[{\"stage\":\"cs\",\"handle\":72,\"cbufSlot\":-1,\"samplerType\":\"2d\",\"format\":\"" + format +
+                "\",\"isBuffer\":false,\"normalized\":true,\"separate\":false,\"arrayLength\":1}]";
+            using (JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(
+                       RequestJson(profile, "compute", 2, 1, "img-bgra", cs: ComputeImageLoadStoreGuest(), textureFacts: reqJson("Bgra8Unorm")))))
+            {
+                JsonElement stage = doc.RootElement.GetProperty("content").GetProperty("stages")[0];
+                (uint format, bool uintSampled, int images) = StorageImageDecl(stage);
+                byte[] spv = stage.GetProperty("spirv").GetBytesFromBase64();
+                Check(images == 1 && !uintSampled && format == 4,
+                    $"Bgra8Unorm storage image declares SPIR-V Rgba8 (format 4) with float sampled type (got format {format}, uint {uintSampled}, images {images})");
+                Check(CountRbSwapShuffles(spv) == 2, $"Bgra8Unorm image load + store each swap R/B (shuffles {CountRbSwapShuffles(spv)})");
+                var fmtDeps = doc.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray()
+                    .Where(d => d.GetProperty("method").GetString() == "QueryS2AStorageImageFormat").ToArray();
+                Check(fmtDeps.Length >= 1 && fmtDeps.Any(d => d.GetProperty("value").GetString() == "Bgra8Unorm"),
+                    "Bgra8Unorm storage image records the format override dependency");
+            }
+            foreach (string other in new[] { "R8G8B8A8Unorm", "Unknown" })
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(
+                    RequestJson(profile, "compute", 2, 1, "img-other", cs: ComputeImageLoadStoreGuest(), textureFacts: reqJson(other))));
+                JsonElement stage = doc.RootElement.GetProperty("content").GetProperty("stages")[0];
+                (uint format, _, int images) = StorageImageDecl(stage);
+                byte[] spv = stage.GetProperty("spirv").GetBytesFromBase64();
+                Check(images == 1 && format == 0 && CountRbSwapShuffles(spv) == 0,
+                    $"{other} storage image keeps the upstream formatless declaration without R/B swap (format {format}, shuffles {CountRbSwapShuffles(spv)})");
             }
         }
         byte[] computeRequest = RequestJson(profile, "compute", 2, 1, "req-compute", cs: cs);

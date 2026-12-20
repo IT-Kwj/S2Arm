@@ -13,7 +13,7 @@ static const char *const formats[] = {
     "R8G8B8A8Unorm", "R8G8B8A8Snorm", "R8G8B8A8Uint", "R8G8B8A8Sint",
     "R16G16B16A16Float", "R16G16B16A16Unorm", "R16G16B16A16Snorm", "R16G16B16A16Uint", "R16G16B16A16Sint",
     "R32G32B32A32Float", "R32G32B32A32Uint", "R32G32B32A32Sint",
-    "R10G10B10A2Unorm", "R10G10B10A2Uint", "R11G11B10Float", "Unknown",
+    "R10G10B10A2Unorm", "R10G10B10A2Uint", "R11G11B10Float", "Unknown", "Bgra8Unorm",
 };
 static const char *const targets[] = {
     "1d", "2d", "3d", "1d-array", "2d-array", "2d-ms", "2d-ms-array", "cube", "cube-array", "2d", "buffer",

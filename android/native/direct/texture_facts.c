@@ -8,6 +8,7 @@
 
 // NVN 颜色格式 → Ryujinx Format 名（编译器 TextureFormat 枚举）。表外的格式（BC / sRGB / 565 / 深度模板 …）照样出事实，格式写 "Unknown"：
 //   表内格式用于图像读写与采样声明的数值类；表外的非整数格式沿用 Unknown，采样声明为浮点。
+//   例外：BGRA8 / BGRX8 及其 sRGB 变体都归到 Bgra8Unorm，让着色器知道存储图像要按 RGBA8 视图互换 R/B。
 //   编译器在图像读写查到 Unknown 时才报 MISSING_FACT（DirectGpuAccessor.QueryTextureFormat）。10-31 暗黑3 安卓：第一笔片元着色器采样 DXT1 / DXT5，
 //   原先整条事实不出，QueryTextureCoordNormalized 缺事实、整份请求被拒、进程退出。UI2F / I2F 仍拒（整数格式按浮点读，归一化与否要另证）。
 static const struct { uint32_t f; const char *name; } g_formats[] = {
@@ -33,7 +34,10 @@ static const struct { uint32_t f; const char *name; } g_formats[] = {
     { NVN_FORMAT_RGBA32I, "R32G32B32A32Sint" },
     { NVN_FORMAT_RGB10A2, "R10G10B10A2Unorm" }, { NVN_FORMAT_RGB10A2UI, "R10G10B10A2Uint" },
     { NVN_FORMAT_R11G11B10F, "R11G11B10Float" },
-    { S2A_NVN_FORMAT_UNKNOWN, "Unknown" },   // 表外格式（见上）；放表尾，前面各项的身份索引不变
+    { S2A_NVN_FORMAT_UNKNOWN, "Unknown" },   // 表外格式（见上）；保持原下标 39，既有身份索引不变
+    // S2A：BGRA8 家族（BGRA8 / BGRX8 及 sRGB）在编译器里按 RGBA8 视图＋着色器内 R/B 互换做存储图像；
+    //   追加在 Unknown 之后：既有各名字的身份索引不变，只有这些格式从 Unknown 分到新下标。
+    { NVN_FORMAT_BGRA8, "Bgra8Unorm" },
 };
 
 // NVN 目标 → 编译器 SamplerType 名。生产者 s2a_nvn_texture_fact 与身份编码的反向查找
@@ -60,6 +64,7 @@ static const struct { uint32_t target; const char *name; int layers_kind; } g_ta
 // 表内名字的多项式散列（基数 89）在下面的槽中互不冲突。槽存规范下标 + 1，
 // 0 表示空槽。RECTANGLE 与 2D 同名，只登记首次出现的下标。命中后仍逐字核实，
 // 未知名字即使碰到占用的槽也不会得到身份。宿主测试枚举正向表核对全部槽位。
+// 格式表扩到 1024 槽：Bgra8Unorm 在 256 槽下与 R16G16Sint 撞槽。
 static unsigned name_hash(const char *name, size_t limit) {
     unsigned h = 0;
     for (size_t i = 0; i < limit && name[i]; i++) h = h * 89u + (unsigned char)name[i];
@@ -69,14 +74,13 @@ static const uint8_t target_by_hash[64] = {
     [45] = 1, [6] = 2, [31] = 3, [9] = 4, [50] = 5, [43] = 6,
     [39] = 7, [23] = 8, [19] = 9, [18] = 11,
 };
-static const uint8_t format_by_hash[256] = {
-    [11] = 1, [73] = 2, [194] = 3, [48] = 4, [39] = 5, [202] = 6,
-    [8] = 7, [153] = 8, [7] = 9, [229] = 10, [135] = 11, [245] = 12,
-    [218] = 13, [24] = 14, [41] = 15, [151] = 16, [21] = 17, [184] = 18,
-    [246] = 19, [55] = 20, [165] = 21, [1] = 22, [3] = 23, [113] = 24,
-    [253] = 25, [59] = 26, [4] = 27, [114] = 28, [214] = 29, [121] = 30,
-    [183] = 31, [224] = 32, [78] = 33, [110] = 34, [56] = 35, [166] = 36,
-    [10] = 37, [217] = 38, [222] = 39, [152] = 40,
+static const uint8_t format_by_hash[1024] = {
+    [4] = 27, [55] = 20, [78] = 33, [114] = 28, [121] = 30, [165] = 21, [217] = 38, [229] = 10,
+    [246] = 19, [253] = 25, [264] = 7, [267] = 1, [312] = 35, [408] = 40, [422] = 36, [478] = 39,
+    [513] = 22, [515] = 23, [533] = 17, [536] = 14, [551] = 5, [553] = 15, [625] = 24, [663] = 16,
+    [665] = 8, [677] = 41, [695] = 31, [696] = 18, [706] = 3, [714] = 6, [775] = 9, [778] = 37,
+    [816] = 4, [827] = 26, [841] = 2, [878] = 34, [903] = 11, [982] = 29, [986] = 13, [992] = 32,
+    [1013] = 12,
 };
 
 // 身份编码用：名字 → 稳定小整数。未知名字返回 -1（编码方必须明确失败，不截断、不猜）。
@@ -105,6 +109,9 @@ int s2a_nvn_texture_format_index(const char *name, uint16_t *out) {
 }
 
 static const char *format_name(uint32_t f) {
+    // BGRA8 家族共用同一个编译器格式名（身份表只登记一次，规范下标取 BGRA8 那一项）。
+    if (f == NVN_FORMAT_BGRX8 || f == NVN_FORMAT_BGRA8 ||
+        f == NVN_FORMAT_BGRX8_SRGB || f == NVN_FORMAT_BGRA8_SRGB) return "Bgra8Unorm";
     for (size_t i = 0; i < sizeof g_formats / sizeof g_formats[0]; i++)
         if (g_formats[i].f == f) return g_formats[i].name;
     return NULL;

@@ -44,6 +44,9 @@ namespace Ryujinx.Graphics.Shader
         R10G10B10A2Unorm,
         R10G10B10A2Uint,
         R11G11B10Float,
+        // S2A：NVN 的 BGRA8 家族（BGRA8 / BGRX8 及 sRGB）在编译器里以 RGBA8 视图访问：
+        //   着色器声明 Rgba8，imageLoad / imageStore 在两处按 R/B 互换，宿主把同存储建成 RGBA8 视图。
+        Bgra8Unorm,
     }
 
     static class TextureFormatExtensions
@@ -92,6 +95,7 @@ namespace Ryujinx.Graphics.Shader
                 TextureFormat.R10G10B10A2Unorm  => "rgb10_a2",
                 TextureFormat.R10G10B10A2Uint   => "rgb10_a2ui",
                 TextureFormat.R11G11B10Float    => "r11f_g11f_b10f",
+                TextureFormat.Bgra8Unorm        => "rgba8",
                 _                               => string.Empty,
 #pragma warning restore IDE0055
             };

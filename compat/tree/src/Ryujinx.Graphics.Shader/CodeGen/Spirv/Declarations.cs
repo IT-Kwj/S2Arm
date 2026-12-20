@@ -388,6 +388,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 TextureFormat.R10G10B10A2Unorm => ImageFormat.Rgb10A2,
                 TextureFormat.R10G10B10A2Uint => ImageFormat.Rgb10a2ui,
                 TextureFormat.R11G11B10Float => ImageFormat.R11fG11fB10f,
+                // S2A：BGRA8 家族走 RGBA8 视图＋着色器内 R/B 互换（见 Instructions.GenerateImageLoad / Store）。
+                TextureFormat.Bgra8Unorm => ImageFormat.Rgba8,
                 _ => throw new ArgumentException($"Invalid texture format \"{format}\"."),
             };
         }
