@@ -5,6 +5,7 @@
 入	translator/glslc_offline.py
 入	translator/oodle_needs_sdk.py
 入	translator/shader_split.py
+入	tools/onepass.py	大文件按块读一遍、记标记位置（shader_split / nxsh_extract 共用，#3323）
 入	translator/uepak.py
 入	translator/ns2_shaders.py	Switch 2（NVN2）GLSLC 输出与控制段读取（shader_split 调用）
 入	translator/nvn_key.py	Switch 1 着色器键规则（第 2 代置零两段易变字段；shader_split / merge_extract / nxsh_extract / rt_dump_merge 调用）

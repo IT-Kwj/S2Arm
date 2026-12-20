@@ -59,7 +59,7 @@ def per_game_missing(root):
 
 def const(expr, names):
     """把路径表达式求成字符串：字面量 / R、HERE、__file__ / a / "b" / os.path.join(a, "b") / str(x) / Path(x) /
-    x.resolve() / x.absolute() / x.parent。求不出 → None（不猜）"""
+    x.resolve() / x.absolute() / x.parent / os.path.normpath|abspath|realpath|dirname(x)。求不出 → None（不猜）"""
     if isinstance(expr, ast.Constant):
         return expr.value if isinstance(expr.value, str) else None
     if isinstance(expr, ast.Name):
@@ -81,6 +81,13 @@ def const(expr, names):
         name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
         if name in ("str", "fspath", "Path"):
             return const(expr.args[0], names) if expr.args else None
+        if name in ("normpath", "abspath", "realpath", "dirname") and isinstance(f, ast.Attribute) and len(expr.args) == 1:
+            # os.path.normpath / abspath / realpath / dirname(x)：nxsh_extract 等用 normpath(join(dirname(abspath(__file__)), '..', 'tools'))
+            #   插 tools/ 进搜索根；原先求不出，这类文件经它 import 的模块（12-19 tools/onepass.py）只在别的文件也 import 时才进清单
+            v = const(expr.args[0], names)
+            if v is None:
+                return None
+            return os.path.dirname(v) if name == "dirname" else os.path.normpath(os.path.abspath(v))
         if name == "join":
             got = [const(a, names) for a in expr.args]
             return os.path.join(*got) if got and all(g is not None for g in got) else None
