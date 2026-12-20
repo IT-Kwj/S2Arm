@@ -620,7 +620,7 @@ internal static unsafe class Program
     private static readonly string[] FragmentTypes = { "Float", "Uint", "Sint" };
 
     private static byte[] ProfileJson(string profileHash = null, uint maxTextures = 64,
-        string closure = null, bool transformFeedback = false, bool? vertexStores = null, int computeInvocations = 0)
+        string closure = null, bool transformFeedback = false, bool? vertexStores = null, int computeInvocations = 0, int subgroupSize = 32)
     {
         SupportLayout support = SupportLayout.Compile();
         using var stream = new MemoryStream();
@@ -683,7 +683,7 @@ internal static unsafe class Program
             w.WriteNumber("maximumImagesPerStage", 16);
             w.WriteNumber("maximumComputeSharedMemorySize", 32768);
             w.WriteNumber("maximumSupportedAnisotropy", 16);
-            w.WriteNumber("shaderSubgroupSize", 32);
+            w.WriteNumber("shaderSubgroupSize", subgroupSize);
             w.WriteNumber("storageBufferOffsetAlignment", 16);
             w.WriteNumber("textureBufferOffsetAlignment", 16);
             w.WriteNumber("gatherBiasPrecision", 0);
@@ -1283,6 +1283,70 @@ internal static unsafe class Program
                     if (op == 61 && rowTypes.Contains(words[i + 1])) loads++;
                 }
                 Check(loads == 8, $"NVN2 runtime HMMA: expected eight packed row loads, got {loads}");
+            }
+
+            // Ampere 的 REDUX / MATCH 在宽于 32 的宿主子组上（Adreno 是 64）：一个子组装两个 warp，第 w 个 warp 在 32w .. 32w + 31 道。
+            //   每道读「本 warp 的第 k 道」（读源 = (道号 & 0x60) | k）、活跃掩码取本 warp 那个字，同 SHFL / VOTE 的宽度处理。
+            //   修前读物理道 0..31、ballot 只取第 0 字：64 宽机器上每个子组后半个 warp 规约的是前半个 warp 的值（一款大型 3D 游戏测光整片发白）。
+            //   期望不跑被测实现就能写出：两条指令各对 32 道逐道交换，共 64 次 → 宿主 32 宽：64 个常量读源、只取 ballot 第 0 字（行为不变）；
+            //   宿主 64 / 128 宽：常量读源 0、64 个读源都是 (道号 & ~31) | k，ballot 取到第 0..1 / 0..3 字；宿主 16 宽：具名编译失败。负对照：修前 64 宽 64 个常量读源、只取第 0 字。
+            {
+                var warpCode = new List<UInt128> { MovC(0, 0, 4), MovC(3, 0, 5) };
+                warpCode.Add(Ins(0x3a1, (16, 1), (24, 3), (79, 1)));                         // MATCH.ANY R1, R3
+                warpCode.Add(Ins(0x3c4, (16, 4), (24, 0), (78, 3)));                         // REDUX.SUM UR4, R0
+                warpCode.Add(Ins(0x002 | 6u << 9, (16, 2), (24, 255), (32, 4), (72, 0xf)));  // MOV R2, UR4
+                warpCode.Add(Ins(0xb82, (16, 12), (24, 255), (38, 0x10), (73, 5)));          // R12:R13 = c[0][0x10]（存储槽 0 地址）
+                warpCode.Add(Ins(0x386, (24, 12), (32, 1), (73, 4), (76, 1)));               // STG [R12], R1
+                warpCode.Add(Ins(0x386, (24, 12), (32, 2), (40, 4), (73, 4), (76, 1)));      // STG [R12 + 4], R2
+                warpCode.Add(exit);
+                var warpStage = Nvn2(null, A(warpCode.ToArray()), 5, csFacts);
+                byte[] WarpReq(int hostLanes) => Patch(RequestJson(ProfileJson(subgroupSize: hostLanes), "compute", 2, 1, "nvn2-warp-" + hostLanes, cs: cs, localSize: 64, sharedBytes: 0x100),
+                    (0, warpStage.code, warpStage.ctl, warpStage.c1));
+                // 交换读源为常量的个数 / 交换总数 / 读源经过 & ~31（0xffffffe0）的个数 / 从 ballot 结果取到的字号
+                (int constIdx, int total, int based, SortedSet<uint> wordsTaken) Shuffles(int hostLanes)
+                {
+                    using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(WarpReq(hostLanes)));
+                    uint[] words = MemoryMarshal.Cast<byte, uint>(doc.RootElement.GetProperty("content")
+                        .GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64()).ToArray();
+                    HashSet<uint> consts = [], ballots = [], baseIds = [], maskConst = [];
+                    SortedSet<uint> taken = [];
+                    var orOf = new Dictionary<uint, (uint a, uint b)>();
+                    var alias = new Dictionary<uint, uint>();   // OpBitcast / OpCopyObject / 读局部变量的结果 → 源（翻译器经局部变量周转、int / uint 之间转一次）
+                    var stored = new Dictionary<uint, uint>();  // 局部变量 → 最近一次存进去的值（这段是直线代码）
+                    uint Root(uint id) { while (alias.TryGetValue(id, out uint s)) id = s; return id; }
+                    int ci = 0, n = 0, nb = 0;
+                    for (int i = 5; i < words.Length; i += (int)(words[i] >> 16))
+                    {
+                        uint op = words[i] & 0xffff, wc = words[i] >> 16;
+                        if (op == 43) { consts.Add(words[i + 2]); if (words[i + 3] == 0xffffffe0u) maskConst.Add(words[i + 2]); }   // OpConstant
+                        if (op == 339) ballots.Add(words[i + 2]);                                                                   // OpGroupNonUniformBallot
+                        if (op == 81 && wc == 5 && ballots.Contains(words[i + 3])) taken.Add(words[i + 4]);                        // OpCompositeExtract <ballot> w
+                        if ((op == 124 || op == 83) && wc == 4) alias[words[i + 2]] = words[i + 3];                                 // OpBitcast / OpCopyObject
+                        if (op == 62) stored[words[i + 1]] = words[i + 2];                                                          // OpStore
+                        if (op == 61 && wc == 4 && stored.TryGetValue(words[i + 3], out uint sv)) alias[words[i + 2]] = sv;         // OpLoad
+                        if (op == 199 && (maskConst.Contains(Root(words[i + 3])) || maskConst.Contains(Root(words[i + 4])))) baseIds.Add(words[i + 2]);   // OpBitwiseAnd x, ~31
+                        if (op == 197) orOf[words[i + 2]] = (Root(words[i + 3]), Root(words[i + 4]));                               // OpBitwiseOr
+                        if (op == 345 && wc == 6)                                                                                   // OpGroupNonUniformShuffle
+                        {
+                            n++; uint src = Root(words[i + 5]);
+                            if (consts.Contains(src)) ci++;
+                            if (baseIds.Contains(src) || orOf.TryGetValue(src, out var o) && (baseIds.Contains(o.a) || baseIds.Contains(o.b))) nb++;   // k = 0 时 | 0 被折掉
+                        }
+                    }
+                    return (ci, n, nb, taken);
+                }
+                foreach (int lanes in new[] { 32, 64, 128 })
+                {
+                    var r = Shuffles(lanes);
+                    int warps = lanes / 32;
+                    bool ok = warps == 1
+                        ? r.constIdx == 64 && r.total == 64 && r.based == 0 && r.wordsTaken.SetEquals(new uint[] { 0 })
+                        : r.constIdx == 0 && r.total == 64 && r.based == 64 && r.wordsTaken.SetEquals(Enumerable.Range(0, warps).Select(w => (uint)w));
+                    Check(ok, $"REDUX / MATCH on a {lanes}-lane host: " + (warps == 1 ? "64 shuffles from constant lanes, ballot word 0 only (as before)" : $"every shuffle reads lane (host lane & ~31) | k, active mask from words 0..{warps - 1}")
+                        + $" (constant sources {r.constIdx}, total {r.total}, warp-based {r.based}, ballot words {string.Join(",", r.wordsTaken)})");
+                }
+                string narrow = Fail(WarpReq(16));
+                Check(narrow != null && narrow.Contains("host subgroup of 16 lanes"), "REDUX / MATCH on a 16-lane host fails by name instead of computing wrong values: " + narrow);
             }
 
             // 控制段 +0x58 是 64、请求说 32：按 NVN2 控制段核出不一致（读的是 +0x58，不是 Switch 1 的 +0x748）
