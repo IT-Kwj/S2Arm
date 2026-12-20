@@ -4,7 +4,7 @@ NATIVE_TEST_OWN += haptic_retry
 .PHONY: native-test-haptic_retry
 native-test-haptic_retry:
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) -Iios -o $(BUILD)/tests/t_haptic_retry runtime/tests/t_haptic_retry.c
+	$(CC) $(CFLAGS) -Iios -o $(BUILD)/tests/t_haptic_retry runtime/tests/t_haptic_retry.c $(S2A_LIBM)
 	$(BUILD)/tests/t_haptic_retry ios/controller.m
 TEST_TARGETS += native-test-haptic_retry
 
@@ -13,7 +13,7 @@ NATIVE_TEST_OWN += ea_rumble
 .PHONY: native-test-ea_rumble
 native-test-ea_rumble:
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) -Iios -o $(BUILD)/tests/t_ea_rumble runtime/tests/t_ea_rumble.c
+	$(CC) $(CFLAGS) -Iios -o $(BUILD)/tests/t_ea_rumble runtime/tests/t_ea_rumble.c $(S2A_LIBM)
 	$(BUILD)/tests/t_ea_rumble
 TEST_TARGETS += native-test-ea_rumble
 

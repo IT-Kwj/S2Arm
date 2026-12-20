@@ -239,7 +239,7 @@ int main(void) {
     s2a_mac_ns2_stop_rumble(s2a_mac_ns2_rumble_session());   // 清掉前面几项留下的玩家 1 震动
     memset(&packet, 0, sizeof packet);
     assert(receive_all(relay, &packet, sizeof packet) && packet.type == NS2_RELAY_STOP_RUMBLE);
-    s2a_pad_vibration p2[2] = {{.low_amp = .4f, .low_hz = 160, .high_amp = .4f, .high_hz = 320}, {0}};
+    s2a_pad_vibration p2[2] = {{.low_amp = .4f, .low_hz = 160, .high_amp = .4f, .high_hz = 320}, {.low_amp = 0}};
     s2a_mac_ns2_set_rumble_player(1, p2);
     memset(&packet, 0, sizeof packet);
     assert(receive_all(relay, &packet, sizeof packet) && packet.type == NS2_RELAY_RUMBLE);

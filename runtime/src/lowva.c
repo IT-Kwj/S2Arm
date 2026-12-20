@@ -19,7 +19,7 @@ static const int FD_HEADROOM = 64;
 
 static struct { char name[48]; s2a_lowva_evict_fn evict; void *ctx; _Atomic int64_t held, inflight; _Atomic int opt; } U[NUSER + 1];   // opt：做过可选申请（可拒绝）
 static _Atomic int g_nuser;
-#if defined(__ANDROID__) || defined(__OHOS__)
+#if !defined(__APPLE__)   // 递归互斥按 POSIX 属性建（安卓 / 鸿蒙 / Linux 都走这支）；PTHREAD_RECURSIVE_MUTEX_INITIALIZER 只苹果有
 static pthread_mutex_t g_mu;
 static pthread_once_t g_mu_once = PTHREAD_ONCE_INIT;
 static _Atomic int g_mu_ready;
@@ -27,17 +27,17 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-path readiness must be lock-fr
 static void lowva_mutex_init(void) {
     pthread_mutexattr_t attr;
     int error = pthread_mutexattr_init(&attr);
-    if (error) die("Android 低区账互斥属性初始化失败 errno=%d", error);
+    if (error) die("低区账互斥属性初始化失败 errno=%d", error);
     error = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
     if (!error) error = pthread_mutex_init(&g_mu, &attr);
     pthread_mutexattr_destroy(&attr);
-    if (error) die("Android 低区账递归互斥初始化失败 errno=%d", error);
+    if (error) die("低区账递归互斥初始化失败 errno=%d", error);
     atomic_store_explicit(&g_mu_ready, 1, memory_order_release);
 }
 static void lowva_lock(void) {
     int error = pthread_once(&g_mu_once, lowva_mutex_init);
     if (!error) error = pthread_mutex_lock(&g_mu);
-    if (error) die("Android 低区账互斥加锁失败 errno=%d", error);
+    if (error) die("低区账互斥加锁失败 errno=%d", error);
 }
 static int lowva_trylock(void) {
     return atomic_load_explicit(&g_mu_ready, memory_order_acquire) && pthread_mutex_trylock(&g_mu) == 0;
@@ -271,9 +271,9 @@ const char *s2a_lowva_test_peak(uint64_t *t0, uint64_t *tmin, uint64_t *tmin_s, 
     *t0 = g_pk_t0; *tmin = g_pk_tmin; *tmin_s = g_pk_tmin_s; *bmin = g_pk_bmin; *bmin_s = g_pk_bmin_s; return g_pk_snap[atomic_load(&g_pk_cur)].tags;
 }
 void *s2a_lowva_test_mutex(void) {
-#if defined(__ANDROID__) || defined(__OHOS__)
+#if !defined(__APPLE__)
     int error = pthread_once(&g_mu_once, lowva_mutex_init);
-    if (error) die("Android 低区账测试互斥初始化失败 errno=%d", error);
+    if (error) die("低区账测试互斥初始化失败 errno=%d", error);
 #endif
     return &g_mu;
 }

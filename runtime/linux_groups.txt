@@ -3,7 +3,12 @@
 # 两边目标是否对得上由 tests/linux_groups_test.sh 核（Linux / Mac 的 make 数据库里都得有 native-test-<组>）
 # 12-20 首版：Linux 实机上能解析的 236 组里单跑绿的 143 组。没进的 93 组：67 组只认苹果（ObjC / mach / Apple 头），
 #   6 组缺 -lm、7 组 gcc 比 clang 严的告警 / 缺头 / glibc 名字不同、13 组跑起来判据红或超时——修好一批挪一批
+# 12-20 第二批 +11 组（共 154）：6 组 + mac_ns2 链接行末尾补 $(S2A_LIBM)；dsh_cold / snap_save_undo 补特性宏 / 头；land_log 拆行；lowva 递归互斥非苹果统一走 POSIX 属性
+# 12-20 第三批 +6 组（共 160）：ap_host / direct_prompt / gate / dsh_salvage 链接时导出动态符号（Linux 上 dlsym 才取得到单测桩）；
+#   dirty_chunk 写 A 改 volatile（gcc 会把普通写挪到判据读之后）；pack_apply 权限类两例 root 下降到 nobody 真测、stat 先 GNU 后 BSD
+#   留在 Mac 的（代码 / 设计只认苹果）：energy（mach）、touch_compat（xcrun）、logcap（只苹果滚日志）、snapsw（非苹果快照恒关）
 alias_rcu
+ap_host
 ask_pick
 bind_dq_headroom
 bind_stage_fast
@@ -18,6 +23,8 @@ dev_serial_lock
 dguard
 diag_upload
 direct_host
+direct_prompt
+dirty_chunk
 dirty_claim
 dirty_fast_clear
 dirty_log
@@ -25,6 +32,8 @@ dirty_pages
 dirty_rearm_win
 dirty_span_index
 docs
+dsh_cold
+dsh_salvage
 ea_rumble
 envfile
 exec_list_fastpath
@@ -36,6 +45,7 @@ frame_gap
 game_defaults
 game_tsv
 game_volume
+gate
 gclimit
 glslc_tool
 gpu_busy
@@ -43,6 +53,7 @@ grmu_gland_unlock
 guest_where
 gw_cover
 gwp_seq_concurrent
+haptic_retry
 hid_generic
 hmap
 home_quit
@@ -52,16 +63,22 @@ input_config
 ios_main_thread
 keyboard_map
 lan_elect
+land_log
 layout
 layout_balanced
 link_backoff
 loadprog
+lowva
 lwb_readwait_default
 mac_focus
+mac_ns2
+mac_rumble
 mem_cap
 mic_session
 motion_pick
+mouse_map
 nrodefer
+ns2pro
 nvn_backend
 nvn_be
 nvn_blend
@@ -97,11 +114,14 @@ nvn_warm
 oodle_tool
 os
 os_notice
+pack_apply
+pad
 pad_activity
 pad_liveness
 pass_clears
 pblend_rewrite
 pfail_bloom
+phone_axes
 phone_rumble_mailbox
 pic_watch
 pin_lockfree
@@ -132,6 +152,7 @@ shader_overlay
 shadow_ic
 snap_done
 snap_hofix
+snap_save_undo
 split_default
 sync_lag_default
 tensor_rules

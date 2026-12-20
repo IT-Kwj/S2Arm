@@ -3,6 +3,7 @@
 //   ① 有备份：当前存档 {slot/0/main.bin=新, slot/1/manual.bin=手动存档}，备份一份；按快照 {slot/0/main.bin=旧} 写回 → 只剩旧 main、手动存档被删；
 //      撤销（按备份写回）→ main 回到「新」、手动存档回来，且没有多余文件
 //   ② 退回前没有存档目录（备份为空）：写回快照后有 1 个文件；撤销 → 一个文件都不剩
+#include <stdint.h>   // 截取的生产函数用 uint8_t：macOS 经别的头带进来，glibc 不带
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

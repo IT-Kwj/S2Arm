@@ -3,6 +3,6 @@ NATIVE_TEST_OWN += mac_rumble
 .PHONY: native-test-mac_rumble
 native-test-mac_rumble:
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) -Iios -o $(BUILD)/tests/t_mac_rumble runtime/tests/t_mac_rumble.c
+	$(CC) $(CFLAGS) -Iios -o $(BUILD)/tests/t_mac_rumble runtime/tests/t_mac_rumble.c $(S2A_LIBM)
 	$(BUILD)/tests/t_mac_rumble macos/front_mac.m
 TEST_TARGETS += native-test-mac_rumble

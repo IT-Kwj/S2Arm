@@ -20,6 +20,10 @@ NATIVE_SRCS := runtime/src/envfile.c $(filter-out runtime/src/envfile.c,$(sort $
 APPLE_PLAT_SRCS := platform/apple/plat_apple.c
 HOST_SRCS   := $(NATIVE_SRCS) $(APPLE_PLAT_SRCS) $(HOST_SRCS)
 NATIVE_INC  := -Iruntime/include
+# Linux 上数学函数（powf / fmod / llround …）在单独的 libm，要写在链接行源文件之后（macOS 在 libSystem 里，不用带）。用到数学函数的单测链接行末尾带它
+S2A_LIBM    := $(if $(filter Darwin,$(S2A_UNAME)),,-lm)
+# Linux 上可执行文件自己的符号默认不进动态符号表，dlsym(RTLD_DEFAULT, …) 取不到单测里的桩（macOS 缺省就能取到）：通用规则链接时导出
+S2A_RDYN    := $(if $(filter Darwin,$(S2A_UNAME)),,-rdynamic)
 # 宿主弱符号放行参数的唯一来源（11-01 合入线：原先 5 个单测 mk、gfxmode 单测替身、Mac 图形 Python 测试各抄一份，加一个弱符号要改 7 处、漏一处就红）。
 #   Mac 宿主、原生单测、单测探针的链接行都用它；（原 Mac 图形 Python 测试已随通用模式切换入口删掉）。
 #   登记一致性由 tools/weak_link_decl.py 核（tests/weak_link_decl_test.sh）：runtime/src 里每个 weak_import 都要有「弱链接[host]」登记
@@ -51,7 +55,7 @@ define NATIVE_TEST_RULE
 .PHONY: native-test-$(1)
 native-test-$(1):
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) $(NATIVE_INC) -DS2A_UNIT_TEST -o $(BUILD)/tests/t_$(1) runtime/tests/t_$(1).c runtime/src/$(1).c $(S2A_HOST_WEAK)
+	$(CC) $(CFLAGS) $(NATIVE_INC) -DS2A_UNIT_TEST -o $(BUILD)/tests/t_$(1) runtime/tests/t_$(1).c runtime/src/$(1).c $(S2A_HOST_WEAK) $(S2A_LIBM) $(S2A_RDYN)
 	$(BUILD)/tests/t_$(1)
 endef
 

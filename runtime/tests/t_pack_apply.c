@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <grp.h>
 #if defined(__linux__)
 #define TAR_OPTIONS "--format pax --no-xattrs --blocking-factor=1"
 #define TAR_RENAME "--transform='s,^a.txt,x/../../逃逸.txt,'"
@@ -362,6 +363,21 @@ static void pair_cases(const char *T) {
     #undef S2
     #undef PLACED
 }
+// 权限类用例在 root 下（Linux 门禁以 root 跑，目录权限拦不住 root）降到 nobody 真测（12-20）：整棵临时树先交给 nobody，子进程降权后跑 fn，跑完树收回给 root。
+//   不是 root 时直接跑 fn。fn 的返回值经退出码带回（-128..126）；降不下来、还能升回 root、子进程异常 → 返回 AS_NOBODY_FAIL
+#define AS_NOBODY_FAIL (-1000)
+static int as_nobody(const char *tree, int (*fn)(void *), void *arg) {
+    if (geteuid() != 0) return fn(arg);
+    char c[1200]; snprintf(c, sizeof c, "chown -R 65534:65534 '%s'", tree); if (system(c) != 0) return AS_NOBODY_FAIL;
+    fflush(NULL); pid_t p = fork();
+    if (p == 0) { if (setgroups(0, NULL) || setgid(65534) || setuid(65534) || geteuid() != 65534 || setuid(0) == 0) _exit(255);
+                  int r = fn(arg); _exit(r < -128 || r > 126 ? 255 : r + 128); }
+    int st = 0, ok = p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) != 255;
+    snprintf(c, sizeof c, "chown -R 0:0 '%s'", tree); if (system(c) != 0) ok = 0;
+    return ok ? WEXITSTATUS(st) - 128 : AS_NOBODY_FAIL;
+}
+static int locked_apply(void *docs) { s2a_pack_repair_self_override = (unsigned)getuid() + 1; int r = s2a_pack_apply((const char *)docs); s2a_pack_repair_self_override = 0; return r; }
+static int migrate_one(void *g) { return s2a_pack_migrate_one((const char *)g); }
 int main(void) {
     char T[] = "/tmp/s2a_t_pack_XXXXXX"; if (!mkdtemp(T)) return 1;
     boundary_cases(T);
@@ -443,8 +459,9 @@ int main(void) {
         "cd src4 && COPYFILE_DISABLE=1 tar " TAR_OPTIONS " -cf ../docs/资源包/.incoming/3_002.tar locked/e.bin", T);
     CHECK(sh(c) == 0, "造只读目录包失败");
     { char lg[1100]; snprintf(lg, sizeof lg, "%s/host_locked.log", T); int lfd = open(lg, O_WRONLY | O_CREAT | O_TRUNC, 0644), keep = g_s2a_logfd; g_s2a_logfd = lfd;
-      s2a_pack_repair_self_override = (unsigned)getuid() + 1;   // 这条测「别人的只读目录」写失败带现场：自己的只读目录现在会被补回写权限（D-A76N）
-      CHECK(s2a_pack_apply(docs) != 0, "只读目录应判失败"); s2a_pack_repair_self_override = 0; g_s2a_logfd = keep; close(lfd);
+      // 这条测「别人的只读目录」写失败带现场：自己的只读目录现在会被补回写权限（D-A76N），按别人的目录判
+      { int r = as_nobody(T, locked_apply, docs); CHECK(r != AS_NOBODY_FAIL, "只读目录：root 下降到 nobody 失败"); CHECK(r != 0, "只读目录应判失败"); }
+      g_s2a_logfd = keep; close(lfd);
       snprintf(c, sizeof c, "tail -1 %s/docs/unpack.log | grep -q '返回 -4.*现场：建临时文件 .*/资源包/locked/e.bin.part：errno 13'", T); CHECK(sh(c) == 0, "失败行应含「返回 -4」与建临时文件现场（errno 13）");
       snprintf(c, sizeof c, "grep -q '资源包收推送：失败.*现场：建临时文件 .*locked/e.bin.part：errno 13' %s", lg); CHECK(sh(c) == 0, "host 日志的失败行也应带现场（errno 原文）"); }
     snprintf(c, sizeof c, "cd %s && chmod 0755 docs/资源包/locked && rm -rf docs/资源包/locked docs/资源包/.incoming/*.tar", T); sh(c);
@@ -754,6 +771,7 @@ int main(void) {
             snprintf(qc, sizeof qc, "test ! -e '%s/.transfer'", qr); CHECK(sh(qc) == 0, "解开成功后 .transfer 已删");
             CHECK(s2a_game_install_state(pd, "0100FD70134FA000") == 1, "解开后 → 1 就绪"); } }
     }
+    // 取文件长 / 修改时间先试 GNU stat -c、不行再 BSD stat -f（12-20）：GNU 的 stat -f 是「文件系统状态」，%z 不认也退 0，原先 BSD 在前时 Linux 上取到「?」不走后备
     // ⑬ 单一 IMG v1（资源包根 game.img，pack/img.py 写）：exefs / ctl 等小文件一次性解到资源包根。夹具现造（不含 RomFS 段，不要 dotnet），期望 = 夹具文件本身：
     //   a 应用前导入状态 = 待导入（IMG 到了、小文件没解）；b s2a_pack_apply 成功、小文件逐字节同夹具、romfs.list 不解、.applied = manifest 的 index_sha256；
     //   c 解出的文件没被「清掉不在 index.tsv 里的旧文件」删掉，应用后状态就绪；d 再应用一次不重写（修改时间不变）；e 格式号 9 → 解包失败、原因带「格式号」
@@ -762,7 +780,7 @@ int main(void) {
       snprintf(c, sizeof c, "mkdir -p '%s/src' '%s/shaders/direct' && head -c 5000 /dev/urandom > '%s/src/npdm' && printf NACP > '%s/src/nacp' && printf k > '%s/shaders/direct/keys.tsv'"
                " && printf 'exefs/main.npdm\t%s/src/npdm\nctl/control.nacp\t%s/src/nacp\n' > '%s/src/others.tsv'"
                " && python3 '%s/pack/img.py' build - '%s/src/others.tsv' '%s/game.img' --gid 0100abcd00000000 --pack-id img123 > /dev/null"
-               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -f %%z '%s/game.img' 2>/dev/null || stat -c %%s '%s/game.img') > '%s/index.tsv'"
+               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -c %%s '%s/game.img' 2>/dev/null || stat -f %%z '%s/game.img') > '%s/index.tsv'"
                " && printf '{\"version\":3,\"format\":\"img\",\"imgFile\":\"game.img\",\"index_sha256\":\"img123\"}' > '%s/manifest.json'",
                D, G, D, D, G, D, D, D, R, D, G, G, G, G, G); CHECK(sh(c) == 0, "⑬ 造 IMG 夹具");
       CHECK(s2a_import_state(D) == 1, "⑬a 应用前 → 待导入（状态 %d）", s2a_import_state(D));
@@ -772,7 +790,7 @@ int main(void) {
       CHECK(s2a_import_state(D) == 0, "⑬c 应用后 → 就绪（状态 %d，解出的文件没被清旧文件删掉）", s2a_import_state(D));
       snprintf(c, sizeof c, "touch -t 202001010000 '%s/exefs/main.npdm'", G); sh(c);
       CHECK(s2a_pack_apply(D) == 0, "⑬d 再应用一次成功");
-      snprintf(c, sizeof c, "test \"$(stat -f %%m '%s/exefs/main.npdm' 2>/dev/null || stat -c %%Y '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"", G, G);
+      snprintf(c, sizeof c, "test \"$(stat -c %%Y '%s/exefs/main.npdm' 2>/dev/null || stat -f %%m '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"", G, G);
       CHECK(sh(c) == 0, "⑬d 已在且长度对的不重写（修改时间不变）");
       snprintf(c, sizeof c, "printf '\\011' | dd of='%s/game.img' bs=1 seek=8 conv=notrunc 2>/dev/null && rm -rf '%s/exefs' && printf '' > '%s/.applied'", G, G, G); sh(c);
       CHECK(s2a_pack_apply(D) == 0, "⑬e 格式号 9（维护者 11-17：版本号不认不再整个拒绝）→ 打一行后按格式 1 照常解开");
@@ -780,7 +798,7 @@ int main(void) {
       //   机上旧的那份原先按「长度对就跳过」留着，宿主照读旧 NACP。期望 = 新夹具文件本身：同长度不同内容要换成新内容，.applied = 新清单号
       snprintf(c, sizeof c, "printf NACQ > '%s/src/nacp2' && printf 'exefs/main.npdm\t%s/src/npdm\nctl/control.nacp\t%s/src/nacp2\n' > '%s/src/others2.tsv'"
                " && python3 '%s/pack/img.py' build - '%s/src/others2.tsv' '%s/game.img' --gid 0100abcd00000000 --pack-id img124 > /dev/null"
-               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -f %%z '%s/game.img' 2>/dev/null || stat -c %%s '%s/game.img') > '%s/index.tsv'"
+               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -c %%s '%s/game.img' 2>/dev/null || stat -f %%z '%s/game.img') > '%s/index.tsv'"
                " && printf '{\"version\":3,\"format\":\"img\",\"imgFile\":\"game.img\",\"index_sha256\":\"img124\"}' > '%s/manifest.json'",
                D, D, D, D, R, D, G, G, G, G, G); CHECK(sh(c) == 0, "⑬g 造同长度新 IMG 夹具");
       CHECK(s2a_pack_apply(D) == 0, "⑬g 应用新 IMG 成功");
@@ -793,7 +811,7 @@ int main(void) {
       CHECK(s2a_import_state(D) == 1, "⑬h 没有按内容解过的标记 → 待导入（状态 %d）", s2a_import_state(D));
       CHECK(s2a_pack_apply(D) == 0, "⑬h 首启再解一遍成功");
       snprintf(c, sizeof c, "cmp -s '%s/src/nacp2' '%s/ctl/control.nacp' && test \"$(cat '%s/.img_extracted')\" = img124"
-               " && test \"$(stat -f %%m '%s/exefs/main.npdm' 2>/dev/null || stat -c %%Y '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"",
+               " && test \"$(stat -c %%Y '%s/exefs/main.npdm' 2>/dev/null || stat -f %%m '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"",
                D, G, G, G, G);
       CHECK(sh(c) == 0, "⑬h 旧 ctl 被纠正、标记 = img124、内容相同的 main.npdm 没重写");
       CHECK(s2a_import_state(D) == 0, "⑬h 纠正后就绪（状态 %d）", s2a_import_state(D));
@@ -808,7 +826,7 @@ int main(void) {
             char D8[1300], G8[1400]; snprintf(D8, sizeof D8, "%s/img_docs8_%d", T, v); snprintf(G8, sizeof G8, "%s/资源包", D8);
             snprintf(c, sizeof c, "mkdir -p '%s' && : > '%s/src/empty' && printf 'exefs/main.npdm\t%s/src/npdm\nctl/control.nacp\t%s/src/nacp\n%s\t%s/src/empty\n' > '%s/src/others_bad%d.tsv'"
                      " && python3 '%s/pack/img.py' build - '%s/src/others_bad%d.tsv' '%s/game.img' --gid 0100abcd0000000a --pack-id img8 > /dev/null"
-                     " && printf 'game.img\t%%s\tx\n' $(stat -f %%z '%s/game.img' 2>/dev/null || stat -c %%s '%s/game.img') > '%s/index.tsv'"
+                     " && printf 'game.img\t%%s\tx\n' $(stat -c %%s '%s/game.img' 2>/dev/null || stat -f %%z '%s/game.img') > '%s/index.tsv'"
                      " && printf '{\"version\":3,\"format\":\"img\",\"imgFile\":\"game.img\",\"index_sha256\":\"img8\"}' > '%s/manifest.json'",
                      G8, D, D, D, bad8[v], D, D, v, R, D, v, G8, G8, G8, G8, G8);
             int built = sh(c) == 0;
@@ -919,7 +937,7 @@ int main(void) {
         CHECK(s2a_img_scan(Di) == 1, "⑭i 认领");
         char gi[1500]; snprintf(gi, sizeof gi, "%s/games/0100ABCD0000000C", Di);
         CHECK(s2a_pack_apply(gi) == 0, "⑭i 解开（%s）", s2a_pack_apply_failure());
-        snprintf(c, sizeof c, "set -e; g='%s/资源包'; s=$(stat -f %%z \"$g/game.img\"); test \"$s\" -lt %lld"
+        snprintf(c, sizeof c, "set -e; g='%s/资源包'; s=$(stat -c %%s \"$g/game.img\" 2>/dev/null || stat -f %%z \"$g/game.img\"); test \"$s\" -lt %lld"
                  " && python3 '%s/pack/img.py' ls \"$g/game.img\" | sort | cmp -s - '%s/orig.ls'"
                  " && python3 -c \"import sys,struct;b=open(sys.argv[1],'rb').read();sys.exit(0 if struct.unpack_from('<Q',b,128)[0]==len(b) else 1)\" \"$g/game.img\""
                  " && grep -q \"^game.img\t$s\t\" \"$g/index.tsv\" && grep -q '^shaders/a.metallib\t18\t-' \"$g/index.tsv\""
@@ -1280,7 +1298,7 @@ int main(void) {
         //   不留挪开的 .s2a-old-* 副本、旧位置那份也在、返回 -2（新位置此时是上一步换进来的那份：只有待解包、没有清单）。原先先删新位置再改名：这一步失败新位置就没了
         snprintf(c, sizeof c, "set -e; mkdir -p '%s/资源包'; printf '{\"index_sha256\": \"q7\"}' > '%s/资源包/manifest.json'; chmod 555 '%s'", G1, G1, G1);
         CHECK(sh(c) == 0, "⑮⑧c 造：旧位置清单 q7、上级只读");
-        int r8 = s2a_pack_migrate_one(G1);
+        int r8 = as_nobody(base, migrate_one, G1); CHECK(r8 != AS_NOBODY_FAIL, "⑮⑧c root 下降到 nobody 失败");
         snprintf(c, sizeof c, "chmod 755 '%s'; test -s '%s/.incoming/1_000.tar' && test ! -e '%s/manifest.json' && ! ls -d '%s'.s2a-old-* >/dev/null 2>&1 && grep -q q7 '%s/资源包/manifest.json'", G1, N1, N1, N1, G1);
         CHECK(r8 == -2 && sh(c) == 0, "⑮⑧c 第二步改名失败：返回 -2（实际 %d）、新位置原样（待解包在、没有清单）、没留挪开的副本、旧位置在", r8);
         snprintf(c, sizeof c, "rm -rf '%s/资源包'", G1); sh(c);
