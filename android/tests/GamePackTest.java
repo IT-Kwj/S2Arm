@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.zip.Deflater;
 
@@ -94,6 +95,43 @@ public final class GamePackTest {
         GamePack.describe(resolved, nacp(), npdm);
         check(resolved.titleId.equals("0100BB8017F24000") && resolved.controlTitleId.equals("0100000000ABCDEF"),
               "package identity follows exefs/main.npdm and keeps the control id for migration");
+        // #2834：按界面语言从 control.nacp 各语言槽选标题（规则同电脑游戏库 pick_title / 手机端 pickTitle）
+        Locale savedLocale = Locale.getDefault();
+        try {
+            byte[] multi = nacp();
+            java.util.Arrays.fill(multi, 0, 0x3000, (byte) 0);
+            String[][] slots = {{"0", "Fixture English"}, {"2", "フィクスチャ"}, {"13", "測試遊戲"}, {"14", "测试游戏"}};
+            for (String[] slot : slots) {
+                byte[] text = slot[1].getBytes(StandardCharsets.UTF_8);
+                System.arraycopy(text, 0, multi, Integer.parseInt(slot[0]) * 0x300, text.length);
+            }
+            Locale.setDefault(Locale.forLanguageTag("zh-Hans"));
+            GamePack.Info zhHans = new GamePack.Info(); GamePack.describe(zhHans, multi);
+            check(zhHans.name.equals("测试游戏") && zhHans.title("zh-Hant").equals("測試遊戲") && zhHans.title("ja").equals("フィクスチャ")
+                  && zhHans.title("en").equals("Fixture English") && zhHans.title("de").equals("测试游戏"),
+                  "localized title by interface language, fallback to Chinese then English");
+            Locale.setDefault(Locale.forLanguageTag("zh-TW"));
+            GamePack.Info zhHant = new GamePack.Info(); GamePack.describe(zhHant, multi);
+            check(zhHant.name.equals("測試遊戲"), "traditional Chinese process picks zh-Hant title");
+            Locale.setDefault(Locale.forLanguageTag("en-US"));
+            GamePack.Info en = new GamePack.Info(); GamePack.describe(en, multi);
+            check(en.name.equals("Fixture English"), "English process picks English title");
+            Locale.setDefault(Locale.forLanguageTag("ja-JP"));
+            GamePack.Info ja = new GamePack.Info(); GamePack.describe(ja, multi);
+            check(ja.name.equals("フィクスチャ"), "Japanese process picks Japanese title");
+            byte[] onlyEnglish = nacp();
+            Locale.setDefault(Locale.forLanguageTag("fr-FR"));
+            GamePack.Info frFallback = new GamePack.Info(); GamePack.describe(frFallback, onlyEnglish);
+            check(frFallback.name.equals("S2Arm synthetic"), "missing interface language title falls back to English");
+            check(GamePack.uiLanguage(Locale.forLanguageTag("zh-Hans-CN")).equals("zh-Hans")
+                  && GamePack.uiLanguage(Locale.forLanguageTag("zh-Hant-TW")).equals("zh-Hant")
+                  && GamePack.uiLanguage(Locale.forLanguageTag("zh-HK")).equals("zh-Hant")
+                  && GamePack.uiLanguage(Locale.forLanguageTag("en-GB")).equals("en")
+                  && GamePack.uiLanguage(Locale.forLanguageTag("ja-JP")).equals("ja")
+                  && GamePack.uiLanguage(Locale.forLanguageTag("fr-CA")).equals("fr"),
+                  "process locale maps to the six interface-language keys");
+            check(zhHans.title("es").equals("测试游戏") && zhHans.title("fr").equals("测试游戏"), "unsupported UI languages use the shared fallback order");
+        } finally { Locale.setDefault(savedLocale); }
     }
 
     private static Map<String, byte[]> valid() {
