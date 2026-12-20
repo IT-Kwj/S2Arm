@@ -238,6 +238,9 @@ STUBS = {
 'org/s2arm/android/GameVolumeSettings.java': '''package org.s2arm.android; final class GameVolumeSettings {
  static String item(android.content.Context c, String t) {return "sound";}
  static void showLibrary(android.app.Activity a, String t, Runnable r) {throw new AssertionError("game volume unexpectedly opened");} }''',
+# 换号后每款设置迁移另有 game_identity_prefs_test（真类、真 SharedPreferences 语义）；这里导入流程只要调用点编得过、迁了几项不判
+'org/s2arm/android/GameIdentityPrefs.java': '''package org.s2arm.android; final class GameIdentityPrefs {
+ static int migrate(android.content.Context c, String from, String to) {return 0;} }''',
 # #528 第 13 项：社区补丁页另有 community_patch_settings_test；这里面板读表回「包里没有」，点开 / 起局快照不该走到
 'org/s2arm/android/CommunityPatchSettings.java': '''package org.s2arm.android; final class CommunityPatchSettings {
  static String table(android.content.Context c, String t) throws java.io.IOException, BootContract.BadGame {return null;}
