@@ -6,7 +6,50 @@
 static int fails, checks;
 #define CHECK(id, cond) do { checks++; if (!(cond)) { printf("FAIL %s: %s\n", id, #cond); fails++; } } while (0)
 
+#ifdef TEST_PD_SLOTS
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+typedef uintptr_t VkCommandBuffer;
+static _Atomic int phase;
+static void pause_after_lookup(void) {
+    atomic_store(&phase, 1);
+    while (atomic_load(&phase) != 2) sched_yield();
+}
+#include "pd_slots.inc"
+static void *competing_registration(void *unused) {
+    (void)unused;
+    while (atomic_load(&phase) != 1) sched_yield();
+    for (unsigned i=2; i<=PD_SLOTS+1; ++i) {
+        pd_register_val(i, 0);
+        pd_frag_clear(i);
+        pd_note_cb(i, NVK_PD_W_XFER);
+    }
+    atomic_store(&phase, 2);
+    return NULL;
+}
+static void check_slot_ownership(void) {
+    pthread_t worker;
+    pd_register_val(1, NVK_PD_W_XFER);
+    if (pthread_create(&worker, NULL, competing_registration, NULL)) { fails++; return; }
+    pd_clear_bits(1, NVK_PD_W_XFER);
+    pthread_join(worker, NULL);
+    CHECK("原命令缓冲仍然持有槽", pd_get(1)==0);
+    for (unsigned i=2; i<=PD_SLOTS+1; ++i) {
+        CHECK("并发命令缓冲的顶点写未被误清", pd_get(i) & NVK_PD_W_XFER);
+        CHECK("并发命令缓冲的片元写未被误清", pd_frag_get(i) & NVK_PD_W_XFER);
+    }
+    CHECK("槽满保守处理", pd_get(PD_SLOTS+1)==PD_ALL);
+    pd_unregister(1);
+    pd_register_val(PD_SLOTS+2, NVK_PD_W_ATTACH);
+    CHECK("回收后重新注册", pd_get(PD_SLOTS+2)==NVK_PD_W_ATTACH && pd_get(1)==PD_ALL);
+}
+#endif
+
 int main(void) {
+#ifdef TEST_PD_SLOTS
+    check_slot_ownership();
+#endif
     // ① 传输写顶点缓冲（上传 / 拷贝）后紧接着画：顶点输入要读 → 必须补
     { nvk_pd_track t = {0}; nvk_pd_note_write(&t, NVK_PD_W_XFER);
       CHECK("①", nvk_pd_pass_begin(&t, NVK_PD_U_VTX_INPUT | NVK_PD_U_VS_BUF) == 1); }

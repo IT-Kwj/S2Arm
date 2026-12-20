@@ -398,6 +398,9 @@ int nvn_vk_bcdec_decode(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d,
         VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         if (vkCreateFence(d->device, &fci, NULL, &fence) != VK_SUCCESS) goto cleanup;
         VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        // 独立解码自带末屏障和 fence。与回放后端一起链接时也打断段尾交接。
+        extern void nvn_vk_pd_non_replay_submit(void) __attribute__((weak));
+        if (nvn_vk_pd_non_replay_submit) nvn_vk_pd_non_replay_submit();
         if (vkQueueSubmit(d->queue, 1, &si, fence) != VK_SUCCESS) {
             snprintf(fail_why, sizeof fail_why, "bcdec: %s dispatch submit failed", family); goto cleanup;
         }

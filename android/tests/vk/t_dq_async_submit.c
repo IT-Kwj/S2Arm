@@ -39,6 +39,10 @@ extern uint64_t nvn_vk_dbg_dq_async_submits(void) __attribute__((weak));
 
 static pthread_t g_main_th;
 static int g_dq_on;
+extern void test_poll_dq(void);
+extern int test_inherited(nvn_gpu_cmd c);
+static int fault_sync;
+static _Atomic int polls, switch_off, switched;
 static int g_async_flag = 1;
 static _Atomic int g_observe;
 static _Atomic uint32_t g_submits_total, g_submits_off_main, g_submits_on_main;
@@ -68,9 +72,14 @@ VkResult __wrap_vkQueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *sub
     }
     int expected = 1;
     if (atomic_compare_exchange_strong_explicit(&g_fault_arm, &expected, 0, memory_order_acq_rel, memory_order_relaxed)) {
+        if (fault_sync) {
+            // 等后继进入提交路径才让前驱失败，不能靠定长延时赌线程调度。
+            if (pthread_equal(pthread_self(), g_main_th)) _exit(2);
+            while (!atomic_load(&switched)) sched_yield();
+        }
         // 延迟 15ms，确保主线程已把后续 3..5 段也异步排进 DQ 环，真实验证时间线终态拦截在途后继段
         struct timespec ts = {0, 15000000L};
-        nanosleep(&ts, NULL);
+        if (!fault_sync) nanosleep(&ts, NULL);
         atomic_store_explicit(&g_fault_fired, 1, memory_order_release);
         return (VkResult)atomic_load_explicit(&g_fault_code, memory_order_relaxed);
     }
@@ -97,7 +106,13 @@ int nvn_plat_flag(const char *name, int dflt) {
         const char *e = getenv("S2A_TEST_DQ_BATCH");
         return e ? atoi(e) : dflt;
     }
-    if (!strcmp(name, "nvk_dq")) return g_dq_on;
+    if (fault_sync && !strcmp(name, "nvk_pd_seg_inherit")) return 1;
+    if (!strcmp(name, "nvk_dq")) {
+        atomic_fetch_add(&polls, 1);
+        if (!atomic_load(&switch_off)) return g_dq_on;
+        atomic_store(&switched, 1);
+        return 0;
+    }
     if (!strcmp(name, "nvk_dq_async_submit")) return g_async_flag;
     // 本夹具数主线程上的整池 reset（异步提交下应全挪到录制线程、关着时全在主线程）；完成线程预重置（nvk_seg_cmd_prereset，
     // 缺省 1）把 reset 挪到第三个线程，两种情形都会记成「不在主线程」，关掉。预重置路径由 seg-cmd-prereset 夹具测
@@ -354,8 +369,15 @@ static int run_fault_inject(const char *mode, VkResult inject_err) {
     // committed = 实际交了 commit 的段数（段 2 起）。begin 已看到失败状态时 break，后面的段没交、不会有回调：
     //   注入的失败在段 2 提交后 15ms 触发，主线程通常赶在它前面交完段 2..5，但机器忙时失败先到、begin 先失败
     //   （12-19 main 0dbdfb6e5 门禁 02fc14bf：这里原先固定等 5 次回调，10 秒超时红）。之后的判据都按 committed 算。
+    const unsigned last = fault_sync ? 3u : 5u;
+    nvn_gpu_rc fallback = {0};
+    if (fault_sync) {
+        int before = atomic_load(&polls);
+        while (atomic_load(&polls) == before) test_poll_dq();
+        for (int i = 0; i < 62; ++i) test_poll_dq();
+    }
     uint32_t committed = 0;
-    for (uint32_t i = 1; i <= 4; i++) {
+    for (uint32_t i = 1; i < last; i++) {
         // 段 2..5 中前几段可能异步返回 OK，后面的可能已观察到 failed_state 直接返回 E_FAILED；两者均合法
         // 慢 begin 档（夹具第二遍）：段 3 起等注入的失败真触发、再等 20ms 让失败状态传开，确定性地走「begin 先失败」那条路
         if (i >= 2 && getenv("S2A_TEST_DQ_ASYNC_SLOW_BEGIN")) {
@@ -368,6 +390,14 @@ static int run_fault_inject(const char *mode, VkResult inject_err) {
         nvn_gpu_rc brc = nvn_gpu_cmd_begin(&cd, &cmd, &err);
         if (!nvn_gpu_ok(brc)) {
             REQUIRE(brc.code == NVN_GPU_E_FAILED || brc.code == NVN_GPU_E_DEVICE);
+            break;
+        }
+        if (fault_sync && i == 2) {
+            REQUIRE(test_inherited(cmd));
+            atomic_store(&switch_off, 1);
+            fallback = nvn_gpu_cmd_commit(cmd, 3, on_done_log, &log, &err);
+            REQUIRE(atomic_load(&switched));
+            committed++;
             break;
         }
         nvn_gpu_pass_desc pass = {
@@ -383,9 +413,10 @@ static int run_fault_inject(const char *mode, VkResult inject_err) {
     }
     // 段 2 的 begin 在注入失败之前（失败要段 2 提交后才触发），所以至少交了段 2
     REQUIRE(committed >= 1u);
+    if (fault_sync) REQUIRE(committed == 2u);
     if (getenv("S2A_TEST_DQ_ASYNC_SLOW_BEGIN")) printf("dq-async-submit mode=%s dq=%d committed=%u（慢 begin 档）\n", mode, g_dq_on, committed);
 
-    // 段 1 + 交了 commit 的每一段都须收到回调（成功提交的段失败回调，已看到失败状态的 commit 也回调）
+    // 段 1 + 交了 commit 的每一段（含被同步回退拒绝的段）都须收到回调
     REQUIRE(wait_done_count(&log, 1u + committed, 10000));
     REQUIRE(atomic_load_explicit(&g_fault_fired, memory_order_acquire) == 1);
     const uint32_t after_fault = atomic_load_explicit(&g_submits_after_fault, memory_order_relaxed);
@@ -393,6 +424,7 @@ static int run_fault_inject(const char *mode, VkResult inject_err) {
            mode, g_dq_on, log.count, after_fault);
 
     REQUIRE(after_fault == 0u);
+    if (fault_sync) REQUIRE(fallback.code == NVN_GPU_E_FAILED);
     if (inject_err == VK_ERROR_DEVICE_LOST)
         REQUIRE(atomic_load_explicit(&g_loss_report_seen, memory_order_relaxed) == 1u);
     REQUIRE(log.count == 1u + committed);
@@ -498,7 +530,7 @@ static int run_gmu_drain_abba_stress(void) {
 
 int main(int argc, char **argv) {
     if (argc != 3) {
-        fprintf(stderr, "usage: %s <on|off|fault|fault-lost|abba|withdraw> <dq:0|1>\n", argv[0]);
+        fprintf(stderr, "usage: %s <on|off|fault|fault-lost|fault-sync|abba|withdraw> <dq:0|1>\n", argv[0]);
         return 2;
     }
     g_main_th = pthread_self();
@@ -517,7 +549,8 @@ int main(int argc, char **argv) {
         g_async_flag = 0;
         return run_multi_seg(mode, 1);   // 负对照：开关关闭却按异步期望验收，必须报红
     }
-    if (!strcmp(mode, "fault")) {
+    fault_sync = !strcmp(mode, "fault-sync");
+    if (fault_sync || !strcmp(mode, "fault")) {
         g_async_flag = 1;
         return run_fault_inject(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
     }

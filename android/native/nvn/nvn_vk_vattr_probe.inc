@@ -644,6 +644,9 @@ static inline int nvn_vk_vattr_probe_run_raw(VkPhysicalDevice phys, VkDevice dev
 
                 VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
                 if (submit_mu) pthread_mutex_lock(submit_mu);
+#ifdef NVK_NON_REPLAY_SUBMIT
+                NVK_NON_REPLAY_SUBMIT();
+#endif
                 const VkResult sr = vkQueueSubmit(queue, 1, &si, res.fence);
                 if (submit_mu) pthread_mutex_unlock(submit_mu);
                 if (sr != VK_SUCCESS && sr != VK_ERROR_DEVICE_LOST) goto cleanup;
@@ -744,6 +747,9 @@ static inline int nvn_vk_vattr_probe_run_raw(VkPhysicalDevice phys, VkDevice dev
 
             VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
             if (submit_mu) pthread_mutex_lock(submit_mu);
+#ifdef NVK_NON_REPLAY_SUBMIT
+            NVK_NON_REPLAY_SUBMIT();
+#endif
             const VkResult sr = vkQueueSubmit(queue, 1, &si, res.fence);
             if (submit_mu) pthread_mutex_unlock(submit_mu);
             if (sr != VK_SUCCESS && sr != VK_ERROR_DEVICE_LOST) goto cleanup;

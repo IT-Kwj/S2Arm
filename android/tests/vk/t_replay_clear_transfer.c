@@ -22,7 +22,7 @@ static pool_t pool;
 struct list { alignas(8) uint8_t bytes[8192]; size_t size; };
 static struct list commands;
 int g_s2a_logfd = 2, s2a_nvn_rast_flip;
-static int hide_fold_cap, clear_delay_off, use_general, batch_clear, explicit_flags;
+static int hide_fold_cap, clear_delay_off, use_general, batch_clear, explicit_flags, sync_on;
 static pthread_mutex_t trace_mutex = PTHREAD_MUTEX_INITIALIZER;
 static VkCommandBuffer trace_cb;
 static unsigned clear_run, max_clear_run, general_clears, other_clears;
@@ -60,6 +60,12 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev
     return real;
 }
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_barrier_opt") || !strcmp(name, "nvk_barrier_dedup") ||
+        !strcmp(name, "nvk_pd_reopen_exact") || !strcmp(name, "nvk_pd_seg_inherit") ||
+        !strcmp(name, "nvk_cs_publish_split")) {
+        REQUIRE(dflt == 0);
+        return sync_on ? 1 : dflt;
+    }
     if (!strcmp(name, "nvk_xfer_general")) return explicit_flags ? use_general : dflt;
     if (!strcmp(name, "nvk_clear_batch")) return explicit_flags ? batch_clear : dflt;
     if (clear_delay_off && !strcmp(name, "nvk_clear_tex_delay")) return 0;
@@ -292,10 +298,11 @@ static void clear_xfer_scene(const char *directory) {
 
 int main(int argc, char **argv) {
     REQUIRE(argc == 3);
+    sync_on = !strcmp(argv[2], "sync");
     clear_delay_off = !strcmp(argv[2], "no-delay");
     hide_fold_cap = !strcmp(argv[2], "no-cap");
     explicit_flags = strlen(argv[2]) == 2 && strspn(argv[2], "01") == 2;
-    REQUIRE(!strcmp(argv[2], "default") || clear_delay_off || hide_fold_cap || explicit_flags);
+    REQUIRE(!strcmp(argv[2], "default") || clear_delay_off || hide_fold_cap || explicit_flags || sync_on);
     use_general = !explicit_flags || argv[2][0] == '1';
     batch_clear = !explicit_flags || argv[2][1] == '1';
     char why[256];
