@@ -310,6 +310,12 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/PadSlots.java" \
     "$android_dir/tests/GamepadStateTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.GamepadStateTest
+# 手动分配玩家（#3180）：顺序表 / 去重 / 上限 / 序列化往返 + PadSlots 固定槽绑定
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/PadOrder.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/PadSlots.java" \
+    "$android_dir/tests/PadOrderTest.java"
+s2a_gate_step java -ea -cp "$out/java" org.s2arm.android.PadOrderTest
 # 手柄四键布局（PadFace，#528 第 10 项）：预设同 Mac、改键对调、位置、文案对 Mac l10n；逐值对共用头 s2a_pad_face.h（C 程序当参照，含负对照）
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/PadFace.java" \

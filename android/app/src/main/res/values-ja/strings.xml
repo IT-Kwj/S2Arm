@@ -418,6 +418,14 @@
     <string name="settings_game_section">ゲーム設定</string>
     <string name="controllers_title">コントローラー</string>
     <string name="controllers_none">コントローラーが接続されていません</string>
+    <string name="assign_menu">プレイヤーを割り当て…</string>
+    <string name="assign_title">プレイヤーを割り当て</string>
+    <string name="assign_hint">P1 から順に、各プレイヤーのコントローラーでボタンを押してください。割り当てなかったコントローラーは接続されたままで、プレイヤーにはなりません。</string>
+    <string name="assign_waiting">コントローラーのボタンを押してください</string>
+    <string name="assign_restart">最初からやり直す</string>
+    <string name="assign_automatic">自動に戻す（接続順）</string>
+    <string name="assign_save_failed">割り当てを保存できませんでした。もう一度お試しください。</string>
+    <string name="assign_ok">OK</string>
     <string name="import_game_running">%1$s は実行中です。ゲームを終了してここに戻ると、自動でインポートされます。</string>
     <string name="import_version_mismatch">%1$s：.s2arm と .img がこのゲームの別々のバージョン（本体または更新が違う）から書き出されています。同じバージョンから書き出した組を使ってください。</string>
     <string name="library_image_missing_title">ゲームデータが必要です</string>

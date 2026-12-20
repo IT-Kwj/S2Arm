@@ -30,6 +30,9 @@ public class MainActivity extends Activity
     private final GamepadState padMotion = new GamepadState();   // scratch: one stick / trigger event, before its player is known
     private final PadSlots padSlots = new PadSlots();
     private final GamepadState[] morePads = new GamepadState[PadSlots.MAX];   // players 2.., by slot; [0] unused
+    private static final String PREF_PAD_ORDER = "padOrder";   // 手动分配玩家（#3180）：PadOrder.serialize 的文本，没存过 = 按连接顺序
+    private PadOrder padOrder = new PadOrder();
+    private PlayerAssignDialog playerAssign;
     private SurfaceView surface;
     private FrameLayout root;
     private TextView status;
@@ -168,6 +171,7 @@ public class MainActivity extends Activity
         if (!(this instanceof GameActivity) && DebugStopForward.forwardStop(this, getIntent())) { finish(); return; }
         if (state != null) touchExport = state.getByteArray("touchLayoutExport");
         if (state != null) pendingDiagnosticSave = state.getString("pendingDiagnosticSave");
+        padOrder = PadOrder.parse(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_PAD_ORDER, ""));
         gameMode = this instanceof GameActivity;
         if (gameMode) {
             if (GameActivity.libraryRoute(getIntent(), GameSession.running())) {
@@ -948,6 +952,8 @@ public class MainActivity extends Activity
         if (powerState != null) powerState.start();
         if (phoneFeedback != null) phoneFeedback.resume();   // settings + rotation before the game can ask for six-axis
         if (padFeedback != null) padFeedback.resume();
+        if (padOrder.active()) syncAssignedPads();
+        updateTouchPad();
         tryStartGame();
         if (gameMode) { lifecycleProbe.removeCallbacks(playtimeTick); lifecycleProbe.postDelayed(playtimeTick, 10000); }
         if (gameMode && host != 0 && !gameStopping && getIntent().getBooleanExtra(GameActivity.LIFECYCLE_TEST_EXTRA, false)
@@ -1503,13 +1509,22 @@ public class MainActivity extends Activity
             controller.hide(android.view.WindowInsets.Type.systemBars());
         }
     }
-    @Override public void onInputDeviceAdded(int id) { updateTouchPad(); publishPhoneFeedback(); }
-    @Override public void onInputDeviceChanged(int id) { clearInput(); updateTouchPad(); publishPhoneFeedback(); }
+    @Override public void onInputDeviceAdded(int id) {
+        if (padOrder.active()) syncAssignedPads();
+        updateTouchPad(); publishPhoneFeedback();
+    }
+    @Override public void onInputDeviceChanged(int id) {
+        clearInput();
+        if (padOrder.active()) syncAssignedPads();
+        updateTouchPad(); publishPhoneFeedback();
+    }
     @Override public void onInputDeviceRemoved(int id) {
         int slot = padSlots.find(id);
         padSlots.remove(id);
         if (slot > 0) { morePads[slot] = null; publishPadSlots(); }
-        clearInput(); updateTouchPad(); publishPhoneFeedback();
+        clearInput();
+        if (padOrder.active()) syncAssignedPads();
+        updateTouchPad(); publishPhoneFeedback();
     }
     private void publishPhoneFeedback() {
         if (phoneFeedback != null && resumed) phoneFeedback.publish();
@@ -1521,19 +1536,141 @@ public class MainActivity extends Activity
         for (int id : InputDevice.getDeviceIds()) if (PadFeedback.isGamepad(InputDevice.getDevice(id))) return true;
         return false;
     }
+    private static java.util.List<InputDevice> connectedGamepads() {
+        java.util.List<InputDevice> out = new java.util.ArrayList<>();
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (PadFeedback.isGamepad(device)) out.add(device);
+        }
+        return out;
+    }
     /** Nobody but the touch pad can drive player 1: no controller is connected, or only other players' are. */
     private boolean playerOneHasPad() {
+        if (padOrder.active()) {
+            for (InputDevice device : connectedGamepads())
+                if (padOrder.slotOf(PlayerAssignDialog.keyOf(device)) == 0) return true;
+            return false;
+        }
         for (int id : InputDevice.getDeviceIds())
             if (padSlots.find(id) <= 0 && PadFeedback.isGamepad(InputDevice.getDevice(id))) return true;
         return false;
     }
     private void publishPadSlots() { if (host != 0) NativeBridge.inputPads(padSlots.occupied() & ~1); }
+    private void configurePadState(GamepadState pad, InputDevice device) {
+        pad.setFaceMap(false, gamepad.faceMap(false));
+        pad.setFaceMap(true, gamepad.faceMap(true));
+        pad.setNintendo(GamepadState.nintendo(device.getVendorId(), device.getName()));
+    }
+    /** Manual assignment: bind every connected controller listed in padOrder to its fixed slot right away. */
+    private void syncAssignedPads() {
+        if (!padOrder.active()) return;
+        boolean changed = false;
+        java.util.List<InputDevice> devices = connectedGamepads();
+        for (int i = 0; i < PadSlots.MAX; i++) {
+            int id = padSlots.at(i);
+            if (id == PadSlots.NONE) continue;
+            InputDevice device = InputDevice.getDevice(id);
+            boolean keep = i < padOrder.count() && device != null && PadFeedback.isGamepad(device)
+                && padOrder.entry(i).key.equals(PlayerAssignDialog.keyOf(device));
+            if (!keep) {
+                padSlots.remove(id);
+                if (i > 0) morePads[i] = null;
+                changed = true;
+            }
+        }
+        for (int i = 0; i < padOrder.count(); i++) {
+            String key = padOrder.entry(i).key;
+            InputDevice match = null;
+            for (InputDevice device : devices) if (key.equals(PlayerAssignDialog.keyOf(device))) { match = device; break; }
+            if (match == null) continue;
+            if (padSlots.at(i) == match.getId()) continue;
+            int old = padSlots.find(match.getId());
+            if (old != PadSlots.NONE && old != i) {
+                padSlots.remove(match.getId());
+                if (old > 0) morePads[old] = null;
+            }
+            if (padSlots.at(i) != PadSlots.NONE && i > 0) morePads[i] = null;
+            padSlots.bind(i, match.getId());
+            if (i > 0) {
+                GamepadState pad = new GamepadState();
+                configurePadState(pad, match);
+                morePads[i] = pad;
+            } else {
+                noteController(match);
+            }
+            changed = true;
+        }
+        if (changed) {
+            publishPadSlots();
+            publishInput();
+            updateTouchPad();
+            publishPhoneFeedback();
+        }
+    }
+    /** Apply a saved manual assignment (or return to automatic when it has no entries). */
+    private void applyPadOrder(PadOrder order) {
+        padOrder = order;
+        clearInput();
+        padSlots.clear();
+        for (int i = 1; i < morePads.length; i++) morePads[i] = null;
+        publishPadSlots();
+        if (padOrder.active()) syncAssignedPads();
+        publishInput();
+        updateTouchPad();
+        publishPhoneFeedback();
+    }
+    private boolean savePadOrder(PadOrder order) {
+        android.content.SharedPreferences.Editor editor = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+        if (order.active()) editor.putString(PREF_PAD_ORDER, order.serialize()); else editor.remove(PREF_PAD_ORDER);
+        if (!editor.commit()) {
+            Log.e("S2Arm", "Player assignment not saved");
+            return false;
+        }
+        applyPadOrder(order);
+        Log.i("S2Arm", "Player assignment: " + (order.active() ? order.count() + " controllers" : "automatic"));
+        return true;
+    }
+    private void showPlayerAssign() {
+        if (playerAssign != null) return;
+        PlayerAssignDialog dialog = new PlayerAssignDialog(this, new PlayerAssignDialog.Host() {
+            @Override public java.util.List<InputDevice> gamepads() { return connectedGamepads(); }
+            @Override public boolean save(PadOrder order) { return savePadOrder(order); }
+        });
+        playerAssign = dialog;
+        dialog.setOnClosed(() -> { if (playerAssign == dialog) playerAssign = null; });
+        dialog.show();
+    }
     /**
      * The state a controller event goes to. Devices that are not a whole gamepad (shoulder triggers, a left Joy-Con,
      * injected events) belong to player 1, as before; so does a controller beyond the last slot. A controller without
      * a slot takes one only on a deliberate input (a button, a stick pushed past half): null otherwise, nothing to do.
+     * With a manual assignment (#3180), listed controllers keep their fixed slots and unlisted controllers get nothing.
      */
     private GamepadState padFor(InputDevice device, boolean deliberate) {
+        if (PadFeedback.isGamepad(device) && padOrder.active()) {
+            String key = PlayerAssignDialog.keyOf(device);
+            int want = padOrder.slotOf(key);
+            if (want < 0) return null;
+            int slot = padSlots.find(device.getId());
+            if (slot != want) {
+                syncAssignedPads();
+                slot = padSlots.find(device.getId());
+                if (slot != want) return null;
+            }
+            if (slot == 0) {
+                noteController(device);
+                return gamepad;
+            }
+            GamepadState pad = morePads[slot];
+            if (pad == null) {
+                pad = new GamepadState();
+                configurePadState(pad, device);
+                morePads[slot] = pad;
+                publishPadSlots();
+                updateTouchPad();
+            }
+            return pad;
+        }
         int slot = PadFeedback.isGamepad(device) ? padSlots.find(device.getId()) : 0;
         if (slot == PadSlots.NONE) {
             if (!deliberate) return null;
@@ -1541,9 +1678,7 @@ public class MainActivity extends Activity
             Log.i("S2Arm", "Controller for player " + (slot + 1) + ": " + device.getName());
             if (slot > 0) {
                 GamepadState pad = new GamepadState();
-                pad.setFaceMap(false, gamepad.faceMap(false));
-                pad.setFaceMap(true, gamepad.faceMap(true));
-                pad.setNintendo(GamepadState.nintendo(device.getVendorId(), device.getName()));
+                configurePadState(pad, device);
                 morePads[slot] = pad;
                 publishPadSlots();
                 updateTouchPad();
@@ -1722,6 +1857,10 @@ public class MainActivity extends Activity
                 labels.add(GameRumbleSettings.item(this, titleId));
                 actions.add(canRumble ? () -> GameRumbleSettings.showInGame(this, titleId) : null);
             }
+        }
+        if (connectedGamepads().size() >= 2 || padOrder.active()) {   // 分配玩家（#3180，同 iOS ios/player_assign.m）
+            labels.add(getString(R.string.assign_menu));
+            actions.add(this::showPlayerAssign);
         }
         if (gamepadConnected()) {   // 手柄按键布局（同 iOS / Mac 设置 padFace，所有游戏共用；#528 第 10 项起按组、可自定义，同 Mac）
             int[] faceNames = {R.string.pad_face_auto, R.string.pad_face_switch, R.string.pad_face_xbox, R.string.pad_face_custom};
@@ -2210,6 +2349,7 @@ public class MainActivity extends Activity
         if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_START) watchStartHold(event);
         if (event.getAction() != KeyEvent.ACTION_MULTIPLE) {
             boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            if (down && event.getRepeatCount() == 0 && playerAssign != null) playerAssign.onPadInput(event.getDevice());
             GamepadState pad = padFor(event.getDevice(), down);
             if (pad != null) { pad.button(bit, down); publishPad(pad); }
         }
@@ -2231,6 +2371,7 @@ public class MainActivity extends Activity
             event.getAxisValue(MotionEvent.AXIS_Z), event.getAxisValue(MotionEvent.AXIS_RZ),
             event.getAxisValue(MotionEvent.AXIS_HAT_X), event.getAxisValue(MotionEvent.AXIS_HAT_Y),
             event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_RTRIGGER), 0.15f);
+        if (playerAssign != null && padMotion.deliberate()) playerAssign.onPadInput(event.getDevice());
         GamepadState pad = padFor(event.getDevice(), padMotion.deliberate());
         if (pad != null) { pad.copyMotion(padMotion); publishPad(pad); }
         return true;

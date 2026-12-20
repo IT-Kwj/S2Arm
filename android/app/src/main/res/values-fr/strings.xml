@@ -418,6 +418,14 @@
     <string name="settings_game_section">Réglages du jeu</string>
     <string name="controllers_title">Manettes</string>
     <string name="controllers_none">Aucune manette connectée</string>
+    <string name="assign_menu">Attribuer les joueurs…</string>
+    <string name="assign_title">Attribuer les joueurs</string>
+    <string name="assign_hint">En commençant par P1, appuyez sur un bouton de la manette de chaque joueur, à tour de rôle. Les manettes non attribuées restent connectées mais n’ont pas de joueur.</string>
+    <string name="assign_waiting">Appuyez sur un bouton d’une manette</string>
+    <string name="assign_restart">Recommencer</string>
+    <string name="assign_automatic">Revenir à l’automatique (ordre de connexion)</string>
+    <string name="assign_save_failed">Impossible d’enregistrer l’attribution. Réessayez.</string>
+    <string name="assign_ok">OK</string>
     <string name="import_game_running">%1$s est en cours d\'exécution. Quittez le jeu et revenez ici : l\'importation se fera automatiquement.</string>
     <string name="import_version_mismatch">%1$s : le .s2arm et le .img ont été exportés depuis des versions différentes de ce jeu (jeu de base ou mise à jour différents). Utilisez une paire exportée depuis la même version.</string>
     <string name="library_image_missing_title">Données du jeu manquantes</string>

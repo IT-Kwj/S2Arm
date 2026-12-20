@@ -447,6 +447,14 @@
     <string name="settings_game_section">游戏设置</string>
     <string name="controllers_title">手柄</string>
     <string name="controllers_none">未连接手柄</string>
+    <string name="assign_menu">分配玩家…</string>
+    <string name="assign_title">分配玩家</string>
+    <string name="assign_hint">从 P1 开始，依次在每位玩家的手柄上按任意键。没登记的手柄连着也不会成为玩家。</string>
+    <string name="assign_waiting">在手柄上按任意键</string>
+    <string name="assign_restart">重新开始</string>
+    <string name="assign_automatic">恢复自动（按连接顺序）</string>
+    <string name="assign_save_failed">没能保存分配结果，请再试一次。</string>
+    <string name="assign_ok">好</string>
     <!-- 首次进入游戏库的引导（FirstRunGuide，同 iOS S2ArmGuideView 三页） -->
     <string name="guide_kicker_settings">设置</string>
     <string name="guide_kicker_cheats">金手指</string>
