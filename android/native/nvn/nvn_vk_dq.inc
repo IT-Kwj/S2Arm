@@ -1407,6 +1407,9 @@ static DQ_U void dq_raw_destroy_desc_pool(VkDevice d, VkDescriptorPool p, const 
 static DQ_U void dq_raw_destroy_query_pool(VkDevice d, VkQueryPool p, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyQueryPool)(d, p, a); }
 static DQ_U void dq_raw_destroy_framebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyFramebuffer)(d, f, a); }
 static DQ_U void dq_raw_destroy_render_pass(VkDevice d, VkRenderPass r, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyRenderPass)(d, r, a); }
+// 撞键后未发布的临时布局从未交给录制队列；描述符组布局仍需过 dslt 登记表。
+static DQ_U void dq_raw_destroy_dsl(VkDevice d, VkDescriptorSetLayout l, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyDescriptorSetLayout)(d, l, a); }
+static DQ_U void dq_raw_destroy_pipeline_layout(VkDevice d, VkPipelineLayout l, const VkAllocationCallbacks *a) { vkDestroyPipelineLayout(d, l, a); }
 static DQ_U void dq_raw_destroy_image_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyImageView)(d, v, a); }
 static DQ_U void dq_raw_destroy_pipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyPipeline)(d, p, a); }
 static DQ_U void dq_raw_destroy_buffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { vkDestroyBuffer(d, b, a); }

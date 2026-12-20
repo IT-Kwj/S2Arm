@@ -9,6 +9,7 @@ mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
 test -f "$repo/build/c883-ndk/vulkan/vulkan_core.h"
 
+python3 "$repo/android/tests/pipe_rp_cache_test.py"
 glslc_bin=${GLSLC:-glslc}
 cat > "$out/shaders/fs_tri.vert" <<'GLSL'
 #version 450
@@ -95,6 +96,7 @@ build() {
     local bin=$1 backend=$2
     printf '#include "%s"\n' "$backend" > "$bin.c"
     cat >> "$bin.c" <<'C'
+VkRenderPass fixture_pipe_pass(nvn_gpu_pipe p) { return p ? p->pass : VK_NULL_HANDLE; }
 VkPipelineLayout fixture_pipe_layout(nvn_gpu_pipe p) { return p ? p->layout : VK_NULL_HANDLE; }
 int fixture_pipe_texel_binds(nvn_gpu_pipe p) { return p ? (int)p->texel_binds : 0; }
 int fixture_test_playout_reordered_pr(void) {
@@ -115,6 +117,7 @@ C
     cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
         -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "$bin.c" "${src[@]}" \
         -Wl,--gc-sections \
+        -Wl,--wrap=vkCreateRenderPass -Wl,--wrap=vkDestroyRenderPass \
         -Wl,--wrap=vkCreatePipelineLayout \
         -Wl,--wrap=vkDestroyPipelineLayout \
         -Wl,--wrap=vkGetDeviceProcAddr \

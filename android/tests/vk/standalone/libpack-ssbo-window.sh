@@ -106,7 +106,7 @@ fi
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -fdata-sections \
     -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=nvn_gpu_vk_pipe_cache_status -Wl,--wrap=nvn_gpu_vk_pipe_cache_flush \
     -Wl,--wrap=vkCreateGraphicsPipelines -Wl,--wrap=vkDestroyPipeline -Wl,--wrap=vkCreatePipelineCache \
-    -Wl,--wrap=vkGetPipelineCacheData -Wl,--wrap=vkCreateRenderPass -lvulkan -lpthread -lm -o "$binary"
+    -Wl,--wrap=vkGetPipelineCacheData -Wl,--wrap=vkCreateRenderPass -Wl,--wrap=vkDestroyRenderPass -lvulkan -lpthread -lm -o "$binary"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 . "$repo/android/tests/vk/profile_env.sh"
