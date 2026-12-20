@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+#version 450
+layout(local_size_x=1) in;
+#ifdef IMAGE
+layout(set=0, binding=0, rgba8) writeonly uniform image2D dst;
+void main() { imageStore(dst, ivec2(gl_GlobalInvocationID.xy), vec4(1, 1, 0, 1)); }
+#else
+layout(set=0, binding=0, std430) writeonly buffer Data { uvec4 args; };
+void main() { args = uvec4(3, 1, 0, 0); }
+#endif

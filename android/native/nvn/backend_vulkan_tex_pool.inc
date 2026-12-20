@@ -266,6 +266,7 @@ static int tex_batch_overlaps(const struct nvn_gpu_cmd_s *c, uint32_t aspect, ui
 static void tex_batch_emit_copies(struct nvn_gpu_cmd_s *c) {
     if (!c->tb_n || !c->tb_dst) return;
     vkCmdCopyBufferToImage(c->cb, c->tb_src, c->tb_dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, c->tb_n, c->tb_reg);
+    pd_stamp(c, c->tb_dst);
     __atomic_fetch_add(&g_tp_stat[TP_COPY_CMD], 1, __ATOMIC_RELAXED);
     c->tb_n = 0;
     c->tb_src = VK_NULL_HANDLE;

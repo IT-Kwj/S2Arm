@@ -50,6 +50,7 @@
 #endif
 
 // ---- 平台桩 ----
+static _Atomic int g_flag_dedup = 1;
 static _Atomic int g_flag_dq = 1, g_flag_spin = 200, g_flag_poll = 0, g_flag_wake_kb = 0;
 uint32_t g_nvn_diag = NVN_DIAG_GPUTIME;
 static _Atomic int g_red_logs, g_drain_slow;   // g_drain_slow：「清空等了超过 1 秒」的自报次数。只计数不判红：它按墙钟报，机器被饿住时没有缺陷也会报；清空真卡死由看门狗收场（M14 负控证明），清空完成后的条数 / 哈希才是对错判据
@@ -66,6 +67,10 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_dq_wake_kb")) {
         const int value = atomic_load(&g_flag_wake_kb);
         return value >= 0 ? value : dflt;
+    }
+    if (!strcmp(name, "nvk_barrier_dedup")) {
+        if (dflt != 0) { fprintf(stderr, "非安卓去重默认值应为 0，实为 %d\n", dflt); abort(); }
+        return atomic_load(&g_flag_dedup);
     }
     return dflt;
 }
@@ -111,7 +116,7 @@ STUB_DESTROY(vkDestroyDescriptorSetLayout, VkDescriptorSetLayout)
 STUB_DESTROY(vkDestroyShaderModule, VkShaderModule)
 
 // ---- 录制这一侧：记录桩（队列开着时在录制线程上跑，关着时在生产者线程上跑）----
-enum { MAXCB = 8, CB_BASE = 0x1000 };
+enum { MAXCB = 8, CB_BASE = 0x1000, CB_COLLISION = CB_BASE + (1 << 22) };
 static uint64_t g_hash[MAXCB], g_cnt[MAXCB];   // 同一个 cb 同一时刻只有一侧在写（直调前先清空）；主线程在清空之后读（清空返回对录制线程的 release 写有 acquire）
 static _Atomic uint64_t g_executed[MAXCB];      // 每做完一条加一（release）
 static _Atomic int g_unexpected;                // 桩被调到没登记的调用
@@ -127,7 +132,7 @@ static int g_slow_ns;                           // 录制每条额外耗时（�
 static uint64_t mix(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); h *= 0xff51afd7ed558ccdull; return h ^ (h >> 29); }
 static uint64_t fold(uint64_t h, uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return mix(mix(mix(mix(mix(h, op), a), b), c), d); }
 static uint64_t hash_bytes(const void *p, size_t n) { const uint8_t *s = p; uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= s[i]; h *= 1099511628211ull; } return h; }
-static unsigned cb_index(VkCommandBuffer cb) { return (unsigned)((uintptr_t)cb - CB_BASE); }
+static unsigned cb_index(VkCommandBuffer cb) { return (uintptr_t)cb == CB_COLLISION ? 2 : (unsigned)((uintptr_t)cb - CB_BASE); }
 static VkCommandBuffer cb_of(unsigned i) { return (VkCommandBuffer)(uintptr_t)(CB_BASE + i); }
 static void spin_ns(int ns) { struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); do { clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec) < ns); }
 
@@ -183,6 +188,21 @@ static VKAPI_ATTR void VKAPI_CALL rec_dispatch(VkCommandBuffer cb, uint32_t x, u
     }
     rec_note(cb, 5, x, y, z, 0);
 }
+static VKAPI_ATTR void VKAPI_CALL rec_timestamp(VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool pool, uint32_t slot) {
+    (void)pool;
+    rec_note(cb, 6, st, slot, 0, 0);
+}
+static VKAPI_ATTR void VKAPI_CALL rec_copy(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *regions) {
+    (void)src; (void)dst;
+    rec_note(cb, 7, n, regions[0].size, 0, 0);
+}
+static VKAPI_ATTR void VKAPI_CALL rec_pass(VkCommandBuffer cb, const VkRenderPassBeginInfo *info, VkSubpassContents contents) {
+    rec_note(cb, 8, info->sType, contents, 0, 0);
+}
+static VKAPI_ATTR void VKAPI_CALL rec_rendering(VkCommandBuffer cb, const VkRenderingInfo *info) {
+    rec_note(cb, 9, info->sType, 0, 0, 0);
+}
+static VKAPI_ATTR void VKAPI_CALL rec_end(VkCommandBuffer cb) { rec_note(cb, 10, 0, 0, 0, 0); }
 static void rec_nop(void) { atomic_store(&g_unexpected, 1); }
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const char *name) {
     (void)d;
@@ -190,7 +210,12 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
     if (!strcmp(name, "vkCmdBindPipeline")) return (PFN_vkVoidFunction)rec_bindpipe;
     if (!strcmp(name, "vkCmdSetViewport")) return (PFN_vkVoidFunction)rec_viewport;
     if (!strcmp(name, "vkCmdPipelineBarrier")) return (PFN_vkVoidFunction)rec_barrier;
+    if (!strcmp(name, "vkCmdWriteTimestamp")) return (PFN_vkVoidFunction)rec_timestamp;
     if (!strcmp(name, "vkCmdDispatch")) return (PFN_vkVoidFunction)rec_dispatch;
+    if (!strcmp(name, "vkCmdCopyBuffer")) return (PFN_vkVoidFunction)rec_copy;
+    if (!strcmp(name, "vkCmdBeginRenderPass")) return (PFN_vkVoidFunction)rec_pass;
+    if (!strcmp(name, "vkCmdBeginRendering")) return (PFN_vkVoidFunction)rec_rendering;
+    if (!strcmp(name, "vkCmdEndRenderPass") || !strcmp(name, "vkCmdEndRendering")) return (PFN_vkVoidFunction)rec_end;
     return (PFN_vkVoidFunction)rec_nop;
 }
 
@@ -840,6 +865,69 @@ static void run_fill_steal_phase(void) {
     printf("  %-38s 代拷 %d 笔、撞上录制线程正在拷 %d 次、录制线程已拷完 %d 次（共 %d 笔，每笔恰好拷一次）\n", "C8 暂存填充代拷", n1, n2, n0, C8F_N);
 }
 
+static void run_barriers(void) {
+    phase("C14 同一命令缓冲只去掉紧邻、相同的单条全局内存屏障");
+    VkCommandBuffer a = cb_of(0), b = cb_of(1);
+    const VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, x = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkMemoryBarrier m[2] = {{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT}};
+    m[1] = m[0];
+    VkImageMemoryBarrier im = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    VkBufferMemoryBarrier buf = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    VkViewport vp = {0};
+#define BAR(c) vkCmdPipelineBarrier(c, all, all, 0, 1, m, 0, NULL, 0, NULL)
+#define GAP(cmd, delta) do { uint64_t start = g_cnt[0]; cmd; BAR(a); vk_dq_drain(); \
+    CHECK(g_cnt[0] == start + (delta), "C14：%s 后屏障被误删或多发", #cmd); } while (0)
+    for (int queued = 0; queued <= 1; queued++) {
+        vk_dq_drain();
+        atomic_store(&g_dq_on, queued);
+        vkBeginCommandBuffer(a, NULL); vkBeginCommandBuffer(b, NULL);
+        uint64_t na = g_cnt[0], nb = g_cnt[1];
+        for (int j = 0; j < 8; j++) { BAR(a); BAR(b); }
+        vk_dq_drain();
+        CHECK(g_cnt[0] == na + 1 && g_cnt[1] == nb + 1,
+              "C14：DQ=%d 8 道相同屏障期望各 1，实收 %llu / %llu", queued,
+              (unsigned long long)(g_cnt[0] - na), (unsigned long long)(g_cnt[1] - nb));
+        // 不同句柄争同一槽时允许多发，但不能互相消掉对方的屏障。
+        VkCommandBuffer other = (VkCommandBuffer)(uintptr_t)CB_COLLISION;
+        CHECK(dq_barrier_slot(a) == dq_barrier_slot(other), "C14：未构造哈希冲突");
+        uint64_t nc = g_cnt[2];
+        BAR(other); BAR(a); BAR(other); BAR(a); vk_dq_drain();
+        CHECK(g_cnt[2] == nc + 2 && g_cnt[0] == na + 3, "C14：DQ=%d 同槽不同句柄丢屏障", queued);
+        VkBufferCopy copy = {.size = 4};
+        VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        VkRenderingInfo rendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO};
+        GAP(vkCmdDispatch(a, 1, 1, 1), 2);
+        GAP(vkCmdCopyBuffer(a, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &copy), 2);
+        GAP(vkCmdBeginRenderPass(a, &pass, VK_SUBPASS_CONTENTS_INLINE), 2);
+        GAP(vkCmdEndRenderPass(a), 2);
+        GAP(vkCmdBeginRendering(a, &rendering), 2);
+        GAP(vkCmdEndRendering(a), 2);
+        GAP(vkCmdSetViewport(a, 0, 1, &vp), 2);
+        GAP(vkCmdDraw(a, 3, 1, 0, 0), 2);
+        GAP(vkCmdWriteTimestamp(a, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_NULL_HANDLE, 0), 2);
+        GAP(vkCmdPipelineBarrier(a, x, all, 0, 1, m, 0, NULL, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, x, 0, 1, m, 0, NULL, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, all, 1, 1, m, 0, NULL, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, all, 0, 2, m, 0, NULL, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, all, 0, 1, m, 1, &buf, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, all, 0, 1, m, 0, NULL, 1, &im), 2);
+        GAP({ m->srcAccessMask = 0; BAR(a); *m = m[1]; }, 2);
+        GAP({ m->dstAccessMask = 0; BAR(a); *m = m[1]; }, 2);
+        GAP({ m->pNext = &vp; BAR(a); BAR(a); *m = m[1]; }, 3);
+        GAP(vkEndCommandBuffer(a), 1);
+        GAP(vkBeginCommandBuffer(a, NULL), 1);
+        GAP(vkResetCommandBuffer(a, 0), 1);
+        GAP(vkResetCommandPool(NULL, VK_NULL_HANDLE, 0), 1);
+        atomic_store(&g_flag_dedup, 0); dq_tune();
+        GAP(BAR(a), 2);
+        atomic_store(&g_flag_dedup, 1); dq_tune();
+        vkEndCommandBuffer(a); vkEndCommandBuffer(b); vk_dq_drain();
+    }
+#undef GAP
+#undef BAR
+}
+
 static void run_hotpath_checks(void) {
     phase("C12 热字段分行与诊断计数");
 #define LINE(field) ((uintptr_t)&(field) / 64u)
@@ -940,6 +1028,7 @@ int main(int argc, char **argv) {
     if (WANT("C6")) run_wait_phase();
     if (WANT("C9")) run_idle_window();
     if (WANT("C10")) run_drain_window();
+    if (WANT("C14")) run_barriers();
     if (WANT("C11")) run_default_wake();
     if (WANT("C15")) run_call_wake();
     if (WANT("C7")) run_latency_phase();

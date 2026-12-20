@@ -38,7 +38,7 @@ SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 for dq in 0 1; do
     if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
-    for arm in default no-delay no-cap 00 10 01 11; do
+    for arm in default no-delay no-cap 00 10 01 11 sync; do
         log="$out/dq-$dq-arm-$arm.log"
         if ! timeout 90 "$out/test" "$out/shaders" "$arm" > "$log" 2>&1 ||
            grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log" ||
@@ -66,7 +66,7 @@ MUTATE
 build "$out/test-no-image-check" "${src[@]/$backend/$mutant}"
 log="$out/no-image-check.log"
 unset S2A_TEST_NVK_DQ
-if ! timeout 90 "$out/test-no-image-check" "$out/shaders" 11 > "$log" 2>&1 ||
+if ! timeout 90 "$out/test-no-image-check" "$out/shaders" sync > "$log" 2>&1 ||
    ! grep -Fq 'SYNC-HAZARD-WRITE-AFTER-WRITE' "$log" ||
    ! grep -Eq 'vkCmdClearColorImage.*previously written by another vkCmdClearColorImage' "$log"; then
     cat "$log"

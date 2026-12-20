@@ -27,8 +27,19 @@ VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
 static int disable_compute_access;
-static int dq_mode;
+static int dq_mode, publish_split, seg_inherit;
 int nvn_plat_flag(const char *n,int d){
+ // 只切换后端同步开关，默认档仍检查原先的单屏障路线。
+ if(!strcmp(n,"nvk_barrier_opt") || !strcmp(n,"nvk_barrier_dedup") ||
+    !strcmp(n,"nvk_cs_publish_split") || !strcmp(n,"nvk_pd_seg_inherit") || !strcmp(n,"nvk_pd_reopen_exact")){
+  REQUIRE(d==0);
+  const char *mode=getenv("S2A_COMPUTE_READ_PD");
+  REQUIRE(!mode || !strcmp(mode,"0") || !strcmp(mode,"1"));
+  int on=mode ? atoi(mode) : d;
+  if(!strcmp(n,"nvk_cs_publish_split"))publish_split=on;
+  if(!strcmp(n,"nvk_pd_seg_inherit"))seg_inherit=on;
+  return on;
+ }
  if(!strcmp(n,"nvk_cgr"))return !disable_compute_access;
  // 关跟踪负控走通道自带依赖（片元级重叠关）：重叠开时后端在每次派发后的首个通道补一道与 dep[0] 等价的显式屏障
  //   （backend_vulkan_pass_overlap.inc open_att_emit_in_dep，源含计算着色器写、目标片元各阶段），片元阶段的读本就被它罩住，
@@ -150,6 +161,8 @@ void rp_pass_end(nvn_gpu_cmd cmd) { rp_pass_flush(cmd); }
 // Vulkan 调用观察器：动态入口与直接符号均转发真函数，不能把未支持入口伪造成可用。
 static int explicit_settings=1,trace_window,normalize_dependencies,cross_segment;
 static unsigned nbar,ndispatch,ndraw,ncompute_bar;
+static unsigned publish_frag,publish_all,prefrag_ordered;
+static VkPipelineStageFlags prefrag_dst;
 // Only the real vkCmd observer writes these. With DQ enabled it runs on the
 // recorder thread; inspect snapshots after the normal final commit/fence, never
 // insert a drain or GPU wait between the producer and its consumers.
@@ -213,6 +226,15 @@ static PFN_vkCmdDrawIndexed real_direct_indexed_draw;
 static PFN_vkCmdBeginRenderPass real_begin;
 static void VKAPI_CALL count_barrier(VkCommandBuffer cb,VkPipelineStageFlags s,VkPipelineStageFlags t,VkDependencyFlags f,uint32_t nm,const VkMemoryBarrier *m,uint32_t nb,const VkBufferMemoryBarrier *b,uint32_t ni,const VkImageMemoryBarrier *im){
  nbar++;
+ if(trace_window && nm==1){
+  const VkAccessFlags rw=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+  const VkPipelineStageFlags frag=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+  if(s==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && t==frag && m->srcAccessMask==VK_ACCESS_MEMORY_WRITE_BIT && m->dstAccessMask==rw)publish_frag++;
+  if(s==(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT) && t==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
+     m->srcAccessMask==VK_ACCESS_MEMORY_WRITE_BIT && m->dstAccessMask==rw)publish_all++;
+  if(s==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && t==prefrag_dst && m->srcAccessMask==rw && m->dstAccessMask==rw)prefrag_ordered++;
+ }
  if(s==VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT&&nm==1&&m[0].srcAccessMask==VK_ACCESS_SHADER_WRITE_BIT&&(t&VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)&&(m[0].dstAccessMask&VK_ACCESS_INDIRECT_COMMAND_READ_BIT))ncompute_bar++;
  if(trace_window){printf("TRACE barrier cb=%p stage=%#x->%#x memory=%u buffer=%u image=%u\n",(void*)cb,s,t,nm,nb,ni);for(uint32_t i=0;i<nm;i++)printf("TRACE memory access=%#x->%#x\n",m[i].srcAccessMask,m[i].dstAccessMask);}
  real_barrier(cb,s,t,f,nm,m,nb,b,ni,im);
@@ -262,6 +284,10 @@ int main(int argc,char **argv){
  explicit_settings=strcmp(arm,"automatic-env")!=0;normalize_dependencies=strstr(arm,"normalized")!=NULL;
  REQUIRE(manual||no_producer||!strcmp(arm,"automatic")||!explicit_settings||!strcmp(arm,"automatic-normalized")||unrelated||repeat||zero||disable_compute_access||cross_segment||game||rewrite||readonly);
  struct s2a_vk_device d;char why[256];if(s2a_vk_device_create(&d,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
+ prefrag_dst=VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|VK_PIPELINE_STAGE_VERTEX_INPUT_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+ if(d.core_features.geometryShader)prefrag_dst|=VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+ if(d.core_features.tessellationShader)prefrag_dst|=VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT|VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+ if(d.transform_feedback_enabled)prefrag_dst|=VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
  printf("device: %s (%s)\n",d.properties.deviceName,d.driver_name);
  nvn_gpu_open_desc od={0};od.host_device=&d;od.app_label="replay-compute-read";GPU(nvn_gpu_open(&od,&err));
  prog.is_compute=1;prog.nent[0]=1;
@@ -303,10 +329,13 @@ int main(int argc,char **argv){
  REQUIRE(ndraw==expected_draws&&ndispatch==(unsigned)(!no_producer&&!zero)+(unsigned)rewrite);
  unsigned before=ndispatch?dispatch_bar[0]:draw_bar[0],after=draw_bar[ndraw-1],compute_after=draw_compute_bar[ndraw-1];
  if(no_producer||zero||readonly||game||disable_compute_access){REQUIRE(compute_after==0);}
+ // 继承段首还欠 WAR，compute_to_graphics 将计算发布和前光栅读写排序合成一道。
+ else if(cross_segment && seg_inherit){REQUIRE(compute_after==0 && prefrag_ordered==1);}
  else if(!manual){REQUIRE(compute_after==1u+(unsigned)rewrite);}
  if(unrelated)REQUIRE(draw_compute_bar[0]==dispatch_compute_bar[0]);
  if(repeat)REQUIRE(draw_compute_bar[0]==draw_compute_bar[1]);
- if(game)REQUIRE(after-before==1);
+ if(game && publish_split)REQUIRE(after-before==2 && publish_frag==1 && publish_all==1);
+ else if(game)REQUIRE(after-before==1);
  const uint32_t *args=(const void*)((const uint8_t*)nvn_gpu_buf_cpu(mirror)+off);REQUIRE(!memcmp(args,expected,sizeof expected));
  unsigned bad=0;const uint8_t *pixels=nvn_gpu_buf_cpu(rb);for(unsigned i=0;i<4096;i++){
   const uint8_t *p=pixels+i*4;if(p[0]||p[1]!=255||p[2]||p[3]!=255)bad++;

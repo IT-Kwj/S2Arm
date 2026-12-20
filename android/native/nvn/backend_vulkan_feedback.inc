@@ -278,6 +278,7 @@ static int feedback_make(struct nvn_gpu_cmd_s *c, struct feedback_copy *f) {
             if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[1], 1, __ATOMIC_RELAXED);
         }
     }
+    pd_stamp(c, t);
     xfer_images_end(c, s, t);
     f->epoch = c->fb_epoch; f->epoch_cs = c->fb_epoch_cs; f->wseq = fb_img_seq_now();   // 拷贝已录（它给快照图记的那笔写在这之前）：之后再有写才算脏（见 feedback_borrow）
     if (fresh) nvn_gpu_tex_release(t); // cmd 引用保活到 fence；raw view 在 finish_cmd 中先释放

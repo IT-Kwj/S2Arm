@@ -136,14 +136,15 @@ cp "$async_dir/nvn_vk_dq.inc" "$mut_nodrain/nvn_vk_dq.inc"
 python3 - "$repo/android/native/nvn/backend_vulkan.c" "$mut_nodrain/backend_vulkan.c" <<'PY'
 import sys
 src = open(sys.argv[1], 'r', encoding='utf-8').read()
-anchor = '    if (!n && !need_ts_reset) { cbs[0] = c->cb; return 1; }\n'
-idx = src.find(anchor)
-assert idx >= 0, 'submit_cbs anchor missing'
-tail = src[idx:]
+# 只在 submit_cbs 函数内撤销唯一的清队调用，不依赖提前返回的条件。
+anchor = 'static uint32_t submit_cbs('
+assert src.count(anchor) == 1, 'submit_cbs anchor missing or ambiguous'
+start = src.index(anchor)
+end = src.index('\n}', start)
 needle = '    vk_dq_drain();\n'
-pos = tail.find(needle)
-assert 0 <= pos < 600, 'submit_cbs vk_dq_drain anchor missing'
-out = src[:idx] + tail[:pos] + tail[pos + len(needle):]
+assert src.count(needle, start, end) == 1, 'submit_cbs vk_dq_drain missing or ambiguous'
+pos = src.index(needle, start, end)
+out = src[:pos] + src[pos + len(needle):]
 open(sys.argv[2], 'w', encoding='utf-8').write(out)
 PY
 build_bin "$mut_nodrain" "$mut_nodrain/backend_vulkan.c" "$mut_nodrain/test"

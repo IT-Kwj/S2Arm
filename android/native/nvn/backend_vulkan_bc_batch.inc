@@ -416,6 +416,7 @@ static void bc_batch_flush(struct nvn_gpu_cmd_s *c) {
             cp.extent = (VkExtent3D){it->ext.width, it->ext.height, 1};
             vkCmdCopyImage(c->cb, it->tmp->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            it->t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+            pd_stamp(c, it->t);
         }
     }
     if (n_astc) {
@@ -436,6 +437,7 @@ static void bc_batch_flush(struct nvn_gpu_cmd_s *c) {
                 i++;
             }
             vkCmdCopyBufferToImage(c->cb, ob, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, cnt, copies);
+            pd_stamp(c, t);
         }
     }
     {

@@ -71,17 +71,23 @@ for arm in env transfer-env sync-only explicit external external-graphics extern
 done
 for dq in 0 1; do
 export S2A_COMPUTE_READ_DQ=$dq
-for arm in no-producer manual automatic-env automatic manual-normalized automatic-normalized unrelated-normalized repeat-normalized zero-normalized disabled-normalized cross-segment-normalized game-barrier-normalized rewrite-normalized readonly-normalized; do
-    log="$out/dq$dq-$arm.log"
+for variant in no-producer manual automatic-env automatic manual-normalized automatic-normalized unrelated-normalized repeat-normalized zero-normalized disabled-normalized cross-segment-normalized game-barrier-normalized rewrite-normalized readonly-normalized sync-cross-segment-normalized sync-game-barrier-normalized; do
+    # 同样的跨段和游戏屏障输入再显式打开安卓同步策略，核对实际屏障的阶段与次数。
+    arm=${variant#sync-}
+    log="$out/dq$dq-$variant.log"
     set +e
-    timeout 120 "$out/test" "$out/shaders" "$arm" > "$log" 2>&1
+    if [ "$variant" = "$arm" ]; then
+        timeout 120 "$out/test" "$out/shaders" "$arm" > "$log" 2>&1
+    else
+        S2A_COMPUTE_READ_PD=1 timeout 120 "$out/test" "$out/shaders" "$arm" > "$log" 2>&1
+    fi
     rc=$?
     set -e
     errors=$(grep -cE 'Validation Error|VUID-|SYNC-HAZARD' "$log" || true)
     hazards=$(grep -c 'SYNC-HAZARD-READ-AFTER-WRITE' "$log" || true)
     marker=$(grep "^COMPUTE_READ arm=$arm " "$log" || true)
     printf '%s\n' "$marker"
-    printf 'compute-read dq=%s arm=%s rc=%s validation_lines=%s read_after_write=%s\n' "$dq" "$arm" "$rc" "$errors" "$hazards"
+    printf 'compute-read dq=%s arm=%s rc=%s validation_lines=%s read_after_write=%s\n' "$dq" "$variant" "$rc" "$errors" "$hazards"
     if [ "$arm" = disabled-normalized ]; then
         other=$(grep -E 'Validation Error|VUID-' "$log" | grep -vc 'SYNC-HAZARD-READ-AFTER-WRITE' || true)
         if [ "$rc" = 0 ] && [ "$hazards" -ge 1 ] && [ "$other" = 0 ] && [ -n "$marker" ]; then
@@ -91,7 +97,7 @@ for arm in no-producer manual automatic-env automatic manual-normalized automati
     fi
     if [ "$rc" != 0 ] || [ "$errors" != 0 ] || [ -z "$marker" ]; then
         failed=1
-        echo "【红】计算写→图形读 dq=$dq ${arm}；原始记录 build/vk-compute-read/dq$dq-$arm.log"
+        echo "【红】计算写→图形读 dq=$dq ${variant}；原始记录 build/vk-compute-read/dq$dq-$variant.log"
         # 仅失败时给出定位，不隐藏编译或运行错误；完整原始日志保留。
         tail -n 14 "$log"
     fi
@@ -159,4 +165,4 @@ for arm in env manual-env; do
     if [ "$arm" = manual-env ] && ! grep -q 'RAW=0 other_errors=0' <<< "$marker"; then failed=1; echo '【红】文件式配置屏障控制失败'; fi
 done
 [ "$failed" = 0 ] || exit 1
-echo '【绿】计算写→图形读：DQ 关/开各 14 个间接参数臂（含跨段、游戏屏障、再写、只读派发）及 15 种资源读取场景 × 开/关 30 臂，共 88 臂，4096 像素及参数正确，裸 Vulkan 检测器与文件配置对照符合断言'
+echo '【绿】计算写→图形读：DQ 关/开各 16 个间接参数臂（含跨段、游戏屏障、再写、只读派发）及 15 种资源读取场景 × 开/关 30 臂，共 92 臂，4096 像素及参数正确，裸 Vulkan 检测器与文件配置对照符合断言'

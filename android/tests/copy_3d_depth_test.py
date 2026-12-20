@@ -40,6 +40,8 @@ def function(signature):
 
 preamble = r'''
 #include <stdint.h>
+#include <stdatomic.h>
+#define PD_ALL 31u
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
@@ -48,11 +50,12 @@ preamble = r'''
 #include "nvn_fmt_info.h"
 #define REF_TEX 1
 #define REF_BUF 2
-struct nvn_gpu_tex_s { uint32_t w,h,depth,levels,target,layers,format,nvn_format,aspect; VkImage image; int bc_decoded; };   /* bc_decoded：压缩贴图现解；本测试的贴图都不是 */
+struct nvn_gpu_tex_s { uint32_t w,h,depth,levels,target,layers,samples,format,nvn_format,aspect; VkImage image; int bc_decoded; };   /* bc_decoded：压缩贴图现解；本测试的贴图都不是 */
 struct nvn_gpu_buf_s { VkBuffer buffer; uint64_t size; };
-struct nvn_gpu_cmd_s { int sticky,in_pass,xfer_dirty,wb_active,tb_active,desw_n,bcb_active; VkCommandBuffer cb; };   /* desw_n / bcb_active：批量去交织、BC 解码合批（#3054）——夹具置 0，不走合批 */
+struct nvn_gpu_cmd_s { int sticky,recording,pd_reopen_bar,prefrag_war_owed,cs_owed,xfb_want,xfb_active,feedback_on,open_att_n,open_att_frag_dirty,open_att_bloom,gstore_cs_dirty,cold_barriers,in_pass,xfer_dirty,wb_active,tb_active,desw_n,bcb_active; uint32_t pd_begin; VkCommandBuffer cb; };   /* desw_n / bcb_active：批量去交织、BC 解码合批（#3054）——夹具置 0，不走合批 */
 static const struct { VkPipeline pipe; } g_d24_readback = {.pipe = VK_NULL_HANDLE};
-static const struct { int tex_upload_pool; } g = {0};
+static struct mock_device { VkPhysicalDeviceFeatures core_features; int transform_feedback_enabled; } dev={.transform_feedback_enabled=1};
+static struct { int barrier_opt, tex_upload_pool, xfer_general, cold_enabled, pd_occl_defer, cs_publish_split; struct mock_device *dev; } g = {.barrier_opt=1,.xfer_general=1,.cold_enabled=1,.dev=&dev};
 enum { TP_UPLOADS = 0, TP_FULL_BAR = 1, TP_IMG_BAR = 2, TP_COPY_CMD = 3, TP_STAT_N = 4 };
 static uint64_t g_tp_stat[TP_STAT_N];
 static int copies, bc_calls, bc_upload_calls, xfer_batch_flushes, tex_batch_flushes, tex_batch_records; static VkBufferImageCopy last;
@@ -70,9 +73,51 @@ static void set_sticky(struct nvn_gpu_cmd_s *c, int rc, const char *why, ...) { 
 static uint32_t fmt_bpp(uint32_t fmt) { (void)fmt; return 4; }
 static int nvn_fmt_expand_target(uint32_t f, uint32_t *target, int *bpp) { (void)f; (void)target; (void)bpp; return 0; }
 static int buf_range(struct nvn_gpu_buf_s *b, uint64_t off, uint64_t n) { return off <= b->size && n <= b->size-off; }
-static void full_barrier(struct nvn_gpu_cmd_s *c) { (void)c; }
+static unsigned barriers,images,regions,refs,bad_order;
+static VkImageCopy saved[3];
+static int pending,frag_pending,reads,mask_error;
+static VkPipelineStageFlags seen_dst,seen_src,first_dst,first_src;
+static VkAccessFlags seen_access,seen_from;
+static _Atomic unsigned g_po_stat[1];
+#include "nvn_vk_pass_dep.h"
+struct nvn_gpu_pipe_s { int pd_store,pd_prefrag; };
+static uint64_t g_pd_bars[3];
+static uint32_t pd_get(VkCommandBuffer cb) { (void)cb; return pending; }
+static void nvn_unimpl(const char *a,const char *b,void *d) { (void)a;(void)b;(void)d;mask_error++; }
+static int pass_reopen(nvn_gpu_cmd c,int occlusion);
+static void pd_clear_cmd(nvn_gpu_cmd c) { (void)c; pending=0; }
+static void pd_clear_bits(VkCommandBuffer cb, uint32_t mask) { (void)cb; pending&=~mask; frag_pending&=~mask; }
+static int pd_can_skip(nvn_gpu_cmd c, const struct nvn_gpu_pipe_s *p, int pay) { (void)c; (void)p; (void)pay; return 0; }
+static void pd_stamp(nvn_gpu_cmd c, nvn_gpu_tex t) { (void)c; (void)t; }
+static void pd_frag_clear(VkCommandBuffer cb) { (void)cb; frag_pending=0; }
+static void open_rd_clear(nvn_gpu_cmd c) { (void)c; reads=0; }
+static void mem_barrier(nvn_gpu_cmd c,VkPipelineStageFlags src,VkAccessFlags from,VkPipelineStageFlags dst,VkAccessFlags to) {
+    (void)c;
+    if (!barriers) { first_dst=dst; first_src=src; }
+    if (src!=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT || from!=VK_ACCESS_MEMORY_WRITE_BIT) mask_error++;
+    barriers++;
+    seen_src=src; seen_from=from;
+    seen_dst=dst;
+    seen_access=to;
+}
+
+static int g_test_no_xfer_bar;
+static unsigned dispatches;
+#define mem_barrier_raw mem_barrier
+static void open_att_flush(nvn_gpu_cmd c,int reason) { (void)c; (void)reason; }
+enum { PO_STAT_FLUSH_OTHER=0 };
+static int nvn_vk_format_is_compressed(uint32_t f) { (void)f; return 0; }
+static int nvn_vk_format_is_depth(uint32_t f) { (void)f; return 0; }
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer cb,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,
+                                          uint32_t n,const VkImageCopy *r) {
+    (void)cb;
+    if (src!=(VkImage)(uintptr_t)1 || dst!=(VkImage)(uintptr_t)2 || sl!=VK_IMAGE_LAYOUT_GENERAL ||
+        dl!=VK_IMAGE_LAYOUT_GENERAL || barriers!=2*images+1) bad_order++;
+    images++; regions=n;
+    if (n==3) memcpy(saved,r,sizeof saved);
+}
 static void image_barrier(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, int l) { (void)c; (void)t; (void)l; }
-static void cmd_ref(struct nvn_gpu_cmd_s *c, void *p, int type) { (void)c; (void)p; (void)type; }
+static void cmd_ref(struct nvn_gpu_cmd_s *c, void *p, int type) { (void)c; (void)p; (void)type; refs++; }
 static void xfer_batch_flush(struct nvn_gpu_cmd_s *c) { (void)c; xfer_batch_flushes++; }
 static void tex_batch_flush(struct nvn_gpu_cmd_s *c) { (void)c; tex_batch_flushes++; }
 static void tex_batch_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_buf_s *b, struct nvn_gpu_tex_s *t, const VkBufferImageCopy *bc) { (void)c; (void)b; (void)t; (void)bc; tex_batch_records++; }
@@ -121,13 +166,215 @@ match = re.search(r'enum \{ COPY_SRC_GPU[^}]*\};', src)
 if not match:
     raise RuntimeError('production COPY_SRC_* enum not found')
 src_enum = match.group(0)
-production = face_enum + '\n' + src_enum + '\n' + '\n'.join(function(x) for x in (
+mask_start = src.index('enum {\n    BAR_ATTACH =')
+masks = src[mask_start:src.index('};', mask_start) + 2] + '\n'
+production = masks + face_enum + '\n' + src_enum + '\n' + '\n'.join(function(x) for x in (
     'static VkImageAspectFlags copy_face_aspect(',
     'static const char *readback_refusal(',   # copy_tex_buf 先问它拒不拒收（展开格式 / 替换存储，#1715）；与 NVN_GPU_FMT_READBACK 同一个判断
     'static void copy_region_block_clamp(', 'static int copy_region(', 'static int check_copy_params(',   # block_clamp：#697 小 mip 整块区域裁边，copy_region 调它
     'static int bc_3d_layer_as_slice(',   # #3345：3D 现解贴图的 layer → 切片号，copy_buf_tex_impl 的现解分支调它
+    'static void scoped_barrier(', 'static void full_barrier(', 'static void transfer_begin(', 'static void transfer_image_end(',
+    'void nvn_gpu_barrier(',
+    'static VkPipelineStageFlags pd_prefrag_stages(', 'static VkPipelineStageFlags pd_src_stages(',
+    'static void prefrag_order(', 'void nvn_gpu_compute_to_graphics(', 'static void pd_vertex_barrier(', 'static void pd_pass_begin(', 'static int pd_draw_check(',
+    'static VkImageLayout xfer_layout(', 'static void xfer_images_begin(', 'static void xfer_images_end(',
+    'static int copy_block_region_ok(', 'static void copy_tex_region(', 'void nvn_gpu_copy_tex(',
+    'int nvn_gpu_tex_copy_storage(',
     'static void copy_buf_tex_impl(', 'void nvn_gpu_copy_buf_tex(', 'void nvn_gpu_copy_tex_buf('))   # copy_buf_tex_impl：#422 起 nvn_gpu_copy_buf_tex 是它的薄壳
+# 保留派发的空操作检查、批次刷新和派发前的生产屏障，仅略去管线绑定和时间戳等录制细节。
+dispatch = function('void nvn_gpu_dispatch(')
+production += (dispatch[:dispatch.index('    es_reset(c);')] +
+               dispatch[dispatch.index('    const uint8_t had_xfer_bar'):dispatch.index('    const int rec_ts')] +
+               '    (void)ph; (void)off; dispatches++;\n}\n')
 main = r'''
+static int reopens;
+static int pass_reopen(nvn_gpu_cmd c,int occlusion) {
+    reopens++;
+    pd_pass_begin(c,occlusion);
+    return 1;
+}
+static int check_order(int writer,int xfb) {
+    struct nvn_gpu_cmd_s c={.feedback_on=1};
+    struct nvn_gpu_pipe_s p={.pd_store=writer,.pd_prefrag=1};
+    pending=frag_pending=barriers=mask_error=reopens=0;
+    nvn_gpu_barrier(&c,NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+    c.xfb_want=xfb;
+    pd_pass_begin(&c,0);
+    if (!pd_draw_check(&c,&p)) return 1;
+    if (!writer && !xfb) {
+        if (barriers!=1 || reopens) { fprintf(stderr,"FAIL read-only VS paid WAR\n"); return 1; }
+        return 0;
+    }
+    const VkPipelineStageFlags stages=VK_PIPELINE_STAGE_VERTEX_INPUT_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+    if (barriers!=2 || reopens!=!xfb || seen_dst!=stages || seen_src!=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT ||
+        seen_from!=(VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT) || c.prefrag_war_owed ||
+        !pd_draw_check(&c,&p) || barriers!=2) {
+        fprintf(stderr,"FAIL prefrag WAR writer=%d xfb=%d barriers=%u reopens=%d\n",writer,xfb,barriers,reopens);
+        return 1;
+    }
+    return 0;
+}
+static int check_scope(unsigned bits, VkPipelineStageFlags dst, int mode) {
+    struct nvn_gpu_cmd_s c={.recording=1,.open_att_n=1,.open_att_bloom=1,.open_att_frag_dirty=1,.xfer_dirty=1,.gstore_cs_dirty=1};
+    pending=frag_pending=reads=1;
+    barriers=mask_error=0;
+    if (mode==1) xfer_images_begin(&c,NULL,NULL,1);
+    else if (mode==2) xfer_images_end(&c,NULL,NULL);
+    else nvn_gpu_barrier(&c,bits);
+    int full=dst==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    int xfer=dst==VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkAccessFlags want=xfer?VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT:
+                            VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+    if (barriers!=1 || mask_error || seen_dst!=dst || seen_access!=want ||
+        c.cold_barriers!=full || pending!=!full || frag_pending!=xfer || c.open_att_frag_dirty!=xfer || reads!=xfer ||
+        c.xfer_dirty!=!full || c.gstore_cs_dirty!=!full ||
+        c.open_att_n!=(!full && mode!=2) || c.open_att_bloom!=c.open_att_n) {
+        fprintf(stderr,"FAIL scope mode=%d bits=%#x dst=%#x expected=%#x pending=%d frag=%d reads=%d xfer=%d gs=%d open=%d\n",
+                mode,bits,seen_dst,dst,pending,frag_pending,reads,c.xfer_dirty,c.gstore_cs_dirty,c.open_att_n);
+        return 1;
+    }
+    return 0;
+}
+static int check_settle(void) {
+    struct nvn_gpu_cmd_s c={.feedback_on=1};
+    // 已有计算→图形依赖的源只含计算，不应在没覆盖片元读取时把欠账清掉。
+    nvn_gpu_barrier(&c,NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+    nvn_gpu_compute_to_graphics(&c);
+    if (c.prefrag_war_owed || seen_src!=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT ||
+        !(seen_from&VK_ACCESS_MEMORY_READ_BIT) || !(seen_dst&VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) ||
+        !(seen_dst&VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT)) {
+        fprintf(stderr,"FAIL compute publication missed earlier reads\n"); return 1;
+    }
+    nvn_gpu_barrier(&c,NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+    nvn_gpu_barrier(&c,NVN_BARRIER_INVALIDATE_SHADER_BIT);
+    if (c.prefrag_war_owed) { fprintf(stderr,"FAIL full barrier still owes WAR\n"); return 1; }
+    // 命令缓冲切段后不继承上一段的 owed，段首已有的 PD_ALL 屏障要覆盖 XFB。
+    for (int enabled=0;enabled<=1;enabled++) {
+        dev.transform_feedback_enabled=enabled;
+        pending=PD_ALL;
+        barriers=0;
+        pd_pass_begin(&c,0);
+        if (barriers!=1 || seen_src!=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT ||
+            !!(seen_dst&VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT)!=enabled) {
+            fprintf(stderr,"FAIL segment XFB enabled=%d\n",enabled); return 1;
+        }
+    }
+    return 0;
+}
+static int check_dispatch(int full, int dirty) {
+    struct nvn_gpu_cmd_s c={.recording=1,.feedback_on=1};
+    const VkPipelineStageFlags cs=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    dispatches=barriers=mask_error=0;
+    nvn_gpu_barrier(&c,NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+    if (full) nvn_gpu_barrier(&c,NVN_BARRIER_INVALIDATE_SHADER_BIT);
+    c.xfer_dirty=c.gstore_cs_dirty=dirty;
+    unsigned before=barriers;
+    nvn_gpu_dispatch(&c,NULL,0,1,1,NULL,0);
+    if (barriers!=before || dispatches) return 1;
+    nvn_gpu_dispatch(&c,NULL,1,1,1,NULL,0);
+    nvn_gpu_dispatch(&c,NULL,1,1,1,NULL,0);
+    const int pay=g.barrier_opt && !full;
+    if (mask_error || dispatches!=2 || barriers!=before+pay || c.cs_owed || c.xfer_dirty || c.gstore_cs_dirty ||
+        c.prefrag_war_owed!=pay || seen_dst!=(pay?cs:VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) ||
+        seen_access!=(VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT)) {
+        fprintf(stderr,"FAIL dispatch opt=%d full=%d dirty=%d extra=%u dst=%#x\n",
+                g.barrier_opt,full,dirty,barriers-before,seen_dst); return 1;
+    }
+    return 0;
+}
+static int check_publish(void) {
+    struct nvn_gpu_cmd_s c={.xfer_dirty=1,.open_att_n=1};
+    g.cs_publish_split=1;
+    pending=frag_pending=NVK_PD_W_ATTACH|NVK_PD_W_XFER|NVK_PD_W_XFER_IMG|NVK_PD_W_COMPUTE;
+    barriers=0;
+    nvn_gpu_barrier(&c,0x3b);
+    g.cs_publish_split=0;
+    if (barriers!=2 || first_src!=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT ||
+        first_dst!=(BAR_FRAG|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) ||
+        seen_src!=(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT) ||
+        seen_dst!=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT || seen_from!=VK_ACCESS_MEMORY_WRITE_BIT ||
+        seen_access!=(VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT) ||
+        pending!=NVK_PD_W_ATTACH || frag_pending || !c.cs_owed || !c.prefrag_war_owed ||
+        c.xfer_dirty || !c.open_att_n || c.cold_barriers) {
+        fprintf(stderr,"FAIL publish barriers=%u pending=%#x cs_owed=%d\n",barriers,pending,c.cs_owed);
+        return 1;
+    }
+    for (int i=0; i<7; ++i) {
+        struct nvn_gpu_cmd_s guard={.in_pass=i==0,.gstore_cs_dirty=i==1,.xfb_active=i==3,.xfb_want=i==4};
+        pending=frag_pending=i==2 ? NVK_PD_W_GSTORE : 0;
+        barriers=0; g.cs_publish_split=1; g.barrier_opt=i!=5;
+        nvn_gpu_barrier(&guard,i==6 ? 0x132 : 0x32);
+        g.cs_publish_split=0; g.barrier_opt=1;
+        if (barriers!=1 || seen_src!=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT ||
+            seen_dst!=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT || !guard.cold_barriers || guard.cs_owed) {
+            fprintf(stderr,"FAIL publish fallback guard=%d\n",i);
+            return 1;
+        }
+    }
+    return 0;
+}
+static int check_scopes(void) {
+    const VkPipelineStageFlags frag=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkPipelineStageFlags all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    int errors=check_scope(0,VK_PIPELINE_STAGE_TRANSFER_BIT,1);
+    errors+=check_scope(0,frag|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,2);
+    errors+=check_scope(NVN_BARRIER_ORDER_PRIMITIVES_BIT,frag,0);
+    errors+=check_scope(NVN_BARRIER_ORDER_FRAGMENTS_BIT,frag,0);
+    errors+=check_scope(NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT|NVN_BARRIER_INVALIDATE_TEXTURE_BIT,frag,0);
+    errors+=check_scope(NVN_BARRIER_ORDER_INDIRECT_DATA_BIT|NVN_BARRIER_ORDER_PRIMITIVES_BIT,
+                        frag|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,0);
+    errors+=check_scope(NVN_BARRIER_INVALIDATE_SHADER_BIT|NVN_BARRIER_ORDER_FRAGMENTS_BIT,all,0);
+    errors+=check_scope(0,all,0);
+    errors+=check_scope(0x100,all,0);
+    errors+=check_dispatch(0,0);
+    errors+=check_dispatch(0,1);
+    errors+=check_dispatch(1,0);
+    g.barrier_opt=0;
+    errors+=check_scope(0,all,1);
+    errors+=check_scope(0,all,2);
+    errors+=check_scope(NVN_BARRIER_ORDER_PRIMITIVES_BIT,all,0);
+    errors+=check_dispatch(0,0);
+    g.barrier_opt=1;
+    return errors;
+}
+static int check_storage(int volume) {
+    struct nvn_gpu_tex_s a={.w=9,.h=3,.depth=volume?5:1,.levels=3,.layers=volume?1:6,.samples=1,
+        .target=volume?NVN_TEXTURE_TARGET_3D:NVN_TEXTURE_TARGET_2D_ARRAY,.aspect=VK_IMAGE_ASPECT_COLOR_BIT,
+        .format=VK_FORMAT_R8G8B8A8_UNORM,.image=(VkImage)(uintptr_t)1};
+    struct nvn_gpu_tex_s b=a;
+    b.image=(VkImage)(uintptr_t)2;
+    struct nvn_gpu_cmd_s c={.recording=1};
+    barriers=images=refs=bad_order=0;
+    b.w++;
+    if (nvn_gpu_tex_copy_storage(&c,&a,&b) || images || barriers) return 1;
+    b.w--;
+    if (!g.barrier_opt) {
+        unsigned n=a.levels*a.layers;
+        if (!nvn_gpu_tex_copy_storage(&c,&a,&b) || images!=n || barriers!=2*n || refs!=2*n || bad_order || regions!=1) {
+            fprintf(stderr,"FAIL disabled: expected %u separate copies, got %u\n", n,images);
+            return 1;
+        }
+        return 0;
+    }
+    if (!nvn_gpu_tex_copy_storage(&c,&a,&b) || images!=1 || barriers!=2 || refs!=2 || bad_order || regions!=3) {
+        fprintf(stderr,"FAIL storage volume=%d: expected 1 copy, 2 barriers, 2 refs, 3 regions; got %u/%u/%u/%u\n",
+                volume,images,barriers,refs,regions);
+        return 1;
+    }
+    const uint32_t widths[]={9,4,2}, heights[]={3,1,1}, depths[]={5,2,1};
+    for (unsigned i=0;i<3;i++) {
+        const VkImageCopy *r=&saved[i];
+        if (r->srcSubresource.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT || r->srcSubresource.mipLevel!=i ||
+            r->srcSubresource.baseArrayLayer || r->srcSubresource.layerCount!=a.layers ||
+            memcmp(&r->srcSubresource,&r->dstSubresource,sizeof r->srcSubresource) ||
+            r->extent.width!=widths[i] || r->extent.height!=heights[i] || r->extent.depth!=(volume?depths[i]:1)) {
+            fprintf(stderr,"FAIL storage subresource %u\n",i); return 1;
+        }
+    }
+    return 0;
+}
 static int check_case(int direction, unsigned layer, const NVNcopyRegion *region, int expected, const char *name) {
     struct nvn_gpu_tex_s t = {.w=4,.h=4,.depth=4,.levels=3,.target=NVN_TEXTURE_TARGET_3D,.layers=1};
     struct nvn_gpu_buf_s b = {.size=128}; struct nvn_gpu_cmd_s c = {0};
@@ -174,8 +421,13 @@ int main(void) {
     if (bc_upload_calls != 1 || copies || c.sticky != NVN_GPU_E_UNSUPPORTED) {
         fprintf(stderr,"FAIL BC upload boundary must report unsupported without a Vulkan copy\n"); errors++;
     }
+    errors += check_publish(); errors += check_scopes(); errors += check_settle();
+    errors += check_order(1,0); errors += check_order(0,1); errors += check_order(0,0);
+    errors += check_storage(0); errors += check_storage(1);
+    g.barrier_opt=0; errors += check_storage(0); errors += check_storage(1); g.barrier_opt=1;
     if (errors) return 1;
-    puts("3D copy mip depth bounds: both directions, valid controls and BC boundaries passed"); return 0;
+    puts("PASS barrier scopes, dispatch, opt=0, VS/XFB WAR and read-only VS control");
+    puts("Storage mip/layer regions and 3D copy mip depth bounds: both directions, valid controls and BC boundaries passed"); return 0;
 }
 '''
 with tempfile.TemporaryDirectory(prefix='copy-3d-depth-') as path:
@@ -191,7 +443,7 @@ with tempfile.TemporaryDirectory(prefix='copy-3d-depth-') as path:
         c_file = d / (name + '.c'); exe = d / name
         c_file.write_text(preamble + stub + bc_upload_stub + d24_readback_stub + cold_write_stub + body + main)
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror',
-                        '-I' + str(inc), '-I' + str(root/'graphics/nvn/gfx/nvn'),
+                        '-I' + str(inc), '-I' + str(root/'android/native/nvn'), '-I' + str(root/'graphics/nvn/gfx/nvn'),
                         '-I' + str(root/'graphics/nvn/gfx/nvn/include'),
                         str(c_file), '-o', str(exe)], check=True)
         result = subprocess.run([str(exe)], capture_output=True, text=True)
@@ -216,3 +468,28 @@ with tempfile.TemporaryDirectory(prefix='copy-3d-depth-') as path:
     assert production.count(original) == 1
     run('move-ledger-span', bc_stub, production.replace(original, 'cold_note_write(c, b, off + 4, image_bytes, 0, 0);'),
         'copy write ledger does not match the destination span')
+    original = 'src->aspect, level, 0, src->layers'
+    assert production.count(original) == 1
+    run('drop-array-layers', bc_stub, production.replace(original, 'src->aspect, level, 0, 1'),
+        'FAIL storage subresource 0')
+    # 每个跟踪器独立误清，以及省略结账/误收只读路径，都必须各自触发行为断言。
+    mutations = [
+        ('overclaim-epoch', 'if (all && g.cold_enabled)', 'if (g.cold_enabled)', 'FAIL scope mode=1'),
+        ('drop-dispatch', 'c->cs_owed = 1;', 'c->cs_owed = 0;', 'FAIL dispatch opt=1 full=0 dirty=0'),
+        ('overpay-dispatch', 'c->cs_owed = 0;', 'c->cs_owed = 1;', 'FAIL dispatch opt=1 full=1'),
+        ('ignore-opt', '!g.barrier_opt || !nvn_bits', '!nvn_bits', 'FAIL dispatch opt=0'),
+        ('clear-vertex', '    if (all) {', '    if (1) {', 'FAIL scope mode=1'),
+        ('clear-frag', 'if (all || (dst & BAR_FRAG) == BAR_FRAG)', 'if (1)', 'FAIL scope mode=1'),
+        ('clear-read', 'if (all || (dst & BAR_ATTACH) == BAR_ATTACH)', 'if (1)', 'FAIL scope mode=1'),
+        ('clear-compute', 'if (all || (dst & BAR_DISPATCH) == BAR_DISPATCH)', 'if (1)', 'FAIL scope mode=1'),
+        ('clear-open', 'c->open_att_n && (all || (dst & BAR_IMAGE) == BAR_IMAGE)', 'c->open_att_n', 'FAIL scope mode=1'),
+        ('drop-segment-xfb', 'if (g.dev->transform_feedback_enabled && (pend & (NVK_PD_W_XFER | NVK_PD_W_COMPUTE | NVK_PD_W_GSTORE)))', 'if (0)', 'FAIL segment XFB enabled=1'),
+        ('drop-vs-war', '(p->pd_store && p->pd_prefrag)', '0', 'FAIL prefrag WAR writer=1'),
+        ('drop-xfb-stage', 'if (g.dev->transform_feedback_enabled) dst |=', 'if (0) dst |=', 'FAIL prefrag WAR writer=0 xfb=1'),
+        ('overpay-vs', '(p->pd_store && p->pd_prefrag)', 'p->pd_prefrag', 'FAIL read-only VS paid WAR'),
+        ('drop-source-reads', 'VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, rw, dst, rw', 'VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, dst, rw', 'FAIL prefrag WAR writer=1'),
+        ('clear-war-on-frag', 'if (nvn_bits & NVN_BARRIER_ORDER_PRIMITIVES_BIT) c->prefrag_war_owed = 1;', 'c->prefrag_war_owed = 0;', 'FAIL prefrag WAR writer=1'),
+    ]
+    for name, old, new, want in mutations:
+        assert production.count(old) == 1, name
+        run(name, bc_stub, production.replace(old, new), want)

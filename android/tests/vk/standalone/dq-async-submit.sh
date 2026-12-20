@@ -14,10 +14,16 @@ inc=()
 for d in android/tests/vkhost build/c883-ndk graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include android/native android/native/nvn android/native/direct runtime/include; do
     inc+=(-I "$repo/$d")
 done
+# 复用真实轮询器，把下一次刷新定位到后继的提交点，同时核实确实发生了段间继承。
+cat > "$out/observer.c" <<'C'
+#include "backend_vulkan.c"
+void test_poll_dq(void) { dq_poll(); }
+int test_inherited(nvn_gpu_cmd c) { return c->pd_inherited; }
+C
 src=(
     "$repo/android/tests/vk/t_dq_async_submit.c"
     "$repo/graphics/nvn/replay/nvn_unimpl.c"
-    "$repo/android/native/nvn/backend_vulkan.c"
+    "$out/observer.c"
     "$repo/android/native/nvn/nvn_pipe_flight.c"
     "$repo/android/native/nvn/nvn_vk_pipe_once.c"
     "$repo/android/native/direct/vk_device.c"
@@ -62,7 +68,7 @@ for queue in dq0 dq1 dq1-batched; do
     done
 done
 
-for mode in fault fault-lost; do
+for mode in fault fault-lost fault-sync; do
     log="$out/${mode}-dq1.log"
     timeout 60 "$out/test" "$mode" 1 > "$log" 2>&1 || { cat "$log"; exit 1; }
     if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
