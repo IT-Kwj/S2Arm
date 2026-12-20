@@ -6486,6 +6486,20 @@ static uint64_t g_tex_zeroed;
 static void tex_fill(id<MTLTexture> mt, int poison);
 static int wd_poison(void), wd_on(void);
 static void tex_zero_fill(id<MTLTexture> mt) { tex_fill(mt, wd_poison() == 2); }   // S2A_WIDEN_POISON=2: every new texture, not only widened storages
+// Fresh depth / stencil textures (tex_fill skips their formats). On the Switch new memory reads 0, so a newly created depth texture reads depth 0 before anything writes it;
+// a new Metal texture is undefined instead. The texture's first pass that attaches it clears both planes to 0 (rp_begin_ex_): same result as the Switch, and no separate pass.
+static nvn_hmap g_ds_fresh = {.klen = 8};   // serials of depth / stencil textures whose Metal contents are still undefined (submit thread only)
+static void ds_fresh_mark(const tex_t *t) {
+    if (!t || !t->serial) return;
+    if (g_ds_fresh.n > 4096) nvn_hm_clear(&g_ds_fresh, NULL);   // never expected; keeps a long run's tables bounded
+    nvn_hm_put(&g_ds_fresh, &t->serial, (void *)1);
+}
+static int ds_fresh_take(const tex_t *t) {
+    if (!t || !t->serial) return 0;
+    if (!nvn_hm_get(&g_ds_fresh, &t->serial)) return 0;
+    nvn_hm_del(&g_ds_fresh, &t->serial);
+    return 1;
+}
 // S2Arm widen diagnostic S2A_WIDEN_POISON=1: a widened storage starts as bytes of 0x3c instead of 0 (f16 ≈ 1.06, RGBA8 60): in a one-frame replay, columns of the widened strip that are
 //   read but never written this frame show up, which on a device hold another frame's or another texture's content (11-02 Mario Party: coloured blocks top right on the device only)
 static int wd_poison(void) { static int on = -1; if (on < 0) { const char *e = getenv("S2A_WIDEN_POISON"); on = e && (!strcmp(e, "1") || !strcmp(e, "2")) ? atoi(e) : 0; } return on; }
@@ -8831,7 +8845,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
             static int nf; if (nf++ < 8) MLOG("内部分辨率：渲染目标 ser=%llu %ux%u 格式 %#x 超过贴图上限 %lu，按 %.4f 缩建成 %lux%lu（画面完整，这张目标分辨率降一档）",
                                                (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (unsigned long)rs_dev_max(), fit, (unsigned long)mt.width, (unsigned long)mt.height);
         }
-        res_add(mt); stl0 = stl_now(); int filled_ = fit == 1.0 && tex_init_fill(t, mt); if (!filled_) tex_zero_fill(mt); stl_add(STL_FILL, stl0);
+        res_add(mt); stl0 = stl_now(); int filled_ = fit == 1.0 && tex_init_fill(t, mt); if (!filled_) { if (mtl_fmt_depth(mt.pixelFormat)) ds_fresh_mark(t); tex_zero_fill(mt); } stl_add(STL_FILL, stl0);
         if (g_snap_newtex_log > 0) { g_snap_newtex_log--; MLOG("即时存档诊断：恢复后新建贴图 ser=%llu %ux%ux%u 级 %u 格式 %#x 目标 %d flags %#x 池 %p+%#llx 内容=%s", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.levels,
                                           t->d.format, t->d.target, t->d.flags, (void *)t->pool, (unsigned long long)t->off, filled_ ? "游戏内存" : "全零"); }   // register residency before filling (the copy destination must be resident too)
         if (big_tex_on() && mt.allocatedSize >= (4u << 20)) {   // 大贴图建立账（big_tex_res）：NVN 侧描述 + 存储有没有被游戏碰过（mincore，不读页）
@@ -10081,6 +10095,17 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
         if (i < 8) g_fb_dirty[i] = pd.colorAttachments[i].loadAction != MTLLoadActionLoad && !(g_noload_mask >> i & 1);   // same-pass feedback sampling: a cleared / don't-care slot differs from memory from the start (a not-loaded one does not: nothing writes it, memory is it)
     }
     // clear_only: 0 attach all 1 only for clears 2 neither depth nor stencil attached 3 stencil only 4 depth only (3 / 4: the pass_ds_need lookahead proves the whole pass uses only that one)
+    // A depth / stencil texture created fresh reads depth 0 (as on the Switch; see ds_fresh_mark): its first pass clears both planes to 0 instead of loading the new Metal
+    // texture's undefined contents. 被囚禁的掌心 (#1499): the window depth is never cleared, only its stencil (ClearDepthStencil depthMask 0); the title blit 99d5b0c6 / 0ea4bb07
+    // draws with depth test GEQUAL and depth write on at z = 0, so any non-zero content rejected every fragment from the first frame, and the rejected draw never wrote a
+    // depth that could pass later (DM_NVN_DEPTHOVR=0ea4bb071f3852e1, which only changes that draw's compare to ALWAYS, brought the title screen back).
+    if (R.rt.depth && clear_only != 2 && ds_fresh_take(R.rt.depth)) {
+        if (!R.clear_d) { R.clear_d = 1; R.cd = 0; }
+        if (!R.clear_s) { R.clear_s = 1; R.cs = 0; }
+        if (clear_only == 3 || clear_only == 4) clear_only = 0;   // both planes must be attached to clear them
+        if (passdump()) PD("P %llu depth-stencil ser=%llu is new: depth and stencil cleared to 0", g_stat_pass + 1, (unsigned long long)R.rt.depth->serial);
+        { static int n; if (!n++) MLOG("new depth / stencil texture ser=%llu format %#x: its first pass clears depth and stencil to 0", (unsigned long long)R.rt.depth->serial, R.rt.depth->d.format); }
+    }
     if (R.rt.depth && clear_only == 3) {   // Stencil only: the depth plane of the combined format does not enter the tile and is neither read nor written (Metal allows an empty depth attachment with the combined texture on the stencil attachment)
         attach(pd.stencilAttachment, R.rt.depth, &R.rt.dview, R.rt.has_dview);
         MTLPixelFormat pf = pd.stencilAttachment.texture.pixelFormat;
