@@ -455,6 +455,9 @@ py_items() {
     job fold timeout 300 python3 graphics/nvn/tests/t_fold.py
   fi
   HOOK_REST=1 job list_arg timeout 120 "$PYV" graphics/tools/direct/tests/t_list_arg.py
+  HOOK_REST=1 job gm_dirty_runs_test timeout 120 python3 graphics/nvn/tests/gm_dirty_runs_test.py
+  HOOK_REST=1 job gm_inherit_test timeout 120 python3 graphics/nvn/tests/gm_inherit_test.py
+  HOOK_REST=1 job cpu_peek_zero_on_fail_test timeout 120 python3 graphics/nvn/tests/cpu_peek_zero_on_fail_test.py
   HOOK_REST=1 job direct_unity timeout 300 python3 graphics/tools/direct/tests/t_unity.py   # 原先日志也叫 unity.log，把 shbake t_unity 的证据盖掉了
   HOOK_REST=1 job fout_want timeout 300 python3 graphics/tools/direct/tests/t_fout_want.py
   HOOK_REST=1 job dshb_sweep timeout 300 python3 graphics/tools/direct/tests/t_dshb_sweep.py   # 被结束的出库留下的 dshb_* 工作目录回收
