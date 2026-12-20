@@ -26,14 +26,15 @@ for f in android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.
 done
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_BCDEC_HOST_TEST \
-    "${inc[@]}" "${src[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
+    "${inc[@]}" "${src[@]}" -Wl,--gc-sections,--wrap=vkCreateImage -lvulkan -lpthread -lm -o "$out/test"
 
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 . "$repo/android/tests/vk/profile_env.sh"
-export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+unset VK_LAYER_ENABLES
+export VK_LAYER_VALIDATE_SYNC=1
 no_validation_errors() {
-    grep -q '^device: llvmpipe' "$1" && ! grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$1"
+    grep -q '^device: llvmpipe' "$1" && ! grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$1"
 }
 
 log="$out/run.log"
@@ -41,6 +42,12 @@ rc=0
 S2A_VK_BC_DECODE=force timeout 180 "$out/test" "$out" > "$log" 2>&1 || rc=$?
 cat "$log"
 [ "$rc" = 0 ] && no_validation_errors "$log" && grep -qx 'bc-decoded-alt-view: failures=0' "$log" || exit 1
+
+grep -q '^BC final images: list=1 ' "$log"
+fallback="$out/no-list.log"
+S2A_VK_BC_DECODE=force timeout 180 "$out/test" "$out" --no-list > "$fallback" 2>&1 || { cat "$fallback"; exit 1; }
+no_validation_errors "$fallback" && grep -qx 'bc-decoded-alt-view: failures=0' "$fallback" || { cat "$fallback"; exit 1; }
+grep '^BC final images: list=0 ' "$fallback"
 
 # 负控：把 UNORM->SRGB 采样改用 UNORM 视图，像素断言必须精准报红（0 校验层错误）
 neg="$out/wrong-view.log"

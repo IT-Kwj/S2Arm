@@ -14893,16 +14893,25 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     if (selected_astc) *selected_astc = astc;
     // 可改格式的三种（见 tex_fmt_allowed 上的说明）：any_fmt = 自由 MUTABLE；fmt_list = MUTABLE + 格式列表；都不是 = 不开 MUTABLE
     const int want_view = (d->usage & NVN_GPU_TEX_VIEW_FMT) != 0;
-    const int plain = want_view && !bc_decoded && sample_fmt == fmt && !(usage & VK_IMAGE_USAGE_STORAGE_BIT);
-    const int depth_fmt = nvn_vk_format_is_depth(fmt);
-    const VkFormat twin = plain ? srgb_twin(fmt) : VK_FORMAT_UNDEFINED;
-    const int rt_list = plain && (d->usage & NVN_GPU_TEX_RT_FORMAT_LIST);
-    const int single_format = rt_list && twin == VK_FORMAT_UNDEFINED;
-    const int force_mutable = (d->usage & NVN_GPU_TEX_RT_ANY_FORMAT) != 0;
-    const int fmt_list = plain && !depth_fmt && !single_format && !force_mutable &&
-                         g.dev->image_format_list_enabled;
-    const int any_fmt = force_mutable || (want_view && !plain) ||
-                        (want_view && !depth_fmt && !fmt_list && !single_format) || sample_fmt != fmt;
+    const VkFormat twin = srgb_twin(fmt);
+    const int rt_list = (d->usage & NVN_GPU_TEX_RT_FORMAT_LIST) != 0;
+    int fmt_list, any_fmt;
+    if (bc_decoded) {
+        // BC6H/7 的 UINT 写视图只在解码临时图上，最终图只接收拷贝，压缩字节从影子缓冲回读。
+        // 额外视图由 nvn_vk_bc_decoded_view_ok 限于同族。BC4/5/6H 只用本格式；
+        // RGBA8 底图默认按 sRGB 采样时，即使没声明 VIEW_FMT 也必须允许孪生格式。
+        const int need_twin = twin != VK_FORMAT_UNDEFINED && (want_view || sample_fmt != fmt);
+        fmt_list = need_twin && g.dev->image_format_list_enabled;
+        any_fmt = !fmt_list && (need_twin || sample_fmt != fmt);
+    } else {
+        const int plain = want_view && sample_fmt == fmt && !(usage & VK_IMAGE_USAGE_STORAGE_BIT);
+        const int depth_fmt = nvn_vk_format_is_depth(fmt);
+        const int single_format = plain && rt_list && twin == VK_FORMAT_UNDEFINED;
+        const int force_mutable = (d->usage & NVN_GPU_TEX_RT_ANY_FORMAT) != 0;
+        fmt_list = plain && !depth_fmt && !single_format && !force_mutable && g.dev->image_format_list_enabled;
+        any_fmt = force_mutable || (want_view && !plain) ||
+                  (want_view && !depth_fmt && !fmt_list && !single_format) || sample_fmt != fmt;
+    }
     const VkImageCreateFlags mut_flag = (any_fmt || fmt_list) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
 
     // 在 vkCreateImage 前按真实格式/usage 查询样本数；不把非法计数送到驱动或校验层。
@@ -14970,7 +14979,7 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         // RGB9E5 的共享指数和 RGBA8 的通道都可能被 usampler 按同一 32 位字读。
         // 回退为浮点 / 归一化视图会丢失位模式。只扩展采样图，保留 RT 的压缩与按需升级策略。
         // 回放层也为能作附件的上传贴图预留 RENDER 用途，不能只靠该位区分来源。
-        if (!rt_list && samples == 1 && (usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+        if (!bc_decoded && !rt_list && samples == 1 && (usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
             (fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
              (fmt == VK_FORMAT_R8G8B8A8_UNORM && (d->usage & NVN_GPU_TEX_CPU_UPLOAD)))) {
             VkFormatProperties raw;

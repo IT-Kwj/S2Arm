@@ -339,7 +339,8 @@ VKAPI_ATTR void VKAPI_CALL __real_vkGetPhysicalDeviceFormatProperties(VkPhysical
 VKAPI_ATTR void VKAPI_CALL __wrap_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat fmt, VkFormatProperties *props) {
     backend_fixture_format_properties(p, fmt, props);
     if (probe_astc && astc_format(fmt))
-        props->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        props->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                       VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL __real_vkGetPhysicalDeviceImageFormatProperties(
@@ -358,10 +359,27 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImage(
     VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *image) {
     VkImageCreateInfo carrier = *ci;
     const int astc = astc_format(ci->format);
+    VkImageFormatListCreateInfo carrier_list;
+    VkFormat carrier_pair[2];
     if (astc) {
-        // Lavapipe 没有 ASTC LDR；BC3 每块同为 4×4 /16 字节。只用作不透明字节载体。
-        if (probe_astc) carrier.format = ci->format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK ?
-            VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+        const int srgb = ci->format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+        const VkFormat twin = srgb ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+        const VkImageFormatListCreateInfo *fl = ci->pNext;
+        const int pair = fl && fl->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO &&
+                         fl->viewFormatCount == 2 && fl->pViewFormats[0] == ci->format && fl->pViewFormats[1] == twin;
+        if (cold_watch) CHECK((ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && pair,
+                              "ASTC cold image must list exactly storage and sRGB twin (fmt=%d)", ci->format);
+        // Lavapipe 没有 ASTC LDR。先核真实格式对，再将底图、列表和视图一致映射到同块宽的 BC3 载体。
+        if (probe_astc) {
+            carrier.format = srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+            if (pair) {
+                carrier_pair[0] = carrier.format;
+                carrier_pair[1] = srgb ? VK_FORMAT_BC3_UNORM_BLOCK : VK_FORMAT_BC3_SRGB_BLOCK;
+                carrier_list = *fl;
+                carrier_list.pViewFormats = carrier_pair;
+                carrier.pNext = &carrier_list;
+            }
+        }
     }
     const int target = cold_watch && ci->extent.width == COLD_WIDTH && ci->extent.height == COLD_HEIGHT &&
         (ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && (astc || ci->format == VK_FORMAT_R8G8B8A8_UNORM);
@@ -438,7 +456,7 @@ static void check_cold(uint64_t signal, uint32_t format, int transparency, int f
     const nvn_gpu_tex_desc td = {
         .d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = format, .width = COLD_WIDTH, .height = COLD_HEIGHT,
               .depth = COLD_LAYERS, .levels = COLD_LEVELS},
-        .usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD,
+        .usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD | NVN_GPU_TEX_VIEW_FMT,
     };
     nvn_texlayout layout;
     nvn_tex_layout(&td.d, &layout);
@@ -504,6 +522,9 @@ static void check_cold(uint64_t signal, uint32_t format, int transparency, int f
         at += plane[l];
     }
     if (use_astc) {
+        view_t alt = {.set_format = 1, .format = format == NVN_FORMAT_RGBA_DXT1 ?
+                      NVN_FORMAT_RGBA_DXT1_SRGB : NVN_FORMAT_RGBA_DXT1};
+        CHECK(OK(nvn_gpu_view_create(tex, &alt, &view, &err)) && view, "ASTC twin view: %s", err.why);
         bc1_fixture_payload(c, tex, astc_bytes);
         CHECK(OK(nvn_gpu_tex_create(&td, &plain, &err)) && plain, "reference plain create");
         uint64_t ref_plain;

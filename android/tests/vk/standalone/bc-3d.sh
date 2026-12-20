@@ -23,7 +23,8 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     -Wl,--wrap=vkGetDeviceProcAddr -Wl,--wrap=vkAllocateMemory -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 . "$repo/android/tests/vk/profile_env.sh"
-export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+unset VK_LAYER_ENABLES
+export VK_LAYER_VALIDATE_SYNC=1
 set +e
 S2A_VK_BC_DECODE=force timeout 180 "$out/test" "$out" 2>&1 | tee "$out/run.log"
 rc=${PIPESTATUS[0]}
