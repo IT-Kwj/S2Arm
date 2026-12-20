@@ -9,7 +9,7 @@
 ④ 全脏 → 一段 [0x10800,0x13800)
 ⑤ 脏 {P0,P2}、上限 1 段 → -1（退整片）
 ⑥ 片恰好一整页 [0x20000,0x21000) 且脏 → [0x20000,0x21000)
-⑦ 结构：gm_sync 的 CPU 分支里整片判据不含 rp_cpu_write_gen / rp_buf_epoch（cpu_gen / buf_gen），含 nvn_dirty_tracking_unreliable；
+⑦ 结构：gm_sync 的 CPU 分支里整片判据不含 rp_cpu_write_gen / rp_buf_epoch（cpu_gen / buf_gen），含 nvn_dirty_tracking_unreliable，首次按片判（继承片不算首次）；gm_prepare 先继承再首次同步；
    布防 nvn_dirty_protect_armed 在 gm_copy_run 与 rp_cpu_peek 之前；GPU 在途分支的跳过判据仍含 gen == s->buf_gen（那里源是镜像，写跟踪看不见）
 ⑧ 负对照：段尾取法改成 rhi = hi（不管本页脏不脏）→ ① 红；把布防挪到拷贝之后 → ⑦ 红
 """
@@ -69,11 +69,15 @@ def structure(src):
     if not fm: errs.append("CPU 分支没有 full 判据")
     else:
         if re.search(r"cpu_gen|buf_gen|rp_cpu_write_gen|rp_buf_epoch", fm.group(1)): errs.append("整片判据还在用全局代号")
-        if "nvn_dirty_tracking_unreliable()" not in fm.group(1): errs.append("整片判据缺写跟踪不可靠")
+        unrel_ok = "nvn_dirty_tracking_unreliable()" in fm.group(1) or (re.search(r"\bunrel\b", fm.group(1)) and "unrel = nvn_dirty_tracking_unreliable()" in cpu)
+        if not unrel_ok: errs.append("整片判据缺写跟踪不可靠")
+        if not re.search(r"\bpf\b", fm.group(1)) or "pf = first && !v->inherit" not in cpu: errs.append("首次没按片判（继承片要按非首次）")
     arm = cpu.find("nvn_dirty_protect_armed(src")
     for k in ("gm_copy_run(", "rp_cpu_peek("):
         i = cpu.find(k)
         if arm < 0 or i < 0 or i < arm: errs.append(f"{k} 不在布防之后")
+    pm = re.search(r"static const char \*gm_prepare\(.*?\n}\n", src, re.S)
+    if not pm or not re.search(r"gm_inherit\(c, s, prev\);\n    const char \*why = gm_sync\(c, s, 1\);", pm.group(0)): errs.append("gm_prepare 没在首次同步前继承上一槽")
     return errs
 
 src = HDR.read_text()

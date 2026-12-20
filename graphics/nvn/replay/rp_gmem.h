@@ -12,6 +12,7 @@ struct gm_piece {
     struct rp_pool_range r;
     uint32_t offset;
     uint8_t unarmed;
+    uint8_t inherit;   // 内容已从上一槽按 GPU 拷来（gm_inherit），首次同步按页补脏，不整片重取
     uint64_t seen;
 };
 struct gm_slot {
@@ -95,12 +96,14 @@ static void gm_table(struct gm_slot *s, uint32_t *table) {
 }
 
 // 只消费已完成提交的位图。旧表是不可变快照；同一地址重建池时也只能命中热度，内容总要重新同步。
-static struct gm_slot *gm_take(void) {
-    struct gm_slot *free_slot = NULL;
+// avoid：尽量不选它（上一槽，新槽要从它继承内容，原地继承做不到）；别的都不空才退回它。
+static struct gm_slot *gm_take(const struct gm_slot *avoid) {
+    struct gm_slot *free_slot = NULL, *fallback = NULL;
     for (int i = 0; i < GM_SLOTS; i++) {
         struct gm_slot *s = &gm_slots[i];
         if (s->fence && !rp_fence_done(s->fence)) continue;
-        if (!free_slot) free_slot = s;
+        if (s == avoid) { if (!fallback) fallback = s; }
+        else if (!free_slot) free_slot = s;
         if (!s->fence) continue;
         const uint8_t *bits = nvn_gpu_buf_cpu(s->buf) + GM_TABLE;
         int k = 0;
@@ -111,23 +114,27 @@ static struct gm_slot *gm_take(void) {
         }
         s->fence = 0;
     }
-    return free_slot;
+    return free_slot ? free_slot : fallback;
 }
 
 // 计数：每 5 秒一行。整片 = 首次 / 未布防 / 映射变；按页 = 只拷脏页与回放自写的页（并成连续段）；
 // 「旧判法会整片拷」= 全局写代号或缓冲代号变了但本片没有脏页 / 自写页，旧代码会整片重拷、现在跳过的片与字节。
-enum { GMS_CALL, GMS_EVAL, GMS_FULL, GMS_FULL_B, GMS_RUN, GMS_RUN_B, GMS_OLD, GMS_OLD_B, GMS_GPU, GMS_GPU_B, GMS_N };
+enum { GMS_CALL, GMS_EVAL, GMS_FULL, GMS_FULL_B, GMS_RUN, GMS_RUN_B, GMS_OLD, GMS_OLD_B, GMS_GPU, GMS_GPU_B,
+       GMS_F_FIRST, GMS_F_UNARMED, GMS_F_MAP, GMS_F_UNREL, GMS_INH, GMS_INH_B, GMS_INH_CP, GMS_N };
 static uint64_t gms[GMS_N], gms_at;
 static void gms_flush(void) {
     const uint64_t now = rp_fu_now();
     if (!gms_at) { gms_at = now; return; }
     if (now - gms_at < 5000000000ull) return;
-    char b[320];
+    char b[480];
     snprintf(b, sizeof b, "池表同步 %.1f 秒：调用 %llu 次、看片 %llu 次；整片拷 %llu 次 %.1f MB，按页拷 %llu 段 %.1f MB；"
-             "旧判法会整片拷、现在跳过 %llu 片 %.1f MB；GPU 在途拷 %llu 次 %.1f MB", (double)(now - gms_at) / 1e9,
+             "旧判法会整片拷、现在跳过 %llu 片 %.1f MB；GPU 在途拷 %llu 次 %.1f MB；整片原因 首次 %llu 未布防 %llu 映射变 %llu 跟踪不可靠 %llu；"
+             "新槽继承 %llu 片 %.1f MB（%llu 次 GPU 拷）", (double)(now - gms_at) / 1e9,
              (unsigned long long)gms[GMS_CALL], (unsigned long long)gms[GMS_EVAL], (unsigned long long)gms[GMS_FULL], (double)gms[GMS_FULL_B] / 1048576.0,
              (unsigned long long)gms[GMS_RUN], (double)gms[GMS_RUN_B] / 1048576.0, (unsigned long long)gms[GMS_OLD], (double)gms[GMS_OLD_B] / 1048576.0,
-             (unsigned long long)gms[GMS_GPU], (double)gms[GMS_GPU_B] / 1048576.0);
+             (unsigned long long)gms[GMS_GPU], (double)gms[GMS_GPU_B] / 1048576.0,
+             (unsigned long long)gms[GMS_F_FIRST], (unsigned long long)gms[GMS_F_UNARMED], (unsigned long long)gms[GMS_F_MAP], (unsigned long long)gms[GMS_F_UNREL],
+             (unsigned long long)gms[GMS_INH], (double)gms[GMS_INH_B] / 1048576.0, (unsigned long long)gms[GMS_INH_CP]);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b);
     memset(gms, 0, sizeof gms); gms_at = now;
 }
@@ -200,7 +207,10 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
             // 读在布防前会漏掉「已解保护的脏页在读完、布防前又被写」的那一笔。段太多（> GM_RUNS）退整片。
             enum { GM_RUNS = 32 };
             uint64_t rlo[GM_RUNS], rhi[GM_RUNS]; int nr = 0;
-            int full = first || v->unarmed || mapping != s->mapping || nvn_dirty_tracking_unreliable();
+            // 继承来的片（gm_inherit）内容是上一槽最后一次同步时的样子、戳也随之继承：按非首次判，只补脏页
+            const int pf = first && !v->inherit, unrel = nvn_dirty_tracking_unreliable();
+            int full = pf || v->unarmed || mapping != s->mapping || unrel;
+            if (full) { gms[GMS_F_FIRST] += pf; gms[GMS_F_UNARMED] += v->unarmed != 0 && !pf; gms[GMS_F_MAP] += mapping != s->mapping && !pf; gms[GMS_F_UNREL] += unrel && !pf; }
             if (!full) {
                 const struct gm_dirty_ctx x = {s->dirty, s->wmark};
                 nr = gm_dirty_runs(a, size, nvn_dirty_page_size(), gm_page_dirty, &x, rlo, rhi, GM_RUNS);
@@ -214,7 +224,7 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
             // 下一笔仍需取新快照，不能因为没有脏页就复用这一片。布防总按整片。
             v->unarmed = !nvn_dirty_protect_armed || !nvn_dirty_protect_armed(src, (size_t)size);
             unarmed |= v->unarmed;
-            if (first) {
+            if (pf) {
                 gms[GMS_FULL]++; gms[GMS_FULL_B] += size;
                 if (!rp_cpu_peek(src, nvn_gpu_buf_cpu(s->buf)+v->offset, size)) return "pool_map_cpu_unreadable";
                 continue;
@@ -233,6 +243,36 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
     return NULL;
 }
 
+// 新槽从上一槽继承：两槽里范围相同（guest / cpu / 字节都同）的热片，用 GPU 从上一槽拷到新槽，
+// 新槽的戳（脏页 / 写入记号 / 映射 / 代号）取上一槽最后一次同步时的值，首次同步对这些片只补脏页。
+// 每换一次提交就把所有热片整片从游戏内存重取一遍，是池表同步剩下的大头。
+// 片按地址顺序紧挨着排（gm_plan），两边都连续的继承片并成一次拷贝，少打屏障。片 16 字节对齐，满足 copy_buf 的 4 字节要求。
+// 上一槽的栅栏延到本次提交：拷贝在本次提交里，GPU 读完前 gm_take 不能把上一槽拿去 CPU 改写。
+static int gm_inherit(nvn_gpu_cmd c, struct gm_slot *s, struct gm_slot *prev) {
+    if (!prev || prev == s || !prev->buf || !prev->pieces || !prev->count) return 0;
+    int n = 0, k = 1, flushed = 0;
+    uint64_t rs = 0, rd = 0, rl = 0;
+    for (int j = 1; j <= s->count; j++) {
+        struct gm_piece *v = &s->pieces[j];
+        if (!v->offset) continue;
+        while (k <= prev->count && prev->pieces[k].r.guest < v->r.guest) k++;
+        if (k > prev->count) break;
+        const struct gm_piece *pv = &prev->pieces[k];
+        if (!pv->offset || !gm_same(&pv->r, &v->r)) continue;
+        v->inherit = 1; v->unarmed = pv->unarmed; n++;
+        gms[GMS_INH]++; gms[GMS_INH_B] += v->r.bytes;
+        if (rl && rs + rl == pv->offset && rd + rl == v->offset) { rl += v->r.bytes; continue; }
+        if (rl) { if (!flushed) { rp_pass_flush(c); flushed = 1; } nvn_gpu_copy_buf(c, prev->buf, rs, s->buf, rd, rl); gms[GMS_INH_CP]++; }
+        rs = pv->offset; rd = v->offset; rl = v->r.bytes;
+    }
+    if (rl) { if (!flushed) rp_pass_flush(c); nvn_gpu_copy_buf(c, prev->buf, rs, s->buf, rd, rl); gms[GMS_INH_CP]++; }
+    if (n) {
+        s->dirty = prev->dirty; s->wmark = prev->wmark; s->mapping = prev->mapping; s->buf_gen = prev->buf_gen; s->cpu_gen = prev->cpu_gen;
+        prev->fence = s->fence;
+    }
+    return n;
+}
+
 static const char *gm_prepare(nvn_gpu_cmd c, unsigned st) {
     const nvn_gpu_caps *caps = caps_cached();
     if (!(caps->storage_stages & (1u << st))) return "pool_map_stage_atomics_unsupported";
@@ -243,9 +283,10 @@ static const char *gm_prepare(nvn_gpu_cmd c, unsigned st) {
     if (gm_current && gm_current->sub == sub && gm_current->epoch == epoch)
         return gm_sync(c, gm_current, 0);
 
+    struct gm_slot *const prev = gm_current;
     gm_current = NULL;
     gm_serial++;
-    struct gm_slot *s = gm_take();
+    struct gm_slot *s = gm_take(prev);
     if (!s) return "pool_map_in_flight";
     if (!s->pieces) s->pieces = calloc(GM_ENTRIES, sizeof *s->pieces);
     if (!gm_history) gm_history = calloc(GM_ENTRIES, sizeof *gm_history);
@@ -267,6 +308,7 @@ static const char *gm_prepare(nvn_gpu_cmd c, unsigned st) {
     gm_table(s, (uint32_t *)cpu);
     // 即使中途失败，之前已录的有序拷贝也可能引用本缓冲，必须等它们的栅栏。
     s->sub = sub; s->fence = rp_sub_fence();
+    gm_inherit(c, s, prev);
     const char *why = gm_sync(c, s, 1);
     if (why) return why;
     if (s->epoch != rp_pool_mirror_epoch(NULL, 0)) return "pool_map_range_retired";
