@@ -83,15 +83,16 @@ def glslc_shaders(d, label):
     return out
 
 
-def bare_programs(d, label, claimed=()):
+def bare_programs(d, label, claimed=(), at=None):
     """NVN2 programs stored bare, outside any container the other readers know: a control block (the control section, then its reflection data) whose +0x30 holds the block's
     length, and the code area right after it (11-06 Ocarina of Time's Movie/Ndve/*.dat: its video decoder's 19 compute shaders sit so in the file's second section, in blocks
     of their own tables; the game submits them as they are, so the library never had them and the device translated them on first use, a 30-second stall on the opening).
     Only blocks longer than a bare control section (+0x30 > 0xe0) count: BNSH files hold 0xd8 / 0xe0 there with the code somewhere else, agl's BAHS / NDSR packs and memory 0.
-    claimed = key_ctl of the control sections another reader already took in this blob (their code is where that reader says). → [(where, stage, control section, code area)]"""
+    claimed = key_ctl of the control sections another reader already took in this blob (their code is where that reader says).
+    at = the offsets of CTL_MAGIC + CTL_VERSION in d when the caller already has them (shader_split.at: a big mapped file's are noted in its one pass, so this does not scan the whole mapping again).
+    → [(where, stage, control section, code area)]"""
     out = []
-    for m in re.finditer(re.escape(CTL_MAGIC + CTL_VERSION), d):
-        c = m.start()
+    for c in (at if at is not None else [m.start() for m in re.finditer(re.escape(CTL_MAGIC + CTL_VERSION), d)]):
         if c + 0xe0 > len(d): continue
         blk, n = struct.unpack_from('<I', d, c + 0x30)[0], struct.unpack_from('<I', d, c + 0x44)[0]
         if not 0xe0 < blk < 1 << 20 or not 0 < n < 1 << 24 or c + blk + n > len(d): continue

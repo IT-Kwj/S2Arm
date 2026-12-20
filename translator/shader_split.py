@@ -332,8 +332,7 @@ def glslc_shaders(d, label, need=True):
     start at code +0 (the first word is a scheduling word), and the stage then comes from the control's thread group (+0x748), which only compute sections fill. Its few version-0x1d.0 outputs keep
     something else at control +0x20 (odd values such as 0x136b), so a length that is not a multiple of 4 is not a control length"""
     out = []
-    for m in re.finditer(b'\x91\x68\x86\x19', d):
-        h = m.start()
+    for h in at(d, b'\x91\x68\x86\x19'):
         if h + 0x48 > len(d): continue   # the magic sits at the file's end: the length field itself is not in the file (check before reading, audit P2-45)
         size = struct.unpack_from('<I', d, h + 0x44)[0]
         c = d.find(CTL_MAGIC, h, h + size) if 0x760 < size <= len(d) - h else -1
@@ -589,43 +588,68 @@ def _needles():
     """scan_plain / scan_blob 对整份大文件问「有没有」的全部标记（判这份文件要不要细读）。要加新标记就加在这里，否则那个标记照旧单独扫一遍"""
     return (UE3_DNBC, b'BNSH\0\0\0\0', b'BAHS', ns2.CTL_MAGIC + ns2.CTL_VERSION, b'Yaz0', b'\x91\x68\x86\x19', MGFX)
 
-def one_pass(d, needles):
+def _where_needles():
+    """scan_blob / glslc_shaders / mgfx_shaders / ns2.bare_programs 要逐个位置读的标记：大文件在 one_pass 那一遍里顺手记下全部命中位置（at() 取），
+    不再各自对整份映射 re.finditer 一遍（#3323 Pura X：一款 13.6 GB 单文件 CPK「有没有标记」扫完后，scan_blob 对整份映射再找一遍 BNSH，
+    手机内存装不下整份、换页换出又读回，第 3 步 20 分钟没有输出；MateBook 上这个工作进程映射常驻涨到 13 GB）"""
+    return (b'BNSH\0\0\0\0', b'NDSR', ns2.CTL_MAGIC + ns2.CTL_VERSION, MGFX, ns2.GLSLC_MAGIC)
+
+def one_pass(d, needles, where=()):
     """大文件里有哪些标记：按 CHUNK 分块、整份只读一遍（块与块重叠最长标记长 - 1，跨块边界的标记照样认得），返回在的那些。
     原先 scan_plain 对 Mapped 逐个 `x in d`，没有命中的文件每个标记各从头扫一遍整份：一款 CRI 中间件游戏 13.6 GB 的 CPK
     七八遍，内存装不下整份时每遍都重新读盘（#3323 鸿蒙手机：「直连抽取 0/4」57 分钟不动；MateBook 32 GB 内存 400 秒）。
     map_big 出来的映射带 source（文件, 起点）：按块 read 进一块缓冲区扫、扫完即丢，本进程常驻只有一块，与文件大小无关。
     原先经映射扫，扫过的页全算进本进程常驻且不放：13.6 GB 的 CPK 两个工作进程各 12 GB 常驻、整机换页 19.6 GB（同上 MateBook 实测）；
     madvise DONTNEED 在 macOS / iOS 上对文件映射不降常驻（实测），所以不经映射
-    扫的时候按 MB 报进度（阶段「直连库·大文件扫描」，S2A_PROGRESS 由父进程环境传进工作进程）：长文件不再整段没有进度"""
-    n, over = len(d), max(len(x) for x in needles) - 1
+    扫的时候按 MB 报进度（阶段「直连库·大文件扫描」，S2A_PROGRESS 由父进程环境传进工作进程）：长文件不再整段没有进度。
+    where 里的标记同一遍记下全部命中位置（升序、不重叠，同 re.finditer）→ 返回 (在的标记, {标记: [位置…]})；给了 where 就读到底、不提前停"""
+    n, over = len(d), max(len(x) for x in tuple(needles) + tuple(where)) - 1
     left, found = list(needles), set()
+    pos = {x: [] for x in where}; nxt = {x: 0 for x in where}   # nxt：下一处命中最早从哪起（不重叠）
     tk = Ticker('直连库·大文件扫描', max(1, n >> 20)) if n > CHUNK else None
     src = getattr(d, 'source', None)   # map_big 记下的（文件, 起点）：按块 read 进一块缓冲区扫，不经映射
     f = open(src[0], 'rb') if src else None
+    buf = None
     try:
         for s in range(0, n, CHUNK):
             e = min(n, s + CHUNK + over)
             if f:
                 f.seek(src[1] + s); buf = f.read(e - s)
-                hit = [x for x in left if buf.find(x) >= 0]; del buf
-            else: hit = [x for x in left if d.find(x, s, e) >= 0]
+                find = lambda x, i: buf.find(x, i)
+            else: find = lambda x, i: (lambda r: r - s if r >= 0 else -1)(d.find(x, s + i, e))   # 不带源文件的映射：在映射上按块找（块内相对位置）
+            hit = [x for x in left if find(x, 0) >= 0]
+            for x in where:   # 起点落在本块 [s, s + CHUNK) 的才记，重叠段归后一块；跳过与上一处重叠的（同 re.finditer）
+                i = find(x, max(0, nxt[x] - s))
+                while 0 <= i < CHUNK:
+                    pos[x].append(s + i); nxt[x] = s + i + len(x); i = find(x, i + len(x))
+            buf = None
             for x in hit: found.add(x); left.remove(x)
             if tk: tk.update(min(n, s + CHUNK) >> 20)
-            if not left: break
+            if not left and not where: break
     finally:
         if f: f.close()
     if tk: tk.update(tk.total)
-    return found
+    return (found, pos) if where else found
 
 class _OnePass:
     """Mapped / MappedSpan 的「多字节包含」：问的是 _needles() 里的标记时，第一次问就 one_pass 一遍把全部标记的有无记下，之后直接查；别的内容照旧 find"""
     def __contains__(self, x):
         if not isinstance(x, (bytes, bytearray)): x = bytes([x])
         x = bytes(x)
-        if x in _needles():
-            if getattr(self, '_present', None) is None: self._present = one_pass(self, _needles())
-            return x in self._present
+        if x in _needles(): return x in self._scan()[0]
         return self.find(x) >= 0
+    def _scan(self):
+        if getattr(self, '_present', None) is None: self._present, self._where = one_pass(self, _needles(), _where_needles())
+        return self._present, self._where
+    def offsets(self, x):
+        """x 的全部命中位置（at() 用）：_where_needles 里的标记取 one_pass 记下的；别的标记照旧 re.finditer（经映射，调用方自己担读整份的代价）"""
+        x = bytes(x)
+        if x in _where_needles(): return self._scan()[1][x]
+        return [m.start() for m in re.finditer(re.escape(x), self)]
+
+def at(d, x):
+    """d 里 x 的全部命中位置（升序、不重叠，同 re.finditer）：大文件映射（Mapped / MappedSpan）取 one_pass 那一遍记下的，不再对整份映射扫第二遍；bytes 照旧 finditer"""
+    return d.offsets(x) if isinstance(d, _OnePass) else [m.start() for m in re.finditer(re.escape(x), d)]
 
 class Mapped(_OnePass, mmap.mmap):
     """A read-only map of a big file that the readers take like bytes. A bare mmap differs from bytes silently in two places: `b'BNSH' in m` is False even when
@@ -1023,7 +1047,7 @@ def mgfx_effect(d, p, label):
 
 def mgfx_shaders(d, label):
     out = []
-    for m in re.finditer(MGFX, d): out += mgfx_effect(d, m.start(), label) or []
+    for i in at(d, MGFX): out += mgfx_effect(d, i, label) or []
     if label.endswith('.xnb') and b'EffectReader' in d[:0x200] and not out: red(f'{label}: an XNB effect without an MGFX version 8 effect of NVN shaders')
     return out
 
@@ -1418,13 +1442,13 @@ def scan_blob(d, label, out):
     if d[:4] == b'NDSR': out.extend(ndsr_shaders(d, label)); return
     if shaders := sead_prim_shaders(d, label): out.extend(shaders); return
     n0 = len(out)
-    for m in re.finditer(b'BNSH\0\0\0\0', d):
-        size = struct.unpack_from('<I', d, m.start() + 0x1c)[0]
-        if m.start() + size <= len(d) and d[m.start() + 0x60:m.start() + 0x64] == b'grsc': out.extend(bnsh_shaders(d, m.start(), label))
+    for i in at(d, b'BNSH\0\0\0\0'):
+        size = struct.unpack_from('<I', d, i + 0x1c)[0]
+        if i + size <= len(d) and d[i + 0x60:i + 0x64] == b'grsc': out.extend(bnsh_shaders(d, i, label))
     if MGFX in d: out.extend(mgfx_shaders(d, label))
     if ns2.CTL_MAGIC + ns2.CTL_VERSION in d:   # NVN2 shaders outside the containers above (Ocarina's Movie/Ndve/*.dat): an NDSR pack inside the file, then bare control block + code area
-        for m in re.finditer(b'NDSR', d): out.extend(ndsr_shaders(d, f'{label}@{m.start():#x}', m.start()))
-        out.extend(ns2.bare_programs(d, label, {ns2.key_ctl(c) for _, _, c, _ in out[n0:] if ns2.is_nvn2(c)}))
+        for i in at(d, b'NDSR'): out.extend(ndsr_shaders(d, f'{label}@{i:#x}', i))
+        out.extend(ns2.bare_programs(d, label, {ns2.key_ctl(c) for _, _, c, _ in out[n0:] if ns2.is_nvn2(c)}, at=at(d, ns2.CTL_MAGIC + ns2.CTL_VERSION)))
 
 def group(label):
     """source group (second half of the package file name)"""
