@@ -11252,8 +11252,8 @@
   "en": "Some of this game's shaders were not prebuilt, so it may stutter briefly the first time you enter a new scene. Please report it if you notice this."
  },
  {
-  "source": "这次没带上 {0} 的随包管线：这台电脑的 Metal 开发工具版本不支持",
-  "en": "Prebuilt pipelines for {0} were not included this time: the Metal developer tools on this computer do not support it"
+  "source": "这次没带上 {0} 的随包管线：这台电脑的 Metal 开发工具还不支持这个系统版本，这些设备首次进游戏时会现编画面、卡一会儿；要完整的随包管线，请用 Mac 或 Linux 出包",
+  "en": "Prebuilt pipelines for {0} were not included this time: the Metal developer tools on this computer do not support that system version yet, so on those devices the game compiles graphics on first launch and stutters for a while. For complete prebuilt pipelines, export on a Mac or Linux"
  },
  {
   "source": "这次没带上 {0} 的随包管线：出包时没编成",

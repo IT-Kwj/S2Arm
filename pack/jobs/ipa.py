@@ -1147,7 +1147,7 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         miss = sorted({int(t.get("os") or 0) for t in tgts} - {int(n[len("pipelines.ios"):]) for n in have if n[len("pipelines.ios"):].isdigit()} - {0}, reverse=True)
         if miss and (win or any(n.startswith("pipelines.ios") for n in have)):
             by_tool, failed = (", ".join(f"iOS {v}" for v in miss if (f"pipelines.ios{v}" in tool) == t) for t in (True, False))
-            whys = [f"这次没带上 {by_tool} 的随包管线：这台电脑的 Metal 开发工具版本不支持"] if by_tool else []
+            whys = [f"这次没带上 {by_tool} 的随包管线：这台电脑的 Metal 开发工具还不支持这个系统版本，这些设备首次进游戏时会现编画面、卡一会儿；要完整的随包管线，请用 Mac 或 Linux 出包"] if by_tool else []
             whys += [f"这次没带上 {failed} 的随包管线：出包时没编成"] if failed else []
             for why in whys:   # 原因只认出包阶段记下的：12-13 Windows 上路径带空格、支支没编成，原先一律说成工具版本不支持
                 c.diagnostic(why, code="base_pipelines_missing", severity="warning"); out.append(why)
