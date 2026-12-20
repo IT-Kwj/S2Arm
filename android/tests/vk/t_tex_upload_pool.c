@@ -33,6 +33,7 @@ extern void nvn_vk_dbg_stg_spec(uint64_t out[3]) __attribute__((weak));
 static nvn_gpu_err err;
 static int g_dq_mode = 1;
 static int g_tp_flag = 1, g_pretouch;
+static int g_abort_close;   // 跑 abort-close 用例：关掉与它无关的后台预热（见 nvn_plat_flag）
 static unsigned g_failures = 0;
 static uint64_t g_sig = 0;
 
@@ -55,6 +56,9 @@ int nvn_plat_flag(const char *n, int d) {
     if (!strcmp(n, "nvk_dq")) return g_dq_mode;
     if (!strcmp(n, "nvk_tex_upload_pool") && g_tp_flag >= 0) return g_tp_flag;
     if (!strcmp(n, "nvk_stg_pretouch") && g_pretouch >= 0) return g_pretouch;
+    // abort-close 用例只量 abort_active 等待：无 BC 机型档（no_bc）开局后台预热 BC 解码管线要 0.5–0.65 秒，
+    //   短 close（500 毫秒）先卡在等预热停下，负对照（去掉 abort_active 等待）也照样超时、漏抓（12-20 main android-vk 红）
+    if (!strcmp(n, "nvk_bcdec_prewarm") && g_abort_close) return 0;
     return d;
 }
 #include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
@@ -293,6 +297,7 @@ int main(int argc, char **argv) {
     g_tp_flag = !strcmp(argv[1], "default") ? -1 : !strcmp(argv[1], "pretouch") ? 1 : atoi(argv[1]);
     const int pressure = argc == 3 && !strcmp(argv[2], "pressure");
     const int abort_close = argc == 3 && !strcmp(argv[2], "abort-close");
+    g_abort_close = abort_close;
     g_pretouch = (pressure || abort_close) ? 0 : !strcmp(argv[1], "default") ? -1 : !strcmp(argv[1], "pretouch");
     g_dq_mode = 1;
 
