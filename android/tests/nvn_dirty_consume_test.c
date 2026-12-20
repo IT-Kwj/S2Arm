@@ -16,6 +16,7 @@ extern int s2a_direct_fault(void *addr, int is_write, void *uctx);
 // track 桩：本测试只验证 nvn_dirty 的记账链路
 static void (*g_wprep)(uint64_t, uint64_t);
 void s2a_track_set_write_prep(void (*fn)(uint64_t, uint64_t)) { g_wprep = fn; }
+void s2a_guest_land_hooks_register(void (*prep)(const void *, size_t), void (*drop)(const void *, size_t)) { (void)prep; (void)drop; }   // 桩：本测不链 graphics/track
 void s2a_track_write_quiet(uint64_t a, uint64_t n) { if (g_wprep) g_wprep(a, n); }
 
 static volatile int g_handled;

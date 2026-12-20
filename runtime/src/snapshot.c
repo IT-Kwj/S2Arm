@@ -5,6 +5,8 @@
 //   S2A_SNAP_AT=<秒>     起局后到点存一次快照并退出进程；S2A_SNAP_DIR=<目录> 快照写到这里（必须是空目录或不存在）
 //   S2A_SNAP_RESTORE=<目录>  从快照恢复：先核清单（构建号 / 宿主二进制 / 程序号 / 窗口 / 布局 / 存档目录），任何一项不符打红拒绝、不碰存档直接退出
 #include "native.h"
+// 独立确定性 / 快照工具不链接直连宿主。
+extern void s2a_guest_read_prep(uint64_t addr, uint64_t len) __attribute__((weak));
 #include "imgpack.h"
 #include "s2a_docs.h"
 #include "snapfmt.h"
@@ -252,7 +254,7 @@ void s2a_snap_handout_blob(const void *p, uint32_t n) {
 #define BL_MAGIC 0x31304C42u   // "BL01"：块数；每块 [长度 u32][内容]
 static int blob_save(FILE *f) {
     pthread_mutex_lock(&g_ho_mu); uint32_t mg = BL_MAGIC; uint64_t n = g_nblob, bytes = 0; int e = fwrite(&mg, 4, 1, f) != 1 || fwrite(&n, 8, 1, f) != 1;
-    for (size_t i = 0; i < g_nblob && !e; i++) { e |= fwrite(&g_blob[i].n, 4, 1, f) != 1 || fwrite((const void *)(uintptr_t)g_blob[i].p, 1, g_blob[i].n, f) != g_blob[i].n; bytes += g_blob[i].n; }
+    for (size_t i = 0; i < g_nblob && !e; i++) { if (s2a_guest_read_prep) s2a_guest_read_prep(g_blob[i].p, g_blob[i].n); e |= fwrite(&g_blob[i].n, 4, 1, f) != 1 || fwrite((const void *)(uintptr_t)g_blob[i].p, 1, g_blob[i].n, f) != g_blob[i].n; bytes += g_blob[i].n; }
     pthread_mutex_unlock(&g_ho_mu);
     if (n) LOG("即时存档：交给游戏的宿主内存块 %llu 块 %.1f KB（按内容身份，恢复时重建）", (unsigned long long)n, bytes / 1024.0);
     return e ? -1 : 0;

@@ -49,7 +49,7 @@ MUT = [('不登记', RES, 'if (!gland_note(t, x, fresh) && fresh) x->gw_ok = (ui
        ('不比块哈希：CPU 之后改过也覆盖', RES, 'if (cur_h != s->pg[i]) { kept++; s->pg[i] = cur_h; }   // CPU 在 GPU 写之后改过这块', 'if (0) { kept++; s->pg[i] = cur_h; }   // CPU 在 GPU 写之后改过这块'),
        ('免交织不看「上次完整落回仍有效」（作废 / 客体改动后仍跳过）', RES, 'return s->land_src_ok && !s->ninv && h0 == s->land_src_h0', 'return !s->ninv && h0 == s->land_src_h0'),
        ('锁外落回读前不作废读回缓存', RES, '                if (src && nvn_gpu_buf_invalidate_cpu && !nvn_gpu_buf_invalidate_cpu(s->buf, 0, s->bytes)) src = NULL;   // 读回缓冲可能是带 CPU 缓存的内存：读前作废缓存\n                img =', '                img ='),
-       ('合并写回漏刷最后一段', RES, '        if (run_len) {\n            if (dm_guest_write_prepare) dm_guest_write_prepare(s->t.mem + run_lo, (size_t)run_len);\n            memcpy(s->t.mem + run_lo, img + run_lo, (size_t)run_len);\n        }', ''),
+       ('合并写回漏刷最后一段', RES, '        if (run_len) {\n            gland_write(s->t.mem + run_lo, mapped + run_lo, img + run_lo, (size_t)run_len);\n        }', ''),
        ('不要求按 CPU 内容传过', RES, 'if (!x->ever_uploaded || !gland_on()', 'if (!gland_on()'),
        ('各级偏移紧排不对齐', RES, 's->bytes = (s->bytes + s->pitch[lv] * hh + 15) & ~(uint64_t)15;', 's->bytes += s->pitch[lv] * hh;'),
        ('不按块线性排布', RES, 'nvn_swizzle(&s->t.d, lv, 0, src + s->off[lv], (size_t)s->pitch[lv], img);', 'memcpy(img + s->off[lv], src + s->off[lv], (size_t)s->pitch[lv]);'),

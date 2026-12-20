@@ -16,6 +16,10 @@ void s2a_fault_hook_register(s2a_fault_hook_fn fn);
 // 写前回调：宿主写 [addr, addr+len) 之前调，正常上下文。回写回调期间也会调到：回调里不许再写游戏内存、不许拿 RegionHandle 的锁
 typedef void (*s2a_guest_write_prep_fn)(uint64_t addr, uint64_t len);
 void s2a_guest_write_prep_register(s2a_guest_write_prep_fn fn);
+// 内核从客体地址取数不会进入用户态缺页钩子，发起系统调用前先等回写。读前入口 s2a_guest_read_prep 在写跟踪（graphics/track/s2a_track.h），
+//   登记经它的 land 钩子转接（会顶掉同一钩子上的其它登记：只给不用落回读陷阱的平台用）
+typedef void (*s2a_guest_read_prep_fn)(uint64_t addr, uint64_t len);
+void s2a_guest_read_prep_register(s2a_guest_read_prep_fn fn);
 // 崩溃现场：crash.c 打完线程表后调一次（对应上游 crash_set_wait_dump：打出各等待点）
 void s2a_crash_wait_dump_register(void (*fn)(void));
 // 资源行：地址余量巡检（每 30 秒）与收局时调（对应上游 dm_res_report_register）

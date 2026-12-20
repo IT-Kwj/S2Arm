@@ -235,21 +235,21 @@ static void rs_queue_locked(uint64_t serial) {
 int rp_rs_queued(void) { return __atomic_load_n(&g_rs_nq, __ATOMIC_RELAXED) != 0; }
 void rp_rs_flush(nvn_gpu_cmd c) {
     if (!rp_rs_on() || !rp_rs_queued()) return;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     for (int k = 0; k < g_rs_nq; k++) { struct rp_tex *x = nvn_hm_get(&g_by_serial, &g_rs_q[k]); if (x) rs_back_locked(NULL, x, c, "被整池数组读"); }
     g_rs_nq = 0;
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
 }
 // 整池数组建表之后（rp_pool_table）：池里有缩放图就排进待退回队列
 static void rs_pool_note(int base, uint32_t n) {
     if (!rp_rs_on() || !rp_rs_live()) return;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     for (uint32_t i = 0; i < n; i++) {
         int id = base + (int)i; if (id < 0 || id >= g_ntreg || !g_treg[id].ok) continue;
         struct rp_tex *x = nvn_hm_get(&g_by_serial, &g_treg[id].t.serial);
         if (x && (x->rs == RS_SCALED || x->rs == RS_WOULD)) rs_queue_locked(g_treg[id].t.serial);
     }
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
 }
 
 // ---------- 入口 ----------
@@ -259,29 +259,29 @@ float rp_rs_pass_pre(nvn_gpu_cmd c, const tex_t *const *ts, const char *const *w
     // 先把存储建好（与随后开通道取附件视图同一种取法：颜色槽带附件意图，待清零留给通道的清除载入）
     for (int k = 0; k < n; k++) if (ts[k]) { g_attach_intent = !(why && why[k]); (void)rp_tex_resolve(ts[k], c); g_attach_intent = 0; }   // 深度图带附件意图也无妨：待清零只认单级颜色图（zero_deferrable）
     struct rp_tex *xs[9] = {0}; if (n > 9) n = 9;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     for (int k = 0; k < n; k++) xs[k] = ts[k] && ts[k]->serial ? nvn_hm_get(&g_by_serial, &ts[k]->serial) : NULL;
     int full = rs_decide_locked(c, ts, why, xs, n, 0);
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
     return full ? 1.0f : rs_s();
 }
 void rp_rs_pass_post(const tex_t *const *ts, const char *const *why, int n) {
     if (rp_rs_on() != RP_RS_REPORT || n <= 0) return;
     struct rp_tex *xs[9] = {0}; if (n > 9) n = 9;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     for (int k = 0; k < n; k++) xs[k] = ts[k] && ts[k]->serial ? nvn_hm_get(&g_by_serial, &ts[k]->serial) : NULL;   // 只认已建的存储，不新建
     (void)rs_decide_locked(NULL, ts, why, xs, n, 1);
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
 }
 int rp_rs_state_id(int id) {
     if (!rp_rs_on() || !rp_rs_live()) return 0;
     int r = 0;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     if (id >= 0 && id < g_ntreg && g_treg[id].ok) {
         struct rp_tex *x = nvn_hm_get(&g_by_serial, &g_treg[id].t.serial);
         r = x && x->rs == RS_SCALED ? 2 : x && x->rs == RS_WOULD ? 1 : 0;
     }
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
     return r;
 }
 static void rs_native_x(nvn_gpu_cmd c, const tex_t *t, struct rp_tex *x, const char *why, int mark_none) {   // 持 g_rmu
@@ -291,29 +291,29 @@ static void rs_native_x(nvn_gpu_cmd c, const tex_t *t, struct rp_tex *x, const c
 }
 void rp_rs_native_id(nvn_gpu_cmd c, int id, const char *why, int mark_none) {
     if (!rp_rs_on() || (!mark_none && !rp_rs_live())) return;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     if (id >= 0 && id < g_ntreg && g_treg[id].ok) { tex_t t = g_treg[id].t; rs_native_x(c, &t, nvn_hm_get(&g_by_serial, &t.serial), why, mark_none); }
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
 }
 void rp_rs_native(nvn_gpu_cmd c, const tex_t *t, const char *why) {
     if (!rp_rs_on() || !rp_rs_live() || !t || !t->serial) return;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     rs_native_x(c, t, nvn_hm_get(&g_by_serial, &t->serial), why, 0);
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
 }
 // 这个贴图号的存储比例（已缩 = 设定比例，其余 = 1）：片元取图倍率按它写（rp_draw.c rs_tex_scales）
 float rp_rs_scale_id(int id) {
     if (rp_rs_on() != RP_RS_SCALE || !rp_rs_live()) return 1.0f;
     float s = 1.0f;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     if (id >= 0 && id < g_ntreg && g_treg[id].ok) { struct rp_tex *x = nvn_hm_get(&g_by_serial, &g_treg[id].t.serial); if (x && x->rs == RS_SCALED) s = rs_s(); }
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
     return s;
 }
 // 覆盖面读数：缩放（报告模式：会缩）的贴图被倍率表精确的片元着色器取纹素 / 查尺寸——不退回，按倍率读。每份存储打一行（最多 RS_LOG_BACK 行）
 void rp_rs_exact_note(int id, int si) {
     if (!rp_rs_on()) return;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     if (id >= 0 && id < g_ntreg && g_treg[id].ok) {
         struct rp_tex *x = nvn_hm_get(&g_by_serial, &g_treg[id].t.serial);
         if (x && (x->rs == RS_SCALED || x->rs == RS_WOULD) && !(x->rs_logged & 2)) {
@@ -323,22 +323,22 @@ void rp_rs_exact_note(int id, int si) {
             rs_report_maybe();
         }
     }
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
 }
 float rp_rs_scale_of(const tex_t *t) {
     if (rp_rs_on() != RP_RS_SCALE || !rp_rs_live() || !t || !t->serial) return 1.0f;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     struct rp_tex *x = nvn_hm_get(&g_by_serial, &t->serial); float s = x && x->rs == RS_SCALED ? rs_s() : 1.0f;
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
     return s;
 }
 // 上屏的贴图是缩放存储（S1 不缩带上屏标志的图；游戏拿不带这个标志的图上屏时会走到这里）：报一次红，裁剪按游戏尺寸算会错
 static void rs_present_check(const tex_t *t) {
     static int said;
     if (said || !t || !t->serial) return;
-    pthread_mutex_lock(&g_rmu);
+    res_mu_lock();
     struct rp_tex *x = nvn_hm_get(&g_by_serial, &t->serial); int sc = x && x->rs == RS_SCALED;
-    pthread_mutex_unlock(&g_rmu);
+    res_unlock();
     if (sc) { said = 1; char b[160]; snprintf(b, sizeof b, "内部分辨率：上屏的贴图 ser=%llu %ux%u 是缩放存储（没带上屏标志），上屏裁剪按游戏尺寸算、画面不对", (unsigned long long)t->serial, (unsigned)t->d.width, (unsigned)t->d.height); nvn_plat_log(NVN_PLAT_LOG_RED, "rscale", b); }
 }
 // 会话收尾（rp_res_reset，持 g_rmu，存储已全部放掉）：状态随存储走（累计读数保留，开关按进程只读一次）

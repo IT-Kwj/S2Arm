@@ -38,6 +38,10 @@ int nvn_vk_pipe_demand_quiescent(void) { return atomic_load(&demand_idle); }
 void nvn_dirty_set_chunk_pages(uint32_t n) { (void)n; }
 void nvn_dirty_set_rearm_max_chunks(uint32_t n) { (void)n; }
 int nvn_dirty_log_configure(int enabled) { if (enabled) log_attempts++; return 0; } // 本夹具不提供真实写跟踪，保守拒绝。
+// 回写读时等（#3343）：会话打开时在 sync_lag=6 且开关开、服务层别名函数都在时注册；本夹具不链服务层（弱符号为空），只要链得上
+void nvn_dirty_rw_configure(void *(*map)(void *, size_t), void (*unmap)(void *, size_t, uintptr_t)) { (void)map; (void)unmap; }
+void nvn_dirty_rw_prep(uint64_t addr, uint64_t len) { (void)addr; (void)len; }
+void s2a_guest_read_prep_register(void (*fn)(uint64_t, uint64_t)) { (void)fn; }
 int nvn_plat_flag(const char *name, int dflt) { return !strcmp(name, "nvk_buf_dirtylog") ? (log_flag < 0 ? dflt : log_flag) : dflt; }   // log_flag -1 = 没设，取缺省
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }   // nvk_session_open 取诊断目录交给后端；本夹具不落盘
 double s2a_direct_vk_display_refresh(void) { return 60; }

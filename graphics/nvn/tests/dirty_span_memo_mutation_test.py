@@ -42,7 +42,7 @@ VALIDATE = 'if (atomic_load_explicit(&g_table_epoch, memory_order_relaxed) == ep
 LEN_GUARD = 'if (len && a + len >= a) {'
 SM_ROW = 'atomic_store_explicit(&g_span_n, n - 1, memory_order_release);\n    span_sm_build(0, n - 1);'
 # 用注销函数结尾作锚，允许注销后还有共享页状态维护。
-REMOVE_TAIL = '    pthread_mutex_unlock(&g_slot_mu);\n}\nint nvn_dirty_tracked('
+REMOVE_TAIL = '    pthread_mutex_unlock(&g_slot_mu);\n    collect_alias();\n}\nint nvn_dirty_tracked('
 REMOVE_END_EDIT = ('    table_write_end();\n' + REMOVE_TAIL, REMOVE_TAIL)
 INDEX_BAD = '索引与槽位表对不上'
 WRONG_ANSWER = '答案与线性扫不一致'
@@ -85,14 +85,14 @@ dirty_mutations = [
     # 写者纪律：开工 / 收工的代际括号
     ('登记收工不加代际', [('span_insert(base, end, (uint32_t)slot);\n    if (r->aliases) log_inval_end();\n    table_write_end();', 'span_insert(base, end, (uint32_t)slot);\n    if (r->aliases) log_inval_end();')], '写者「登记」收工后代际'),
     ('注销收工不加代际', [REMOVE_END_EDIT], '写者「注销」收工后代际'),
-    ('重置会话收工不加代际', [('    log_inval_end();\n    table_write_end();\n    pthread_mutex_unlock(&g_slot_mu);\n}\n// Wait for this page to leave BUSY.', '    log_inval_end();\n    pthread_mutex_unlock(&g_slot_mu);\n}\n// Wait for this page to leave BUSY.')], '写者「重置会话」收工后代际'),
+    ('重置会话收工不加代际', [('    log_inval_end();\n    table_write_end();\n    pthread_mutex_unlock(&g_slot_mu);\n    unmap_alias(list);\n}\n// Wait for this page to leave BUSY.', '    log_inval_end();\n    pthread_mutex_unlock(&g_slot_mu);\n    unmap_alias(list);\n}\n// Wait for this page to leave BUSY.')], '写者「重置会话」收工后代际'),
     ('原地换底收工不加代际',
-     [('    table_write_end();\n    pthread_mutex_unlock(&g_slot_mu);\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation',
-       '    pthread_mutex_unlock(&g_slot_mu);\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation')], '写者「原地换底」收工后代际'),
-    ('登记完全不动代际', [('pthread_mutex_lock(&g_slot_mu);\n    table_write_begin();\n    int n = atomic_load(&g_nr);\n    int slot = -1;', 'pthread_mutex_lock(&g_slot_mu);\n    int n = atomic_load(&g_nr);\n    int slot = -1;'),
+     [('    table_write_end();\n    pthread_mutex_unlock(&g_slot_mu);\n    collect_alias();\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation',
+       '    pthread_mutex_unlock(&g_slot_mu);\n    collect_alias();\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation')], '写者「原地换底」收工后代际'),
+    ('登记完全不动代际', [('table_write_begin();\n    int n = atomic_load(&g_nr);\n    int slot = -1;', 'int n = atomic_load(&g_nr);\n    int slot = -1;'),
                           ('span_insert(base, end, (uint32_t)slot);\n    if (r->aliases) log_inval_end();\n    table_write_end();', 'span_insert(base, end, (uint32_t)slot);\n    if (r->aliases) log_inval_end();')],
      '写者「登记」收工后代际'),
-    ('注销完全不动代际', [('pthread_mutex_lock(&g_slot_mu);\n    table_write_begin();\n    range_t *r = NULL; int n = atomic_load(&g_nr), slot = -1;', 'pthread_mutex_lock(&g_slot_mu);\n    range_t *r = NULL; int n = atomic_load(&g_nr), slot = -1;'),
+    ('注销完全不动代际', [('table_write_begin();\n    if (r) {\n        n = atomic_load(&g_nr);', 'if (r) {\n        n = atomic_load(&g_nr);'),
                           REMOVE_END_EDIT],
      '写者「注销」收工后代际'),
 ]

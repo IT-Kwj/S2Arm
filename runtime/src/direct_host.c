@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 
 static _Atomic(s2a_fault_hook_fn) g_fault;
+static _Atomic(s2a_guest_read_prep_fn) g_read_prep;
 static _Atomic(s2a_guest_write_prep_fn) g_prep;
 static _Atomic(void (*)(void)) g_wait_dump, g_res_report;
 static _Atomic(void (*)(int)) g_summary;
@@ -20,6 +21,12 @@ int s2a_direct_fault(void *addr, int is_write, void *uctx) {
     s2a_fault_hook_fn f = atomic_load_explicit(&g_fault, memory_order_acquire);
     return f ? f(addr, is_write, uctx) : 0;
 }
+// 读前回调的入口 s2a_guest_read_prep 在写跟踪（graphics/track/track.c，服务层取游戏内存视图前调）：这里只登记，经 land 钩子转过去
+static void read_prep_fwd(const void *p, size_t n) {
+    s2a_guest_read_prep_fn fn = atomic_load_explicit(&g_read_prep, memory_order_acquire);
+    if (fn) fn((uint64_t)(uintptr_t)p, (uint64_t)n);
+}
+void s2a_guest_read_prep_register(s2a_guest_read_prep_fn fn) { ONE(g_read_prep, fn, "s2a_guest_read_prep_register"); s2a_guest_land_hooks_register(fn ? read_prep_fwd : NULL, NULL); }
 void s2a_guest_write_prep_register(s2a_guest_write_prep_fn fn) { ONE(g_prep, fn, "s2a_guest_write_prep_register"); s2a_track_set_write_prep(fn); }
 void s2a_crash_wait_dump_register(void (*fn)(void)) { ONE(g_wait_dump, fn, "s2a_crash_wait_dump_register"); }
 void s2a_res_report_register(void (*fn)(void)) { ONE(g_res_report, fn, "s2a_res_report_register"); }
@@ -29,7 +36,7 @@ void s2a_direct_res_report(void) { void (*f)(void) = atomic_load_explicit(&g_res
 void s2a_direct_summary_register(void (*fn)(int)) { ONE(g_summary, fn, "s2a_direct_summary_register"); }
 void s2a_direct_summary(int normal) { void (*f)(int) = atomic_load_explicit(&g_summary, memory_order_acquire); if (f) f(normal); }
 void s2a_direct_host_session_reset(void) {
-    atomic_store(&g_fault, NULL); atomic_store(&g_prep, NULL);
+    atomic_store(&g_fault, NULL); atomic_store(&g_prep, NULL); atomic_store(&g_read_prep, NULL);
     atomic_store(&g_wait_dump, NULL); atomic_store(&g_res_report, NULL);
     atomic_store(&g_summary, NULL); s2a_track_set_write_prep(NULL);
 }

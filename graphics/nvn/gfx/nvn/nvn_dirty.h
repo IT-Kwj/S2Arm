@@ -63,16 +63,20 @@ typedef struct nvn_dirty_mp_breakdown {
 } nvn_dirty_mp_breakdown;
 void nvn_dirty_mp_breakdown_stats(nvn_dirty_mp_breakdown *out);            // Per-cause breakdown (rearm / fault / proact) for long-frame diagnostics
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total); // Currently live slots, slot table high-water mark, total number of registrations
-// 回写读时等（开关 nvk_lwb_readwait，rp_exec.c 用；安卓缺省开，鸿蒙 / 苹果缺省关）：
-//   enable 传「这次提交已做完且已落地」的判定，传 NULL = 关；arm 在跨帧重叠放行时给还没落地的小块回写目标所在页设 PROT_NONE，
-//   游戏代码读到时在缺页里等到 fence 落地（上限 100 毫秒，超时报红后继续等——宁可慢，不静默读到旧值）；land 在 fence 那次提交的
-//   回写落地前调，解除它的陷阱。宿主代码（含完成回调写事件 / 计数器 / 遮挡结果）碰到只解除、不等，写入照常落地。
+// 提交后客体地址保持 PROT_NONE，完成线程经共享别名写入，发布完成序号后再解除。
+// map/unmap 在会话启动时注入。受保护的宿主访问须在 nowait 作用域内借用别名。
+void nvn_dirty_rw_configure(void *(*map)(void *, size_t), void (*unmap)(void *, size_t, uintptr_t));
+void nvn_dirty_rw_nowait(int delta);
+void nvn_dirty_rw_lock_depth(int delta);
+void *nvn_dirty_rw_alias(const void *addr, size_t len);
+void nvn_dirty_rw_written(const void *addr, size_t len);
+void nvn_dirty_rw_prep(uint64_t addr, uint64_t len);
 enum { NVN_DIRTY_RW_ARM, NVN_DIRTY_RW_SKIP, NVN_DIRTY_RW_WAIT_N, NVN_DIRTY_RW_WAIT_US, NVN_DIRTY_RW_WAIT_MAX,
        NVN_DIRTY_RW_TIMEOUT, NVN_DIRTY_RW_HOST, NVN_DIRTY_RW_STALE, NVN_DIRTY_RW_ST_N };
 void nvn_dirty_rw_enable(int (*done)(uint64_t fence));
 int nvn_dirty_rw_arm(const void *addr, size_t len, uint64_t fence);
 void nvn_dirty_rw_land(uint64_t fence);
-void nvn_dirty_rw_stats(uint64_t *out);   // 累计：武装、没武装成、游戏代码真等次数 / 微秒 / 最长、超时、宿主代码只解除、过期缺页重执行
+void nvn_dirty_rw_stats(uint64_t *out);   // 累计：武装、没武装成、真等次数 / 微秒 / 最长、超时、RW_LOCKED_FAULT、过期缺页重执行
 // GPU 写完不主动落回的贴图窗口（苹果直连，#2560）：读陷阱 + 读时当场落回。说明见 nvn_dirty.c「GPU 写完不主动落回的贴图窗口」
 //   enable：poke = 有人要落回时叫醒落回线程（信号安全）；backend = 当前线程是直连层自己的（提交 / 落回线程，不许等自己）
 enum { NVN_LW_EV_READ = 1, NVN_LW_EV_WRITE = 2, NVN_LW_EV_HOST = 4, NVN_LW_EV_SYS = 8, NVN_LW_EV_SAVE = 16 };   // 谁要的：游戏读 / 写（含宿主写前）/ 宿主代码直接碰 / 宿主服务取视图 / 即时存档（不算有人读）
