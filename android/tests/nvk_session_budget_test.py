@@ -22,7 +22,7 @@ def main():
     if demand_close:
         out=Path(os.environ.get('S2A_TEST_OUT_DIR',ROOT/'build/1581-session'))
         out.mkdir(parents=True,exist_ok=True)
-        paths=[ROOT/'android/tests/vkhost',ROOT/'android/tests/hostvk',ROOT/'graphics/nvn/third_party/vulkan-headers/include',ROOT/'android/native',ROOT/'android/native/gfx_plat',ROOT/'graphics/nvn',ROOT/'graphics/nvn/replay',ROOT/'graphics/nvn/gfx/nvn',ROOT/'graphics/nvn/gfx/nvn/include']
+        paths=[ROOT/'android/tests/vkhost',ROOT/'android/tests/hostvk',ROOT/'graphics/nvn/third_party/vulkan-headers/include',ROOT/'android/native',ROOT/'android/native/gfx_plat',ROOT/'graphics/nvn',ROOT/'graphics/nvn/replay',ROOT/'graphics/nvn/gfx/nvn',ROOT/'graphics/nvn/gfx/nvn/include',ROOT/'runtime/include']
         flags=[os.environ.get('CC','cc'),'-D_POSIX_C_SOURCE=200809L','-std=c11','-O1','-Wall','-Wextra','-Werror','-ffunction-sections','-fdata-sections','-pthread']+['-I'+str(p) for p in paths]
         strip='-Wl,-dead_strip' if sys.platform=='darwin' else '-Wl,--gc-sections'
         exe=out/'demand-close'
@@ -48,7 +48,7 @@ def main():
         assert text.count(old)==1
         session=out/'without-pool-retire.c'
         session.write_text(text.replace(old, 'if (0 && s2a_compile_worker_stop_bounded(remaining_ms, why, sizeof why)) {'))
-    paths=[inc,ROOT/'android/tests/hostvk',ROOT/'android/native',ROOT/'android/native/gfx_plat',ROOT/'graphics/nvn',ROOT/'graphics/nvn/replay',ROOT/'graphics/nvn/gfx/nvn',ROOT/'graphics/nvn/gfx/nvn/include']
+    paths=[inc,ROOT/'android/tests/hostvk',ROOT/'android/native',ROOT/'android/native/gfx_plat',ROOT/'graphics/nvn',ROOT/'graphics/nvn/replay',ROOT/'graphics/nvn/gfx/nvn',ROOT/'graphics/nvn/gfx/nvn/include',ROOT/'runtime/include']
     flags=[os.environ.get('CC','cc'),'-std=c11','-O1','-Wall','-Wextra','-Werror','-ffunction-sections','-fdata-sections','-pthread']+['-I'+str(p) for p in paths]
     strip='-Wl,-dead_strip' if sys.platform=='darwin' else '-Wl,--gc-sections'
     exe=out/'current'
