@@ -149,30 +149,55 @@ red_excerpt() {
            if (!(i in P) && (i >= s || L[i] ~ /【红】|unrecognized selector|[Aa]ssertion|[Aa]ssert\(|signal|SIG[A-Z]+|Terminating app|uncaught exception|libc\+\+abi|Abort trap|Segmentation fault|Bus error|EXC_[A-Z_]+|panic|Killed/)) print L[i] }' \
     | head -c 4096 | iconv -c -f UTF-8 -t UTF-8
 }
-uses_pre() { grep -qs 'NVN_TEST_LIB\|NVN_TEST_HOST_OBJS' "runtime/tests/mk/$1.mk"; }   # 这组用 NVN 共用前置（库 / 宿主目标文件）
+# 这组用 NVN 共用前置（库 / 宿主目标文件）。有 make 数据库时按依赖表静态算（PFREE：tools/gate_prereq_free.py 算出的「不用前置」的组），
+#   算不出时退回按分片文本认（认不全：登记在别的分片里的组漏认，所以那时前置照旧先建完再放组，见 run_groups）
+uses_pre() { if [ -n "${PFREE:-}" ]; then case $PFREE in *" $1 "*) return 1;; esac; return 0; fi
+  grep -qs 'NVN_TEST_LIB\|NVN_TEST_HOST_OBJS' "runtime/tests/mk/$1.mk"; }
+prereq_job() {   # 建 NVN 共用前置，退出码 / 秒数写 $OUT/_prereq.rc（写完再改名：并行派发按它在不在判建完没有）
+  local t0=$SECONDS rc; times > "$OUT/_prereq.c0"
+  make -s native-test-prereq > "$OUT/_prereq.out" 2>&1; rc=$?
+  times > "$OUT/_prereq.c1"; echo "$rc $((SECONDS - t0))" > "$OUT/_prereq.rc.tmp"; mv -f "$OUT/_prereq.rc.tmp" "$OUT/_prereq.rc"
+}
+prereq_finish() {   # prereq_finish <键…>：前置建完后在主 shell 记账；建成 → 之后的组带 NVN_TEST_PREBUILT=1；没建成 → 用到它的组记「没跑」
+  local k prc=1 pw=0; read -r prc pw < "$OUT/_prereq.rc" 2> /dev/null
+  if [ "$prc" = 0 ]; then export NVN_TEST_PREBUILT=1
+  else pf=1; R=$((R + 1)); WHY="${WHY}、NVN 共用前置构建失败"
+    k=$(grep -aE ': (fatal )?error:|^clang: error:|^ld: |^Undefined symbols' "$OUT/_prereq.out" | head -10); [ -n "$k" ] || k=$(tail -10 "$OUT/_prereq.out")
+    DET="${DET}✗ NVN 共用前置（make native-test-prereq）构建失败，用到它的组没跑："$'\n'"$k"$'\n'
+    for k in "$@"; do uses_pre "$k" && [ ! -f "$OUT/$k.rc" ] && { echo "125 0" > "$OUT/$k.rc"; : > "$OUT/$k.out"; }; done
+  fi
+  TC="${TC}_prereq	${pw}	$(cpu_delta "$OUT/_prereq.c0" "$OUT/_prereq.c1")	${pf:-0}"$'\n'
+}
 run_groups() {   # run_groups <键…>：前置建一次 → 非 SER 组按上次耗时从长到短并行 → SER 组串行 → 按传入顺序判
   # 派发顺序（11-14 门禁提速）：按上一次各组耗时从长到短（${TF}，本树 build/ 下；没记录的新组排最前，没有 ${TF} 就按传入顺序），最慢的组不再排到最后拖尾。
   #   前置照旧先建完再放组：用到前置产物的组有的登记在别的分片里（如 nvn_replay.mk 一份登记 4 组），按分片名认不全，
   #   和前置同时跑会两边同时 FORCE 重写同一个库（11-14 试过并行，宽屏核心发布目录被两边同时写坏、整片 NVN 组红）
-  local k pre=0 pf= q
+  local k pre=0 pf= q pd=1 left i nl
   for k in "$@"; do uses_pre "$k" && { pre=1; break; }; done
   # 前置没建成 = 用它的组都建不成：直接记红点名前置的报错，这些组记「没跑」，其余组照常并行
   #   （11-01 #1184 / #1299：原先退成串行、每组再各自 FORCE 重建同一个库，976 秒才红，前置失败原因不报）
-  if [ $pre = 1 ]; then
-    local pt0=$SECONDS; times > "$OUT/_prereq.c0"
-    if make -s native-test-prereq > "$OUT/_prereq.out" 2>&1; then export NVN_TEST_PREBUILT=1
-    else pf=1; R=$((R + 1)); WHY="${WHY}、NVN 共用前置构建失败"
-      k=$(grep -aE ': (fatal )?error:|^clang: error:|^ld: |^Undefined symbols' "$OUT/_prereq.out" | head -10); [ -n "$k" ] || k=$(tail -10 "$OUT/_prereq.out")
-      DET="${DET}✗ NVN 共用前置（make native-test-prereq）构建失败，用到它的组没跑："$'\n'"$k"$'\n'
-    fi
-    times > "$OUT/_prereq.c1"; TC="${TC}_prereq	$((SECONDS - pt0))	$(cpu_delta "$OUT/_prereq.c0" "$OUT/_prereq.c1")	${pf:-0}"$'\n'
+  # 前置与不用它的组同时跑（12-20 门禁提速）：有 PFREE（按 make 依赖表算准了谁用前置）时前置进后台占一个槽，不用前置的组照常派发，
+  #   用前置的组等前置建完（_prereq.rc 出现）才派。原先前置一律先建完（约 30–40 秒）再放任何一组，这段时间其余核全空。
+  #   没有 PFREE 时照旧先建完：按分片文本认不全谁用前置，同时跑会两边同时 FORCE 重写同一个库（11-14 试过，宽屏核心发布目录被写坏、整片 NVN 组红）
+  if [ $pre = 1 ]; then rm -f "$OUT/_prereq.rc"
+    if [ -n "${PFREE:-}" ]; then prereq_job & pd=
+    else prereq_job; prereq_finish "$@"; fi
   fi
-  for k in "$@"; do [ -n "$pf" ] && uses_pre "$k" && { echo "125 0" > "$OUT/$k.rc"; : > "$OUT/$k.out"; }; done
   q=$(printf '%s\n' "$@"); [ -s "$TF" ] && q=$(awk 'NR == FNR { t[$2] = $1; next } { print (($1 in t) ? t[$1] : 99999), FNR, $1 }' "$TF" - <<< "$q" | sort -k1,1nr -k2,2n | awk '{ print $3 }')
-  for k in $q; do case $SER in *" $k "*) continue;; esac; [ -f "$OUT/$k.rc" ] && continue
-    while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n 2> /dev/null || sleep 0.2; done
-    exec_group "$k" &
-  done; wait   # 也等后台的宿主构建（见下方）：SER 组怕抢核，要在全部并行的活之后单独跑
+  left=(); for k in $q; do case $SER in *" $k "*) continue;; esac; [ -f "$OUT/$k.rc" ] || left+=("$k"); done
+  # 按上面的顺序派：前置没建完时跳过用前置的组（留在原位，建完后按原顺序接着派）
+  while [ ${#left[@]} -gt 0 ] || [ -z "$pd" ]; do
+    [ -z "$pd" ] && [ -f "$OUT/_prereq.rc" ] && { prereq_finish "$@"; pd=1; }
+    i=$((J - $(jobs -rp | wc -l))); nl=()
+    for k in "${left[@]}"; do
+      if [ -f "$OUT/$k.rc" ]; then continue; fi
+      if [ $i -le 0 ] || { [ -z "$pd" ] && uses_pre "$k"; }; then nl+=("$k"); continue; fi
+      exec_group "$k" & i=$((i - 1))
+    done; left=("${nl[@]}")
+    [ ${#left[@]} -gt 0 ] || [ -z "$pd" ] || break
+    wait -n 2> /dev/null || sleep 0.2
+  done
+  wait   # 也等后台的宿主构建（见下方）：SER 组怕抢核，要在全部并行的活之后单独跑
   for k in "$@"; do case $SER in *" $k "*) [ -f "$OUT/$k.rc" ] || exec_group "$k";; esac; done
   for k in "$@"; do judge "$k"; done
   # 记本次各组耗时，下次派发按它排（只记跑了的组；GATE_ONLY / 跳组时只更新跑到的那些）
@@ -252,6 +277,8 @@ fi
 { t0=$SECONDS; times > "$OUT/_host.c0"; make -s host > "$OUT/_host.out" 2>&1; r=$?; times > "$OUT/_host.c1"; echo "$r $((SECONDS - t0)) $(cpu_delta "$OUT/_host.c0" "$OUT/_host.c1")" > "$OUT/_host.rc"; } &
 # 组 = build.mk 登记的 native-test-* 目标 ∪ 单测文件（graphics/nvn/tests 的单测如 t_dsh_stats 也登记在 runtime/build.mk），减去 GATE_SKIP
 SK=" ${GATE_SKIP:-} "; TG=" $(grep -oE '^native-test-[a-z_0-9]+' <<< "$MP" | sed 's/^native-test-//' | sort -u | tr '\n' ' ') "
+# 不用 NVN 共用前置的组（按 make 依赖表算，见 uses_pre / run_groups）：算不出就空，退回前置先建完再放组
+PFREE=; [ -n "$MP" ] && PFREE=$(python3 -B tools/gate_prereq_free.py <<< "$MP" 2> /dev/null) && [ -n "$PFREE" ] && PFREE=" $PFREE " || PFREE=
 case $TG in (*[![:space:]]*) ;; (*) echo "原生层单测目标列表为空 → 红"; exit 1;; esac
 n=0
 RUN=(); for k in $TG; do case $SK in *" $k "*) continue;; esac; RUN+=("$k"); n=$((n + 1)); done
