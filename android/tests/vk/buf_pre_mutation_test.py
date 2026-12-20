@@ -61,7 +61,26 @@ MUTATIONS = {
 FILES = ("backend_vulkan_buf_pre.inc", "backend_vulkan_pre.inc")
 
 
+# 夹具 buf-pre.sh 开头就要这两个变量（:? 直接退出）。不先查的话，缺变量时每个变异体都「退出非 0 却没有预期断言」，
+# 报出来的「expected assertion absent」像真红（12-19 直接 python 调用误报过 main 红）。缺就当场说清并退 75（环境未就绪，同入口脚本）。
+NEED_ENV = (("S2A_LAVAPIPE_ICD", "lavapipe ICD 文件"), ("S2A_VK_LAYER_DIR", "验证层目录（含 VkLayer_khronos_validation.json）"))
+
+
+def env_missing():
+    miss = []
+    for name, what in NEED_ENV:
+        v = os.environ.get(name, "")
+        ok = v and (Path(v).is_file() if name == "S2A_LAVAPIPE_ICD" else (Path(v) / "VkLayer_khronos_validation.json").is_file())
+        if not ok:
+            miss.append(f"{name}（{what}）" + (f" 指向的 {v} 不存在" if v else ""))
+    return miss
+
+
 def main():
+    miss = env_missing()
+    if miss:
+        print(f"环境未就绪：缺环境变量 {'、'.join(miss)}；请走门禁入口 bash tests/android_vk_extra_test.sh，不要直接 python 调本测试", flush=True)
+        raise SystemExit(75)
     originals = {f: (NVK / f).read_text() for f in FILES}
     (ROOT / "build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="vk-buf-pre-mut-", dir=ROOT / "build") as directory:
