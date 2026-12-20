@@ -1062,6 +1062,8 @@ s2a_gate_step "$PY" "$android_dir/tests/make_pack_programs_test.py"
 )
 # buf_pre 变异测试缺 lavapipe / 验证层变量时开头就说清并退 75，不跑出像真红的「expected assertion absent」；负对照 1 处
 s2a_gate_step "$PY" "$android_dir/tests/vk/buf_pre_env_test.py"
+# 池表快照数组的同尺寸块回收（pool_blk_get / put / drain）：手算命中 / 落空 / 满槽 / 清空 + 接线结构 + 负对照
+s2a_gate_step "$PY" "$android_dir/tests/pool_blk_test.py"
 
 # Offline codec build/packaging regression (source preparation is explicit).
 s2a_gate_step python3 "$android_dir/tests/game_library_import_test.py"

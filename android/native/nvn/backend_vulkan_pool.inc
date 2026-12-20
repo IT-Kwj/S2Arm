@@ -1,14 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 // Immutable pool snapshots. All object ownership changes are made under g_mu.
+
+// 快照数组的同尺寸块回收（只在 g_mu 下用）：每次增量更新都整表新分配 objects / images / tbufs 和按图索引的
+// 四个数组外加去重表（图像池约 8449 项，每次合计约 1 MB），销毁旧快照时又全部释放。这么大的块在 Android scudo 上
+// 每次都直接 mmap / prctl / munmap，回放线程剖面里约占 9%。尺寸只有少数几种，按字节数精确匹配复用。
+enum { POOL_BLK_N = 24 };
+static struct { void *p; size_t bytes; } g_pool_blk[POOL_BLK_N];
+static void *pool_blk_get(size_t bytes) {
+    for (int i = 0; i < POOL_BLK_N; i++)
+        if (g_pool_blk[i].p && g_pool_blk[i].bytes == bytes) { void *p = g_pool_blk[i].p; g_pool_blk[i].p = NULL; return p; }
+    return malloc(bytes);
+}
+static void pool_blk_put(void *p, size_t bytes) {
+    if (!p) return;
+    for (int i = 0; i < POOL_BLK_N; i++)
+        if (!g_pool_blk[i].p) { g_pool_blk[i].p = p; g_pool_blk[i].bytes = bytes; return; }
+    free(p);
+}
+static void pool_blk_drain_locked(void) {
+    for (int i = 0; i < POOL_BLK_N; i++) { free(g_pool_blk[i].p); g_pool_blk[i].p = NULL; g_pool_blk[i].bytes = 0; }
+}
+
 static void pool_destroy_locked(struct nvn_gpu_pool_table_s *t) {
     struct nvn_gpu_pool_table_s **pp = &g.pools;
     while (*pp && *pp != t) pp = &(*pp)->next;
     if (*pp) *pp = t->next;
     if (t->objects) for (uint32_t i = 0; i <= t->count; i++)
         if (t->objects[i]) unref_locked(&g, t->objects[i], t->kind == NVN_GPU_POOL_SAMPLER ? REF_SAMP : REF_VIEW);
-    free(t->uviews); free(t->unext); free(t->ikey); free(t->ihead);
-    free(t->objects); free(t->images); free(t->tbufs); free(t->changed); free(t);
+    const size_t n = (size_t)t->count + 1;
+    pool_blk_put(t->uviews, n * sizeof *t->uviews); pool_blk_put(t->unext, n * sizeof *t->unext);
+    pool_blk_put(t->ikey, (size_t)t->idx_cap * sizeof *t->ikey); pool_blk_put(t->ihead, (size_t)t->idx_cap * sizeof *t->ihead);
+    pool_blk_put(t->objects, n * sizeof *t->objects); pool_blk_put(t->images, n * sizeof *t->images);
+    pool_blk_put(t->tbufs, n * sizeof *t->tbufs);
+    free(t->changed); free(t);
 }
 
 // 图像池的按图索引（建表时调一次，之后只读）：objects[0..count] 先按视图指针去重（占位视图会占掉很多项），再按 VkImage 串链。
@@ -16,9 +41,10 @@ static void pool_destroy_locked(struct nvn_gpu_pool_table_s *t) {
 static void pool_build_index(struct nvn_gpu_pool_table_s *t) {
     const uint32_t n = t->count + 1;
     uint32_t cap = 16; while (cap < n * 2) cap <<= 1;
-    uint64_t *seen = calloc(cap, sizeof *seen), *ik = calloc(cap, sizeof *ik);
-    void **uv = malloc((size_t)n * sizeof *uv); uint32_t *un = malloc((size_t)n * sizeof *un), *ih = malloc((size_t)cap * sizeof *ih);
+    uint64_t *seen = pool_blk_get((size_t)cap * sizeof *seen), *ik = pool_blk_get((size_t)cap * sizeof *ik);
+    void **uv = pool_blk_get((size_t)n * sizeof *uv); uint32_t *un = pool_blk_get((size_t)n * sizeof *un), *ih = pool_blk_get((size_t)cap * sizeof *ih);
     if (!seen || !ik || !uv || !un || !ih) { free(seen); free(ik); free(uv); free(un); free(ih); return; }
+    memset(seen, 0, (size_t)cap * sizeof *seen); memset(ik, 0, (size_t)cap * sizeof *ik);
     uint32_t nu = 0;
     for (uint32_t i = 0; i < n; i++) {
         struct nvn_gpu_view_s *v = t->objects[i];
@@ -33,7 +59,7 @@ static void pool_build_index(struct nvn_gpu_pool_table_s *t) {
         if (!ik[g]) { ik[g] = img; ih[g] = UINT32_MAX; }
         un[nu] = ih[g]; ih[g] = nu; nu++;
     }
-    free(seen);
+    pool_blk_put(seen, (size_t)cap * sizeof *seen);
     t->uviews = uv; t->unext = un; t->ikey = ik; t->ihead = ih; t->nuniq = nu; t->idx_cap = cap;
 }
 
@@ -370,10 +396,10 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
     if (!t) goto done;
     const uint32_t count = prev->count + 1;
     t->kind = prev->kind; t->count = prev->count; t->sampler_integer = prev->sampler_integer;
-    t->objects = malloc((size_t)count * sizeof *t->objects);
-    t->images = malloc((size_t)count * sizeof *t->images);
+    t->objects = pool_blk_get((size_t)count * sizeof *t->objects);
+    t->images = pool_blk_get((size_t)count * sizeof *t->images);
     t->changed = malloc((size_t)changed * sizeof *t->changed);
-    if (prev->tbufs) t->tbufs = malloc((size_t)count * sizeof *t->tbufs);
+    if (prev->tbufs) t->tbufs = pool_blk_get((size_t)count * sizeof *t->tbufs);
     if (!t->objects || !t->images || !t->changed || (prev->tbufs && !t->tbufs)) goto done;
     memcpy(t->objects, prev->objects, (size_t)count * sizeof *t->objects);
     memcpy(t->images, prev->images, (size_t)count * sizeof *t->images);

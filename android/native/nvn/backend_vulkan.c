@@ -547,6 +547,7 @@ struct nvn_gpu_pool_table_s {
     struct nvn_gpu_pool_table_s *next;
 };
 static void pool_destroy_locked(struct nvn_gpu_pool_table_s *table);
+static void pool_blk_drain_locked(void);
 // 按图索引的查找（feedback.inc 在 pool.inc 之前被包含，所以放在这里）：同一张图的第一项（uviews 下标），没有 = UINT32_MAX；表有索引（ikey != NULL）才能调。
 static inline uint32_t pool_hash64(uint64_t x, uint32_t cap) { return (uint32_t)((x * 0x9E3779B97F4A7C15ull) >> 40) & (cap - 1); }
 static inline uint32_t pool_img_first(const struct nvn_gpu_pool_table_s *t, uint64_t img) {
@@ -5617,6 +5618,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
             wsi_close_locked();   // 在途段都完成了：还接着的面连同交换链一起收掉
             // 先销毁视图、放下其持有的底层缓冲引用，再由 worker 完成退休回调。
             while (g.pools) pool_destroy_locked(g.pools);
+            pool_blk_drain_locked();   // 快照数组回收池随会话清空
             while (g.views) destroy_view_locked(&g, g.views);
             xfb_scratch_release_locked();   // 变换反馈计数占位缓冲（没用过就是空）：随会话退休
             if (!g.rhead) break;
