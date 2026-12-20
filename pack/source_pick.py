@@ -59,6 +59,10 @@ base = next(x for _, x in mine if x['type'] == 'base')
 upd = max((x['version'] for _, x in mine if x['type'] == 'update'), default=None)
 # 真正跑的是最新更新里的程序（更新的 ExeFS 是完整的）：有的游戏本体 32 位、更新后 64 位（0100152000022000 1.0 AArch32 → 4.0.1 AArch64）；更新读不出（unknown）才看本体
 isa = next((x['guestIsa'] for _, x in mine if x['type'] == 'update' and x['version'] == upd and x['guestIsa'] != 'unknown'), base['guestIsa'])
+# 地址空间类型（--inspect 的 guestAddressSpace）取法同上；不是 1 / 3 的运行时没有布局，同 32 位程序一样拦（pack/jobs/library.py guest_32bit）。读不出（-1 / 旧读取器没这个字段）不拦
+ast = next((x.get('guestAddressSpace', -1) for _, x in mine if x['type'] == 'update' and x['version'] == upd and 0 <= x.get('guestAddressSpace', -1) <= 7), base.get('guestAddressSpace', -1))
+if isa == 'aarch32' or (ast >= 0 and ast not in (1, 3)):
+    print(f'🔴 {base["name"]}：这款是 32 位游戏，目前不支持（指令集 {isa}，地址空间类型 {ast}）', file=sys.stderr); sys.exit(1)
 if isa != 'aarch64':
     print(f'🔴 {base["name"]} 是 {isa} 程序，S2Arm 只跑 AArch64', file=sys.stderr); sys.exit(1)
 disp = next((x['display'] for _, x in mine if x['type'] == 'update' and x['version'] == upd), base['display'])

@@ -49,6 +49,10 @@ static partial class P {
     //   main.npdm 的 META 头第 0x0C 字节最低位 = 1 是 AArch64、0 是 AArch32——加载器真正认的依据；不是 META 或不足 0x80 字节 = unknown
     internal static string NpdmIsa(byte[] npdm) =>
         npdm == null || npdm.Length < 0x80 || Encoding.ASCII.GetString(npdm, 0, 4) != "META" ? "unknown" : (npdm[0x0c] & 1) != 0 ? "aarch64" : "aarch32";
+    // 地址空间类型：同一字节（META +0x0C）的位 1–3，同 runtime/src/as_type.h（0 = 32 位、1 = 36 位、2 = 32 位无保留区、3 = 39 位）；不是 META 或不足 0x80 字节 = -1。
+    //   运行时布局只接 1 / 3，其余算 32 位游戏、出包前拦（#3323 一款类型 2 的游戏出完包起局闪退）
+    internal static int NpdmAddressSpace(byte[] npdm) =>
+        npdm == null || npdm.Length < 0x80 || Encoding.ASCII.GetString(npdm, 0, 4) != "META" ? -1 : (npdm[0x0c] >> 1) & 7;
     // nx_unpack --npdm-isa <main.npdm>：打印 aarch64 / aarch32 / unknown；读不了或 unknown 退出 3
     static int NpdmIsaCli(string path) {
         byte[] b; try { b = File.ReadAllBytes(path); } catch (Exception e) { Console.Error.WriteLine($"🔴 读不了 {path}：{e.Message}"); return 3; }
@@ -79,7 +83,7 @@ static partial class P {
                         ContentMetaType.AddOnContent => "dlc", _ => null
                     };
                     if (kind == null) continue;
-                    string name = "", englishName = "", display = "", guestIsa = "unknown", icon = "";
+                    string name = "", englishName = "", display = "", guestIsa = "unknown", icon = ""; int guestAs = -1;
                     var names = new Dictionary<string, string>();
                     var builds = new Dictionary<string,string>(); int controls = 0;
                     foreach (var content in m.ContentEntries) {
@@ -116,8 +120,8 @@ static partial class P {
                             try {
                                 Stage = $"导入检查：更新程序（内容 {id[..8]}）"; var ucode = nca.OpenFileSystem(NcaSectionType.Code, LevelOf(id));
                                 byte[] unpdm = InspectRead(ucode, "/main.npdm", 1 << 20);
-                                guestIsa = NpdmIsa(unpdm);
-                            } catch (Exception error) when (error is not IOException io || !DiskFull(io)) { guestIsa = "unknown"; }
+                                guestIsa = NpdmIsa(unpdm); guestAs = NpdmAddressSpace(unpdm);
+                            } catch (Exception error) when (error is not IOException io || !DiskFull(io)) { guestIsa = "unknown"; guestAs = -1; }
                         }
                         if (content.Type == ContentType.Program && kind == "base") {
                             // 修订版卡带的稀疏本体程序（SparseInfo.Generation != 0）裁掉了被板载更新替换的 ExeFS，单独打开会读出全 0 触发 2002-4644；
@@ -125,7 +129,7 @@ static partial class P {
                             if (IsSparseSection(nca, NcaSectionType.Code)) continue;
                             Stage = $"导入检查：本体程序（内容 {id[..8]}）"; var code = nca.OpenFileSystem(NcaSectionType.Code, LevelOf(id));
                             byte[] npdm = InspectRead(code, "/main.npdm", 1 << 20);
-                            guestIsa = NpdmIsa(npdm);
+                            guestIsa = NpdmIsa(npdm); guestAs = NpdmAddressSpace(npdm);
                             if (guestIsa == "unknown") throw new IOException("Invalid NPDM");
                             foreach (DirectoryEntryEx file in code.EnumerateEntries("*", SearchOptions.Default)) {
                                 if (file.Type != DirectoryEntryType.File || file.Size < 0x60) continue;
@@ -144,7 +148,7 @@ static partial class P {
                     string[] contentIds = m.ContentEntries.Select(c => Convert.ToHexString(c.NcaId).ToLowerInvariant()).Where(Where.ContainsKey).OrderBy(x => x, StringComparer.Ordinal).ToArray();
                     packages.Add(new InspectPackage(m.TitleId.ToString("X16"),
                         (kind == "base" ? m.TitleId : m.ApplicationTitleId).ToString("X16"),
-                        m.TitleVersion.Version, kind, name, englishName, display, builds, guestIsa, icon, controls, contentBytes, contentIds, names));
+                        m.TitleVersion.Version, kind, name, englishName, display, builds, guestIsa, icon, controls, contentBytes, contentIds, names, guestAs));
                 }
             }
             if (packages.Count == 0) throw new IOException("No application metadata");

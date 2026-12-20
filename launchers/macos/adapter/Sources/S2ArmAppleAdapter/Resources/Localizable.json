@@ -3696,8 +3696,8 @@
   "en": "Base game missing: only an update or DLC was added. Add the base game’s NSP / XCI too."
  },
  {
-  "source": "这款游戏是 32 位程序，S2Arm 暂时只支持 64 位游戏，打不了包",
-  "en": "This game is a 32-bit program. S2Arm only supports 64-bit games for now, so it can’t be packed."
+  "source": "这款是 32 位游戏，目前不支持",
+  "en": "This is a 32-bit game, which is not supported for now."
  },
  {
   "source": "拉回 iPhone 诊断",

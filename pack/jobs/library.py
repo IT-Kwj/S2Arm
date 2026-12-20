@@ -1748,6 +1748,21 @@ def guest_isa(selected):
     return next((p.get("guestIsa") for p in selected if p["type"] == "base"), "unknown")
 
 
+def guest_address_space(selected):
+    # 真正跑的程序的 NPDM 地址空间类型（--inspect 的 guestAddressSpace，0–7；-1 = 读不出 / 旧缓存没这个字段）：取法同 guest_isa，更新优先
+    upd = [p for p in selected if p["type"] == "update" and 0 <= p.get("guestAddressSpace", -1) <= 7]
+    if upd:
+        return upd[0]["guestAddressSpace"]
+    return next((p.get("guestAddressSpace", -1) for p in selected if p["type"] == "base"), -1)
+
+
+def guest_32bit(selected):
+    """32 位游戏：指令集 AArch32，或地址空间类型不是 1（36 位）/ 3（39 位）——运行时布局只接这两种（runtime/src/as_type.h），其余起局即停。
+    地址空间读不出（-1：旧缓存、稀疏本体）不拦，起局再报"""
+    t = guest_address_space(selected)
+    return guest_isa(selected) == "aarch32" or (t >= 0 and t not in (1, 3))
+
+
 def requirements(c, game):
     return [str(error) for error in requirement_errors(c, game)]
 
@@ -1839,8 +1854,8 @@ def requirement_errors(c, game):
     selected = selected_packages(game)
     if lacks_base(game):
         missing.append(Failure("缺游戏本体：只放了更新或 DLC，把本体的 NSP / XCI 也放进来", code="input_base_missing"))
-    if guest_isa(selected) == "aarch32":
-        missing.append(Failure("这款游戏是 32 位程序，S2Arm 暂时只支持 64 位游戏，打不了包", code="guest_isa_unsupported"))
+    if guest_32bit(selected):
+        missing.append(Failure("这款是 32 位游戏，目前不支持", code="guest_isa_unsupported"))
     for p in selected:
         source = source_path(c, p)
         # 解包目录（format=dump/extract/loose）是目录，其余原件是文件
@@ -2245,7 +2260,7 @@ def catalog(c):
     for game in cat["games"]:
         game["missing"] = requirements(c, game)
         game["requirementDiagnostics"] = [c.describe_failure(error) for error in requirement_errors(c, game)]
-        game["compatibility"] = "unsupported" if guest_isa(selected_packages(game)) == "aarch32" else "experimental"
+        game["compatibility"] = "unsupported" if guest_32bit(selected_packages(game)) else "experimental"
         game["needsKeys"] = needs_keys(selected_packages(game))   # 出包要不要 prod.keys：前端直接用，不再各算一份格式名单（剃刀 W10）
         image = layout.image_mac(c, game["id"], create=False)
         try:

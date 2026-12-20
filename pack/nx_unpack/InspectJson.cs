@@ -6,7 +6,8 @@ using System.Text.Json.Serialization;
 
 sealed record InspectPackage(string TitleId, string BaseId, uint Version, string Type, string Name, string EnglishName, string Display,
     Dictionary<string, string> Builds, string GuestIsa, string Icon, int Controls, long ContentBytes, string[] ContentIds,
-    Dictionary<string, string> Names);   // 各语言标题（lproj 代码 → 名字，同 pack/display_name.py title_names）：游戏库按界面语言选名
+    Dictionary<string, string> Names,   // 各语言标题（lproj 代码 → 名字，同 pack/display_name.py title_names）：游戏库按界面语言选名
+    int GuestAddressSpace);   // NPDM 地址空间类型 0–7（Inspect.cs NpdmAddressSpace；-1 = 读不出），取法同 guestIsa、更新优先：类型不是 1 / 3 的也算 32 位游戏，出包前拦
 
 sealed record InspectResult(int Schema, List<InspectPackage> Packages);
 
