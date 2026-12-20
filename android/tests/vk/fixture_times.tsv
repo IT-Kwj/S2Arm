@@ -25,6 +25,7 @@ clear-skip-zero	4
 cmdpool-release	21
 cold-guard	4
 cs-exit-barrier	1
+shuffle-guard	1
 dedicated-rt	4
 depth-replaced-latez	12
 desw-batch	31
