@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #define WARM_RETRY 8            // 在途重试槽（程序等编译、管线等程序）
+#define WARM_BACKOFF_MAX_MS 80
 #define WARM_TICK_MS 5          // 没活可做时一轮的睡眠粒度
 #define WARM_LOG_MS 5000        // 进度日志间隔
 #define WARM_PROG_RETRY_MS 20000   // 程序：编译在途最多等这么久（iOS 的编译服务同样可能十秒级）
@@ -86,9 +87,10 @@ static _Atomic uint64_t g_wp_t0;   // 纳秒，0 = 还没开始
 static pthread_mutex_t g_wp_mu = PTHREAD_MUTEX_INITIALIZER;
 static warm_ring g_wp_ring;
 
-struct prog_retry { struct nvk_prog_rec rec; int64_t first_ms; uint8_t used; };
-struct pipe_retry { struct nvk_pipe_rec rec; int64_t first_ms; uint8_t used; };
-static struct prog_retry g_pretry[WARM_RETRY];   // 只有预热线程碰
+struct retry_time { int64_t first_ms, next_ms; unsigned delay_ms; };
+struct prog_retry { struct nvk_prog_rec rec; struct retry_time time; };
+struct pipe_retry { struct nvk_pipe_rec rec; struct retry_time time; };
+static struct prog_retry g_pretry[WARM_RETRY];   // 只有预热线程碰，delay_ms 为 0 表示空槽
 static struct pipe_retry g_qretry[WARM_RETRY];
 
 static int64_t warm_now_ms(void) {
@@ -343,15 +345,49 @@ static void warm_persist_stop(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static struct retry_time retry_start(void) {
+    const int64_t now = warm_now_ms();
+    return (struct retry_time){now, now + WARM_TICK_MS, WARM_TICK_MS};
+}
 static int pretry_push(const struct nvk_prog_rec *r) {
     for (int i = 0; i < WARM_RETRY; i++)
-        if (!g_pretry[i].used) { g_pretry[i].rec = *r; g_pretry[i].used = 1; g_pretry[i].first_ms = warm_now_ms(); return 0; }
+        if (!g_pretry[i].time.delay_ms) { g_pretry[i].rec = *r; g_pretry[i].time = retry_start(); return 0; }
     return -1;
 }
 static int qretry_push(const struct nvk_pipe_rec *r) {
     for (int i = 0; i < WARM_RETRY; i++)
-        if (!g_qretry[i].used) { g_qretry[i].rec = *r; g_qretry[i].used = 1; g_qretry[i].first_ms = warm_now_ms(); return 0; }
+        if (!g_qretry[i].time.delay_ms) { g_qretry[i].rec = *r; g_qretry[i].time = retry_start(); return 0; }
     return -1;
+}
+
+// 每轮从上次尝试的下一槽起，尚未发布不算进展，继续找其它到期任务。
+// 返回 1 = 一笔落定，0 = 已空，-1 = 尚有在途，交回主循环走可中断等待和定期保存。
+static int warm_retry(int program, unsigned *cursor) {
+    const unsigned start = *cursor;
+    const int limit = program ? WARM_PROG_RETRY_MS : WARM_PIPE_RETRY_MS;
+    int pending = 0;
+    for (unsigned n = 0; n < WARM_RETRY; n++) {
+        const unsigned i = (start + n) % WARM_RETRY;
+        struct retry_time *t = program ? &g_pretry[i].time : &g_qretry[i].time;
+        if (!t->delay_ms) continue;
+        pending = -1;
+        if (warm_now_ms() < t->next_ms) continue;
+        if (warm_stopping()) break;
+        *cursor = (i + 1) % WARM_RETRY;
+        const int rc = program ? nvk_prog_warm_build(&g_pretry[i].rec) : nvk_pipe_warm_build(&g_qretry[i].rec);
+        const int64_t now = warm_now_ms();
+        if (rc == 1 && now - t->first_ms < limit) {
+            if (t->delay_ms < WARM_BACKOFF_MAX_MS) t->delay_ms *= 2;
+            t->next_ms = now + t->delay_ms;
+            if (t->next_ms > t->first_ms + limit) t->next_ms = t->first_ms + limit;
+            continue;
+        }
+        t->delay_ms = 0;
+        if (program) atomic_fetch_add(rc ? &g_prog_failed : &g_prog_built, 1);
+        else atomic_fetch_add(rc ? &g_pipe_failed : &g_pipe_built, 1);
+        return 1;
+    }
+    return pending;
 }
 
 // 清单加载：本局 profile / 编译闭包可能还没冻结（provider activate 的顺序），最多重试约 10 秒。
@@ -443,7 +479,8 @@ static void *warm_main(void *unused) {
     int alias_budget = loaded < 0 ? 0 : nvk_prog_warm_alias_pending();   // 同内容组的变体程序（清单 rec.alias，开局冻结）：代表与管线都取完才取
     // 清单冻结后、第一次发布程序前启动。标记已命中或两种来源均为空时不建池。
     gpl_warm_active = nvk_gpl_warm_start(prog_budget > 0 || alias_budget > 0, warm_gfx_stopping, NULL);
-    int prog_done = loaded < 0 ? 1 : 0, idle_rounds = 0, drained = 0;
+    unsigned pcursor = 0, qcursor = 0;
+    int prog_done = loaded < 0 ? 1 : 0, drained = 0;
     if (loaded >= 0) {   // 进度：本局预热集（开局冻结的这批）就是宿主看到的 total
         atomic_store(&g_wp_total, (long)prog_budget + pipe_budget);
         atomic_store(&g_wp_why, WARM_WHY_CONFIG);
@@ -475,20 +512,15 @@ static void *warm_main(void *unused) {
             }
         }
         // 第二遍：等编译在途的程序（同身份，编译服务里正在做）。
+        int programs_ready = 0;
         if (!did && prog_done) {
-            for (int i = 0; i < WARM_RETRY; i++) {
-                if (!g_pretry[i].used) continue;
-                int rc = nvk_prog_warm_build(&g_pretry[i].rec);
-                if (rc == 0) { g_pretry[i].used = 0; atomic_fetch_add(&g_prog_built, 1); }
-                else if (rc < 0) { g_pretry[i].used = 0; atomic_fetch_add(&g_prog_failed, 1); }
-                else if (warm_now_ms() - g_pretry[i].first_ms > WARM_PROG_RETRY_MS) { g_pretry[i].used = 0; atomic_fetch_add(&g_prog_failed, 1); }
-                did = 1;
-                break;
-            }
+            const int progress = warm_retry(1, &pcursor);
+            did = progress > 0;
+            programs_ready = progress == 0;
         }
         // 变体程序先行（debug.s2a.nvk_warm_alias_first=1，缺省开）：代表程序完成后、管线开始前发布全部变体，
         // 避免引用变体的管线借用失败（rc=1）占满重试槽空等 5 秒并静默丢弃。
-        if (!did && prog_done && g_alias_first && alias_budget > 0) {
+        if (!did && programs_ready && g_alias_first && alias_budget > 0) {
             if (nvk_prog_warm_take_alias(&pr)) {
                 alias_budget--;
                 atomic_fetch_add(nvk_prog_warm_build(&pr) == 0 ? &g_alias_built : &g_alias_other, 1);
@@ -496,7 +528,7 @@ static void *warm_main(void *unused) {
             } else alias_budget = 0;
         }
         // 第三遍：管线（代表程序与变体程序全部发布之后才开始，顺序由这份循环保证）。
-        if (!did && prog_done && (!g_alias_first || alias_budget <= 0)) {
+        if (!did && programs_ready && (!g_alias_first || alias_budget <= 0)) {
             if (gpl_warm_active && !gpl_warm_sealed) {
                 // programs-v6 与变体均已送完：封口 GPL warm 队列（0-file 冷局立即 skip=no_pairs，有 TSV 对则续跑）
                 nvk_gpl_warm_seal();
@@ -513,21 +545,16 @@ static void *warm_main(void *unused) {
                         atomic_fetch_add(&g_pipe_failed, 1);
                     }
                 } else atomic_fetch_add(&g_pipe_failed, 1);
-            }
+            } else pipe_budget = 0;   // 冻结计划已取尽，不再等本局新记录
         }
-        if (!did && prog_done) {
-            for (int i = 0; i < WARM_RETRY; i++) {
-                if (!g_qretry[i].used) continue;
-                int rc = nvk_pipe_warm_build(&g_qretry[i].rec);
-                if (rc == 0) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_built, 1); }
-                else if (rc < 0) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_failed, 1); }
-                else if (warm_now_ms() - g_qretry[i].first_ms > WARM_PIPE_RETRY_MS) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_failed, 1); }
-                did = 1;
-                break;
-            }
+        int pipes_ready = 0;
+        if (!did && programs_ready) {
+            const int progress = warm_retry(0, &qcursor);
+            did = progress > 0;
+            pipes_ready = progress == 0;
         }
         // 旧顺序回退（debug.s2a.nvk_warm_alias_first=0）：代表与管线都已取走才做变体程序。
-        if (!did && prog_done && !g_alias_first && pipe_budget <= 0 && alias_budget > 0) {
+        if (!did && programs_ready && !g_alias_first && pipe_budget <= 0 && alias_budget > 0) {
             if (nvk_prog_warm_take_alias(&pr)) {
                 alias_budget--;
                 atomic_fetch_add(nvk_prog_warm_build(&pr) == 0 ? &g_alias_built : &g_alias_other, 1);
@@ -535,12 +562,10 @@ static void *warm_main(void *unused) {
             } else alias_budget = 0;
         }
         if (!did) {
-            int more = !prog_done || prog_budget > 0 || pipe_budget > 0 || alias_budget > 0;
-            int retry_left = 0;
-            for (int i = 0; i < WARM_RETRY; i++) retry_left += g_pretry[i].used + g_qretry[i].used;
-            const int list_done = !more && (!retry_left || ++idle_rounds > 400);
+            // 每槽按单调钟到期。不能按空转轮数截断，否则退避等待也会消耗重试预算。
+            const int list_done = programs_ready && pipes_ready && pipe_budget <= 0 && alias_budget <= 0;
             if (list_done && gfx_at < 0) {
-                if (loaded >= 0) warm_progress(retry_left ? "清单完成（在途重试到期）" : "清单完成");
+                if (loaded >= 0) warm_progress("清单完成");
                 gfx_at = 0;
                 gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL);
                 // 配方交并行预热池多路建（nvk_gpl_warm.inc；路数与让路见 nvn_warm.h 头注），本线程只等它建完再收尾落盘
@@ -550,23 +575,24 @@ static void *warm_main(void *unused) {
                     atomic_store(&g_gfx_total, (long)gfx_count);
                     atomic_store(&g_wp_why, WARM_WHY_CONFIG);
                     atomic_store(&g_wp_phase, WARM_BG);
-                } else gfx_count = 0;
+                } else {
+                    nvk_gfx_hints_close();
+                    gfx_count = 0;
+                }
             }
             if (list_done && gfx_at < gfx_count) {
                 size_t built = 0;
                 const int idle = nvk_gpl_warm_canon_poll(&built);
                 atomic_store(&g_gfx_done, (long)built);
                 if (idle) {   // 1 = 池里各路都退了；-1 = 池已不在（只有停局会撤池）
+                    nvk_gfx_hints_close();
                     gfx_at = gfx_count;
                     did = 1;
                     if ((long)built >= gfx_count && !warm_stopping()) { nvk_gfx_warm_finished(gfx); nvk_gfx_warm_persist(gfx); }
                 } else (void)warm_sleep_or_stop(WARM_IDLE_MS);   // 池在建：每 250 毫秒看一次进度，照常定期落盘
             } else if (list_done) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("全部完成"); }
             if (drained) atomic_store(&g_wp_phase, WARM_DONE);
-            if (more) idle_rounds = 0;
             if (!drained && !did) (void)warm_sleep_or_stop(WARM_TICK_MS);
-        } else {
-            idle_rounds = 0;
         }
         {
             int64_t now = warm_now_ms();
@@ -591,14 +617,16 @@ idle:
 stopped:
     if (gpl_warm_active) nvk_gpl_warm_stop();
     nvk_gfx_warm_end(gfx);
+    nvk_gfx_hints_release();
     warm_exit_stop();
     return NULL;
 }
 
 void nvk_warm_start(void) {
-    if (!warm_on()) { atomic_store(&g_why, WHY_OFF); return; }
+    if (!warm_on()) { nvk_gfx_hints_close(); atomic_store(&g_why, WHY_OFF); return; }
     pthread_mutex_lock(&g_mu);
     if (g_state != W_IDLE || g_live || atomic_load(&g_retired)) { pthread_mutex_unlock(&g_mu); return; }
+    nvk_gfx_hints_open();
     memset(g_pretry, 0, sizeof g_pretry);
     memset(g_qretry, 0, sizeof g_qretry);
     g_alias_first = nvn_plat_flag("nvk_warm_alias_first", 1) != 0;
@@ -609,6 +637,7 @@ void nvk_warm_start(void) {
     g_live = 1;
     int rc = nvk_driver_thread_create(&g_th, warm_main, NULL, 0);   // 预热建管线：会进驱动编译器
     if (rc) {
+        nvk_gfx_hints_close();
         g_live = 0;
         g_state = W_IDLE;
         pthread_mutex_unlock(&g_mu);
@@ -644,6 +673,7 @@ int nvk_warm_stop(void) {
 
     int saver_ok = 1;
     if (spawn_saver) {
+        nvk_gfx_hints_release();   // 还没 start 就停局，初始化期间也可能已经收过提示
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);

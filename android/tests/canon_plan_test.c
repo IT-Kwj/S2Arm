@@ -81,7 +81,8 @@ enum { NVN_PLAT_LOG_INFO, NVN_PLAT_LOG_WARN, NVN_PLAT_LOG_RED };
 #define shader_enter() 0
 #define shader_leave() ((void)0)
 #define depth_clip_cap() test_dcc
-#define nvn_gpu_vk_gfx_warm_supported() 1
+static int supported = 1;
+#define nvn_gpu_vk_gfx_warm_supported() supported
 #define nvn_gpu_vk_pipe_cache_flush(ns) ((void)0)
 static uint64_t clock_ns = 1;
 #define now_ns() clock_ns
@@ -293,6 +294,20 @@ static void test_overlap(void) {
     assert(plan.late.wall_ns == 125);
 }
 
+static _Atomic int hint_started, hint_done;
+static void *hint_reader(void *arg) {
+    const uint8_t (*keys)[8] = arg;
+    do {
+        size_t index, built;
+        int state;
+        int64_t age;
+        nvk_gfx_canon_hint(keys, 2);
+        nvk_gfx_canon_pair_where(keys[0], keys[1], &index, &built, &state, &age);
+        atomic_store(&hint_started, 1);
+    } while (!atomic_load(&hint_done));
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     test_overlap();
     assert(argc == 2);
@@ -316,6 +331,50 @@ int main(int argc, char **argv) {
     assert(!mkdir("shaders", 0700) && !mkdir("shaders/direct", 0700) && !chdir("shaders/direct"));
     receipt = (struct nvk_driver_cache_status){
         .epoch = 7, .created = 2, .live_bytes = 4096, .persistent = 1, .saved_bytes = 4096, .saved_digest = {1}};
+    const char *hint_case = getenv("NVK_TEST_HINT");
+    uint8_t hint_keys[2][8] = {{[7] = 1}, {[7] = 3}};
+    if (hint_case) {
+        for (int i = 0; i < 1024; i++) nvk_gfx_canon_hint(hint_keys, 2);
+        if (!strcmp(hint_case, "dedup")) {
+            assert(g_hint_raw_n == 2 && "duplicate startup hints");
+            for (unsigned i = 1; i <= 10000; i++) {
+                memcpy(hint_keys[0] + 1, &i, sizeof i);
+                nvk_gfx_canon_hint(hint_keys, 2);
+            }
+            assert(g_hint_raw_n <= 4096 && "unbounded startup hints");
+        } else if (!strcmp(hint_case, "unsupported")) {
+            char record[868]; row(record, 1, 252, 0); put("pso_manifest.tsv", record);
+            supported = 0;
+        } else if (!strcmp(hint_case, "receipt")) {
+            char record[868];
+            row(record, 1, 252, 0);
+            put("pso_manifest.tsv", record);
+            struct nvk_gfx_warm_plan *plan = begin(1);
+            assert(atomic_load(&g_hint_phase) == HINT_INSTALLED && !g_hint_raw && g_hint_top == 1);
+            receipt.committed = 2;
+            assert(lp_warm_mark_store(plan->mark_dir, plan->mark, receipt.epoch, 2) == 1);
+            receipt.committed = 0;
+            receipt.loaded_bytes = receipt.saved_bytes;
+            assert(lp_warm_mark_hit(plan->mark_dir, plan->mark, &receipt));
+            nvk_gfx_warm_end(plan);
+            pthread_t reader;
+            assert(!pthread_create(&reader, NULL, hint_reader, hint_keys));
+            while (!atomic_load(&hint_started)) sched_yield();
+            nvk_gfx_hints_release();
+            atomic_store(&hint_done, 1);
+            assert(!pthread_join(reader, NULL));
+            assert(!g_canon_keys && !g_hint_stack && !g_canon_hint_ms && !g_canon_state);
+            nvk_gfx_hints_open();
+            nvk_gfx_canon_hint(hint_keys, 2);
+            assert(g_hint_raw_n == 2);
+        }
+        assert(!begin(0));
+        assert(atomic_load(&g_hint_phase) == HINT_CLOSED);
+        nvk_gfx_canon_hint(hint_keys, 2);
+        assert(!g_hint_raw_n && !g_hint_raw && "hint buffer after skip");
+        free(input.stage[0].spirv); free(input.stage[1].spirv);
+        return 0;
+    }
     char a[868], b[868], no_depth[868], data[5000];
     row(a, 1, 252, 0);
     row(b, 2, 250, 0);
@@ -637,6 +696,8 @@ int main(int argc, char **argv) {
         static _Atomic uint64_t hint_ms[4];
         static _Atomic uint8_t state4[4];
         static uint32_t stack[4];
+        nvk_gfx_hints_release();
+        atomic_store(&g_hint_phase, HINT_INSTALLED);
         g_canon_keys = keys;
         g_canon_hint_ms = hint_ms;
         g_canon_state = state4;

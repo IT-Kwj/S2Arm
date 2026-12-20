@@ -5,6 +5,10 @@
 #include "nvn_backend.h"
 
 struct nvk_gfx_warm_plan;
+// 开局收集，确认无消费者或任务做完后封口。停局须先收齐所有建管线线程再释放读数表。
+void nvk_gfx_hints_open(void);
+void nvk_gfx_hints_close(void);
+void nvk_gfx_hints_release(void);
 int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user);
 void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *plan, size_t index);
 void nvk_gfx_warm_finished(struct nvk_gfx_warm_plan *plan);

@@ -20,7 +20,22 @@ CFLAGS=(-std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE
   -I "$android/native" -I "$android/native/nvn"
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include")
 cc_bin="${CC:-cc}"
+# 只替换时间源和短等待；启动、停止、落盘仍走生产调度。
+sed -e '/^static int64_t warm_now_ms(void) {/a\
+    extern int64_t retry_clock_ms(void); return retry_clock_ms();
+' -e '/^static int warm_sleep_or_stop(uint32_t ms) {/a\
+    if (ms <= WARM_TICK_MS) { extern void retry_sleep(unsigned); retry_sleep(ms); return 0; }
+' "$android/native/nvn/nvn_warm.c" >"$tmp/retry.c"
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/retry" "$android/tests/nvn_warm_test.c" "$tmp/retry.c"
+for kind in prog pipe prog-timeout pipe-timeout; do NVK_TEST_RETRY_CLOCK=$kind "$tmp/retry"; done
+sed 's/t->delay_ms \*= 2/t->delay_ms *= 1/' "$tmp/retry.c" >"$tmp/nobackoff.c"
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/nobackoff" "$android/tests/nvn_warm_test.c" "$tmp/nobackoff.c"
+for kind in prog pipe; do
+    if NVK_TEST_RETRY_CLOCK=$kind "$tmp/nobackoff" >"$tmp/bad.log" 2>&1; then exit 1; fi
+    grep 'no retry backoff' "$tmp/bad.log"
+done
 "$cc_bin" "${CFLAGS[@]}" -o "$tmp/t" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
+NVK_TEST_STOP_ONLY=1 "$tmp/t"
 NVK_TEST_PERIODIC=1 "$tmp/t"                 # 纯热度不刷定期落盘日志，停局仍保存
 NVK_TEST_PERIODIC=1 NVK_TEST_PERIODIC_PUBLISH=1 NVK_TEST_LONGFRAME=1 "$tmp/t"  # 管线载荷落盘及诊断行
 NVK_WARM_OFF=1 "$tmp/t"                      # ⑦ 开关关 + 无预热线程时的快落盘（saver）
@@ -188,7 +203,7 @@ for mutant in alias-after-pipe hide-sched-pipe-failed recipes-first pool-not-sto
     "$cc_bin" "${CFLAGS[@]}" -o "$tmp/$mutant" "$android/tests/nvn_warm_test.c" "$tmp/$mutant.c"
     case "$mutant" in
         alias-after-pipe) af_mode=bg; assert_name=g_alias_order_violation ;;
-        hide-sched-pipe-failed) af_mode=legacy; assert_name='失败 12' ;;
+        hide-sched-pipe-failed) af_mode=legacy; assert_name='失败 4' ;;
         recipes-first) af_mode=; assert_name='recipes run after last session' ;;
         pool-not-stopped) af_mode=; assert_name='g_pool_live' ;;
     esac

@@ -40,6 +40,22 @@
 // 本程序第二次带 NVK_WARM_OFF=1 起，断言起不来线程。
 static int g_flag = 1;
 static int g_prog_total = 6, g_pipe_total = 4;
+// 假时钟只在调度器走到空闲等待时推进。两个槽先后到期，第二槽先发布。
+static atomic_int retry_ms, retry_ok;
+static int retry_mode, retry_count[2], retry_at[2], retry_first = -1;
+int64_t retry_clock_ms(void) { return 1000 + atomic_load(&retry_ms); }
+void retry_sleep(unsigned ms) { atomic_fetch_add(&retry_ms, (int)ms); }
+static int delayed_publish(int i) {
+    assert(i == 0 || i == 1);
+    const int now = atomic_load(&retry_ms);
+    assert((!retry_count[i] || now > retry_at[i]) && "unpublished retry spun without waiting");
+    retry_at[i] = now;
+    assert(++retry_count[i] <= (retry_mode == 2 ? 260 : 12) && "no retry backoff");
+    if ((!i && retry_mode == 2) || now < (i ? 5 : 200)) return 1;
+    if (retry_first < 0) retry_first = i;
+    atomic_fetch_add(&retry_ok, 1);
+    return 0;
+}
 static int g_prog_taken, g_pipe_taken;
 static atomic_int g_order_violation;    // 管线先于程序被取走 = 1
 static atomic_int g_retry_prog = 2;     // 前 2 次调用返回 1（在途），之后成功
@@ -224,6 +240,10 @@ int nvk_gpl_warm_canon_poll(size_t *done) {
     *done = (size_t)atomic_load(&g_pool_done);
     return atomic_load(&g_pool_exited);
 }
+static atomic_int hints_closed;
+void nvk_gfx_hints_open(void) { atomic_store(&hints_closed, 0); }
+void nvk_gfx_hints_close(void) { atomic_store(&hints_closed, 1); }
+void nvk_gfx_hints_release(void) { assert(!atomic_load(&g_pool_live)); nvk_gfx_hints_close(); }
 void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
     if (!plan) return;
     assert(plan == &g_gfx_plan);
@@ -293,6 +313,7 @@ int nvk_prog_warm_take_alias(struct nvk_prog_rec *out) {
 }
 static atomic_int g_prog_attempts[64];
 int nvk_prog_warm_build(const struct nvk_prog_rec *rec) {
+    if (retry_mode) return delayed_publish(rec->identity[0]);
     take_token();
     if (rec->alias) {
         atomic_store(&g_alias_published[rec->identity[0]], 1);
@@ -355,6 +376,7 @@ int nvk_pipe_warm_take(struct nvk_pipe_rec *out) {
 }
 static void warm_list_done_check(void) { assert(g_prog_taken == g_prog_total && g_pipe_taken == g_pipe_total && "recipes run after last session's list"); }
 int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
+    if (retry_mode) return delayed_publish(rec->prog_identity[0]);
     take_token();
     if (getenv("NVK_TEST_ALIAS_FIRST")) {
         if (!atomic_load(&g_alias_published[rec->prog_identity[0]])) {
@@ -398,6 +420,7 @@ static void t_disable(int delay_us) {
     int64_t t0 = now_ms();
     int rc = nvk_warm_stop();
     int64_t dt = now_ms() - t0;
+    assert(atomic_load(&hints_closed));
     printf("无预热线程（快落盘）：Stop 耗时 %lld 毫秒、返回 %d\n", (long long)dt, rc);
     // 有界由 Stop 自己的 500 毫秒统一截止保证、它的结论就是返回码：0 = 截止内写完。不再另卡墙钟（进程被停顿几秒就假红）
     assert(rc == 0);        // saver 在预算内把清单写完
@@ -624,7 +647,8 @@ static void t_libpack_gfx(int stop) {
     if (stop == 2) {
         s2a_warm_state w;
         assert(wait_done(10, 3000, &w));
-        usleep(50000);
+        for (int i = 0; i < 3000 && !atomic_load(&hints_closed); ++i) usleep(1000);
+        assert(atomic_load(&hints_closed) && "no pool, no hint consumer");
         assert(nvk_warm_stop() == 0);
         assert(!atomic_load(&g_gfx_begun) && !atomic_load(&g_gfx_finished) && !atomic_load(&g_gfx_persisted));
         assert(atomic_load(&g_gfx_ended) == 1);
@@ -684,10 +708,11 @@ static void t_alias_first(const char *mode) {
     assert(atomic_load(&g_alias_builds) == 4);
     assert(atomic_load(&g_alias_order_violation) == 0);
     if (is_legacy) {
-        assert(tt.pipe_built == 4);
-        assert(tt.pipe_failed == 12);
+        // 旧顺序仍先发 12 条未就绪配方。退避时能发布变体，槽内 8 条随即命中，只有溢出的 4 条失败。
+        assert(tt.pipe_built == 12);
+        assert(tt.pipe_failed == 4);
         assert(atomic_load(&g_pipe_rc1_count) >= 12);
-        assert(strstr(pline, "管线 载入 16 / 记录 0 / 建 4 / 失败 12") != NULL);
+        assert(strstr(pline, "管线 载入 16 / 记录 0 / 建 12 / 失败 4") != NULL);
         assert(strstr(pline, "重试溢出丢弃 程序 0 / 管线 4") != NULL);
     } else {
         assert(tt.pipe_built == 16);
@@ -792,6 +817,31 @@ int main(void) {
     const char *slow = getenv("NVK_WARM_SLOW_SAVE_US");
     const int delay_us = slow && slow[0] ? atoi(slow) : 0;
     g_flag = off && off[0] == '1' ? 0 : 1;
+    if (getenv("NVK_TEST_STOP_ONLY")) {
+        assert(nvk_warm_stop() == 0 && atomic_load(&g_saved));
+        assert(atomic_load(&hints_closed) && "stop without start");
+        return 0;
+    }
+    if (getenv("NVK_TEST_RETRY_CLOCK")) {
+        const char *kind = getenv("NVK_TEST_RETRY_CLOCK");
+        retry_mode = strstr(kind, "-timeout") ? 2 : 1;
+        g_prog_total = !strncmp(kind, "prog", 4) ? 2 : 0;
+        g_pipe_total = 2 - g_prog_total;
+        nvk_warm_start();
+        s2a_warm_state w = {0};
+        for (int i = 0; i < 5000; i++) {
+            s2a_warm_progress(&w);
+            if (w.phase == WARM_DONE) break;
+            usleep(1000);
+        }
+        assert(nvk_warm_stop() == 0 && atomic_load(&g_saved));
+        assert(w.phase == WARM_DONE && w.done == 2);
+        assert(atomic_load(&retry_ok) == 3 - retry_mode && retry_first == 1 && retry_at[1] == 5 &&
+               "ready retry blocked by slot zero");
+        if (retry_mode == 2) assert(retry_at[0] == (g_prog_total ? 20000 : 5000));
+        printf("delayed publish first=%d attempts=%d/%d\n", retry_first, retry_count[0], retry_count[1]);
+        return 0;
+    }
     const char *af = getenv("NVK_TEST_ALIAS_FIRST");
     if (af) { t_alias_first(af); return 0; }
     const char *gfx = getenv("NVK_TEST_LIBPACK_GFX");
