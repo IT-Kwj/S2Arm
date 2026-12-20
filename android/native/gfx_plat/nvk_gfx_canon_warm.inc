@@ -58,6 +58,7 @@ struct nvk_gfx_warm_plan {
     size_t nseen, seen_cap;
     uint32_t *order;       // 上面这串在规范表中的序号（去重、按首用序）：栈空时按它建，不再按键序
     size_t norder, order_at, ordered;   // 份数；取到第几份；按首用序建了几份
+    size_t order_done;     // canon_pick 第一步扫「首用序 ∩ 程序已建」的起点：它之前的份都已建（只跳过建过的，没收到信号的不跳）
     // 大配方同时只建一份（canon_heavy_gate）：让开的份数在 deferred 里（canon_pick_mu 下），状态记 3；槽空时先取它们
     uint32_t *deferred;
     size_t ndeferred, deferrals;
@@ -343,7 +344,9 @@ static size_t canon_key_find(const uint8_t vs[8], const uint8_t fs[8], size_t n)
 
 // 按程序创建提前建（12-16 长局读数：82 条首遇慢建 82 条都在规范表里、都排在预热跑到的位置之后；预热按键序一局只跑到 2%）。
 //   游戏建一个程序（ProgramSetShaders）就说明它的阶段组合快要画了：把这些阶段两两成对在表里查，查到的序号压栈，
-//   预热每建一份先从栈顶取（最新建的程序最先画），栈空才按键序走。同一份只压一次（首次信号时刻非 0 即已压过）。
+//   同一份只压一次（首次信号时刻非 0 即已压过）。取的先后见 canon_pick：信号只当「游戏确实建了这个程序」的过滤，先后按种子首用序；
+//   不在种子序里的有信号份按信号到达先后取（先进先出）。12-19 vivo 冷局：408 条首遇慢建 400 条的程序都在进程起后 20–60 秒的加载阶段
+//   一次性建好，真正用到散在 17–339 秒；原先「栈顶先取」等于在几千份里倒序乱挑，种子首用序（真跑的先后）一局只用上 102 份。
 //   表还没装好（清单预热没做完）时来的信号先按原键存着，装表时按到达顺序压栈。
 //   每份的状态：0 没建、1 在建、2 建完；探针按它报「已建 / 在建 / 还没建」，不再按序号和进度比（顺序不再是键序）。
 static pthread_mutex_t g_hint_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -351,7 +354,7 @@ static uint8_t (*g_hint_raw)[2][8];
 static uint64_t *g_hint_raw_ms;
 static size_t g_hint_raw_n, g_hint_raw_cap;
 static uint32_t *g_hint_stack;
-static size_t g_hint_top;
+static size_t g_hint_top, g_hint_head;   // 已压几份；先进先出读到第几份
 static _Atomic uint64_t *g_canon_hint_ms;   // 每份首次收到程序创建信号的时刻（单调钟毫秒）；0 = 没收到
 static _Atomic uint8_t *g_canon_state;
 static void canon_hint_push_locked(size_t index, uint64_t ms) {
@@ -416,8 +419,12 @@ static int canon_install_keys(const struct nvk_gfx_warm_plan *p) {
     pthread_mutex_unlock(&g_hint_mu);
     return 1;
 }
-// 这一次建哪一份：装表的计划先取栈顶还没建的（*hinted = 1）；栈空取种子表首用序的下一份没建的（*hinted = 2）；
+// 这一次建哪一份（装表的计划）：
+//   ① 种子表首用序里、已收到程序创建信号、还没建的第一份（*hinted = 3）：游戏确实建了这个程序，历史上又最先用到；
+//   ② 种子表首用序的下一份没建的（*hinted = 2）：没收到信号的也按真跑先后建（预热起步时游戏还没建程序，靠它开头）；
+//   ③ 不在种子序里、收到信号的，按信号到达先后（*hinted = 1）；
 //   都取完才用调用方给的序号（键序），那份已提前建过就往后找第一份没建的。
+//   ① 不消耗没收到信号的份（它们留给 ②，信号晚到的照样被 ① 取到）：只把起点挪过已建的，每次从起点往后扫，扫的总量 ≤ 份数 × 取份次数。
 //   每次调用都取一份没建过的：调用次数 = 份数时每份恰好建一次（完成判据「试过 = 份数」不变）。不是装表的计划（同进程第二个计划）照旧按给的序号
 // 规范预热在并行预热池里多路建（nvk_gpl_warm.inc 的工作线程）：取下一份的游标（order_at / seq）和提前建计数只在这把锁下动，
 //   两路不会取到同一份（状态 0 → 1 也在锁里）；建本身（canon_compile）不持锁
@@ -430,15 +437,23 @@ static size_t canon_pick(struct nvk_gfx_warm_plan *p, size_t index, int *hinted,
     if (p->ndeferred && !atomic_load_explicit(&p->heavy_busy, memory_order_acquire))
         pick = p->deferred[--p->ndeferred];   // 大配方槽空着：先建让开过的（取来的程序再判一次，别路抢先占了就再让）
     pthread_mutex_lock(&g_hint_mu);
-    while (g_hint_top && pick == p->count) {
-        const uint32_t i = g_hint_stack[--g_hint_top];
-        if (!atomic_load_explicit(&g_canon_state[i], memory_order_relaxed)) { pick = i; *hinted = 1; }
+    while (p->order_done < p->norder && atomic_load_explicit(&g_canon_state[p->order[p->order_done]], memory_order_relaxed)) ++p->order_done;
+    for (size_t k = p->order_done; pick == p->count && k < p->norder; ++k) {
+        const uint32_t i = p->order[k];
+        if (!atomic_load_explicit(&g_canon_state[i], memory_order_relaxed) && atomic_load_explicit(&g_canon_hint_ms[i], memory_order_relaxed)) {
+            pick = i;
+            *hinted = 3;
+        }
     }
-    pthread_mutex_unlock(&g_hint_mu);
     while (pick == p->count && p->order_at < p->norder) {
         const uint32_t i = p->order[p->order_at++];
         if (!atomic_load_explicit(&g_canon_state[i], memory_order_relaxed)) { pick = i; *hinted = 2; }
     }
+    while (pick == p->count && g_hint_head < g_hint_top) {
+        const uint32_t i = g_hint_stack[g_hint_head++];
+        if (!atomic_load_explicit(&g_canon_state[i], memory_order_relaxed)) { pick = i; *hinted = 1; }
+    }
+    pthread_mutex_unlock(&g_hint_mu);
     if (pick == p->count) {
         if (!atomic_load_explicit(&g_canon_state[index], memory_order_relaxed)) pick = index;
         else {
@@ -845,7 +860,7 @@ void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *p, size_t index) {
                  index, (unsigned long long)wall_ms, (unsigned long long)(t_canon_fetch_ns / 1000000u),
                  (unsigned long long)(t_canon_build_ns / 1000000u), (unsigned long long)(t_canon_vk_ns / 1000000u),
                  (unsigned long long)cpu_ms, (unsigned long long)t_canon_bytes, late, along, (int)result,
-                 hinted == 1 ? "按程序创建取的" : hinted == 2 ? "按种子表首用序取的" : "按键序取的");
+                 hinted == 1 ? "按程序创建取的" : hinted == 2 ? "按种子表首用序取的" : hinted == 3 ? "按种子表首用序取的（程序已建）" : "按键序取的");
         nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", b);
     }
     if (p->keys_owner) atomic_store_explicit(&g_canon_state[index], 2, memory_order_relaxed);
