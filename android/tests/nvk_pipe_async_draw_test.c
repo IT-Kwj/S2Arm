@@ -612,8 +612,10 @@ static void c_peek_dss(void) {
     CHECK(g_nset == 2 && g_set_log[1]->d.ds.dt == 1);             // 回放第二笔重取了管线，用的是深度测试开着的那条
     session_end(); g_peek = 0; g_claim_override = 0; CASE_END("首遇推演：通道内只改深度模板（回放也重取管线），推演求出新配方");
 }
-// P6) 程序不在手（本局第一次出现）：推演交后台取库，取库替身里有 → 回调里求配方、按急活踢；回放到这两笔时程序已发布、管线已建，
-//     不自己建、不接手。库里没有 → 回调 NULL，不踢。负对照 S2A_PA_NEG=peek_fetch（推演不取库）：踢出数与「没自己建」都红
+// P6) 程序不在手（本局第一次出现）：推演交后台取库，取库替身里有 → 回调里求配方、按急活踢，踢进队就在取库线程上当场建；
+//     建管线 worker 全程暂停，两条照样建成发布、「取库线程当场建成」计 2（不排在 worker 后面）。回放到这两笔时程序已发布、管线已建，
+//     不自己建、不接手。库里没有 → 回调 NULL，不踢。负对照 S2A_PA_NEG=peek_fetch（推演不取库）：踢出数与「没自己建」都红；
+//     S2A_PA_NEG=peek_build（取到后只踢不建，修前）：worker 停着就发布不了，「取库线程建成」红
 static void c_peek_fetch(void) {
     CASE_BEGIN(); g_peek = 1; session_begin(); peek_open_window();
     stream s = {0}; peek_prog();
@@ -625,11 +627,18 @@ static void c_peek_fetch(void) {
     nvn_be_set_frame(2);
     pthread_mutex_lock(&g_bmu); const int np0 = g_np, fg0 = g_fg_builds; pthread_mutex_unlock(&g_bmu);
     const uint64_t f0 = rp_peek_count(18), kf0 = rp_peek_count(100), nl0 = rp_peek_count(101), p0 = demand_published(), c0 = rp_fu_claim_count();
+    const uint64_t b0 = rp_peek_count(104);
     g_peek_prog = 0; g_lib_has = 1;
+    nvn_vk_pipe_demand_test_worker_pause(1);
     const uint64_t h = (uint64_t)(uintptr_t)s.b;
     rp_peek_submit(&h, 1);
     const uint64_t fetched = rp_peek_count(18) - f0;
     while (rp_peek_count(100) + rp_peek_count(101) - kf0 - nl0 < fetched) sleep_ms(1);   // 按事件等回调全部回来
+    for (int i = 0; i < 5000 && rp_peek_count(104) - b0 < 2; i++) sleep_ms(1);   // 回调先计踢出再当场建：建成计数稍后到（worker 停着，修前永远到不了）
+    const uint64_t built_here = rp_peek_count(104) - b0, pub_paused = demand_published() - p0;
+    nvn_vk_pipe_demand_test_worker_pause(0);
+    printf("推演取库：worker 暂停期间取库线程当场建成 %llu 条、发布 %llu 条（读数）\n", (unsigned long long)built_here, (unsigned long long)pub_paused);
+    CHECK(built_here == 2 && pub_paused >= 2);
     g_peek_prog = 1;
     printf("推演取库：交后台 %llu 笔、取到后踢出 %llu、取不到 %llu（读数）\n", (unsigned long long)fetched, (unsigned long long)(rp_peek_count(100) - kf0), (unsigned long long)(rp_peek_count(101) - nl0));
     CHECK(fetched == 2 && rp_peek_count(100) == kf0 + 2);         // 两笔都交了后台、取到后都踢出

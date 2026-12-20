@@ -629,7 +629,8 @@ int main(int argc, char **argv) {
     {   // 按程序创建提前建。换上一张 4 份的表（键已排序：第 i 份 VS = {i+1}、FS = {0x80+i}），手算：
         //   程序 1 = {第 3 份 FS, 第 3 份 VS}（阶段序反着给）→ 只有 VS→FS 方向在表里 → 压第 3 份；同一程序再来一次不重压 → 栈里 1 份
         //   程序 2 = {第 1 份 VS, 第 1 份 FS, 全零阶段} → 压第 1 份（全零键不配对）；栈 [3, 1]
-        //   取份（调用方给的序号依次 0、1、2、3）：栈顶 1（提前）→ 栈顶 3（提前）→ 序号 2（键序）→ 序号 3 已建、往后找第一份没建的 = 0
+        //   取份（调用方给的序号依次 0、1、2、3；种子首用序只留第 2 份，它没收到信号）：① 首用序里有信号的没有 → ② 首用序 2
+        //   → ③ 不在首用序的信号按到达先后 3、1 → 序号 3 已建、往后找第一份没建的 = 0
         //   四次各取一份、互不重复；探针读第 3 份 = 建了、信号时刻 ≥ 0；第 2 份没收到信号
         static uint8_t keys[4][2][8];
         for (int i = 0; i < 4; ++i) { memset(keys[i], 0, sizeof keys[i]); keys[i][0][7] = (uint8_t)(i + 1); keys[i][1][7] = (uint8_t)(0x80 + i); }
@@ -640,7 +641,7 @@ int main(int argc, char **argv) {
         g_canon_hint_ms = hint_ms;
         g_canon_state = state4;
         g_hint_stack = stack;
-        g_hint_top = 0;
+        g_hint_top = g_hint_head = 0;
         atomic_store(&g_canon_nkeys, 4);
         uint8_t prog1[2][8], prog2[3][8] = {{0}};
         memcpy(prog1[0], keys[3][1], 8);
@@ -666,10 +667,10 @@ int main(int argc, char **argv) {
         q.nseen = q.seen_cap = 4;
         canon_order_build(&q);
         assert(q.norder == 2 && q.order[0] == 2 && q.order[1] == 0 && !q.seen_keys && strstr(order_note, "4 行，排上 2 份"));
-        q.norder = 1;   // 只留第 2 份：取份顺序 栈顶 1、栈顶 3、首用序 2、键序（序号 3 已建 → 第一份没建的 0）
+        q.norder = 1;   // 只留第 2 份：取份顺序 首用序 2、信号先到的 3、信号后到的 1、键序（序号 3 已建 → 第一份没建的 0）
         int hinted = -1;
-        const size_t want[4] = {1, 3, 2, 0};
-        const int want_hinted[4] = {1, 1, 2, 0};
+        const size_t want[4] = {2, 3, 1, 0};
+        const int want_hinted[4] = {2, 1, 1, 0};
         for (size_t call = 0; call < 4; ++call) {
             int may_defer = -1;
             const size_t got = canon_pick(&q, call, &hinted, &may_defer);
@@ -686,7 +687,42 @@ int main(int argc, char **argv) {
         assert(nvk_gfx_canon_pair_where(keys[3][0], keys[3][1], &index, &built, &state, &age) == 1 && index == 3 && state == 2 && age >= 0);
         assert(nvk_gfx_canon_pair_where(keys[2][0], keys[2][1], &index, &built, &state, &age) == 1 && index == 2 && age == -1);
         free(q.order);
-        puts("PASS canon warm builds pairs of newly created programs first, then the seed list first-use order");
+        puts("PASS canon warm order: seed first-use order, then created programs outside it in arrival order, then key order");
+    }
+    {   // 加载时一次性建程序（12-19 vivo 冷局：400/408 份的程序创建信号挤在进程起后 20–60 秒，用到散在整局）。
+        //   同一张 4 份的表，种子首用序 [2, 0, 3, 1]；信号先到第 3 份、再到第 1 份。手算：
+        //   第 1 次取：① 首用序里有信号且没建的第一份 = 3（2、0 没信号跳过，不消耗）
+        //   这时第 0 份的程序才建（信号晚到）→ 第 2 次取：① = 0；第 3 次：① = 1；第 4 次：① 没了 → ② 首用序下一份没建的 = 2
+        //   期望 3、0、1、2（提前 3、3、3、2）。原先「栈顶先取」会取 1、0、3、2：后到的信号先建，加载时一下压几千份就成了倒序乱挑
+        for (int i = 0; i < 4; ++i) { atomic_store(&g_canon_state[i], 0); atomic_store(&g_canon_hint_ms[i], 0); }
+        g_hint_top = g_hint_head = 0;
+        uint8_t prog[2][8];
+        const int arrive[2] = {3, 1};
+        for (int a = 0; a < 2; ++a) {
+            memcpy(prog[0], g_canon_keys[arrive[a]][0], 8);
+            memcpy(prog[1], g_canon_keys[arrive[a]][1], 8);
+            nvk_gfx_canon_hint((const uint8_t (*)[8])prog, 2);
+        }
+        static uint32_t order4[4] = {2, 0, 3, 1};
+        struct nvk_gfx_warm_plan b = {.count = 4, .keys_owner = 1, .order = order4, .norder = 4};
+        const size_t want[4] = {3, 0, 1, 2};
+        const int want_hinted[4] = {3, 3, 3, 2};
+        for (size_t call = 0; call < 4; ++call) {
+            int hinted = -1, may_defer = -1;
+            const size_t got = canon_pick(&b, call, &hinted, &may_defer);
+            if (got != want[call] || hinted != want_hinted[call]) {
+                printf("FAIL: 加载时一次性建程序 第 %zu 次取份 期望 第 %zu 份（提前 %d），真结果 第 %zu 份（提前 %d）\n", call, want[call], want_hinted[call], got, hinted);
+                return 1;
+            }
+            atomic_store(&g_canon_state[got], 2);
+            if (call == 0) {
+                memcpy(prog[0], g_canon_keys[0][0], 8);
+                memcpy(prog[1], g_canon_keys[0][1], 8);
+                nvk_gfx_canon_hint((const uint8_t (*)[8])prog, 2);
+            }
+        }
+        for (int i = 0; i < 4; ++i) atomic_store(&g_canon_state[i], 0);
+        puts("PASS canon warm: load-time program burst follows the seed first-use order, late signals still taken first");
     }
     {   // 大配方同时只建一份（canon_heavy_gate / canon_pick）。沿用上面 4 份的表与状态数组，手算：
         //   槽被别路占着：第 1 份（3 MiB）让开 → 进 deferred、状态 3、探针报「没建」；第 2 份（1 MiB）不是大配方 → 2
@@ -701,7 +737,7 @@ int main(int argc, char **argv) {
         int64_t age = 0;
         assert(nvk_gfx_canon_pair_where(g_canon_keys[1][0], g_canon_keys[1][1], &index, &built, &state, &age) == 1 && index == 1 && state == 0);
         assert(canon_heavy_gate(&h, 2, 1u << 20, 1) == 2);
-        g_hint_top = 0;
+        g_hint_top = g_hint_head = 0;
         size_t got = canon_pick(&h, 0, &hinted, &may_defer);
         assert(got == 0 && may_defer == 1 && h.ndeferred == 1);
         atomic_store(&g_canon_state[0], 2);

@@ -7,7 +7,9 @@
 //   后台 nvk_pipe_workers 条并行建，回放线程建它手上这一条，后面的笔到时多半已建好。接手后 1 秒内每次提交开头再推一遍（rp_peek_submit），
 //   接住跨提交 / 推演上限之外的；上一次到时截断在排队提交中途的，轮到那次提交时从截断处接着推（不重扫推过的命令）。
 //   程序不在手（本局第一次出现的程序，12-04 真机一款格斗游戏进对局：带新管线的帧主要是它）：rp_shader_peek_fetch 交后台按回放同一先后取库（不现编），
-//   取到后在那条后台线程上用推演时留下的状态与挂法求配方、按急活踢（pk_fetch_done）。
+//   取到后在那条后台线程上用推演时留下的状态与挂法求配方、按急活踢，踢进队就在这条线程上接手当场建（pk_fetch_done）。
+//   为什么当场建（12-19 vivo 冷局）：取到后踢进优先队的，有 64 条以上到真绘制时还排在队里没开建、由提交线程接手当场建了 24 秒；
+//   这条线程本来就是为这笔取的程序，取完直接建省一次排队。开关 nvk_peek_build（缺省 1）。
 // 安全前提：管线按整份描述建键（后端缓存与待定表都按整份描述 + 程序身份），推演猜错只会多建一条没人用的（白建），
 //   真绘制照旧自己算配方、自己取；推演一个字节都不写回放状态、录制与着色器来源的回放备忘（rp_state_apply / rp_shader_peek 的合同）。
 // 计算（12-17）：推到的派发按计算着色器键交后台取程序、取到就在后台建计算管线（pk_dispatch / pk_cs_done）；计算管线首遇也像图形接手一样触发推演（rp_dispatch）。
@@ -57,6 +59,7 @@ static uint64_t g_pk_until, g_pk_use_until, g_pk_frame = ~0ull, g_pk_cframe = ~0
 static uint32_t g_pk_claims;
 static uint64_t g_pk_subseq;   // 回放到第几次提交（rp_peek_submit 每次提交开头加一）
 static uint64_t g_pkf_kicked, g_pkf_null;     // 取库回调（后台线程）：取到后踢出的配方 / 取不到（回调 NULL）
+static uint64_t g_pkf_built, g_pkf_build_ns;  // 取库回调踢进队后在本线程接手建成的条数 / 墙钟（读数行按整局累计报）
 static uint64_t g_pkc_built, g_pkc_ns, g_pkc_fail;   // 计算推演回调（后台线程）：建成的计算管线条数 / 墙钟 / 建失败（含程序取不到）
 static uint64_t g_pkc_l[6];                          // 上次读数行时的：取到、取不到、队列满、建成、毫秒、失败
 enum { PK_CS_SET = 4096 };
@@ -100,7 +103,7 @@ static void pk_log_maybe(void) {
     snprintf(line, sizeof line, "首遇推演（近 %.1f 秒）：推演 %llu 次共 %.2f 毫秒（最长 %.2f）、扫命令 %llu 条 / 绘制 %llu 笔、求配方 %llu 笔；"
              "踢给后台 %llu 条、后端已有 %llu、已在建或排着 %llu、程序不在手 %llu；被真绘制用上 %llu 条（白建上限 = 踢出 − 用上）；"
              "每帧接手笔数 1 笔 %llu 帧、2–3 笔 %llu、4–8 笔 %llu、≥ 9 笔 %llu；后台急活升档 %llu 次；到时截断 %llu 次、接着推 %llu 次、提交开头已推过跳过 %llu 次；"
-             "程序不在手交后台取库 %llu 笔：程序从离线库取 %llu、取不到 %llu、队列满没交 %llu，取到后踢出 %llu 条；"
+             "程序不在手交后台取库 %llu 笔：程序从离线库取 %llu、取不到 %llu、队列满没交 %llu，取到后踢出 %llu 条、整局取库线程当场建成 %llu 条 %.1f 秒；"
              "计算：推到新着色器键的派发 %llu、交后台 %llu（程序取到 %llu / 取不到 %llu / 队满 %llu），后台建成计算管线 %llu 条 %.1f 毫秒、失败 %llu",
              sec, (unsigned long long)(a->runs - b->runs), (double)(a->ns - b->ns) / 1e6, (double)a->ns_max / 1e6,
              (unsigned long long)(a->recs - b->recs), (unsigned long long)(a->draws - b->draws), (unsigned long long)(a->evals - b->evals),
@@ -109,7 +112,7 @@ static void pk_log_maybe(void) {
              (unsigned long long)(a->fr[0] - b->fr[0]), (unsigned long long)(a->fr[1] - b->fr[1]), (unsigned long long)(a->fr[2] - b->fr[2]), (unsigned long long)(a->fr[3] - b->fr[3]),
              (unsigned long long)(ups - g_pk_ups_l), (unsigned long long)(a->cut - b->cut), (unsigned long long)(a->resumed - b->resumed), (unsigned long long)(a->covered - b->covered),
              (unsigned long long)(a->fetch - b->fetch), (unsigned long long)(fg - g_pkf_l[0]), (unsigned long long)(fm - g_pkf_l[1]), (unsigned long long)(ff - g_pkf_l[2]),
-             (unsigned long long)(fk - g_pkf_l[3]),
+             (unsigned long long)(fk - g_pkf_l[3]), (unsigned long long)__atomic_load_n(&g_pkf_built, __ATOMIC_RELAXED), (double)__atomic_load_n(&g_pkf_build_ns, __ATOMIC_RELAXED) / 1e9,
              (unsigned long long)(a->cdisp - b->cdisp), (unsigned long long)(a->cqueued - b->cqueued), (unsigned long long)(cg - g_pkc_l[0]), (unsigned long long)(cm - g_pkc_l[1]),
              (unsigned long long)(cf - g_pkc_l[2]), (unsigned long long)(cb - g_pkc_l[3]), (double)(cn - g_pkc_l[4]) / 1e6, (unsigned long long)(cx - g_pkc_l[5]));
     nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", line);
@@ -155,6 +158,16 @@ static void pk_fetch_done(void *ctx, const struct rp_prog *pg) {   // [后台]�
                 __atomic_fetch_add(&g_pkf_kicked, 1, __ATOMIC_RELAXED);
                 const uint64_t h = pk_hash(&pd, pg->identity);   // 「用上」表：回放线程也在读写，按格原子存（撞格只少记）
                 __atomic_store_n(&g_pk_use[h & (PK_USE_SET - 1)].used, 0, __ATOMIC_RELAXED); __atomic_store_n(&g_pk_use[h & (PK_USE_SET - 1)].h, h, __ATOMIC_RELAXED);
+                static int build_here = -1;
+                if (build_here < 0) build_here = nvn_plat_flag("nvk_peek_build", 1) != 0;
+                if (build_here && nvn_vk_pipe_demand_claim) {   // 还在队里（worker 没取走）就当场建；已被取走 / 已发布返回非 0，什么都不做
+                    const uint64_t t0 = rp_fu_now();
+                    nvn_gpu_pipe got = NULL;
+                    if (nvn_vk_pipe_demand_claim(&pd, pg->identity, &got, NULL, 0) == 0) {
+                        __atomic_fetch_add(&g_pkf_built, 1, __ATOMIC_RELAXED);
+                        __atomic_fetch_add(&g_pkf_build_ns, rp_fu_now() - t0, __ATOMIC_RELAXED);
+                    }
+                }
             }
         }
     }
@@ -363,6 +376,7 @@ uint64_t rp_peek_count(int c) {
     if (c == 101) return __atomic_load_n(&g_pkf_null, __ATOMIC_RELAXED);
     if (c == 102) return __atomic_load_n(&g_pkc_built, __ATOMIC_RELAXED);
     if (c == 103) return __atomic_load_n(&g_pkc_fail, __ATOMIC_RELAXED);
+    if (c == 104) return __atomic_load_n(&g_pkf_built, __ATOMIC_RELAXED);   // 取库线程踢进队后当场建成
     const uint64_t *v = &g_pkt.runs;
     return c >= 0 && c < (int)(sizeof g_pkt / sizeof *v) ? v[c] : 0;
 }
