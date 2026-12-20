@@ -183,7 +183,16 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
 #if defined(__ANDROID__) || defined(__OHOS__)
     static const char *const val_layers[] = {"VK_LAYER_KHRONOS_validation"};
     int validate = val_wanted();
-    if (validate) { enabled[enabled_count++] = "VK_EXT_debug_utils"; info.enabledLayerCount = 1; info.ppEnabledLayerNames = val_layers; }
+    // 层的句柄包装（unique_handles）关掉：层不认识的平台入口（鸿蒙 VK_OHOS_native_buffer 一类）它不替我们拆包装，驱动拿到包装值去解引用就崩
+    //   （12-20 MateBook：回放线程 SIGSEGV addr=0x1e0000000056 = 层的包装值 0x1e000000001e + 0x38）。只影响层自己的记账方式，不少报错
+    static const VkBool32 val_off = VK_FALSE;
+    static const VkLayerSettingEXT val_settings[] = {{"VK_LAYER_KHRONOS_validation", "unique_handles", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &val_off}};
+    VkLayerSettingsCreateInfoEXT val_set = {VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT, NULL, 1, val_settings};
+    const uint32_t val_ext0 = enabled_count;
+    if (validate) {
+        enabled[enabled_count++] = "VK_EXT_debug_utils"; enabled[enabled_count++] = "VK_EXT_layer_settings";
+        val_set.pNext = info.pNext; info.pNext = &val_set; info.enabledLayerCount = 1; info.ppEnabledLayerNames = val_layers;
+    }
 #endif
     info.enabledExtensionCount = enabled_count;
     info.ppEnabledExtensionNames = enabled;
@@ -201,7 +210,8 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (ir != VK_SUCCESS && validate) {   // 调试开关不能让局起不来：带层建不成就记下结果码、不带层再建一次（与开关没开时相同）
         VAL_LOG_E("【红】vk 校验：带校验层建实例失败（VkResult %d），不带层照常起局；本局没有校验", (int)ir);
-        validate = 0; info.enabledLayerCount = 0; info.ppEnabledLayerNames = NULL; info.enabledExtensionCount = --enabled_count;   // 去掉末尾补的 VK_EXT_debug_utils
+        validate = 0; info.enabledLayerCount = 0; info.ppEnabledLayerNames = NULL; info.pNext = val_set.pNext;
+        info.enabledExtensionCount = enabled_count = val_ext0;   // 去掉末尾补的 VK_EXT_debug_utils / VK_EXT_layer_settings
         ir = vkCreateInstance(&info, NULL, &out->instance);
     }
 #endif
