@@ -453,21 +453,23 @@ static int tex_content_in_guest_memory(const tex_t *t) {
 // 弱链接[replay]：nvn_hle_submit_lock
 // 弱链接[replay]：nvn_hle_submit_unlock
 #include "rp_read_texels.inc"   // ② 内容归 GPU 的读回（rt_gpu）
-static _Thread_local int g_rt_linear_gpu;   // nvn_be_read_texels_linear_gpu：本线程的诊断读回允许线性 GPU 拷出
-void nvn_be_read_texels_linear_gpu(int on) { g_rt_linear_gpu = on != 0; }
+// 线性存储（LINEAR / LINEAR_RENDER_TARGET）的读回现在也接游戏线程与诊断读回：单级 2D 线性按行拷（move_linear），
+//   GPU 写过的走 rt_gpu 拷出。开关保留为兼容接口，不再改变准入。
+void nvn_be_read_texels_linear_gpu(int on) { (void)on; }
 void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     if (!t || !r || !dst) { nvn_unimpl("be", "read_texels_bad_args", __builtin_return_address(0)); return; }
     int bw = 1, bh = 1, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) { nvn_unimpl("fmt", "read_texels_unknown_format", t); return; }
-    // 存储不是块线性的（线性 / 稀疏 / 多重采样 / 缓冲贴图）：反交织管不了，等读回路径。
-    //   线性存储、内容只在 GPU 上的例外：下面走 GPU 拷出（rt_gpu），拷出来就是按行排的，不经反交织（帧录里 1x1 线性渲染目标——曝光一类——因此读不回）。
-    //   只在本线程开了 nvn_be_read_texels_linear_gpu 时（诊断读回）；游戏线程照旧拒
-    const int lin_gpu = g_rt_linear_gpu && (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) && !(t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) &&
-                        nvn_be_tex_gpu_owned(t->serial);   // 归 GPU 即「游戏内存里那份是旧的」（同 tex_content_in_guest_memory 第一条），不碰 nvn_ft_written
-    if (((t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) && !lin_gpu) || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER) { UN("read_texels"); return; }
+    // 存储不是块线性的：多重采样 / 缓冲贴图 / 稀疏贴图（以及非单级 2D 的线性贴图）读不了，具名拒绝。
+    //   单级 2D 的 LINEAR / LINEAR_RENDER_TARGET：内容在游戏内存里时由 nvn_deswizzle 的线性逐行拷贝读；
+    //   内容只在 GPU 上时走 rt_gpu（拷出来就是按行排的，不经反交织）。真机 #3240 日志里「未接：be read_texels」就是这一族被整族拒掉。
+    const uint32_t levels = t->d.levels ? t->d.levels : 1, layers = t->L.layers ? t->L.layers : 1;
+    const int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
+    const int linear_ok = linear && !(t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && t->d.target == NVN_TEXTURE_TARGET_2D &&
+                          levels == 1 && layers == 1 && t->d.samples <= 1;
+    if ((linear && !linear_ok) || (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER) { UN("read_texels"); return; }
     // 区域按块折算（x / y 按块宽高除，宽高向上取整到块）。级、层、片、区域、行距、片距任一不成立都拒绝：不读存储之外的字节，
     // 也不写互相覆盖的输出（iOS 不查）。这些检查都是纯的，排在可能改归属的 nvn_ft_written 之前
-    uint32_t levels = t->d.levels ? t->d.levels : 1, layers = t->L.layers ? t->L.layers : 1;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     if (level >= levels || level >= 32 || r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || r->width <= 0 || r->height <= 0 || r->depth < 0) { nvn_unimpl("be", "read_texels_bad_region", t); return; }
     uint32_t lw = t->d.width >> level, lh = rp_tex_height(t) >> level, ld = is3d ? t->d.depth >> level : 1;

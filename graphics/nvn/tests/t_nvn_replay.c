@@ -3816,12 +3816,18 @@ static void t_read_texels_guest(void) {
     CHECK(!memcmp(dst, lb0, 64) && un_cnt("read_texels") == un0 + 1);
     g_ft_hit = 0;
 
-    // 存储不是块线性的（线性 / 多重采样）：反交织管不了，不动 dst、记 be read_texels
+    // 存储不是块线性的、且不属于可读的单级 2D 线性族（多重采样 / 稀疏 / 缓冲）：不动 dst、记 be read_texels
     tex_t m = mk_tex(49, 0x62000, NVN_FORMAT_RGBA8, 4, 4, 1, NVN_TEXTURE_FLAGS_LINEAR); m.has_layout = 1;
+    uint8_t lm[4 * 4 * 4]; px_fill(lm, 44, 4, 4, 4);
+    { const uint64_t sp = m.L.size / 4; for (unsigned y = 0; y < 4; y++) memcpy(m.mem + y * sp, lm + y * 16, 16); }
+    NVNcopyRegion l4 = {.xoffset = 1, .yoffset = 1, .width = 2, .height = 2, .depth = 1};
+    sent_fill(dst, sizeof dst);
+    nvn_be_read_texels(&m, 0, 0, &l4, dst, 12, 24);
+    CHECK(!memcmp(dst, lm + 16 + 4, 8) && !memcmp(dst + 12, lm + 32 + 4, 8) && all_sent(dst + 24, sizeof dst - 24) && un_cnt("read_texels") == un0 + 1);
     tex_t s = mk_tex(50, 0x63000, NVN_FORMAT_RGBA8, 4, 4, 1, 0); s.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE; s.d.samples = 4; nvn_tex_layout(&s.d, &s.L); s.has_layout = 1;
     un0 = un_cnt("read_texels");
-    sent_fill(dst, sizeof dst); nvn_be_read_texels(&m, 0, 0, &one, dst, 16, 64); nvn_be_read_texels(&s, 0, 0, &one, dst, 16, 64);
-    CHECK(all_sent(dst, sizeof dst) && un_cnt("read_texels") == un0 + 2);
+    sent_fill(dst, sizeof dst); nvn_be_read_texels(&s, 0, 0, &one, dst, 16, 64);
+    CHECK(all_sent(dst, sizeof dst) && un_cnt("read_texels") == un0 + 1);
     // 格式不认识：不猜布局，不动 dst
     tex_t u = mk_tex(51, 0x64000, 0, 4, 4, 1, 0); u.has_layout = 1;
     sent_fill(dst, sizeof dst); nvn_be_read_texels(&u, 0, 0, &one, dst, 16, 64);
@@ -3983,20 +3989,15 @@ static void t_read_texels_gpu(void) {
     nvn_be_read_texels(&array, 1, 1, &row, dst, 16, 32);
     CHECK(all_sent(dst, sizeof dst) && g_begins == bb && un_cnt("read_texels_bad_region") == 1);
     { uint64_t st[4]; nvn_be_read_texels_gpu_stats(st); CHECK(st[0] == st0[0] + 7); }   // 只数成功读回
-    // ⑦ 线性存储（LINEAR / LINEAR_RENDER_TARGET）、内容只在 GPU 上：诊断读回（nvn_be_read_texels_linear_gpu 开）走 GPU 拷出，不需要反交织
-    //   （原先在反交织前一并拒成 read_texels，帧录里 1x1 的线性渲染目标——曝光一类——读不回，回放从空白开始）；游戏路径（不开）照旧拒
-    {   // 同一张线性 GPU 贴图：游戏路径拒、诊断路径读得出
+    // ⑦ 线性存储（LINEAR / LINEAR_RENDER_TARGET）、内容只在 GPU 上：游戏路径和诊断路径都走 GPU 拷出，不需要反交织
+    //   （原先在反交织前一并拒成 read_texels，帧录里 1x1 的线性渲染目标——曝光一类——读不回，回放从空白开始）
+    {
         tex_t lin = mk_tex(70, 0x63000, NVN_FORMAT_RGBA8, 1, 1, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET); rt_gpu_tex(&lin);
-        NVNcopyRegion px = {.width = 1, .height = 1, .depth = 1}; const uint64_t un0 = un_cnt("read_texels"); const int bb = g_begins;
+        NVNcopyRegion px = {.width = 1, .height = 1, .depth = 1}; const uint64_t un0 = un_cnt("read_texels"); const int bb = g_begins; g_ntb = 0;
         sent_fill(dst, sizeof dst); nvn_be_read_texels(&lin, 0, 0, &px, dst, 4, 4);
-        CHECK(all_sent(dst, sizeof dst) && g_begins == bb && un_cnt("read_texels") == un0 + 1);   // 游戏路径：照旧拒、不开段、不动 dst
-        nvn_be_read_texels_linear_gpu(1); g_ntb = 0;
-        sent_fill(dst, sizeof dst); nvn_be_read_texels(&lin, 0, 0, &px, dst, 4, 4);
-        nvn_be_read_texels_linear_gpu(0);
-        CHECK(g_ntb == 1 && un_cnt("read_texels") == un0 + 1 && rt_rows_are(dst, 4, 0, 0, &px, 4, 1));   // 诊断路径：读得出
+        CHECK(g_ntb == 1 && g_begins == bb + 1 && un_cnt("read_texels") == un0 && rt_rows_are(dst, 4, 0, 0, &px, 4, 1) && all_sent(dst + 4, sizeof dst - 4));
         nvn_be_tex_release(&lin);
     }
-    nvn_be_read_texels_linear_gpu(1);
     for (int k = 0; k < 2; k++) {
         tex_t lin = mk_tex(67 + (uint64_t)k, 0x60000 + 0x1000 * k, NVN_FORMAT_RGBA8, 1, 1, 1, k ? NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET : NVN_TEXTURE_FLAGS_LINEAR);
         rt_gpu_tex(&lin);
@@ -4005,11 +4006,18 @@ static void t_read_texels_gpu(void) {
         CHECK(g_ntb == 1 && un_cnt("read_texels") == un0 && rt_rows_are(dst, 4, 0, 0, &px, 4, 1) && all_sent(dst + 4, sizeof dst - 4));
         nvn_be_tex_release(&lin);
     }
-    {   // 线性但内容不是 GPU 写的（游戏内存里那份为准）：照旧不读（CPU 路要反交织，线性管不了）
-        tex_t lin = mk_tex(69, 0x62000, NVN_FORMAT_RGBA8, 1, 1, 1, NVN_TEXTURE_FLAGS_LINEAR); const uint64_t un0 = un_cnt("read_texels"); const int bb = g_begins;
-        NVNcopyRegion px = {.width = 1, .height = 1, .depth = 1};
-        sent_fill(dst, sizeof dst); nvn_be_read_texels(&lin, 0, 0, &px, dst, 4, 4);
-        CHECK(all_sent(dst, sizeof dst) && g_begins == bb && un_cnt("read_texels") == un0 + 1);
+    {   // 线性但内容不是 GPU 写的（游戏内存里那份为准）：按线性逐行拷读游戏内存
+        tex_t lin = mk_tex(69, 0x62000, NVN_FORMAT_RGBA8, 4, 2, 1, NVN_TEXTURE_FLAGS_LINEAR); lin.has_layout = 1; const uint64_t un0 = un_cnt("read_texels"); const int bb = g_begins;
+        const uint32_t sp = (uint32_t)lin.L.size / 2; uint8_t lv[32]; px_fill(lv, 61, 4, 2, 4);
+        for (unsigned y = 0; y < 2; y++) memcpy(lin.mem + y * sp, lv + y * 16, 16);
+        NVNcopyRegion px = {.xoffset = 1, .yoffset = 0, .width = 2, .height = 2, .depth = 1};
+        sent_fill(dst, sizeof dst); nvn_be_read_texels(&lin, 0, 0, &px, dst, 12, 24);
+        CHECK(g_begins == bb && un_cnt("read_texels") == un0 && !memcmp(dst, lv + 4, 8) && !memcmp(dst + 12, lv + 20, 8) && all_sent(dst + 24, sizeof dst - 24));
+        // 线性多级 / 非 2D 仍拒（线性排布只管单级 2D）
+        tex_t bad = mk_tex(71, 0x64000, NVN_FORMAT_RGBA8, 4, 4, 2, NVN_TEXTURE_FLAGS_LINEAR);
+        const uint64_t ub = un_cnt("read_texels");
+        sent_fill(dst, sizeof dst); nvn_be_read_texels(&bad, 0, 0, &px, dst, 12, 24);
+        CHECK(all_sent(dst, sizeof dst) && un_cnt("read_texels") == ub + 1);
     }
     nvn_be_read_texels_linear_gpu(0);
     nvn_be_tex_release(&one); nvn_be_tex_release(&array);
