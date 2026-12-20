@@ -431,12 +431,23 @@ else:
         shutil.move(os.path.join(mv1, 'x.nup'), os.path.join(mv2, 'x.nup')); shutil.rmtree(mv1)
         r2 = subprocess.run([PY, NUP, os.path.join(mv2, 'x.nup'), dmv], capture_output=True, text=True, env=env)
         cols = {l.split('\t')[2] for p in mts for l in open(os.path.join(dmv, p), encoding='utf-8') if l.strip()}
-        chk('⑪ 容器挪了位置再展开：复用、清单指回新位置、清单修改时间不变',
+        chk('⑪ 容器挪了位置再展开：复用、清单指导出目录里的容器硬链接、清单修改时间不变',
             (r1.returncode, r2.returncode, 'NUP 没变' in r2.stdout, cols, {p: os.stat(os.path.join(dmv, p)).st_mtime_ns for p in mts}),
-            (0, 0, True, {os.path.join(os.path.abspath(mv2), 'x.nup')}, mts))
+            (0, 0, True, {os.path.join(os.path.abspath(dmv), '.nup_source', 'x.nup')}, mts))
         xmv = os.path.join(t, 'extract-mv')
         r3 = subprocess.run([PY, DUMP, dmv, xmv], capture_output=True, text=True, env=dict(env, S2A_NX_UNPACK=NXU))
         chk('⑪ 容器挪了位置：整理成解包目录建出镜像', (r3.returncode, os.path.isfile(os.path.join(xmv, 'romfs.std'))), (0, True))
+        # 12-19：出包机收单即删 work/<单号>.in，两单之间清单不能指着已删的原件。展开后把容器删掉（不再展开、不复用）→
+        #   清单指的是导出目录里的硬链接，整理成解包目录照样建出镜像；硬链接不是游戏文件，不进解包目录。负对照：改前清单指原件，报「找不到源文件」
+        jd = os.path.join(t, 'job3'); os.makedirs(jd); shutil.copyfile(src, os.path.join(jd, 'y.nup'))
+        dgone = os.path.join(t, 'dump-gone')
+        r4 = subprocess.run([PY, NUP, os.path.join(jd, 'y.nup'), dgone], capture_output=True, text=True, env=env)
+        shutil.rmtree(jd)
+        xg = os.path.join(t, 'extract-gone')
+        r5 = subprocess.run([PY, DUMP, dgone, xg], capture_output=True, text=True, env=dict(env, S2A_NX_UNPACK=NXU))
+        chk('⑪ 展开后原件删了：整理成解包目录照样建出镜像、硬链接没进解包目录',
+            (r4.returncode, r5.returncode, os.path.isfile(os.path.join(xg, 'romfs.std')), [p for p in tree(xg, '.') if 'nup' in p]),
+            (0, 0, True, []))
         # 容器里更新的 romfs 文件 a.bin（原样存，内容 upd-a）坏一个字节：镜像形态照常出（维护者 11-17）
         bad_src = os.path.join(t, 'bad-img.nup')
         body = bytearray(rd(src))
