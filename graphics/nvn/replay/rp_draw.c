@@ -5061,10 +5061,19 @@ static const char *image_view_format(uint32_t have, uint8_t dtt, uint8_t dcls, u
     if (!dtt) return NULL;
     nvn_fmt_info fi;
     if (!nvn_fmt_info_of(have, &fi) || fi.bw != 1 || fi.bh != 1 || fi.depth || fi.stencil) return NULL;   // 压缩 / 深度模板：存储能力检查照旧拦
+    // 宿主存储是展开后的格式（RGB8 → RGBA8、RGB16_UI2F → RGBA32F …，见 nvn_fmt_info.expand 与后端 nvn_vk_tex_format）：
+    //   视图字节数 / 数值类必须按展开后的存储算，视图格式也取展开目标；否则 3/6/12 字节源格式会落进 class_no_view，
+    //   按声明格式选视图时还会与展开后的字节数误报 size_mismatch（#2732）。
+    uint32_t base = have;
+    if (fi.expand) {
+        base = fi.expand;
+        if (!nvn_fmt_info_of(base, &fi)) return NULL;
+    }
+    *want = base;
     if (difmt) {
         uint32_t f = difmt < sizeof k_spv_img_nvn ? k_spv_img_nvn[difmt] : 0; nvn_fmt_info di;
         if (!f || !nvn_fmt_info_of(f, &di)) return "compute_image_decl_format_unmapped";
-        if (f == have) return NULL;
+        if (f == base) return NULL;
         if (di.bytes != fi.bytes) return "compute_image_decl_format_size_mismatch";
         *want = f; return NULL;
     }
