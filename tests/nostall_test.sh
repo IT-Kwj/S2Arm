@@ -255,6 +255,11 @@ try:
 finally: os.environ['S2A_NOSTALL_POLL'] = '0.5'; del os.environ['S2A_PROGRESS']
 ck(f'⑮e 换页空转（窗口 600、每 30 秒看、跑 30 分钟，假时钟）：CPU / 读盘一直涨、进度停在 146/147 → rc={rc}（124）、假时刻 {p.term_at} 发 TERM（630）、红行停在「抽取·S2Arm 146/147」',
    rc == 124 and p.term_at == 630.0 and '停在「抽取·S2Arm 146/147」' in err)
+# ⑮f 计满之后的收尾不按进度判：第 1 格报一行「x 9/9」（计满）之后一直忙、没新行，窗口 2 秒、跑 10 秒 → 进度判据不管它（< 产出上限 12 秒），不停、rc=0
+os.environ['S2A_PROGRESS'] = prog15
+try: rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 10.0, work=lambda k: k == 1 and own_line(9, 9), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
+finally: del os.environ['S2A_PROGRESS']
+ck(f'⑮f 计满后收尾、一直忙、10 秒没新行（假时钟）→ rc={rc}（0）、发停时刻 {p.term_at}（None）', rc == 0 and p.term_at is None)
 # ⑮c 转抄只抄整行：写到一半的行（没有换行）不抄，补完换行后下一次才抄；调用方文件不出现半行
 R = os.path.join(T, 'r15'); os.mkdir(R); o15, u15 = os.path.join(R, 'own'), os.path.join(R, 'up'); open(o15, 'w').close(); open(u15, 'w').close()
 rl = N.Relay(o15, u15)

@@ -20,9 +20,9 @@
 #   出包进度另算（12-19 #3323：鸿蒙 Pura X 抽取一个 13.6 GB 的文件在换页里转了半小时以上，CPU / 读盘一直在涨，600 秒那道永远不判，
 #     只剩 3600 秒产出上限，玩家等不到就只看到「卡住不报错」）：进度行（tools/progress.py / progress.sh）只在计数前进时才写，是「在前进」的直接证据。
 #     本命令一律拿一份自己的进度文件（子进程的 S2A_PROGRESS 指向它），每 RELAY 秒把新写的整行转抄进调用方的进度文件（界面照常看得到）。
-#     命令写过进度行（说明它按协议报进度）之后，连续 <无进展秒> 它自己的进度一行都没新写，就不管 CPU / 读盘 / 编译子进程，判卡死，
+#     命令最后一行进度的计数还没满（已完成 < 总数，它说过后面还有）时，连续 <无进展秒> 它自己的进度一行都没新写，就不管 CPU / 读盘 / 编译子进程，判卡死，
 #     红行写明最后一行停在哪（阶段、第几个 / 共几个）。只认自己那份：调用方的进度文件同一作业里别的步骤（并行的另一路抽取）也在写，混在一起会互相遮掩。
-#     从没写过进度行的命令照旧（②③④ + 产出上限）
+#     从没写过进度行、或最后一行已计满（之后的收尾多长没有协议可依）的命令照旧（②③④ + 产出上限）
 #   判挂死：打一行「【红】无进展看门狗：…」到标准错误、TERM 整棵树、10 秒后 KILL，退出 124（同 timeout，调用方按超时归类）。
 #   停之前先给树里每个进程抓 1 秒原生调用栈（/usr/bin/sample，各进程同时抓；Linux 没有 sample，记 /proc/<pid>/stack 内核栈 + 状态行），写进第一个被盯目录下的 nostall_stacks.<命令进程号>.log，红行写明路径
 #   （11-02 无主之地3 S2Arm 抽取 600 秒无进展被停、CPU 停在 17.2 秒，只剩一行红：看不出是哪个进程停在管道读、信号量还是锁上；
@@ -266,6 +266,10 @@ class Relay:
                 if left <= 1e-9: raise
                 continue
             self.pump(); return rc
+    def pending(self):   # 最后一行的计数还没满（已完成 < 总数）：命令说过「后面还有」。计满之后的收尾（写产物、合并）多长没有协议可依，退回原口径
+        f = (self.last or '').split('\t')
+        try: return len(f) >= 4 and int(f[2]) < int(f[3])
+        except ValueError: return False
     def where(self):   # 最后一行「时刻 阶段 已完成 总数」→「阶段 已完成/总数」
         f = (self.last or '').split('\t')
         return f'{f[1]} {f[2]}/{f[3]}' if len(f) >= 4 else (self.last or '?')
@@ -317,7 +321,7 @@ def main():
         if out: since_out = now
         if moved: since = now
         if out: early_due = True
-        elif early_due and early_n < EARLY_MAX and now - since_out >= limit and now - since < limit and not (relay.last and now - since_prog >= limit):   # 进度判卡死那一刻直接停（停前照样抓栈），不先打黄
+        elif early_due and early_n < EARLY_MAX and now - since_out >= limit and now - since < limit and not (relay.pending() and now - since_prog >= limit):   # 进度判卡死那一刻直接停（停前照样抓栈），不先打黄
             # 先抓栈不停（12-16 D-N2YW：Mac 出包收尾一小时没产出，看门狗 3600 秒才停；玩家中途取消 / 退出时走不到停树那一步，一份栈都没有，定不了因）：
             #   产出连续 <无进展秒>（出包链 600 = 10 分钟）没前进就先抓一次各进程调用栈，进程照跑；产出再前进算新一段，下一段停顿再抓，一次运行至多 EARLY_MAX 份。
             #   文件名 nostall_stacks.<号>.slow<n>.log 同停树那份的样式：出库失败 / 取消收尾（direct_lib keep_failed_logs）照样挪进 .failed/、诊断包收
@@ -327,7 +331,7 @@ def main():
             print(f'【黄】无进展看门狗：{" ".join(cmd)[:160]} 产出 {now - since_out:.0f} 秒没前进（进程在忙，先不停）：'
                   + (f'已抓各进程调用栈 {got}' if got else '调用栈没抓成（没有可写的被盯目录或平台不支持）'), file=sys.stderr, flush=True)
             continue
-        if relay.last and now - since_prog >= limit:
+        if relay.pending() and now - since_prog >= limit:
             print(f'【红】无进展看门狗：{" ".join(cmd)[:160]} 出包进度 {now - since_prog:.0f} 秒没前进（上限 {limit:.0f} 秒），停在「{relay.where()}」；'
                   f'进程还在忙（CPU {c:.1f} 秒、编译子进程 {", ".join(comp) or "无"}）不算进展，判卡死、停掉', file=sys.stderr, flush=True)
         elif now - since >= limit:
