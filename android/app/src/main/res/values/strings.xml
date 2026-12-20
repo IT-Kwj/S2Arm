@@ -450,6 +450,14 @@
     <string name="settings_game_section">Game settings</string>
     <string name="controllers_title">Controllers</string>
     <string name="controllers_none">No controllers connected</string>
+    <string name="assign_menu">Assign Players…</string>
+    <string name="assign_title">Assign Players</string>
+    <string name="assign_hint">Starting with P1, press any button on each player’s controller in turn. Controllers you don’t assign stay connected but don’t get a player.</string>
+    <string name="assign_waiting">Press any button on a controller</string>
+    <string name="assign_restart">Start Over</string>
+    <string name="assign_automatic">Back to Automatic (connection order)</string>
+    <string name="assign_save_failed">Couldn’t save the assignment. Please try again.</string>
+    <string name="assign_ok">OK</string>
     <!-- 首次进入游戏库的引导（FirstRunGuide，同 iOS S2ArmGuideView 三页） -->
     <string name="guide_kicker_settings">Settings</string>
     <string name="guide_kicker_cheats">Cheats</string>

@@ -418,6 +418,14 @@
     <string name="settings_game_section">Ajustes del juego</string>
     <string name="controllers_title">Mandos</string>
     <string name="controllers_none">Sin mandos conectados</string>
+    <string name="assign_menu">Asignar jugadores…</string>
+    <string name="assign_title">Asignar jugadores</string>
+    <string name="assign_hint">Empezando por P1, pulsa cualquier botón en el mando de cada jugador por turnos. Los mandos que no asignes siguen conectados, pero no tendrán jugador.</string>
+    <string name="assign_waiting">Pulsa cualquier botón de un mando</string>
+    <string name="assign_restart">Volver a empezar</string>
+    <string name="assign_automatic">Volver a automático (orden de conexión)</string>
+    <string name="assign_save_failed">No se pudo guardar la asignación. Inténtalo de nuevo.</string>
+    <string name="assign_ok">Aceptar</string>
     <string name="import_game_running">%1$s se está ejecutando ahora. Sal del juego y vuelve aquí; se importará automáticamente.</string>
     <string name="import_version_mismatch">%1$s: el .s2arm y el .img se exportaron desde versiones distintas de este juego (juego base o actualización distintos). Usa un par exportado desde la misma versión.</string>
     <string name="library_image_missing_title">Faltan datos del juego</string>

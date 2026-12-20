@@ -22,6 +22,16 @@ final class PadSlots {
         return slot;
     }
     void remove(int id) { int slot = find(id); if (slot != NONE) device[slot] = NONE; }
+    /** A controller assigned to an explicit player slot (manual assignment, PadOrder). */
+    void bind(int slot, int id) {
+        if (slot < 0 || slot >= MAX || id == NONE) return;
+        int old = find(id);
+        if (old != NONE && old != slot) device[old] = NONE;
+        if (device[slot] != NONE && device[slot] != id) device[slot] = NONE;
+        device[slot] = id;
+    }
+    int at(int slot) { return slot >= 0 && slot < MAX ? device[slot] : NONE; }
+    void clear() { java.util.Arrays.fill(device, NONE); }
     /** Bit mask of occupied slots. */
     int occupied() {
         int mask = 0;

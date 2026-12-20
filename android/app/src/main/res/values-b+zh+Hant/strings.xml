@@ -418,6 +418,14 @@
     <string name="settings_game_section">遊戲設定</string>
     <string name="controllers_title">手把</string>
     <string name="controllers_none">未連線手把</string>
+    <string name="assign_menu">分配玩家…</string>
+    <string name="assign_title">分配玩家</string>
+    <string name="assign_hint">從 P1 開始，依次在每位玩家的手把上按任意鍵。沒登記的手把連著也不會成為玩家。</string>
+    <string name="assign_waiting">在手把上按任意鍵</string>
+    <string name="assign_restart">重新開始</string>
+    <string name="assign_automatic">恢復自動（依連接順序）</string>
+    <string name="assign_save_failed">沒能儲存分配結果，請再試一次。</string>
+    <string name="assign_ok">好</string>
     <string name="import_game_running">%1$s 正在執行，結束遊戲回到這裡會自動匯入。</string>
     <string name="import_version_mismatch">%1$s：.s2arm 和 .img 是這款遊戲不同版本匯出的（本體或更新不同），請用同一版本匯出的一對。</string>
     <string name="library_image_missing_title">需要遊戲資料</string>
