@@ -81,6 +81,15 @@ int main(void) {
     struct isig_slot fallback = {0};
     CHECK(isig_slot_open(&fallback) && skipped == 1 && chosen == 0 && fallback.flags == (visible | coherent));
     CHECK(calls == 193 && invalidations == 65 && g_isig.reported == 193);
+    // 缩略链每级尺寸要等于 Vulkan 的 mip 尺寸 max(1, d0 >> l)（期望按规范手写）：1600x900 的源第 0 级 800x450，
+    //   往下 400x225、200x112、100x56、50x28，到两边 ≤ 64 共 5 级。原先对半向上取整得 113 / 57 / 29，缩放拷贝与拷回越界（#3323）
+    {
+        static const uint32_t want_w[5] = {800, 400, 200, 100, 50}, want_h[5] = {450, 225, 112, 56, 28};
+        CHECK(isig_levels(800, 450) == 5);
+        uint32_t x = 800, y = 450;
+        for (int l = 1; l < 5; l++) { x = isig_half(x); y = isig_half(y); CHECK(x == want_w[l] && y == want_h[l]); }
+        CHECK(isig_half(1) == 1 && isig_half(3) == 1 && isig_levels(64, 64) == 1 && isig_levels(65, 1) == 2);
+    }
     printf("idle-sig 192 hashes + invalidate failure, calls=%u invalidations=%u errors=%u\n",calls,invalidations,bad);
     return bad != 0;
 }
