@@ -1406,6 +1406,60 @@ static void t11b_clear_att_image_outside(const char *dir) {
     nvn_gpu_buf_release(vb, NULL, NULL); nvn_gpu_buf_release(rb, NULL, NULL); nvn_gpu_buf_release(rbd, NULL, NULL);
 }
 
+// 宿主尺寸（host_w/h，#2919）：逻辑 64x48、存储 40x30 的 RGBA8 贴图；info 报存储尺寸，外清后按 40x30 读回全红。
+// 负对照：多重采样 / 多级 / 非 2D 带 host_w/h 必须 UNSUPPORTED，不静默按逻辑尺寸建。
+static void t_host_size_storage(void) {
+    nvn_gpu_err e = {0};
+    nvn_gpu_tex_desc td;
+    memset(&td, 0, sizeof td);
+    td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA8;
+    td.d.width = 64; td.d.height = 48; td.d.depth = 1; td.d.levels = 1;
+    td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
+    td.host_w = 40; td.host_h = 30;
+    nvn_gpu_tex t = NULL;
+    nvn_gpu_rc r = nvn_gpu_tex_create(&td, &t, &e);
+    CHECK(OK(r) && t, "host_w/h 建图：%d %s", r.code, e.why);
+    if (t) {
+        nvn_gpu_tex_info info; memset(&info, 0, sizeof info);
+        nvn_gpu_tex_info_get(t, &info);
+        CHECK(info.w == 40 && info.h == 30, "host_w/h 实际存储尺寸应为 40x30，实为 %ux%u", info.w, info.h);
+        nvn_gpu_view v = make_view(t);
+        nvn_gpu_buf rb = make_buf(40 * 30 * 4, NVN_GPU_MEM_SHARED, NULL);
+        nvn_gpu_cmd c = begin_cmd();
+        const float red[4] = {1, 0, 0, 1};
+        CHECK(nvn_gpu_clear_att_image_ok(v, 0), "host_w/h 视图应可外清");
+        nvn_gpu_clear_att_begin(c);
+        nvn_gpu_clear_att_image(c, v, 0, red, 0, 0);
+        nvn_gpu_clear_att_end(c);
+        nvn_gpu_copy_tex_buf(c, t, 0, 0, NULL, rb, 0, 40 * 4, 40 * 30 * 4);
+        e = (nvn_gpu_err){0};
+        r = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
+        CHECK(OK(r), "host_w/h commit：%d %s", r.code, e.why);
+        r = nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e);
+        CHECK(OK(r), "host_w/h wait：%d %s", r.code, e.why);
+        const uint8_t *px = buf_cpu(rb);
+        CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255, "host_w/h 首像素读回 %02x%02x%02x%02x", px[0], px[1], px[2], px[3]);
+        const uint8_t *last = px + (40 * 30 - 1) * 4;
+        CHECK(last[0] == 255 && last[1] == 0 && last[2] == 0 && last[3] == 255, "host_w/h 末像素读回 %02x%02x%02x%02x", last[0], last[1], last[2], last[3]);
+        nvn_gpu_view_release(v); nvn_gpu_buf_release(rb, NULL, NULL);
+        nvn_gpu_tex_release(t);
+    }
+    static const struct { int target, depth, levels, samples; const char *what; } bad[] = {
+        {NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 1, 1, 4, "多重采样"},
+        {NVN_TEXTURE_TARGET_2D, 1, 2, 0, "多级"},
+        {NVN_TEXTURE_TARGET_3D, 2, 1, 0, "3D"},
+    };
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        nvn_gpu_tex_desc bd; memset(&bd, 0, sizeof bd);
+        bd.d.target = bad[i].target; bd.d.format = NVN_FORMAT_RGBA8;
+        bd.d.width = 64; bd.d.height = 48; bd.d.depth = bad[i].depth; bd.d.levels = bad[i].levels; bd.d.samples = bad[i].samples;
+        bd.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED; bd.host_w = 40; bd.host_h = 30;
+        nvn_gpu_tex bad_tex = NULL; nvn_gpu_err be = {0};
+        r = nvn_gpu_tex_create(&bd, &bad_tex, &be);
+        CHECK(r.code == NVN_GPU_E_UNSUPPORTED && !bad_tex, "host_w/h 负对照（%s）应 UNSUPPORTED：%d %s", bad[i].what, r.code, be.why);
+    }
+}
+
 // 等待语义：从没提交过的值 E_ARG；纯查询不产生副作用。
 static void t07_wait_args(void) {
     nvn_gpu_err e;
@@ -13340,6 +13394,15 @@ int main(int argc, char **argv) {
         printf("CLEAR_ATT failures=%d\n", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc > 2 && !strcmp(argv[2], "--host-size-only")) {
+        if (!open_backend()) return 1;
+        t_host_size_storage();
+        nvn_gpu_err ce = {0};
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "host_w/h close：%s", ce.why);
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("HOST_SIZE failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "--sampler-minmax-only")) {
         if (!open_backend()) return 1;
         c976r_reduction(argv[1]);
@@ -13424,6 +13487,10 @@ int main(int argc, char **argv) {
     t09_release_only();
     t11_clear_color();
     t11b_clear_att_image_outside(argv[1]);
+    // 单独一个会话跑 host_w/h：围栏号从 1 起（不能插在 t11b 的 2 和 t12 的 3 之间）
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "host_w/h 前 close：%d %s", e.rc.code, e.why);
+    if (!open_backend()) return 1;
+    t_host_size_storage();
     t12_upload_copy_tex();
     t13_clear_depth();
     t14_textured_triangle(argv[1]);

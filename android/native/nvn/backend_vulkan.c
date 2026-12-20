@@ -14624,7 +14624,6 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
     *out = NULL;
     if (!d) return fail(err, NVN_GPU_E_ARG, "描述为空");
-    if (d->host_w || d->host_h) return fail(err, NVN_GPU_E_UNSUPPORTED, "宽屏宿主尺寸（host_w/h）：本段未实现");
     uint32_t target = (uint32_t)d->d.target;
     uint32_t depth = d->d.depth ? (uint32_t)d->d.depth : 1;
     uint32_t layers = 1;
@@ -14675,8 +14674,15 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     uint32_t levels = d->d.levels ? (uint32_t)d->d.levels : 1;
     uint32_t samples = d->d.samples > 1 ? (uint32_t)d->d.samples : 1;
     if (bc_decoded && samples != 1) return fail(err, NVN_GPU_E_UNSUPPORTED, "BC 计算解码不支持多重采样");
+    // host_w/h（内部分辨率 / 宽屏存储）：游戏仍按 d.width × d.height 工作，宿主实际存储按 host_w × host_h 建。
+    // 只接 2D、单级、单采样、非 BC 的存储（回放 rp_rscale.inc 的换存储正是这个形状）；其余形状如实拒绝，不静默按逻辑尺寸建。
+    const int host_sized = d->host_w || d->host_h;
+    if (host_sized && (target != NVN_TEXTURE_TARGET_2D || levels != 1 || samples != 1 || bc_decoded))
+        return fail(err, NVN_GPU_E_UNSUPPORTED, "宿主尺寸（host_w/h）：只支持 2D 单级单采样非 BC 贴图（目标 %u，级 %u，采样 %u）", target, levels, samples);
+    const uint32_t storage_w = d->host_w ? d->host_w : d->d.width;
+    const uint32_t storage_h = d->host_h ? d->host_h : d->d.height;
     const int cube_candidate = target == NVN_TEXTURE_TARGET_2D_ARRAY && layers >= 6 &&
-                               d->d.width == d->d.height && samples == 1;
+                               storage_w == storage_h && samples == 1;
 
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (d->usage & NVN_GPU_TEX_SAMPLED) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -14688,7 +14694,7 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     //   1 = 只对 ≤ 256×256 的（小地图底图 192×192），2 = 所有 RGB10A2 颜色目标。抓帧回放画得对、实机全零，查是不是压缩格式下的驱动问题。
     {   static int rts = -1; if (rts < 0) rts = nvn_plat_flag("nvk_rt_storage", 0);
         if (rts && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT) && samples == 1 &&
-            (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32) && (rts >= 2 || (d->d.width <= 256 && d->d.height <= 256))) {
+            (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32) && (rts >= 2 || (storage_w <= 256 && storage_h <= 256))) {
             VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g.phys, fmt, &fp);
             if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
@@ -14727,7 +14733,7 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         VkImageFormatProperties ip = {0};
         VkImageCreateFlags flags = iflags | mut_flag;
         if (vkGetPhysicalDeviceImageFormatProperties(g.phys, fmt, itype, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip) != VK_SUCCESS ||
-            (uint32_t)d->d.width > ip.maxExtent.width || (uint32_t)d->d.height > ip.maxExtent.height || layers > ip.maxArrayLayers)
+            storage_w > ip.maxExtent.width || storage_h > ip.maxExtent.height || layers > ip.maxArrayLayers)
             return fail(err, NVN_GPU_E_UNSUPPORTED, "设备不支持该格式/usage 的 %u 重采样贴图", samples);
         if (!(ip.sampleCounts & samples)) {
             uint32_t actual = samples <= 16 ? msaa_pick(samples, ip.sampleCounts) : 0;
@@ -14752,7 +14758,7 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         VkImageFormatProperties ip = {0};
         VkImageCreateFlags flags = iflags | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | mut_flag;
         if (vkGetPhysicalDeviceImageFormatProperties(g.phys, fmt, itype, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip) == VK_SUCCESS &&
-            layers <= ip.maxArrayLayers && (uint32_t)d->d.width <= ip.maxExtent.width && levels <= ip.maxMipLevels) {
+            layers <= ip.maxArrayLayers && storage_w <= ip.maxExtent.width && levels <= ip.maxMipLevels) {
             iflags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT; cube_compat = 1;
         }
     }
@@ -14766,8 +14772,8 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     t->original_usage = d->usage;
     t->aspect = fmt_aspect(fmt);
     t->original_desc = d->d;
-    t->w = d->d.width;
-    t->h = d->d.height;
+    t->w = storage_w;
+    t->h = storage_h;
     t->levels = levels;
     t->layers = layers;
     t->depth = depth;
@@ -14802,7 +14808,7 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.imageType = itype;
     ci.format = fmt;
-    ci.extent = (VkExtent3D){d->d.width, d->d.height, itype == VK_IMAGE_TYPE_3D ? depth : 1};
+    ci.extent = (VkExtent3D){storage_w, storage_h, itype == VK_IMAGE_TYPE_3D ? depth : 1};
     ci.mipLevels = levels;
     ci.arrayLayers = layers;
     ci.flags = iflags;
@@ -14832,8 +14838,8 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     tkey.fmt = (uint32_t)fmt;
     tkey.sample_fmt = (uint32_t)sample_fmt;
     tkey.vtype = (uint32_t)vtype;
-    tkey.w = d->d.width;
-    tkey.h = d->d.height;
+    tkey.w = storage_w;
+    tkey.h = storage_h;
     tkey.d = itype == VK_IMAGE_TYPE_3D ? depth : 1u;
     tkey.levels = levels;
     tkey.layers = layers;
@@ -14866,7 +14872,7 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     const uint64_t tip_t0 = g_tip_on ? now_ns() : 0;   // 独立于 tc_t0 / nvk_hitch_log，确保排序使用真实建图耗时
     if (vkCreateImage(g.d, &ci, NULL, &t->image) != VK_SUCCESS) {
         free(t);
-        return fail(err, NVN_GPU_E_UNSUPPORTED, "vkCreateImage 拒绝（格式 0x%x / usage 0x%x / %ux%u）", d->d.format, usage, d->d.width, d->d.height);
+        return fail(err, NVN_GPU_E_UNSUPPORTED, "vkCreateImage 拒绝（格式 0x%x / usage 0x%x / %ux%u）", d->d.format, usage, storage_w, storage_h);
     }
     LIFE_ADD(0);
     VkMemoryDedicatedRequirements dedicated_req = {
@@ -14939,14 +14945,14 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         vkDestroyImage(g.d, t->image, NULL);
         tex_release_memory(g.d, t, 0, 0);
         free(t);
-        return fail(err, NVN_GPU_E_OOM, "贴图显存分配失败（%ux%u，%u 级）", d->d.width, d->d.height, levels);
+        return fail(err, NVN_GPU_E_OOM, "贴图显存分配失败（%ux%u，%u 级）", storage_w, storage_h, levels);
     }
     if (ma_new && req.size >= MA_BIG) {   // 大块贴图：补一行形状（同一秒内的限速跟 memacct big 共用）
         char b[200]; b[0] = 0;
         pthread_mutex_lock(&g_ma_mu);
         if (ma_big_ok_locked())
             snprintf(b, sizeof b, "memacct big tex: %.1f MiB %ux%ux%u 层 %u 级 %u 格式 %#x vk %d 目标 %d bcdec %d 采样 %u",
-                     (double)req.size / 1048576.0, d->d.width, d->d.height, d->d.depth, layers, levels, d->d.format, (int)fmt,
+                     (double)req.size / 1048576.0, storage_w, storage_h, d->d.depth, layers, levels, d->d.format, (int)fmt,
                      (int)d->d.target, bc_decoded, samples);
         pthread_mutex_unlock(&g_ma_mu);
         if (b[0]) nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", b);
@@ -14985,10 +14991,10 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
 publish_tex:
     {   // 显存账的贴图分桶：建图成功、进全局表之前登记（别的线程还看不到这张图）；现建与从 tip 池领来的都在这里登记，destroy_tex_locked 按对象出账
         mt_key k; memset(&k, 0, sizeof k);
-        k.vkfmt = (int32_t)fmt; k.nvnfmt = (uint32_t)d->d.format; k.w = d->d.width; k.h = d->d.height;
+        k.vkfmt = (int32_t)fmt; k.nvnfmt = (uint32_t)d->d.format; k.w = storage_w; k.h = storage_h;
         k.d = itype == VK_IMAGE_TYPE_3D ? depth : layers; k.levels = levels; k.samples = samples; k.usage = d->usage; k.flags = ci.flags;
         k.reason = (uint8_t)mt_reason(bc_decoded, d->usage);
-        uint64_t theo = mt_theo_bytes((uint32_t)d->d.format, fmt, bc_decoded, d->d.width, d->d.height, itype == VK_IMAGE_TYPE_3D ? depth : 1,
+        uint64_t theo = mt_theo_bytes((uint32_t)d->d.format, fmt, bc_decoded, storage_w, storage_h, itype == VK_IMAGE_TYPE_3D ? depth : 1,
                                       layers, levels, samples);
         t->ma_bkt = ma_tex_add(&k, t->mem_size, ma_req, theo, fmt); t->ma_on = 1;
     }
