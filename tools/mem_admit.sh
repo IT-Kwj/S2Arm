@@ -40,7 +40,7 @@ MA_CHILD=; MA_USE=; MA_TK=; MA_WHY=; MA_SRC=
 # 排队原因交给出包心跳（审计 #1534 P1-110）：调用方给了出包进度文件 S2A_PROGRESS（一键出包 / 启动器，tools/progress.sh）时，排队期间把最新一条【排队】行
 #   写进 <进度文件>.wait（「进程号<TAB>排队行」），放行 / 不起时删掉；pack/oneclick/oneclick.sh 的心跳读它（进程不在了的不认）。
 #   排队行原先只进 admit.log 与本阶段日志（如刷新里的 direct.out），心跳只看刷新日志末行，等内存准入时只打「刷新进行中」
-MA_WAITF=${S2A_PROGRESS:+${S2A_PROGRESS}.wait}
+MA_WAITF=${S2A_PROGRESS_WAIT:-${S2A_PROGRESS:+${S2A_PROGRESS}.wait}}   # 无进展看门狗（tools/nostall.py）给子进程换了自己的进度文件，排队行照旧写到调用方那份旁边：它经 S2A_PROGRESS_WAIT 传下来
 _ma_wait_note() { [ -n "$MA_WAITF" ] || return 0; printf '%s\t%s\n' "$MA_ME" "$1" > "$MA_WAITF.$MA_ME" 2> /dev/null && mv -f "$MA_WAITF.$MA_ME" "$MA_WAITF" 2> /dev/null; return 0; }
 _ma_wait_clear() { [ -n "$MA_WAITF" ] && [ -f "$MA_WAITF" ] && [ "$(cut -f1 "$MA_WAITF" 2> /dev/null)" = "${MA_ME:-}" ] && rm -f "$MA_WAITF"; return 0; }
 # shellcheck source=plock.sh
