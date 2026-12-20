@@ -187,7 +187,7 @@ def _shared_put(kdir, ent):
 
 
 @contextlib.contextmanager
-def mutant_dir(name):
+def fixed_src_dir(name):
     """变异源文件放的固定目录（12-20 门禁提速），代替 tempfile.TemporaryDirectory。
     编译缓存（ccache）的键含源文件路径：临时目录名每次随机，同一份变异源文件每轮都算新的，次次真编
     （runtime 门禁同一棵树连跑两轮，第二轮 53 次没命中全是临时目录里的变异源文件）。

@@ -9,7 +9,7 @@ import subprocess
 from rp_rec_mutation_test import CORE, FLAGS, REPO, WEAK
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-import cc_cache  # noqa: E402  变异源文件固定目录（cc_cache.mutant_dir：编译缓存的键含源文件路径，临时目录次次不命中）
+import cc_cache  # noqa: E402  变异源文件固定目录（cc_cache.fixed_src_dir：编译缓存的键含源文件路径，临时目录次次不命中）
 
 RES = "graphics/nvn/replay/rp_res.c"
 TESTS = Path("graphics/nvn/tests")
@@ -60,7 +60,7 @@ def main():
         args.emit_probe.write_text(code + "\n" + probe)
         return
 
-    with cc_cache.mutant_dir('res_tls') as temp:
+    with cc_cache.fixed_src_dir('res_tls') as temp:
         work = Path(temp)
         others = [TESTS / "t_res_tls.c", TESTS / "nvn_clear_view_unused.c", *(f for f in CORE if f != RES)]
         objs = []

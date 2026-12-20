@@ -9,7 +9,7 @@ root = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / 'tools'))
 import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 _mut = contextlib.ExitStack(); atexit.register(_mut.close)
-out = Path(_mut.enter_context(cc_cache.mutant_dir('tex-bl-dirty')))   # 固定目录：编译缓存的键含源文件路径（cc_cache.mutant_dir）
+out = Path(_mut.enter_context(cc_cache.fixed_src_dir('tex-bl-dirty')))   # 固定目录：编译缓存的键含源文件路径（cc_cache.fixed_src_dir）
 base = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
         *('graphics/nvn/replay/' + x for x in ('rp_exec.c', 'rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_entry.c', 'rp_buf.c', 'rp_pass.c', 'rp_present.c', 'rp_draw.c', 'nvn_unimpl.c')),
         'graphics/nvn/gfx/nvn/nvn_tex.c']

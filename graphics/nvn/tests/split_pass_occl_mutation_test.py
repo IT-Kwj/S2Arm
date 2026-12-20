@@ -60,7 +60,7 @@ def main(compiler):
         ("mid_done 不写 oc", mut_drop_mid_oc(source), must_fail),
         ("seg_cut 不推 g_occ_base", mut_skip_occ_base(source), must_fail),
     )
-    with cc_cache.mutant_dir('split-pass-occl') as directory:
+    with cc_cache.fixed_src_dir('split-pass-occl') as directory:
         work = pathlib.Path(directory)
         for i, (name, mutant, required) in enumerate(cases):
             src = work / f"rp_exec_{i}.c"

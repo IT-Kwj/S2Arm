@@ -84,7 +84,7 @@ def main(compiler):
         ("收局保留池索引", replace_once(source, "&g_alias, &g_alias_pools, &g_cpu_ser", "&g_alias, &g_cpu_ser"),
          {"rp_test_alias_pool_count() == 0"}, {"rp_test_alias_pool_count() == 0"}),
     )
-    with cc_cache.mutant_dir('alias-pool-index') as directory:
+    with cc_cache.fixed_src_dir('alias-pool-index') as directory:
         work = pathlib.Path(directory)
         for i, (name, mutant, required, allowed) in enumerate(cases):
             src = work / f"rp_res_{i}.c"

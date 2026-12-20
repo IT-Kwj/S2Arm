@@ -33,7 +33,7 @@ def build(work: pathlib.Path, source: pathlib.Path, out: pathlib.Path) -> int:
 
 def main() -> int:
     fails = []
-    with cc_cache.mutant_dir('rp_split_mut') as td:
+    with cc_cache.fixed_src_dir('rp_split_mut') as td:
         work = pathlib.Path(td)
         base = work / 'rp_split_base.c'
         shutil.copy(SRC, base)

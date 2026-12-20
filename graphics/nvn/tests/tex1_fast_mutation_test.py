@@ -57,7 +57,7 @@ def build(state_src, out):
 
 def main() -> int:
     base = (REPO / 'graphics/nvn/replay/rp_state.c').read_text(encoding='utf-8')
-    with cc_cache.mutant_dir('tex1_fast_mut') as td:
+    with cc_cache.fixed_src_dir('tex1_fast_mut') as td:
         work = pathlib.Path(td)
         r = build(REPO / 'graphics/nvn/replay/rp_state.c', work / 't_base')
         if r.returncode:

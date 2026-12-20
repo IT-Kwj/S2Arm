@@ -45,7 +45,7 @@ def main(argv):
     compiler = argv[argv.index("--") + 1:]
     if compiler.count(TEST) != 1:
         raise ValueError(f"编译参数应恰含一处 {TEST}")
-    with cc_cache.mutant_dir('pool-scope') as directory:
+    with cc_cache.fixed_src_dir('pool-scope') as directory:
         work = pathlib.Path(directory)
         r = run(compiler, source, work, "base")
         ok = r.returncode == 0 and "【红】" not in r.stdout

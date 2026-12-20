@@ -41,7 +41,7 @@ def build(work: pathlib.Path, exec_src: pathlib.Path, out: pathlib.Path, werror:
 
 def main() -> int:
     fails = []
-    with cc_cache.mutant_dir('rp_prefix_mut') as td:
+    with cc_cache.fixed_src_dir('rp_prefix_mut') as td:
         work = pathlib.Path(td)
         base = work / 'rp_exec_base.c'
         shutil.copy(REPO / 'graphics/nvn/replay/rp_exec.c', base)

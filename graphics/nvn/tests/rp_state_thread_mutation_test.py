@@ -38,7 +38,7 @@ def build(exec_src, out):
 
 def main() -> int:
     fails = []
-    with cc_cache.mutant_dir('rp_state_mut') as td:
+    with cc_cache.fixed_src_dir('rp_state_mut') as td:
         work = pathlib.Path(td)
         base_src = REPO / 'graphics/nvn/replay/rp_exec.c'
         bin_base = work / 't_base'

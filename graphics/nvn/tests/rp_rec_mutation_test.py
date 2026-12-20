@@ -41,7 +41,7 @@ def build(out, target=None, mut_src=None):
 
 def main() -> int:
     fails = []
-    with cc_cache.mutant_dir('rp_rec_mut') as td:
+    with cc_cache.fixed_src_dir('rp_rec_mut') as td:
         work = pathlib.Path(td)
         bin_base = work / 't_base'
         r = build(bin_base)

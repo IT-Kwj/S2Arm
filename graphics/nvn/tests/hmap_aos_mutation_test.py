@@ -73,7 +73,7 @@ def build(work: pathlib.Path, test: pathlib.Path, out: pathlib.Path):
 
 def main() -> int:
     base = HEADER.read_text(encoding='utf-8')
-    with cc_cache.mutant_dir('hmap_aos_mut') as td:
+    with cc_cache.fixed_src_dir('hmap_aos_mut') as td:
         root = pathlib.Path(td)
         (root / 'base').mkdir()
         test = prepare(root / 'base', base)
