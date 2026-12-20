@@ -71,9 +71,18 @@ static int isig_any_pending(void) {
 }
 
 // 源 w×h → 链第 0 级 ceil(w/2)×ceil(h/2)，一直对半到两边都 ≤ 64
+// 链里下一级的边长：同 Vulkan 的 mip 尺寸 max(1, d >> l)，向下取整。原先对半向上取整，奇数边上每级比图多出一行：
+//   1600x900 的源链第 0 级 800x450，第 2 级算成 113 高（图是 112）、第 4 级 29（图是 28），缩放拷贝与拷回都越界（#3323 校验层
+//   VUID-vkCmdBlitImage-srcOffset-00244 / dstOffset-00249、VUID-vkCmdCopyImageToBuffer-imageSubresource-07972）
+static inline uint32_t isig_half(uint32_t x) { return x > 1 ? x / 2 : 1; }
+// 第 0 级 w0 x h0 起，缩到两边都 ≤ ISIG_MAX 要几级
+static uint32_t isig_levels(uint32_t w0, uint32_t h0) {
+    uint32_t levels = 1;
+    for (uint32_t x = w0, y = h0; x > ISIG_MAX || y > ISIG_MAX; levels++) { x = isig_half(x); y = isig_half(y); }
+    return levels;
+}
 static int isig_chain_for(uint32_t w, uint32_t h) {
-    uint32_t w0 = (w + 1) / 2, h0 = (h + 1) / 2, levels = 1;
-    for (uint32_t x = w0, y = h0; x > ISIG_MAX || y > ISIG_MAX; levels++) { x = (x + 1) / 2; y = (y + 1) / 2; }
+    uint32_t w0 = (w + 1) / 2, h0 = (h + 1) / 2, levels = isig_levels(w0, h0);
     if (g_isig.img && g_isig.w == w0 && g_isig.h == h0) return 1;
     if (isig_any_pending()) return 0;   // 旧链可能还在在途的呈现段里用：这帧不录，等它们都完成
     isig_chain_close();
@@ -168,7 +177,7 @@ static struct isig_slot *idle_sig_record(struct nvn_gpu_cmd_s *c, const nvn_gpu_
     vkCmdBlitImage(cb, st->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_isig.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
     for (uint32_t l = 1; l < g_isig.levels; l++) {
         isig_level_barrier(cb, l - 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        sw = dw; sh = dh; dw = (dw + 1) / 2; dh = (dh + 1) / 2;
+        sw = dw; sh = dh; dw = isig_half(dw); dh = isig_half(dh);
         VkImageBlit b2 = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l - 1, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}};
         b2.srcOffsets[1] = (VkOffset3D){(int32_t)sw, (int32_t)sh, 1}; b2.dstOffsets[1] = (VkOffset3D){(int32_t)dw, (int32_t)dh, 1};
         vkCmdBlitImage(cb, g_isig.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_isig.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b2, VK_FILTER_LINEAR);
