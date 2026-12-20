@@ -36,6 +36,7 @@
 文件	runtime/third_party/*	手机用不上	编译源码
 文件	runtime/build.mk	手机用不上	编译入口
 文件	runtime/gate.sh	手机用不上	门禁
+文件	runtime/linux_groups.txt	手机用不上	门禁（Linux 可跑的原生单测组清单）
 文件	runtime/run_mac.sh	手机用不上	Mac 起局
 文件	graphics/build.mk	手机用不上	编译入口
 文件	graphics/gate.sh	手机用不上	门禁

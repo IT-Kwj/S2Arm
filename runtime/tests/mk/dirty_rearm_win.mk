@@ -1,6 +1,6 @@
 # native-test-dirty_rearm_win：冷池自适应前瞻保护窗与三类 mp 分账宿主单测。
 NATIVE_TEST_OWN += dirty_rearm_win
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(S2A_UNAME),Darwin)
 DIRTY_REARM_WIN_LINK = -Wl,-dead_strip -Wl,-exported_symbol,_main $(NVN_REPLAY_WEAK)
 else
 DIRTY_REARM_WIN_LINK = -Wl,--gc-sections

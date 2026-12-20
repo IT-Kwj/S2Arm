@@ -1,6 +1,6 @@
 # native-test-dirty_fast_clear：nvn_dirty_protect_armed 与 resolve_log 整字快清宿主单测。
 NATIVE_TEST_OWN += dirty_fast_clear
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(S2A_UNAME),Darwin)
 DIRTY_FAST_CLEAR_LINK = -Wl,-dead_strip -Wl,-exported_symbol,_main $(NVN_REPLAY_WEAK)
 else
 DIRTY_FAST_CLEAR_LINK = -Wl,--gc-sections

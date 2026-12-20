@@ -1,6 +1,6 @@
 # native-test-nvn_dsnap_slots：本单测的构建规则（runtime/build.mk 末尾按 runtime/tests/mk/*.mk 收进来；新单测只新增一个分片，不改 build.mk）
 NATIVE_TEST_OWN += nvn_dsnap_slots
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(S2A_UNAME),Darwin)
 # 同遍深度采样的快照存储按形状复用（11-13 0400486024DEC000 Mac：两张深度交替采样，快照存储每帧来回重建）
 $(BUILD)/tests/t_nvn_dsnap_slots: graphics/nvn/tests/t_nvn_dsnap_slots.m graphics/nvn/gfx/nvn/nvn_mtl.m $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
 	$(CC) $(CFLAGS) -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \

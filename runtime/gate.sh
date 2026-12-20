@@ -29,6 +29,19 @@ has_file() { [ -f "runtime/tests/t_$1.c" ] || [ -f "runtime/tests/t_$1.m" ] || [
 #   先看文件（便宜），对不上才取一次 make 数据库
 is_target() { [ -n "${MPK:-}" ] || MPK=" $(make -pn 2> /dev/null | grep -oE '^native-test-[a-z_0-9]+' | sed 's/^native-test-//' | sort -u | tr '\n' ' ') "; case $MPK in *" $1 "*) return 0;; esac; return 1; }
 is_key() { has_file "$1" || [ -f "runtime/tests/mk/$1.mk" ] || is_target "$1"; }
+# Mac / Linux 分跑（12-20 门禁提速）：能在 Linux 上跑的组只登记在 runtime/linux_groups.txt 这一份清单里（一行一组，# 起注释），
+#   门禁步表不抄组名：NATIVE_GATE_PART=linux 只跑清单里的组（同 GATE_ONLY，不构建宿主）；NATIVE_GATE_PART=mac 跳过清单里的组（并进 GATE_SKIP，宿主照常构建）。
+#   清单与两边目标是否对得上由 tests/linux_groups_test.sh 核
+LGF=runtime/linux_groups.txt
+lin_groups() { sed 's/#.*//' "$LGF" | tr -s ' \t' '\n' | grep -v '^$'; }
+case ${NATIVE_GATE_PART:-} in
+  '') ;;
+  linux|mac) [ -s "$LGF" ] && [ -n "$(lin_groups)" ] || { echo "原生层：NATIVE_GATE_PART=${NATIVE_GATE_PART} 但 $LGF 没有或是空的 → 红"; exit 1; }
+    if [ "$NATIVE_GATE_PART" = linux ]; then [ -z "${GATE_ONLY:-}" ] || { echo "原生层：NATIVE_GATE_PART=linux 与 GATE_ONLY 不能同时给 → 红"; exit 1; }
+      GATE_ONLY=$(lin_groups | tr '\n' ' ')
+    else GATE_SKIP="${GATE_SKIP:-} $(lin_groups | tr '\n' ' ')"; fi;;
+  *) echo "原生层：NATIVE_GATE_PART=${NATIVE_GATE_PART} 不认识（只认 linux / mac）→ 红"; exit 1;;
+esac
 for k in ${GATE_SKIP:-} ${GATE_ONLY:-}; do is_key "$k" || { echo "原生层：子项键 $k 在 runtime/tests 或 graphics/nvn/tests 下没有对应的 C / Objective-C 单测，make 里也没有 native-test-$k 目标 → 红"; exit 1; }; done
 # 跑一组并判：绿 → G+1；红 → R+1、记「键 原因」进 WHY、把细节行攒进 DET
 G=0; R=0; WHY=; DET=; TM=; BON=0; TC=
@@ -243,9 +256,9 @@ slowest() { printf '%s' "$TM" | sort -rn | head -5 | awk '{printf "%s%s %s 秒",
 # 最慢 5 组单独一行，打在末行之前（末行格式 tools/gate.sh 要解析，不动）
 timing() { ledger; [ -n "$TM" ] && echo "原生层单测最慢 5 组：$(slowest)；宿主构建 ${HB:-0} 秒"; }
 if [ -n "${GATE_ONLY:-}" ]; then
-  n=0; for k in $GATE_ONLY; do n=$((n + 1)); done; run_groups $GATE_ONLY
-  [ $R = 0 ] || { printf '%s' "$DET"; timing; echo "原生层单测${BOT}（只跑 ${GATE_ONLY}）期望 $n 组全绿 → $(summary)"; exit 1; }
-  timing; echo "原生层单测${BOT}（只跑 ${GATE_ONLY}）期望 $n 组全绿 → $(summary)"; exit 0
+  n=0; for k in $GATE_ONLY; do n=$((n + 1)); done; OL="只跑 ${GATE_ONLY}"; [ "${NATIVE_GATE_PART:-}" = linux ] && OL="只跑 $LGF 的 $n 组"; run_groups $GATE_ONLY
+  [ $R = 0 ] || { printf '%s' "$DET"; timing; echo "原生层单测${BOT}（${OL}）期望 $n 组全绿 → $(summary)"; exit 1; }
+  timing; echo "原生层单测${BOT}（${OL}）期望 $n 组全绿 → $(summary)"; exit 0
 fi
 # 宿主构建与单测组并行（11-14 门禁提速：原先先串行编完宿主再开组）：只编宿主、不跑它，组不用它的产物；两边都要的地址护栏库先建好，免得同时写同一个文件
 [ "$(uname -s)" = Darwin ] && make -s "${BUILD:-build}/tests/libs2a_vaguard.dylib" > /dev/null 2>&1
@@ -270,6 +283,6 @@ for f in runtime/tests/t_*.c runtime/tests/t_*.m graphics/nvn/tests/t_*.c; do
   case $SK in *" $k "*) continue;; esac; case $TG in *" $k "*) continue;; esac
   n=$((n + 1)); R=$((R + 1)); WHY="${WHY}、${k} 没有构建目标（有 ${f}，build.mk 没登记 native-test-${k}）"
 done
-ex=; [ -n "${GATE_SKIP:-}" ] && ex="（${GATE_SKIP} 另跑）"; [ -n "${NDS:-}" ] && ex="${ex}（本批只改 C 源，按源文件清单跳过 $(wc -w <<< "$NDS" | tr -d ' ') 组）"
+ex=; [ -n "${GATE_SKIP:-}" ] && ex="（${GATE_SKIP} 另跑）"; [ "${NATIVE_GATE_PART:-}" = mac ] && ex="（$LGF 里 $(lin_groups | wc -l | tr -d ' ') 组在 Linux 另跑）"; [ -n "${NDS:-}" ] && ex="${ex}（本批只改 C 源，按源文件清单跳过 $(wc -w <<< "$NDS" | tr -d ' ') 组）"
 [ $R = 0 ] || { printf '%s' "$DET"; timing; echo "原生层单测${BOT} 期望 $n 组全绿 → $(summary)$ex"; exit 1; }
 timing; echo "原生层：宿主构建成功；单测${BOT} 期望 $n 组全绿 → $(summary)$ex"
