@@ -93,6 +93,16 @@ def loadable_image(objcopy, so_path, out_path):
         return None
 
 
+def strip_failure(objcopy, lso, rso):
+    """加载态比不了的原因：没有 objcopy / 输入不是 ELF（objcopy 当然处理不了，别报成工具问题）/ objcopy 处理失败。"""
+    if not objcopy:
+        return 'llvm-objcopy 不可用（--nm 同目录和 PATH 都没有，也没给 --objcopy）'
+    bad = [side for side, p in (('left', lso), ('right', rso)) if p.read_bytes()[:4] != b'\x7fELF']
+    if bad:
+        return f'输入不是 ELF（{"、".join(bad)} 的 .so 开头不是 \\x7fELF）'
+    return f'llvm-objcopy 处理失败（{objcopy}）'
+
+
 def section_diff(readelf, lso, rso):
     """llvm-readelf -S 逐段比（名字 + 大小），列出是哪几个段不同。"""
     def sections(path):
@@ -177,7 +187,7 @@ def main():
                         diffs.append(f'.so 体积差 {name}: left={ls_} right={rs_}'
                                      f'（Δ{rs_ - ls_:+d}；无法证明加载态一致，判红）')
                     else:
-                        diffs.append(f'无法证明加载态一致 {name}: llvm-objcopy 不可用或处理失败')
+                        diffs.append(f'无法证明加载态一致 {name}: {strip_failure(objcopy, lso, rso)}')
                 elif limg != rimg:
                     ls_, rs_ = so_size_diffs.get(name, (left[name], right[name]))
                     diffs.append(f'.so 加载态内容不符 {name}: left={ls_} right={rs_}'
