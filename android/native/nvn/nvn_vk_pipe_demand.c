@@ -434,7 +434,8 @@ static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
         if (st == NVK_PP_COMPILING) {
             if (urgent && h >= 0 && h < DEM_MAX) {   // 同键还在普通队排队：原地升到优先队（不重复入队）
                 pthread_mutex_lock(&g_q_mu);
-                if (g_jobs[h].used && g_jobs[h].qstate == DEM_Q_NORMAL && q_remove_locked(q, qh, &qn, h)) {
+                // 出队时已在队锁内清 qstate；此后 used 归建管线线程，不得并发读取。
+                if (g_jobs[h].qstate == DEM_Q_NORMAL && q_remove_locked(q, qh, &qn, h)) {
                     q_push_locked(uq, &uqh, &uqn, h);
                     g_jobs[h].qstate = DEM_Q_URGENT;
                     atomic_fetch_add_explicit(&g_urgent_ups, 1, memory_order_relaxed);

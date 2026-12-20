@@ -267,7 +267,7 @@ int  nvn_vk_pipe_demand_kick_urgent(const nvn_gpu_pipe_desc *, const uint8_t[32]
 int  rp_shader_peek(const struct rp_state *, const struct rp_shader_req *, const struct rp_prog **) __attribute__((weak));
 int  rp_shader_peek_fetch(const struct rp_state *, const struct rp_shader_req *, void (*)(void *, const struct rp_prog *), void *) __attribute__((weak));
 void rp_shader_peek_fetch_stats(uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
-int  rp_shader_peek_compute(const struct rp_state *, void (*)(void *, const struct rp_prog *), void *) __attribute__((weak));
+int  rp_shader_peek_compute(const struct rp_state *, void (*)(void *, const struct rp_prog *), void *, rp_cs_claim_fn) __attribute__((weak));
 void rp_shader_peek_compute_stats(uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
 int  nvn_aq_peek(uint64_t *, int) __attribute__((weak));
 uint64_t nvn_vk_pipe_demand_urgent_ups(void) __attribute__((weak));

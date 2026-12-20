@@ -5319,6 +5319,7 @@ static const struct rp_prog *peek_compute_one(const struct nvk_prog_rec *rec, co
     const int stale = epoch != g_progs_epoch;
     int claim = stale || have || inflight_find_locked(rec->identity) ? 0 : inflight_claim_locked(rec->identity, 1);
     pthread_mutex_unlock(&g_progs_mu);
+    if (stale) return NULL;
     if (have) return have->failed || have->prog.lib_bad ? NULL : &have->prog;
     if (claim <= 0) return NULL;
     if (shader_enter()) { inflight_abort(rec->identity); return NULL; }
@@ -5435,7 +5436,8 @@ static int pf_push(struct peek_fetch_job j, _Atomic uint64_t *full) {
 //   不在手的那边按预热取法取库、取不到就地现编（nvk_peek_live，同图形）后发布，然后在那条线程上把程序借给 done（rp_peek.inc 在那里建计算管线）。
 //   0 = 交上；-1 = 没交（状态不全 / 请求建不出 / 已知失败 / 停局 / 队满）
 static struct cs_req_buf g_peek_crb;   // 提交线程独占（推演在回放线程上，与 resolve_compute_slow 的那份分开）
-int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx) {
+int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx,
+                           rp_cs_claim_fn claim) {
     if (!S || !done || !(S->skey_ok >> 5 & 1) || S->tex_pool_n <= 0 || shader_enter()) return -1;
     int rc = -1, have_rq = 0; struct nvk_prog_rec *rec = NULL;
     static struct nvk_compute_request rq;
@@ -5460,7 +5462,9 @@ int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, con
     const int failed = e && (e->failed || e->prog.lib_bad);
     const uint64_t epoch = g_progs_epoch;
     pthread_mutex_unlock(&g_progs_mu);
-    if (failed) goto out;
+    // 快表先按 compute_input_sig 过滤，未命中才构造规范请求。C1 由控制段和代码切出，
+    // 这两段的完整摘要与各自长度都进了请求身份。别名按实际借用的身份判重。
+    if (failed || (claim && !claim(ctx, ident))) goto out;
     if (!(rec = calloc(1, sizeof *rec + c1n))) goto out;
     memcpy(rec->identity, ident, 32); rec->stage_mask = 32u; memcpy(rec->keys[0], S->skey[5], 8);
     if (c1n) { memcpy(rec + 1, c1, c1n); (void)rec_c1_put(rec, 0, (const uint8_t *)(rec + 1), c1n); }

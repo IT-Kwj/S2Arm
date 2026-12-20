@@ -136,6 +136,8 @@ CMP = '        if (!b || s->uses < b->uses || (s->uses == b->uses && s->seen < b
 TAG = '            pw_touch_locked(s);\n            g.st.tag_hits++;\n'
 # (名字, 改动, 必须全部出现的断言片段)——产品里只有一条规则；满表淘汰以前的老规则 = 改坏项 no-fresh-preference
 cases = [
+    ('no-compute-dirty', [('        if (nvn_gpu_ok(r) && pipe && nvn_gpu_cpipe_prepare_dirty) nvn_gpu_cpipe_prepare_dirty(pipe);', '')],
+     ['dirty prepare inside borrow and warm scope']),
     ('new-not-fresh', [(INS, '')], ['aging thrash:']),                                  # 新记进来不算碰过：新配方又会互相挤
     ('hit-not-fresh', [(TCH, '')], ['aging touch:']),                                    # 命中不算碰过：刚被命中的旧条目照样被挤
     ('load-keeps-fresh', [(LOAD, '')], ['aging thrash:']),                               # 载入不清标记：旧条目一进来就当碰过
@@ -168,8 +170,8 @@ for name, edits, expects in cases:
         if line_no not in [f[0] for f in fails]: fails.append((line_no, text_))
     hit = next((l.strip()[:90] for l in out.splitlines() if expects[0] in l), expects[0])
     where = '；'.join(f'nvn_vk_pipe_warm_test.c:{n}「{t_}」' for n, t_ in fails[:3]) + f'（共 {len(fails)} 处）' if fails else f'「{hit}」'
-    print(f'管线清单淘汰规则 负对照 {name}：红在 {where}')
-print(f'PASS: 管线清单淘汰规则负对照 {len(cases)} 项全部变红')
+    print(f'管线清单 负对照 {name}：红在 {where}')
+print(f'PASS: 管线清单负对照 {len(cases)} 项全部变红')
 PY
 "$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE \
   -I "$android/native/nvn" -o "$tmp/t_once" \

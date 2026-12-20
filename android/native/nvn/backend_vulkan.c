@@ -1253,6 +1253,9 @@ static uint64_t g_xb_stat[5];
 //   [1] 后台（别的线程预先建）。真机 12-17 trMx6p：提交线程驱动编译样本 89.8% 在它，此前拆账与 tick 都没这一项。
 //   个数 / 纳秒累计；前台纳秒另有一份给长帧拆账按帧取走（nvn_be_dirty_build_take）
 static _Atomic uint64_t g_dvb_n[2], g_dvb_ns[2], g_dvb_fg_take;
+// 后台基础管线成功（含命中）、实际认领的普通 dirty 成败、半精度 dirty 成败。按进程累计。
+enum { DVB_BASE, DVB_OK, DVB_FAIL, DVB_HALF_OK, DVB_HALF_FAIL, DVB_RESULTS };
+static _Atomic uint64_t g_dvb_results[DVB_RESULTS];
 static _Thread_local int t_dvb_fg;
 static void dvb_note(uint64_t ns) {
     const int bg = !t_dvb_fg;
@@ -14429,7 +14432,10 @@ static VkPipeline half_store_compute_pipeline(struct nvn_gpu_cmd_s *c, struct nv
     s2a_sha256_final(&hash, digest);
     s2a_sha256_hex(digest, text);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "fp16-store", text);
-    if (g.dirty_on) variant->dirty_pipeline = dirty_half_variant(p, words, count);
+    if (g.dirty_on && p->cshader->dirty_module && p->cshader->dirty_covered) {
+        variant->dirty_pipeline = dirty_half_variant(p, words, count);
+        atomic_fetch_add_explicit(&g_dvb_results[variant->dirty_pipeline ? DVB_HALF_OK : DVB_HALF_FAIL], 1, memory_order_relaxed);
+    }
     free(words);
     memcpy(variant->mask, mask, sizeof mask);
     variant->next = p->half_store_variants;
@@ -18277,8 +18283,12 @@ static void ma_tick_rates(uint64_t now) {
     const double sec = (double)(now - prev) / 1e9;
     char b[900];
     snprintf(b, sizeof b, "对象读数（每秒，近 %.1f 秒）：新建渲染通道 %.1f、帧缓冲 %.1f、命令池 %.1f、描述符池 %.1f；分配描述符集 %.1f 次、写描述符 %.1f 次；"
-             "遮挡查询 %.1f 个；新建视图 %.1f；建脏页变体 前台 %llu 个 %.1f 秒、后台 %llu 个 %.1f 秒", sec, oc[OC_RP] / sec, oc[OC_FB] / sec, oc[OC_CPOOL] / sec, oc[OC_DPOOL] / sec, oc[OC_DALLOC] / sec,
-             oc[OC_DWRITE] / sec, oc[OC_QUERY] / sec, oc[OC_VIEW] / sec, (unsigned long long)dvb[0], dvb[2] / 1e9, (unsigned long long)dvb[1], dvb[3] / 1e9);
+             "遮挡查询 %.1f 个；新建视图 %.1f；建脏页变体 前台 %llu 个 %.1f 秒、后台 %llu 个 %.1f 秒；"
+             "累计 CS 后台基础成功 %llu、dirty 成/败 %llu/%llu、dirty_half_variant 成/败 %llu/%llu", sec, oc[OC_RP] / sec, oc[OC_FB] / sec, oc[OC_CPOOL] / sec, oc[OC_DPOOL] / sec, oc[OC_DALLOC] / sec,
+             oc[OC_DWRITE] / sec, oc[OC_QUERY] / sec, oc[OC_VIEW] / sec, (unsigned long long)dvb[0], dvb[2] / 1e9, (unsigned long long)dvb[1], dvb[3] / 1e9,
+             (unsigned long long)atomic_load(&g_dvb_results[DVB_BASE]),
+             (unsigned long long)atomic_load(&g_dvb_results[DVB_OK]), (unsigned long long)atomic_load(&g_dvb_results[DVB_FAIL]),
+             (unsigned long long)atomic_load(&g_dvb_results[DVB_HALF_OK]), (unsigned long long)atomic_load(&g_dvb_results[DVB_HALF_FAIL]));
     nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", b);
     // 定时线程不等锁（长帧里提交线程可能一直持着）：拿不到就这一拍不报回收表现存，计数照报
     uint32_t rt = 0, ri = 0; uint64_t rb = 0, rib = 0, rcap = 0; const int prs_ok = !pthread_mutex_trylock(&g_prs_mu);

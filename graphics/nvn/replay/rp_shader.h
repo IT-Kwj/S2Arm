@@ -131,7 +131,11 @@ int rp_shader_peek_fetch(const struct rp_state *S, const struct rp_shader_req *q
 void rp_shader_peek_fetch_stats(uint64_t *got, uint64_t *miss, uint64_t *full);   // 读数：后台取到 / 取不到 / 队列满没交的次数（累计）
 // 推演（计算）：状态 S 下这次派发会取到的计算程序（在手的、不在手的都交推演取库线程；不在手的按预热取法取库、取不到就地现编（nvk_peek_live）后发布），
 //   取到后在那条线程上借给 done（NULL = 取不到）。只读回放状态。0 = 交上，-1 = 没交。安卓 / 鸿蒙实现（nvk_shader.c）
-int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx);
+// claim 在提交线程拿到与取库相同的完整身份后、入队前调用。返回 0 不入队。
+// 未入队时 ctx 仍归调用方；入队后交给 done，回调可能早于本函数返回。
+typedef int (*rp_cs_claim_fn)(void *ctx, const uint8_t identity[32]);
+int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx,
+                           rp_cs_claim_fn claim);
 void rp_shader_peek_compute_stats(uint64_t *got, uint64_t *miss, uint64_t *full);   // 读数：计算推演 取到 / 取不到 / 队列满没交（累计）
 // 取当前回放状态下计算阶段（NVN 阶段 5）绑着的程序。返回值同上。
 int rp_shader_resolve_compute(const struct rp_prog **out);

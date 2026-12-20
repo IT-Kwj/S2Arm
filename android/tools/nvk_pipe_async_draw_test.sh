@@ -2,7 +2,7 @@
 # 新回放层首用管线异步的绘制级宿主用例（android/tests/nvk_pipe_async_draw_test.c）：
 # 真 rp_draw.c / rp_pass.c + 真 nvn_vk_pipe_demand.c / nvn_pipe_pend.c / nvn_first_use.c，后端用 t_nvn_replay.c 的替身、建管线换成可控闸。
 # 两组开关值各跑一个进程（main：item 30 / frame 100 / unsafe 300 ms；unbounded：unsafe 0 = 不设限），再在 ASan 下各跑一遍。
-# 负对照（S2A_PA_NEG=skip_safe|budget|epoch|peek_state|peek_write|peek_plan|peek_queue|peek_dss|peek_fetch|peek_build|peek_resume|peek_compute|peek_cclaim|peek_cdirty）：把对应一处改成典型错误写法后编，期望红。无 GPU。
+# 负对照（S2A_PA_NEG=skip_safe|budget|epoch|peek_state|peek_write|peek_plan|peek_queue|peek_dss|peek_fetch|peek_build|peek_resume|peek_compute|peek_cclaim|peek_cdirty|peek_cshort|peek_cfailed|peek_cticket）：把对应一处改成典型错误写法后编，期望红。无 GPU。
 #   peek_*：首遇推演（rp_peek.inc）——不处理状态命令 / 延后句柄写回录制 / 通道只按本笔的槽 / 不看队列里排着的提交 / 只改深度模板不求新配方 / 程序不在手不取库
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -38,7 +38,7 @@ if s.count(a) != 1: raise SystemExit('负对照锚点变了：' + a)
 open(dst, 'w').write(s.replace(a, b))
 PY
         demand="$tmp/nvn_vk_pipe_demand.c" ;;
-    peek_state|peek_queue|peek_dss|peek_fetch|peek_build|peek_resume|peek_compute|peek_cclaim|peek_cdirty)   # rp_peek.inc 由 rp_draw.c 收进来：拷一份 rp_draw.c 到同目录，引号 include 先找它旁边的
+    peek_state|peek_queue|peek_dss|peek_fetch|peek_build|peek_resume|peek_compute|peek_cclaim|peek_cdirty|peek_cshort|peek_cfailed|peek_cticket)   # rp_peek.inc 由 rp_draw.c 收进来：拷一份 rp_draw.c 到同目录，引号 include 先找它旁边的
         cp "$draw" "$tmp/rp_draw.c"; draw="$tmp/rp_draw.c"
         case "$S2A_PA_NEG" in
             peek_state) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" '            default: (void)rp_state_apply(' '            case OP_BIND_STATE: break;
@@ -48,6 +48,9 @@ PY
             peek_fetch) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'const int want_fetch = pk_rc == 1;' 'const int want_fetch = 0 && pk_rc == 1;' ;;
             peek_build) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'if (build_here && nvn_vk_pipe_demand_claim) {' 'if (0 && build_here && nvn_vk_pipe_demand_claim) {' ;;   # 取到后只踢不建（修前）
             peek_resume) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'if (g_pk.resumable == 1 || (g_pk.resumable == 2 && g_pk.sub_seq == g_pk_subseq)) {' 'if (0) {' ;;   # 接手时不接着推（修前）
+            peek_cticket) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'static void rp_peek_reset(void) {' 'static void rp_peek_reset(void) { g_pk_cs_seq = 0;' ;;
+            peek_cshort) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'memcmp(bucket[i].identity, identity, 32)' 'memcmp(bucket[i].identity, identity, 8)' ;;
+            peek_cfailed) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'ok ? expected | 1 : 0' 'ok ? expected | 1 : expected' ;;
             peek_cdirty) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'if (nvn_gpu_ok(cr) && cp && nvn_gpu_cpipe_prepare_dirty) nvn_gpu_cpipe_prepare_dirty(cp);' 'if (0) nvn_gpu_cpipe_prepare_dirty(cp);' ;;   # 后台不备脏页变体（修前）
             peek_compute) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'case OP_DISPATCH: pk_dispatch(k);' 'case OP_DISPATCH: if (0) pk_dispatch(k);' ;;   # 推演不看派发（修前）
             peek_cclaim) mut "$draw" "$tmp/rp_draw.c.x" '        rp_peek_on_claim();   // 首遇推演：计算管线首遇' '        if (0) rp_peek_on_claim();   // 首遇推演：计算管线首遇'; mv "$tmp/rp_draw.c.x" "$tmp/rp_draw.c" ;;   # 计算管线首遇不触发推演（修前）

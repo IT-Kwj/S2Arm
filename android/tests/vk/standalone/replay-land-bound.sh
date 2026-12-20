@@ -56,7 +56,7 @@ test -n "$atomic_id"
 grep -E "reason=store-pointer-use fail_opcode=234 fail_id=$atomic_id fail_word=[1-9]" "$out/atomic.log"
 fault_failed=0
 for dq in 0 1; do
-    for arm in dirty dirty-zero dirty-off dirty-stage dirty-zero-stage dirty-tail-stage dirty-static-stage dirty-atomic-stage dirty-multi-stage dirty-split-stage dirty-uncovered-stage dirty-cap-stage dirty-inflight dirty-prepared dirty-building; do
+    for arm in dirty dirty-zero dirty-off dirty-stage dirty-zero-stage dirty-tail-stage dirty-static-stage dirty-atomic-stage dirty-multi-stage dirty-split-stage dirty-uncovered-stage dirty-cap-stage dirty-inflight dirty-prepared dirty-building dirty-close; do
         log="$out/$arm-dq$dq.log"
         S2A_REPLAY_DB_DQ="$dq" timeout 120 "$out/test" "$out/shaders" "$arm" 2>&1 | tee "$log"
         if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then exit 1; fi

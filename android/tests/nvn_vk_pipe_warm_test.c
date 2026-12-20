@@ -78,7 +78,8 @@ int nvk_prog_warm_seed_dir(char *out, size_t n) { if (out && n) out[0] = 0; retu
 int nvk_prog_warm_contains(const uint8_t identity[32]) { (void)identity; return 0; }
 // 程序身份不改算（同一翻译器）：照原样返回（换闭包改算的用例在 nvn_vk_warm_reident_test.c）
 int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]) { memmove(new_id, old_id, 32); return 0; }
-void nvn_gpu_pipe_warm_scope(int on) { (void)on; }
+static int g_scope;
+void nvn_gpu_pipe_warm_scope(int on) { g_scope = on; }
 uint64_t nvn_gpu_pipe_warm_hits(void) { return g_fake_hits; }
 uint64_t nvn_gpu_pipe_warm_created(void) { return 0; }
 // 假后端的管线标签（真后端把标签存在管线对象上，对象销毁时一起没；这里按指针查一张小表）
@@ -135,12 +136,18 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
 
+static int g_dirty_calls, g_dirty_invalid;
+void nvn_gpu_cpipe_prepare_dirty(nvn_gpu_pipe p) {
+    g_dirty_calls++;
+    if (!g_scope || g_borrow_n != 1 || p != (nvn_gpu_pipe)(uintptr_t)0x9002) g_dirty_invalid++;
+}
 static int g_compute_pipe_calls;
 static nvn_gpu_shader g_compute_pipe_shader;
 nvn_gpu_rc nvn_gpu_cpipe_get(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
     (void)mode; (void)err;
     if (!cs || !cs->sh || !out) return (nvn_gpu_rc){NVN_GPU_E_ARG};
     g_compute_pipe_calls++; g_compute_pipe_shader = cs->sh;
+    if (g_pipe_fail) return (nvn_gpu_rc){NVN_GPU_E_COMPILE};
     *out = (nvn_gpu_pipe)(uintptr_t)0x9002;
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
@@ -393,11 +400,17 @@ static int mode_compute(void) {
     CHECK(nvk_pipe_warm_build(&rec) == 0, "compute prewarm succeeds");
     CHECK(g_compute_pipe_calls == 1 && g_compute_pipe_shader == g_prog.sh[0] && g_pipe_get_calls == 0,
           "compute recipe must build a compute pipeline with its borrowed CS");
+    CHECK(g_dirty_calls == 1 && !g_dirty_invalid && !g_scope, "dirty prepare inside borrow and warm scope");
     g_prog.is_compute = 0;
     CHECK(nvk_pipe_warm_build(&rec) == -1 && g_compute_pipe_calls == 1, "compute recipe rejects a graphics program");
     g_prog.is_compute = 1;
     rec.desc[1] = 1;
     CHECK(nvk_pipe_warm_build(&rec) == -1 && g_compute_pipe_calls == 1, "compute recipe rejects malformed bytes");
+    rec.desc[1] = 0;
+    g_pipe_fail = 1;
+    CHECK(nvk_pipe_warm_build(&rec) == -1 && g_compute_pipe_calls == 2, "base compute build failure");
+    g_pipe_fail = 0;
+    CHECK(g_dirty_calls == 1 && !g_dirty_invalid && !g_scope, "rejected recipe cannot prepare dirty");
     CHECK(g_borrow_n == 0, "compute borrow returned");
     return g_fail;
 }
@@ -1768,7 +1781,7 @@ int main(int argc, char **argv) {
     }
     static const char *k_tag_name[] = {"keep", "evict", "recency"};
     for (int variant = 0; variant < 3; variant++) {
-        char da[600], db[600], fa[700], fb[700], vs[8];
+        char da[600], db[600], fa[700], fb[700], vs[16];
         snprintf(da, sizeof da, "%s/tag%d-plain", base, variant);
         snprintf(db, sizeof db, "%s/tag%d-tagged", base, variant);
         snprintf(vs, sizeof vs, "%d", variant);
