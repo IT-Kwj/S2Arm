@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 NATIVE_TEST_OWN += nvn_present_init
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(S2A_UNAME),Darwin)
 $(BUILD)/tests/t_nvn_present_init: graphics/nvn/tests/t_nvn_present_init.m graphics/nvn/tools/host_stubs.h $(NVN_TEST_LIB)
 	$(MAKE) -s -C graphics/nvn OUT=$(abspath $(NVN_TEST_DIR)/nvn) widen-stubs
 	$(CC) $(CFLAGS) -std=gnu11 -fobjc-arc $(NATIVE_INC) -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -I$(NVN_TEST_DIR)/nvn/tests \

@@ -23,6 +23,7 @@ runtime/fps/	核心	帧率表	共用层
 runtime/fix/	核心	游戏缺陷修补表	共用层
 runtime/build.mk	工具与测试	原生构建	工具与文档
 runtime/gate.sh	工具与测试	原生门禁	工具与文档
+runtime/linux_groups.txt	工具与测试	原生门禁	工具与文档
 runtime/run_mac.sh	平台壳	Mac起局	终端壳
 ios/	平台壳	iOS	终端壳
 runtime/ns2pro/	平台壳	iOS手柄	终端壳

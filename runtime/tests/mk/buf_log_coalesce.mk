@@ -1,6 +1,6 @@
 # native-test-buf_log_coalesce：rp_buf.c resolve_log 跨 64 页字合并连续脏区间宿主单测。
 NATIVE_TEST_OWN += buf_log_coalesce
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(S2A_UNAME),Darwin)
 BUF_LOG_COALESCE_LINK = -Wl,-dead_strip -Wl,-exported_symbol,_main $(NVN_REPLAY_WEAK)
 else
 BUF_LOG_COALESCE_LINK = -Wl,--gc-sections

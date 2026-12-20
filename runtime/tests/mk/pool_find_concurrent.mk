@@ -1,6 +1,6 @@
 # native-test-pool_find_concurrent：宿主并发查池与换池，直接链接生产 rp_entry.c。
 NATIVE_TEST_OWN += pool_find_concurrent
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(S2A_UNAME),Darwin)
 POOL_FIND_CONCURRENT_LDFLAGS = -Wl,-dead_strip -Wl,-exported_symbol,_main
 else
 POOL_FIND_CONCURRENT_LDFLAGS = -Wl,--gc-sections
