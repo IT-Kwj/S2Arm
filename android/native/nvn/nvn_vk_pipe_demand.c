@@ -591,7 +591,7 @@ int nvn_vk_pipe_demand_claim(const nvn_gpu_pipe_desc *d, const uint8_t prog_iden
     if (ret == 0) {   // 接手建成：计数，第 1、2、4、8… 次打一行（真机局据此证明接手真的发生过）
         uint64_t n = __atomic_add_fetch(&g_st.claimed, 1, __ATOMIC_RELAXED);
         if (!(n & (n - 1))) {
-            char msg[96]; snprintf(msg, sizeof msg, "提交线程接手排队中的管线并建成：本局第 %llu 次", (unsigned long long)n);
+            char msg[96]; snprintf(msg, sizeof msg, "接手排队中的管线当场建成（提交线程 / 推演取库线程）：本局第 %llu 次", (unsigned long long)n);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe-demand", msg);
         }
     }
