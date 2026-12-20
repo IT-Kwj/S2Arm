@@ -11829,6 +11829,37 @@ static void t_compute_image_class(void) {
     memset(g_caps_stor, 0, sizeof g_caps_stor); rp_S.img[5][2] = 0; pass_fresh();
 }
 
+// 展开格式的存储图像（#2732）：宿主把 RGB8 存成 RGBA8、RGB16_UI2F 存成 RGBA32F（nvn_fmt_info.expand）。
+//   视图字节数 / 数值类按展开后的存储算，视图格式选展开目标；声明 RGBA8 时按同位宽匹配，不再 size_mismatch / class_no_view。
+static void t_compute_image_expand_view(void) {
+    pass_fresh(); res_fresh(); g_arena_used = 0; g_cresolve_rc = 0;
+    const uint32_t extra0 = g_caps_extra; g_caps_extra |= NVN_GPU_CAP_STORAGE_SRGB_ALIAS;
+    g_caps_stor[0] = NVN_FORMAT_R32F; g_caps_stor[1] = NVN_FORMAT_R16F; g_caps_stor[2] = NVN_FORMAT_RGBA32F;
+    tex_t rgb8 = mk_tex(691, 0, NVN_FORMAT_RGB8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
+    tex_t rgb8ui = mk_tex(692, 0x4000, NVN_FORMAT_RGB8UI, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
+    tex_t ui2f = mk_tex(693, 0x8000, NVN_FORMAT_R8_UI2F, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
+    tex_t rgb16ui2f = mk_tex(694, 0xc000, NVN_FORMAT_RGB16_UI2F, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
+    nvn_be_reg_tex(3, &rgb8, NULL); nvn_be_reg_tex(4, &rgb8ui, NULL); nvn_be_reg_tex(5, &ui2f, NULL); nvn_be_reg_tex(6, &rgb16ui2f, NULL);
+    nvn_be_set_tex_pool_n(8);
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0]; g_cprog.nent[0] = 1;
+    nvn_gpu_layout_ent *e = &g_cprog.ent[0][0]; e->cls = NVN_GPU_RES_IMAGE; e->src_kind = NVN_RB_IMG; e->src_reg = 2; e->count = 1; e->access = NVN_GPU_ACC_W;
+    const uint8_t t2d = NVN_TEXTURE_TARGET_2D + 1; int ok = 0; const struct nvn_gpu_view_s *v;
+    nvn_be_sub_begin();
+    v = img_class_view(3, 0, 4, t2d, &ok);
+    CHECK(ok && v && v->has_v && v->v.set_format && v->v.format == NVN_FORMAT_RGBA8);
+    uint32_t bad = nvn_unimpl_count("draw", "compute_image_decl_format_size_mismatch");
+    v = img_class_view(4, 0, 0, t2d, &ok);
+    CHECK(ok && v && v->has_v && v->v.set_format && v->v.format == NVN_FORMAT_R32F);
+    CHECK(nvn_unimpl_count("draw", "compute_image_decl_format_size_mismatch") == bad);
+    v = img_class_view(5, 0, 0, t2d, &ok);
+    CHECK(ok && v && v->has_v && v->v.set_format && v->v.format == NVN_FORMAT_R16F);
+    v = img_class_view(6, 0, 0, t2d, &ok);
+    CHECK(ok && v && v->has_v && v->v.set_format && v->v.format == NVN_FORMAT_RGBA32F);
+    CHECK(nvn_unimpl_count("draw", "compute_image_class_no_view") == 0);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    memset(g_caps_stor, 0, sizeof g_caps_stor); g_caps_extra = extra0; pass_fresh();
+}
+
 // 出库版绑定核对失败的同一笔回退：库版声明 R32ui、实绑 RG32F（字节不符）→ 身份标坏、换现编版（Unknown）重绑，同一笔派发出去；
 // 现编版再不符（lib_sourced=0）不再回退，照旧具名跳过——回退只走一次。
 static void t_compute_image_lib_fallback(void) {
@@ -16857,6 +16888,7 @@ int main(int argc, char **argv) {
     CASE(t_dispatch_ubop_ro_skip);
     CASE(t_compute_image);
     CASE(t_compute_image_class);
+    CASE(t_compute_image_expand_view);
     CASE(t_compute_image_lib_fallback);
     CASE(t_compute_tex_lib_fallback);
     CASE(t_draw_tex_lib_fallback, NVN_TEXTURE_TARGET_3D, NVN_FORMAT_RGBA8, 0, 0, 0);
