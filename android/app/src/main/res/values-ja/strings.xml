@@ -214,6 +214,8 @@
     <string name="player_err_other_next">ライブラリで「問題を報告…」をタップして診断をアップロードし、表示されたコードを送ってください。</string>
     <string name="player_err_vulkan10">このデバイスの GPU は Vulkan 1.0 までしか対応しておらず、S2Arm Android 版の対応範囲外です。</string>
     <string name="player_err_vulkan10_next">対応：Snapdragon 8 Gen 2 または Dimensity 9000 以降、Android 14 以降（Vulkan 1.1 以上）。Adreno 6xx–7xx、Dimensity 8000 シリーズ、Turnip、Samsung Xclipse はベストエフォートで対応します。</string>
+    <string name="player_err_32bit">このゲームは 32 ビットのゲームで、現在は対応していません。</string>
+    <string name="player_err_32bit_next">再インストールや端末の変更では解決しません。</string>
     <string name="library_game_starting">ゲームを起動しています。まもなく開きます…</string>
     <string name="library_current_game">実行中のゲーム</string>
     <string name="library_switch_title">ゲームを変更</string>

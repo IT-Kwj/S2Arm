@@ -214,6 +214,8 @@
     <string name="player_err_other_next">Toca \"Informar de un problema…\" en la biblioteca para subir el diagnóstico y envíanos el código que recibas.</string>
     <string name="player_err_vulkan10">La GPU de este dispositivo solo admite Vulkan 1.0, que queda fuera del rango compatible con S2Arm para Android.</string>
     <string name="player_err_vulkan10_next">Compatibles: Snapdragon 8 Gen 2 o Dimensity 9000 y posteriores con Android 14+ (Vulkan 1.1+); Adreno 6xx–7xx, serie Dimensity 8000, Turnip y Samsung Xclipse se admiten en la medida de lo posible.</string>
+    <string name="player_err_32bit">Este es un juego de 32 bits, que aún no es compatible.</string>
+    <string name="player_err_32bit_next">Reinstalarlo o cambiar de teléfono no lo soluciona.</string>
     <string name="library_game_starting">El juego todavía se está iniciando; se abrirá en un momento…</string>
     <string name="library_current_game">el juego en marcha</string>
     <string name="library_switch_title">Cambiar juego</string>

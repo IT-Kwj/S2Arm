@@ -31,6 +31,7 @@
 int s2a_window_ok(void);
 void s2a_nro_table_load(const char *dir);
 int s2a_selfcheck(void);
+int s2a_selfcheck_npdm(const char *npdm);
 const char *s2a_selfcheck_hint(void);
 void s2a_crash_install(void);
 void s2a_term_install(void);
@@ -311,6 +312,8 @@ static int run_common(const struct s2a_android_runtime_request *r,
     int n = r->npdm_path ? snprintf(npdm, sizeof npdm, "%s", r->npdm_path) :
         snprintf(npdm, sizeof npdm, "%s/main.npdm", r->module_dir);
     if (n < 0 || (size_t)n >= sizeof npdm) return failed(S2A_RUNTIME_ARGUMENT, 0, "module path too long");
+    // 32 位款（AArch32 或 32 位地址空间）布局不支持：装模块前按 NPDM 停局、给停局页，不等布局 die() 闪退（#3323；selfcheck_android.inc）
+    if (!s2a_selfcheck_npdm(npdm)) return failed(S2A_RUNTIME_SELFCHECK, 0, s2a_selfcheck_hint());
     // 重定位前先认出 Switch 2：直连的 Switch 2 SDK 接管（direct_session.c s2a_direct_lookup → nvn2.c nvn2_on）在重定位时问这个标志；
     //   苹果侧模块装载经 s2a_mem_mod_base 读过 NPDM，APK 装载不经那条路。读不到（−1）不拦：照 Switch 1 往下走，s2a_mem_init 读 NPDM 失败会自己报。
     if (s2a_npdm_ounce(npdm) < 0) fprintf(stderr, "[s2a] 装模块前读不到 NPDM（%s），Switch 2 SDK 接管本局不启用，由 s2a_mem_init 再读\n", npdm);

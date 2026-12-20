@@ -214,6 +214,8 @@
     <string name="player_err_other_next">Touchez « Signaler un problème… » dans la bibliothèque pour envoyer le diagnostic, puis transmettez-nous le code obtenu.</string>
     <string name="player_err_vulkan10">Le GPU de cet appareil ne prend en charge que Vulkan 1.0, ce qui est hors de la plage prise en charge par S2Arm pour Android.</string>
     <string name="player_err_vulkan10_next">Pris en charge : Snapdragon 8 Gen 2 ou Dimensity 9000 et plus récents sous Android 14+ (Vulkan 1.1+) ; Adreno 6xx–7xx, série Dimensity 8000, Turnip et Samsung Xclipse sont pris en charge au mieux.</string>
+    <string name="player_err_32bit">Ce jeu est un jeu 32 bits, qui n\'est pas encore pris en charge.</string>
+    <string name="player_err_32bit_next">Le réinstaller ou changer de téléphone n\'y changera rien.</string>
     <string name="library_game_starting">Le jeu est encore en train de démarrer ; il s\'ouvre dans un instant…</string>
     <string name="library_current_game">le jeu en cours</string>
     <string name="library_switch_title">Changer de jeu</string>

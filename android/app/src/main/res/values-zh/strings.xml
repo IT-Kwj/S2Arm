@@ -236,6 +236,8 @@
     <string name="player_err_other_next">在游戏库点「故障报修…」上传诊断，再把拿到的短码发给我们。</string>
     <string name="player_err_vulkan10">这台设备的 GPU 只支持 Vulkan 1.0，不在 S2Arm 安卓版支持范围内。</string>
     <string name="player_err_vulkan10_next">支持范围：骁龙 8 Gen 2、天玑 9000 及以上，Android 14+（Vulkan 1.1+）；Adreno 6xx–7xx、天玑 8000 系、Turnip、三星 Xclipse 尽力支持。</string>
+    <string name="player_err_32bit">这款是 32 位游戏，目前不支持。</string>
+    <string name="player_err_32bit_next">重新安装或换手机都解决不了。</string>
     <string name="library_game_starting">游戏正在启动，稍候就会打开…</string>
     <string name="library_current_game">正在运行的游戏</string>
     <string name="library_switch_title">切换游戏</string>
