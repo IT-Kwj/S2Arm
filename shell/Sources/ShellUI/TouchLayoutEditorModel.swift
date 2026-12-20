@@ -27,6 +27,12 @@ import UIKit
     private(set) var rejected = false
     /// Reset all was asked for and waits for its answer: the editor asks before it puts every control of the shown layout back.
     private(set) var confirmingReset = false
+    /// 吸附对齐线（#3323）：当前拖动要画的线，和每个方向吸住的参考坐标（滞回用）。
+    private(set) var snapGuides = TouchLayoutEditing.SnapGuides()
+    private var holdX: CGFloat?
+    private var holdY: CGFloat?
+    /// 刚吸上的次数，给一次轻震动。
+    private(set) var snapCount = 0
 
     init(store: ShellSettingsStore = .current, sideways: PadScreen = .proMax, upright: PadScreen? = nil, kind: TouchLayout.Kind = .threeD) {
         self.store = store
@@ -86,15 +92,20 @@ import UIKit
 
     /// A drag: the offset of the control it holds, as asked so far. Kept spots are drawn at once and saved when the drag ends.
     func dragOffset(_ c: Control) -> TouchLayout.Offset { editing.offset(editing.mover(c)) }
-    func dragTo(_ c: Control, from start: TouchLayout.Offset, by translation: CGSize) -> (offset: TouchLayout.Offset, kept: Bool) {
-        let o = editing.dragged(from: start, by: translation)
+    func dragTo(_ c: Control, from start: TouchLayout.Offset, by translation: CGSize, snap: CGFloat, release: CGFloat) -> (offset: TouchLayout.Offset, kept: Bool) {
+        let dragged = editing.dragged(from: start, by: translation)
+        let s = editing.snapping(c, to: dragged, holdX: holdX, holdY: holdY, snap: snap, release: release)
+        holdX = s.holdX; holdY = s.holdY
+        snapGuides = s.guides
+        if s.snappedX || s.snappedY { snapCount += 1 }
         let before = editing.offset(editing.mover(c))
-        let kept = editing.place(c, o)
+        let kept = editing.place(c, s.offset)
         if kept && editing.offset(editing.mover(c)) != before { stepCount += 1 }
-        return (o, kept)
+        return (s.offset, kept)
     }
-    /// The end of a drag: a rejected spot sends the control back (the view animates it) and says so.
+    /// The end of a drag: a rejected spot sends the control back (the view animates it) and says so. The guides go when the drag does.
     func dragEnded(rejected spot: Bool) {
+        snapGuides = TouchLayoutEditing.SnapGuides(); holdX = nil; holdY = nil
         if spot { rejectCount += 1; rejected = true } else { rejected = false }
         save()
     }
