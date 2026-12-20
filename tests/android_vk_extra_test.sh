@@ -14,8 +14,10 @@ miss=()
 [ "$(uname -s)" = Linux ] || miss+=("Linux 宿主（本机 $(uname -s)）")
 icd=${S2A_LAVAPIPE_ICD:-}; [ -n "$icd" ] || for f in "$HOME/.local/share/vulkan/icd.d/lvp_icd.json" "$HOME/.local/share/vulkan/icd.d/lvp_icd."*.json /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.*.json; do [ -f "$f" ] && { icd=$f; break; }; done
 [ -n "$icd" ] && [ -f "$icd" ] || miss+=("lavapipe ICD")
+. android/tests/vk/vvl_ok.sh   # 验证层版本门槛（镜像钉的版本）：低于它当缺，退 75，不拿旧层跑出假红（12-19 有宿主只装了系统包的 1.3.275）
 lay=${S2A_VK_LAYER_DIR:-}; [ -n "$lay" ] || for d in "$HOME/.local/share/vulkan/explicit_layer.d" /usr/share/vulkan/explicit_layer.d; do [ -f "$d/VkLayer_khronos_validation.json" ] && { lay=$d; break; }; done
-[ -n "$lay" ] && [ -f "$lay/VkLayer_khronos_validation.json" ] || miss+=("Khronos validation 层")
+if [ -z "$lay" ] || [ ! -f "$lay/VkLayer_khronos_validation.json" ]; then miss+=("Khronos validation 层")
+elif ! s2a_vvl_ok "$lay"; then miss+=("够新的 Khronos validation 层（${S2A_VVL_WHY}）"); fi
 [ -n "${GLSLC:-$(command -v glslc || true)}" ] || miss+=(glslc)
 ndk=$(. android/tools/ndk_toolchain.sh && s2a_ndk_resolve 2> /dev/null) || ndk=
 case "$ndk" in */29.0.14206865) ;; *) miss+=("固定 NDK 29.0.14206865") ;; esac

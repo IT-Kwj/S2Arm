@@ -128,7 +128,7 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int mode){
  failures+=bad;
  printf("zero-attr mode=%d：画了 %u 笔，未接 %u 种，首像素 %u,%u,%u,%u，不符像素 %u（期望 location 3 读到 0 → 全红）\n",mode,emitted-before,nvn_unimpl_kinds(),q[0],q[1],q[2],q[3],bad);
  REQUIRE(emitted-before==1);REQUIRE(nvn_unimpl_kinds()==0);
- rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+ rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
 }
 enum { UI2F_NONE, UI2F_INDEX, UI2F_VERTEX, UI2F_INDEX_RANGE, UI2F_VERTEX_RANGE,
        UI2F_INDEX_UNREADABLE, UI2F_VERTEX_UNREADABLE, UI2F_ALIAS_INDEX, UI2F_SPLIT_INDEX };
@@ -295,7 +295,7 @@ static void run_ui2f_case(struct s2a_vk_device *dev, const char *dir, const stru
     nvn_gpu_view_release(target_view);
     nvn_gpu_tex_release(tex);
     nvn_gpu_buf_release(rb, NULL, NULL);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 int main(int argc, char **argv) {

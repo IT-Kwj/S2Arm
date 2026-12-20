@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
     CHECK(dq ? records > 0 : records == 0, "DQ=%d records=%llu", dq, (unsigned long long)records);
     printf("BC1 fused DQ=%d records=%llu\n", dq, (unsigned long long)records);
     if (shader) nvn_gpu_shader_release(shader);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close: %s", e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close: %s", e.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("bc1-fused-alpha: failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

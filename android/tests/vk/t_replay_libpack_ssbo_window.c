@@ -277,7 +277,7 @@ static void close_session(const char *tag) {
     rp_shader_reset();   // 本会话载入的着色器必须在关会话之前放掉：留到下一个用例再放就是在别的后端上销毁旧句柄
     nvn_gpu_view_release(target_view); nvn_gpu_tex_release(target_tex_backend);
     rp_buf_reset(); rp_draw_reset();
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "%s: close session", tag);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "%s: close session", tag);
 }
 static void bind_program(const char *tag, int geometry) {
     rp_buf_reset(); rp_draw_reset(); rp_shader_reset(); rp_state_reset(); nw = 0;

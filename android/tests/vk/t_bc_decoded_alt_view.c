@@ -276,7 +276,7 @@ int main(int argc, char **argv) {
     if (samp) nvn_gpu_samp_release(samp);
     if (sh) nvn_gpu_shader_release(sh);
     nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close: %s", e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close: %s", e.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("bc-decoded-alt-view: failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

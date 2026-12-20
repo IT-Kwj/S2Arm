@@ -555,7 +555,7 @@ int main(int argc, char **argv) {
     else run_main_suite(shader_dir, mode);
 
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close backend: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close backend: %s", err.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("gpl-dynrender %s: failures=%d\n", mode, g_fail);
     return g_fail ? 1 : 0;

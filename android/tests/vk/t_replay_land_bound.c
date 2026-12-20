@@ -4,6 +4,7 @@
 #define nvn_plat_flag barrier_fixture_flag
 #define S2A_REPLAY_GUEST_BYTES (512 * 1024)
 #include "t_replay_dispatch_barrier.c"
+#include "vk_die.h"
 #undef nvn_plat_flag
 #undef main
 
@@ -271,7 +272,7 @@ static void run_arm(const char* shaders, const char* arm) {
   const nvn_gpu_rc wait = nvn_gpu_fence_wait(signal, S2A_TEST_FENCE_NS, &err);
   if (fail_invalidate) {
     REQUIRE(wait.code == NVN_GPU_E_FAILED);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(failed_callbacks == 1 && invalidate_calls == 1 && copied_bytes == 0 && invalidated_runs == 0);
     REQUIRE(nvn_gpu_vk_test_land_busy(0) == 0 && nvn_gpu_vk_test_land_busy(1) == 0);
     REQUIRE(!memcmp(guest, expected, sizeof guest));
@@ -300,7 +301,7 @@ static void run_arm(const char* shaders, const char* arm) {
   rp_draw_reset();
   rp_buf_reset();
   nvn_gpu_shader_release(prog.sh[0]);
-  GPU(nvn_gpu_close(5000000000ull, &err));
+  GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
   if (ref_oom) {
     REQUIRE(nvn_gpu_vk_test_dirty_ref_faults() == 1 && nvn_gpu_vk_test_land_busy(1) == 0);
     puts("land-bound optional arena OOM original_dispatch=1 fence_done=1 slot_released=1");
@@ -389,7 +390,7 @@ static void run_inflight(const char *shaders) {
   GPU(nvn_gpu_fence_wait(2, S2A_TEST_FENCE_NS, &err));
   for (unsigned i = 0; i < 2; i++) nvn_gpu_buf_release(mirror[i], NULL, NULL);
   nvn_gpu_shader_release(sh);
-  GPU(nvn_gpu_close(5000000000ull, &err));
+  GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
   REQUIRE(!s2a_vk_device_destroy(&dev, 1));
   puts("land-bound dirty-inflight two_fences=2 dirty_then_clean=1");
 }

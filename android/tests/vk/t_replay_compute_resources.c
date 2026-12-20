@@ -2,6 +2,7 @@
 // 同一真实回放夹具：间接命令由 CPU 写且不与计算输出相交，仅实际消费的资源触发依赖。
 #define main indirect_fixture_main
 #include "t_replay_compute_read.c"
+#include "vk_die.h"
 #undef main
 #include "rp_access.h"
 // Model a completed dispatch whose writeback callback runs after graphics
@@ -60,7 +61,7 @@ int main(int argc,char **argv){
  REQUIRE(vertex+index+vsbuf+fsbuf+tbuf+img+cbuf+metadata==1);REQUIRE(!disjoint||img||cbuf);
  struct s2a_vk_device d;char why[256];REQUIRE(!s2a_vk_device_create(&d,why,sizeof why));
  nvn_gpu_open_desc od={0};od.host_device=&d;od.app_label="replay-compute-resources";GPU(nvn_gpu_open(&od,&err));
- if(metadata){storage_spans();GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return 0;}
+ if(metadata){storage_spans();GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return 0;}
  memset(guest,0,sizeof guest);const uint32_t args[5]={3,1,0,0,0};memcpy(guest,args,sizeof args);
  rp_state_reset();rp_draw_reset();nvn_unimpl_reset();
  rp_S.color.logic_op=NVN_LOGIC_OP_COPY;rp_S.chmask.mask=15;rp_S.poly.mode=NVN_POLYGON_MODE_FILL;
@@ -179,5 +180,5 @@ int main(int argc,char **argv){
  if(resource_image_pool) nvn_gpu_pool_release(resource_image_pool);
  if(disjoint_pool) nvn_gpu_pool_release(disjoint_pool);
  if(img){for(int i=1;i<=3;i++)nvn_gpu_view_release(resources[i].view);nvn_gpu_samp_release(resource_sampler);nvn_gpu_tex_release(image_tex);}
- nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return bad?1:0;
+ nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return bad?1:0;
 }

@@ -2,6 +2,7 @@
 // Copyright 2026 S2Arm contributors
 #define main feedback_main_unused
 #include "t_feedback.c"
+#include "vk_die.h"
 #undef main
 
 static int batch = 1;
@@ -141,7 +142,7 @@ int main(int argc, char **argv) {
     nvn_gpu_tex_release(tex);
     nvn_gpu_shader_release(vs);
     nvn_gpu_shader_release(fs);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(atomic_load(&retired_buffers) == 2);
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
     return 0;

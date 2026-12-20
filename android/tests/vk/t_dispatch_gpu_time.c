@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
     uint32_t got[64]; memcpy(got, nvn_gpu_buf_cpu(buf), sizeof got);
     nvn_gpu_buf_release(buf, NULL, NULL);
     nvn_gpu_shader_release(cs);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     s2a_vk_device_destroy(&dev, 1);
     free(cspv);
 

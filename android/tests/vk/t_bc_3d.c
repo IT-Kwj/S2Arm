@@ -368,7 +368,7 @@ int main(int argc, char **argv) {
     }
     nvn_gpu_samp_release(sampler);
     nvn_gpu_shader_release(shader);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "BC3D close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "BC3D close: %s", err.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("BC3D formats=%u/16 failures=%d\n", passed, g_fail);
     return passed != 16 || g_fail ? 1 : 0;

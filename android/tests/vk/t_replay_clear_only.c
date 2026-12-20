@@ -613,11 +613,11 @@ int main(int argc, char **argv) {
         for (enum shape s = TRIM; s <= STENCIL; s++) run_clear(argv[1], s, expect_trim);
     }
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
     if (fold_mode && !chain) {
         if (!open_backend()) return 2;
         t21b_clear_load_bits();
-        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close typed clears: %s", err.why);
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close typed clears: %s", err.why);
     }
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("%s Vulkan cases=%d failures=%d\n", chain ? "clear-chain" : fold_mode ? "clear-fold" : "clear-only",

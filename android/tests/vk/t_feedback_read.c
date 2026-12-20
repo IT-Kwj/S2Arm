@@ -4,6 +4,7 @@
 #define main snapshot_fixture_main
 #define nvn_plat_flag snapshot_plat_flag
 #include "t_feedback.c"
+#include "vk_die.h"
 #undef main
 #undef nvn_plat_flag
 #include "nvn_unimpl.h"
@@ -273,7 +274,7 @@ static void read_case_run(struct s2a_vk_device *device,const char *dir,const str
     unsigned bad=bad_pixels||observed_copies!=expected_copies||read_bad_pass||read_bad_write||read_bad_layout||(read_check_layout&&read_next_clear!=1);
     printf("feedback-read case=%s copies=%u expected=%u live=%u unsafe-pass=%u unsafe-write=%u pixel-bad=%u source-diff=%u/16 bad=%u layout-bad=%u next-clear=%u\n",test->name,observed_copies,expected_copies,read_live,read_bad_pass,read_bad_write,bad_pixels,source_diff,bad,read_bad_layout,read_next_clear);
     failures+=!!bad;read_cases++;nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs[0]);nvn_gpu_shader_release(fs[1]);
-    GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!observed_early_destroy);
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!observed_early_destroy);
 }
 // 两个逻辑通道在同一命令段中；中间没有上传、读回或游戏屏障。
 // A 写每列不同的深度；B 保留深度测试并采列 2，把 3/8 编码到颜色目标。
@@ -381,7 +382,7 @@ static void prefrag_case(struct s2a_vk_device *device, const char *dir, nvn_gpu_
     if (vs) nvn_gpu_shader_release(read_vs);
     nvn_gpu_shader_release(ramp);
     nvn_gpu_shader_release(fullscreen);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 struct pd_result {
@@ -474,7 +475,7 @@ static void pd_defer_xfer_case(struct s2a_vk_device *device, const char *dir) {
     nvn_gpu_tex_release(src);
     nvn_gpu_shader_release(green);
     nvn_gpu_shader_release(fullscreen);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 // 第一遍写颜色附件，第二遍在同一个查询槽下画两笔：先画普通三角形，再从顶点着色器读第一遍的附件。
@@ -590,7 +591,7 @@ static void pd_occl_defer_case(struct s2a_vk_device *device, const char *dir, in
     nvn_gpu_shader_release(read_vs);
     nvn_gpu_shader_release(green);
     nvn_gpu_shader_release(fullscreen);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 int main(int argc,char **argv) {

@@ -445,7 +445,7 @@ static void run_midflight_close(const char *shader_dir) {
 
     const uint64_t t0 = mono_ms();
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "midflight nvn_gpu_close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "midflight nvn_gpu_close: %s", err.why);
     const int at_close = atomic_load(&started);   // warm calls begun by the time close returned
     for (int t = 0; t < 3; ++t) pthread_join(th[t], NULL);
     const int at_join = atomic_load(&started);
@@ -588,7 +588,7 @@ int main(int argc, char **argv) {
 
     if (!already_closed) {
         nvn_gpu_err err = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close backend: %s", err.why);
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close backend: %s", err.why);
     }
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("gpl-warm %s: failures=%d\n", mode, g_fail);

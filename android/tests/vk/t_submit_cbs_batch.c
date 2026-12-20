@@ -405,14 +405,14 @@ int main(int argc, char **argv) {
     run_batch_case(16, 0, "stack16");
     run_batch_case(96, 0, "heap96");
     run_reuse_stress(32);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // Session 2: host_query_reset=0 + hitch_log=1 -> combined ts_reset + 10 new images.
     g_hqr_flag = 0;
     g_hitch_flag = 1;
     GPU(nvn_gpu_open(&od, &err));
     run_batch_case(10, 1, "ts_plus10");
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     s2a_vk_device_destroy(&dev, 1);
     printf("submit-cbs-batch dq=%d failures=%u\n", g_dq_mode, g_failures);

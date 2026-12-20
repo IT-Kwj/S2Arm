@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
     nvn_gpu_buf_release(input, NULL, NULL);
     nvn_gpu_shader_release(shader);
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close %s", err.why);
     if (!probed) {   // 设备本来就钳：不改写的着色器一条变体都不建，读数照样对。另开会话：同会话里同内容的着色器是同一个对象，前面带改写的那份还在
         if (!open_backend()) return 1;
         CHECK(!nvn_gpu_vk_test_half_store(-1), "second open probes the same device");
@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
         CHECK(variants == 3, "no variant without rewrite: expected 3 -> %u", variants);
         nvn_gpu_buf_release(input, NULL, NULL);
         nvn_gpu_shader_release(shader);
-        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "second close %s", err.why);
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "second close %s", err.why);
     }
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("fp16-store-rebind: failures=%d variants=%u\n", g_fail, variants);

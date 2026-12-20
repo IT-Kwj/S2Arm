@@ -533,7 +533,7 @@ static void run_normal_arm(struct s2a_vk_device *device, const char *dir) {
     const struct timespec pause = {.tv_nsec = 1000000};
     for (int i = 0; i < 5000 && atomic_load(&retired) < target_retired; i++) nanosleep(&pause, NULL);
     REQUIRE(atomic_load(&retired) == target_retired);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     printf("replay-tess arm=0 max_patch=%u tri_subdiv=ok quad_cp4=ok rejections=ok failures=%u\n",
            caps.max_patch_size, failures);
 }
@@ -593,7 +593,7 @@ static void run_missing_feature_arm(struct s2a_vk_device *device, const char *di
     rp_buf_reset();
     nvn_gpu_shader_release(sh_vs);
     nvn_gpu_shader_release(sh_fs);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     printf("replay-tess arm=1 missing_feature_unsupported=ok failures=%u\n", failures);
 }
 

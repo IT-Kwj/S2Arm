@@ -3,6 +3,7 @@
 #define main feedback_main_unused
 #define __wrap_vkGetDeviceProcAddr fixture_get_device_proc_addr
 #include "t_feedback.c"
+#include "vk_die.h"
 #undef __wrap_vkGetDeviceProcAddr
 #undef main
 
@@ -161,7 +162,7 @@ int main(int argc, char **argv) {
         nvn_gpu_tex_release(small_req);
         nvn_gpu_tex_release(small_b);
         nvn_gpu_tex_release(small_a);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         REQUIRE(!s2a_vk_device_destroy(&device, 1));
         printf("dedicated RT: mode=suballoc min_kb=64 small_suballoc=ok required_kept=ok\n");
         return 0;
@@ -172,7 +173,7 @@ int main(int argc, char **argv) {
         nvn_gpu_tex small_old = make_image_sz(4, 4, NVN_FORMAT_RGBA8, rt, 1, 0, 1, "small rt min_kb=0");
         REQUIRE(probe.required_size < (64ull << 10));
         nvn_gpu_tex_release(small_old);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         REQUIRE(!s2a_vk_device_destroy(&device, 1));
         printf("dedicated RT: mode=min-kb-0 small_dedicated=ok\n");
         return 0;
@@ -271,7 +272,7 @@ int main(int argc, char **argv) {
     expect_free = VK_NULL_HANDLE;
     nvn_gpu_tex_release(depth);
     nvn_gpu_buf_release(buffer, NULL, NULL);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
     printf("dedicated RT: mode=%s preference=%d color=16/16 depth=16/16 cache=ok\n", argv[1], prefer_rt);
     return 0;

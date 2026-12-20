@@ -51,7 +51,8 @@ void rp_buf_reset(void);
 #undef nvn_plat_safepoint
 #undef REQUIRE
 #undef GPU
-#define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "buf_pre assertion at %d: %s\n", __LINE__, #x); exit(2); } } while (0)
+// 带上最近一次后端错误：12-19 门禁 e8479196 只留下「assertion at 273: nvn_gpu_close(…)」，看不出是不是 -1005 TIMEOUT
+#define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "buf_pre assertion at %d: %s rc=%d why=%s\n", __LINE__, #x, err.rc.code, err.why); exit(2); } } while (0)
 #define GPU(x) REQUIRE(nvn_gpu_ok(x))
 
 static nvn_gpu_err err;
@@ -93,6 +94,7 @@ int nvn_plat_flag(const char *name, int fallback) {
     return fallback;
 }
 #include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+#include "vk_die.h"
 void nvn_plat_log(int level, const char *category, const char *line) {
     s2a_test_logf("[%s] %s\n", category, line);
     if (strcmp(category, "buf_pre")) return;
@@ -270,7 +272,7 @@ static void reset_counts(void) {
 }
 
 static void close_backend(void) {
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(atomic_load(&live) == 0);
 }
 

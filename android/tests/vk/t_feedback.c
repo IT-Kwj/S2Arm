@@ -111,7 +111,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
         REQUIRE(observed_draws==1);REQUIRE(nvn_gpu_fence_done()==0&&nvn_gpu_fence_failed()==0);
         failures+=observed_overlap+(observed_copies!=1);
         printf("feedback abort dq=%d draws=%u live-overlap=%u copies=%u\n",dq_mode,observed_draws,observed_overlap,observed_copies);
-        nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));return;
+        nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));return;
     }
     if(which==18){   // 核对整池免拷的录制结果，保留中止覆盖。
         observed_aborted=1;nvn_gpu_cmd_abort(cmd);
@@ -119,7 +119,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
         unsigned copy_bad=observed_copies!=0,overlap_bad=observed_overlap!=4,begins_bad=begins!=3,logs_bad=skip_logs!=1;
         printf("feedback guard dq=%d case=%d draws=%u live-overlap=%u copies=%u copy-bad=%u begins=%u begins-bad=%u overlap-bad=%u skip-logs=%u logs-bad=%u\n",dq_mode,which,draws,observed_overlap,observed_copies,copy_bad,begins,begins_bad,overlap_bad,skip_logs,logs_bad);
         failures+=copy_bad+overlap_bad+begins_bad+logs_bad;
-        nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));return;
+        nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));return;
     }
     GPU(nvn_gpu_cmd_commit(cmd,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,S2A_TEST_FENCE_NS,&err));
     REQUIRE(nvn_gpu_fence_failed()==0);   // 时间线没进失败终态（done 回调里另有「状态 OK」断言：没有粘滞错误）
@@ -141,7 +141,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     printf("feedback dq=%d case=%d draws=%u live-overlap=%u copies=%u copy-bad=%u begins=%u begins-bad=%u overlap-bad=%u pixel-bad=%u skip-logs=%u logs-bad=%u\n",dq_mode,which,draws,observed_overlap,observed_copies,copy_bad,begins,begins_bad,overlap_bad,pixels_bad,skip_logs,logs_bad);
     failures+=overlap_bad+copy_bad+begins_bad+pixels_bad+logs_bad;
     nvn_gpu_buf_release(rb,NULL,NULL);
-    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));
+    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
     REQUIRE(observed_early_destroy==0);
 }
 static void run_depth(struct s2a_vk_device *device,const char *dir,unsigned format,int which) {
@@ -180,7 +180,7 @@ static void run_depth(struct s2a_vk_device *device,const char *dir,unsigned form
     unsigned copy_bad=observed_copies!=2;
     printf("feedback dq=%d case=%d draws=2 live-overlap=%u copies=%u copy-bad=%u pixel-bad=%u\n",dq_mode,which,observed_overlap,observed_copies,copy_bad,bad);
     failures+=observed_overlap+copy_bad+bad;nvn_gpu_buf_release(rb,NULL,NULL);
-    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(observed_early_destroy==0);
+    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(observed_early_destroy==0);
 }
 #ifdef S2A_NVK_POOL_HOST_TEST
 // 案例 20（整池组回收）：反馈补丁必须在段完成时还原。同一局里连提两段：
@@ -234,7 +234,7 @@ static void run_rec_restore(struct s2a_vk_device *device,const char *dir) {
     failures+=draws_bad+copy_bad+dead_bad+overlap_bad+hit_bad+patch_bad;
     nvn_gpu_pool_release(pool);nvn_gpu_samp_release(sampler);nvn_gpu_view_release(sample);
     for(unsigned i=0;i<2;i++){nvn_gpu_view_release(views[i]);nvn_gpu_tex_release(images[i]);}
-    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));
+    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
     REQUIRE(observed_early_destroy==0);
 }
 #endif

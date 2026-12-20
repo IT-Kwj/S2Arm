@@ -315,7 +315,7 @@ int main(int argc,char **argv){
  for(int k=0;k<nw;k++)rp_buf_gpu_write_land(wkey[k],wid[k],0);
  rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(graphics.sh[0]);nvn_gpu_shader_release(graphics.sh[1]);
  nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);
- GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return bad?1:0;
+ GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return bad?1:0;
 }
 // 页版本真实稳定，未知块代号不能伪造块命中。
 int nvn_dirty_block_snapshot(const void *s,const void *a,size_t n,uint64_t *v,uint64_t *e){(void)s;(void)a;(void)n;(void)v;(void)e;return 0;}

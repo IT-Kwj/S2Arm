@@ -85,7 +85,7 @@ static void run_color_mirror(struct s2a_vk_device *device) {
         for(unsigned j=0;j<mirror_view_count;j++)nvn_gpu_view_release(mirror_views[j]);
         nvn_gpu_tex_release(mirror_images[0]);nvn_gpu_tex_release(mirror_images[1]);nvn_gpu_buf_release(output,NULL,NULL);cases++;
     }
-    GPU(nvn_gpu_close(5000000000ull,&err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
     for(unsigned bad=0;bad<7;bad++) {
         GPU(nvn_gpu_open(&od,&err));
         nvn_gpu_tex_desc desc={0};desc.d.target=NVN_TEXTURE_TARGET_2D;desc.d.format=NVN_FORMAT_RGBA8;
@@ -102,7 +102,7 @@ static void run_color_mirror(struct s2a_vk_device *device) {
         nvn_gpu_cmd command=NULL;GPU(nvn_gpu_cmd_begin(NULL,&command,&err));nvn_gpu_blit(command,views[0],&from,views[bad==6?0:1],&to,0);
         REQUIRE(nvn_gpu_cmd_commit(command,1,done,NULL,&err).code==(bad==6?NVN_GPU_E_UNSUPPORTED:NVN_GPU_E_ARG));
         for(unsigned j=0;j<2;j++){nvn_gpu_view_release(views[j]);nvn_gpu_tex_release(images[j]);}
-        GPU(nvn_gpu_close(5000000000ull,&err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
     }
     printf("color mirror: %u cases, 6912 destination pixels, 3456 spare-layer pixels, 3072 sentinel bytes, 6 invalid regions rejected, 1 same-image mirror rejected\n",cases);
 }

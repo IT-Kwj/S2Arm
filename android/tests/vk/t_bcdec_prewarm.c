@@ -142,7 +142,7 @@ static void *upload(void *arg) {
 
 static int close_ok(void) {
     nvn_gpu_err e = {0};
-    const nvn_gpu_rc rc = nvn_gpu_close(5000000000ull, &e);
+    const nvn_gpu_rc rc = nvn_gpu_close(S2A_TEST_FENCE_NS, &e);
     CHECK(OK(rc), "bcdec close: %d %s", rc.code, e.why);
     return OK(rc);
 }

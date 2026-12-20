@@ -237,7 +237,7 @@ static void check_abort_close_evict(void) {
           "abort eviction must destroy old block once before close retry (d0=%u d1=%u)",
           d0_after_abort, d1_after_abort);
 
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     const unsigned d0_end = atomic_load_explicit(&g_track_destroys[0], memory_order_acquire);
     const unsigned d1_end = atomic_load_explicit(&g_track_destroys[1], memory_order_acquire);
     CHECK(d0_end == 1 && d1_end == 1,
@@ -282,7 +282,7 @@ static void check_heap_tiers(struct s2a_vk_device *dev) {
         printf("heap tier %u GiB high=%llu idle=%llu target=%llu prewarmed=%llu MiB\n", tiers[i].heap_gib,
                (unsigned long long)(spec[0] >> 20), (unsigned long long)(spec[1] >> 20),
                (unsigned long long)(spec[2] >> 20), (unsigned long long)(prewarm >> 20));
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     }
     printf("heap tiers cases=3 failures=%u\n", g_failures);
 }
@@ -330,7 +330,7 @@ int main(int argc, char **argv) {
     }
     if (pressure) {
         check_bucket_pressure();
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         s2a_vk_device_destroy(&dev, 1);
         return g_failures ? 1 : 0;
     }
@@ -681,7 +681,7 @@ int main(int argc, char **argv) {
     nvn_gpu_tex_release(ov_tex);
     nvn_gpu_buf_release(rb1, NULL, NULL);
     nvn_gpu_tex_release(arr_tex);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     s2a_vk_device_destroy(&dev, 1);
     return g_failures ? 1 : 0;
 }

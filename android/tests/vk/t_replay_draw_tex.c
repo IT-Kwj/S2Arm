@@ -159,7 +159,7 @@ int main(int argc, char **argv) {
     else CHECK(total == 0 && g_unimpl_op == 0 && g_unimpl_other == 0, "正例：逐像素比对与记账");
     nvn_gpu_view_release(g_src_view); nvn_gpu_view_release(g_rt_view); nvn_gpu_samp_release(g_samp);
     nvn_gpu_tex_release(src); nvn_gpu_tex_release(rt_tex); nvn_gpu_buf_release(up, NULL, NULL);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close：%d %s", e.rc.code, e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close：%d %s", e.rc.code, e.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("%s replay DRAW_TEX %s: failures=%d\n", g_fail ? "FAIL" : "PASS", g_neg ? "negative-control" : "readback", g_fail);
     return g_fail ? 1 : 0;

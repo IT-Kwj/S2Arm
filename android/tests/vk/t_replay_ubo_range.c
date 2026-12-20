@@ -212,7 +212,7 @@ static void run_case(struct s2a_vk_device *device, const char *dir, uint64_t siz
     const struct timespec pause = {.tv_nsec = 1000000};
     for (int i = 0; i < 5000 && atomic_load(&retired) < target_retired; i++) nanosleep(&pause, NULL);
     REQUIRE(atomic_load(&retired) == target_retired);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 int main(int argc, char **argv) {

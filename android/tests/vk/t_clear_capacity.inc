@@ -109,7 +109,7 @@ static void c1501_capacity_arm(const char *dir, unsigned keys) {
     for (int i = 0; i < 3; i++) c1501_release(&target[i]);
     nvn_gpu_buf_release(vb, NULL, NULL);
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); free(vm); free(fm);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C1501 close: %s", e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "C1501 close: %s", e.why);
     printf("C1501 keys=%u failures=%d\n", keys, g_fail - before);
 }
 

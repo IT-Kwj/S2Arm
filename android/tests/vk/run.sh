@@ -271,10 +271,17 @@ find_icd() {
         [ -f "$f" ] && { printf '%s\n' "$f"; return; }
     done
 }
+. "$repo/android/tests/vk/vvl_ok.sh"
+# 低于门槛的验证层当没有：宿主只剩旧层时照「缺原生工具」走下面的共享离线容器（镜像里钉的是门槛版本），不拿旧层跑出假红
 find_layer() {
-    if [ -n "${S2A_VK_LAYER_DIR:-}" ]; then printf '%s\n' "$S2A_VK_LAYER_DIR"; return; fi
+    if [ -n "${S2A_VK_LAYER_DIR:-}" ]; then
+        if s2a_vvl_ok "$S2A_VK_LAYER_DIR"; then printf '%s\n' "$S2A_VK_LAYER_DIR"; else echo "S2A_VK_LAYER_DIR 不能用：${S2A_VVL_WHY}" >&2; fi
+        return
+    fi
     for d in "$HOME/.local/share/vulkan/explicit_layer.d" /usr/share/vulkan/explicit_layer.d; do
-        [ -f "$d/VkLayer_khronos_validation.json" ] && { printf '%s\n' "$d"; return; }
+        [ -f "$d/VkLayer_khronos_validation.json" ] || continue
+        if s2a_vvl_ok "$d"; then printf '%s\n' "$d"; return; fi
+        echo "跳过验证层：${S2A_VVL_WHY}" >&2
     done
 }
 

@@ -386,7 +386,7 @@ static int upload_layout_cases(void) {
     nvn_gpu_buf_release(rb, NULL, NULL);
     nvn_gpu_tex_release(tex);
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "BC upload layout close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "BC upload layout close: %s", err.why);
     s2a_vk_device_destroy(&g_dev, 1);
     return g_fail ? 1 : 0;
 }
@@ -431,7 +431,7 @@ int main(int argc, char **argv) {
     if (g_fail) {
         nvn_gpu_cmd_abort(burst);
         nvn_gpu_err err = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "BC cold arm close: %s", err.why);
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "BC cold arm close: %s", err.why);
         s2a_vk_device_destroy(&g_dev, 1);
         printf("bc-desc-pool cold cleanup creates=%u destroys=%u\n", creates, destroys);
         return 1;
@@ -480,7 +480,7 @@ int main(int argc, char **argv) {
     CHECK(dq ? dq_records > 0 : dq_records == 0, "wrong recording queue mode");
 
     nvn_gpu_err err = {0};
-    if (!OK(nvn_gpu_close(5000000000ull, &err))) {
+    if (!OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err))) {
         fprintf(stderr, "close: %s\n", err.why);
         return 1;
     }

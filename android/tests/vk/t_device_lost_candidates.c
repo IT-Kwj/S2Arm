@@ -300,7 +300,7 @@ int main(int argc, char **argv) {
     REQUIRE(vkDeviceWaitIdle(device.device) == VK_SUCCESS);
     release_wait();
     REQUIRE(!nvn_gpu_ok(nvn_gpu_fence_wait(2, UINT64_C(5000000000), &err)));
-    GPU(nvn_gpu_close(UINT64_C(5000000000), &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(s2a_vk_device_destroy(&device, 1) == 0);
     REQUIRE(atomic_load(&returned_loss) == (mode == SUBMIT_LOSS ? 2 : 1) &&
             atomic_load(&callbacks[1]) == NVN_GPU_DONE_OK + 1 &&

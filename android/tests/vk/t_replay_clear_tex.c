@@ -230,7 +230,7 @@ int main(void) {
     clear_layers(NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, 12, "CUBE_ARRAY", 4);
     clear_reinterpreted(5);
     clear_view_not_declared(6);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close：%d %s", e.rc.code, e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close：%d %s", e.rc.code, e.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("%s replay CLEAR_TEX: 2D array, 3D, cubes and format views, failures=%d\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;

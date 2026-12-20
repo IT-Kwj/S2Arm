@@ -128,7 +128,7 @@ int main(void) {
         nvn_gpu_view_release(view); nvn_gpu_tex_release(tex); nvn_gpu_buf_release(output, NULL, NULL);
     }
     rp_res_reset();
-    nvn_gpu_shader_release(shader); GPU(nvn_gpu_close(5000000000ull, &err));
+    nvn_gpu_shader_release(shader); GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     CHECK(!validation_errors); destroy(device.instance, messenger, NULL); CHECK(!s2a_vk_device_destroy(&device, 1));
     puts("PASS: synthetic shader, Vulkan readback, VVL errors 0");
     return 0;

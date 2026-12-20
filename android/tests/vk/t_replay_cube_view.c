@@ -282,7 +282,7 @@ int main(int argc, char **argv) {
     sample_mixed_pool(argv[1]);
     rp_res_reset();
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("replay cube view failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

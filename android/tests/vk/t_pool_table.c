@@ -812,7 +812,7 @@ gpu_done:
     if (dummy) nvn_gpu_tex_release(dummy);
     if (blue) nvn_gpu_tex_release(blue);
     if (tex) nvn_gpu_tex_release(tex);
-    r = nvn_gpu_close(5000000000ull, &err);
+    r = nvn_gpu_close(S2A_TEST_FENCE_NS, &err);
     CHECK(nvn_gpu_ok(r), "pool close: rc=%d why=%s", r.code, err.why);
     if (retired_old) CHECK(!nvn_gpu_vk_test_pool_live(retired_old), "old table must retire by close");
     {   // 整池组开关按最高组号算（nvn_vk_pool_set.h nvk_pool_set_fits）：同一台设备假报 maxBoundDescriptorSets = 7 / 6 / 5 各开一次会话，
@@ -843,7 +843,7 @@ gpu_done:
                   "pool set gate max=%u: 期望布局最多 %s 组且 ≤ 上限 → %llu", try_max[k], want ? "5–6" : "1–2", (unsigned long long)hi);
             printf("pool set gate max=%u: on=%d remapped=%d layout_sets=%llu\n", try_max[k], on, remapped, (unsigned long long)hi);
             if (gsh) nvn_gpu_shader_release(gsh);
-            r = nvn_gpu_close(5000000000ull, &err);
+            r = nvn_gpu_close(S2A_TEST_FENCE_NS, &err);
             CHECK(nvn_gpu_ok(r), "pool set gate max=%u close: rc=%d why=%s", try_max[k], r.code, err.why);
         }
         g_dev.properties.limits.maxBoundDescriptorSets = real_max;

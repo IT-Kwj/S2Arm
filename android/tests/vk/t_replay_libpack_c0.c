@@ -291,7 +291,7 @@ int main(int argc, char **argv) {
     nvn_gpu_buf_release(indirect_buffer, NULL, NULL);
     nvn_gpu_err e = {0};
     nvn_gpu_view_release(target_view); nvn_gpu_tex_release(tex);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
     free(vs_spv); free(fs_spv);
     printf("libpack FS c0 drvcb: failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }

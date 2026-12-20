@@ -289,14 +289,14 @@ int main(void) {
     run_array_upload(); run_clear(); run_3d(); run_bc1(); run_formats();
     uint64_t st[4]; nvn_be_read_texels_gpu_stats(st);
     CHECK(st[0] == 4 && g_locks == g_unlocks && g_locks == 4, "4 reads counted (%llu), locks %d/%d (the D24S8 refusal happens before the lock)", (unsigned long long)st[0], g_locks, g_unlocks);
-    nvn_gpu_err e = {0}; CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close: %d %s", e.rc.code, e.why);
+    nvn_gpu_err e = {0}; CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close: %d %s", e.rc.code, e.why);
     nvn_vk_format_set_depth_subst(NVN_VK_DEPTH_SUBST_X8D24 | NVN_VK_DEPTH_SUBST_D24S8);
     if (!open_backend()) return 1;
     g_sig = g_last = 0;
     run_substituted_depth(NVN_FORMAT_DEPTH24);
     run_substituted_depth(NVN_FORMAT_DEPTH24_STENCIL8);
     run_d24_pack_shader();
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close substituted: %d %s", e.rc.code, e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close substituted: %d %s", e.rc.code, e.why);
     nvn_vk_format_set_depth_subst(saved_mask);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("%s replay ReadTexels GPU: array / clear / 3D / BC1 / formats, failures=%d\n", g_fail ? "FAIL" : "PASS", g_fail);

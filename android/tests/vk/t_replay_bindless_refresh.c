@@ -238,7 +238,7 @@ int main(int argc, char **argv) {
         rp_res_reset();
     }
     nvn_gpu_shader_release(shader);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "backend close %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "backend close %s", err.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("bindless-refresh Vulkan enabled=%d failures=%d\n", incremental, g_fail);
     return g_fail ? 1 : 0;

@@ -2,6 +2,7 @@
 // Copyright 2026 S2Arm contributors
 #define main feedback_bar_unused_main
 #include "t_feedback_bar.c"
+#include "vk_die.h"
 #undef main
 
 enum { FIRST, SECOND, STABLE, SINGLE_RESTORE, FINAL_RESTORE, NIMAGE };
@@ -160,7 +161,7 @@ static void mask_case(struct s2a_vk_device *device, const char *dir) {
     nvn_gpu_samp_release(samp);
     nvn_gpu_shader_release(vs);
     nvn_gpu_shader_release(fs);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 int main(int argc, char **argv) {

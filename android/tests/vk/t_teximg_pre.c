@@ -330,7 +330,7 @@ int main(int argc, char **argv) {
     nvn_gpu_tex_release(rt2);
     nvn_gpu_tex_release(big1);
     nvn_gpu_tex_release(big2);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     struct stat ms;
     CHECK(stat(manifest, &ms) == 0 && ms.st_size > 0, "s1 close must flush non-empty manifest %s", manifest);
@@ -405,7 +405,7 @@ int main(int argc, char **argv) {
     nvn_gpu_tex_release(s2_rt);
     nvn_gpu_tex_release(s2_big1);
     nvn_gpu_tex_release(s2_big2);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // ---- Session 3: 60s TTL eviction of unclaimed pre-created handles ----
     GPU(nvn_gpu_open(&od, &err));
@@ -427,7 +427,7 @@ int main(int argc, char **argv) {
           (unsigned long long)st3[TIP_STAT_EXPIRED], (unsigned long long)st3[TIP_STAT_HELD_BYTES]);
     printf("teximg-pre s3 ttl_expired=%llu held=%llu\n",
            (unsigned long long)st3[TIP_STAT_EXPIRED], (unsigned long long)st3[TIP_STAT_HELD_BYTES]);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // ---- Session 4: kill-switch nvk_teximg_pre=0 ----
     g_tip_flag = 0;
@@ -446,7 +446,7 @@ int main(int argc, char **argv) {
     printf("teximg-pre s4 off pre_ok=%llu pre_hit=%llu pool_put=%llu pool_hit=%llu\n",
            (unsigned long long)st4[TIP_STAT_PRE_OK], (unsigned long long)st4[TIP_STAT_PRE_HIT],
            (unsigned long long)st4[TIP_STAT_POOL_PUT], (unsigned long long)st4[TIP_STAT_POOL_HIT]);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // ---- Session 5: >96 rows & >160 ready slots (100 rows, 15x peak=12 + 85x peak=1 = 265 inst) ----
     if (have_rt_tpl) {
@@ -493,7 +493,7 @@ int main(int argc, char **argv) {
                (unsigned long long)st5[TIP_STAT_MANIFEST_ROWS], (unsigned long long)st5[TIP_STAT_PRE_OK],
                s5_fg_img, s5_fg_mem);
         nvn_gpu_tex_release(tail_rt);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
         // ---- Session 6: 2-pass Pass-1 coverage guarantee under tight 1 MiB budget ----
         mf = fopen(manifest, "w");
@@ -534,7 +534,7 @@ int main(int argc, char **argv) {
                (unsigned long long)st6[TIP_STAT_PRE_OK], (unsigned long long)st6[TIP_STAT_PRE_SKIP_MEM],
                s6_fg_img, s6_fg_mem);
         nvn_gpu_tex_release(kb_rt);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         g_tip_mb = 256;
     }
 
@@ -574,7 +574,7 @@ int main(int argc, char **argv) {
         nvn_gpu_tex_release(unknown);
         nvn_gpu_tex_release(limited); nvn_gpu_tex_release(depleted);
         nvn_gpu_tex_release(texture); nvn_gpu_tex_release(different);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
         // V2 should attempt the early and frequent key first, even with lower measured latency.
         // That allocation fails on the worker. The other key still prebuilds and the original falls back.
@@ -600,7 +600,7 @@ int main(int argc, char **argv) {
         CHECK(nvn_vk_teximg_pre_hitch_take(line, sizeof line) && strstr(line, "manifest=V2") &&
               strstr(line, "build-failed"), "s8 build failure is visible: %s", line);
         nvn_gpu_tex_release(backup); nvn_gpu_tex_release(recovery);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         if (nvn_vk_teximg_pre_stats) nvn_vk_teximg_pre_stats(stats);
         CHECK(stats[TIP_STAT_HELD_BYTES] == 0, "s8 OOM and close release all held image bytes");
         printf("teximg-pre s8 worker_oom=%u held_after_close=%llu\n", injected,
@@ -674,7 +674,7 @@ int main(int argc, char **argv) {
                    (unsigned long long)rcnt, (unsigned long long)stats[TIP_STAT_PRE_OK],
                    (unsigned long long)stats[TIP_STAT_HELD_BYTES]);
             nvn_gpu_tex_release(k2_b); nvn_gpu_tex_release(k2_a); nvn_gpu_tex_release(k1); nvn_gpu_tex_release(k3_fg);
-            GPU(nvn_gpu_close(5000000000ull, &err));
+            GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
             // ABBA rollback: nvk_teximg_pre_refill=0 must keep Key 2 in quota miss without refilling
             mf = fopen(manifest, "w");
@@ -699,7 +699,7 @@ int main(int argc, char **argv) {
             CHECK(nvn_vk_teximg_pre_hitch_take(line, sizeof line) && strstr(line, "quota"),
                   "s9b refill=0 must report quota miss: %s", line);
             nvn_gpu_tex_release(rb2); nvn_gpu_tex_release(rb1);
-            GPU(nvn_gpu_close(5000000000ull, &err));
+            GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
             g_tip_refill_flag = 1;
         }
 
@@ -736,7 +736,7 @@ int main(int argc, char **argv) {
             printf("teximg-pre s10 guard=%s\n", line);
             if (nvn_vk_teximg_pre_test_mem_guard) nvn_vk_teximg_pre_test_mem_guard(0);
             nvn_gpu_tex_release(g2); nvn_gpu_tex_release(g1);
-            GPU(nvn_gpu_close(5000000000ull, &err));
+            GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         }
 
         // ---- Session 11 (Step 2D12-A): Byte-aware ROI priority (compact high-ROI RT beats giant low-density texture) ----
@@ -762,7 +762,7 @@ int main(int argc, char **argv) {
             printf("teximg-pre s11 roi pre_ok=%llu skip_mem=%llu\n",
                    (unsigned long long)stats[TIP_STAT_PRE_OK], (unsigned long long)stats[TIP_STAT_PRE_SKIP_MEM]);
             nvn_gpu_tex_release(c2); nvn_gpu_tex_release(c1);
-            GPU(nvn_gpu_close(5000000000ull, &err));
+            GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
             g_tip_refill_flag = 1; g_tip_mb = 256;
         }
     }

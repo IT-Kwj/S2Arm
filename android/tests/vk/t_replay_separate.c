@@ -145,6 +145,6 @@ int main(int argc, char **argv) {
     nvn_gpu_shader_release(prog.sh[0]); nvn_gpu_shader_release(prog.sh[1]); free(vsm); free(fsm);
     nvn_gpu_samp_release(repeat); nvn_gpu_samp_release(clamp); nvn_gpu_view_release(sample_view); nvn_gpu_tex_release(input);
     nvn_gpu_view_release(target_view); nvn_gpu_tex_release(output); nvn_gpu_buf_release(rb, NULL, NULL);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
     printf("separate core: repeat red, clamp green; high slots 32..39 x texture/image, 256 pixels, failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }

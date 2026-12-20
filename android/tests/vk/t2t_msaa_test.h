@@ -149,7 +149,7 @@ static void run_t2t_msaa(struct s2a_vk_device *device, const char *dir) {
     const uint64_t dq = nvn_vk_dbg_dq_recs();
     REQUIRE(getenv("S2A_REPLAY_INDIRECT_DQ") ? dq > 0 : dq == 0);
     printf("t2t-msaa DQ records=%llu\n", (unsigned long long)dq);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // A sticky recording failure makes the submission timeline terminal.
     unsigned refused = 0, legacy_refused = 0;
@@ -184,7 +184,7 @@ static void run_t2t_msaa(struct s2a_vk_device *device, const char *dir) {
             nvn_gpu_view_release(views[i]);
             nvn_gpu_tex_release(images[i]);
         }
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     }
     printf("t2t-msaa unsupported usages=%u/2 legacy blit refusal=%u/1\n", refused, legacy_refused);
     failures += bad + (2 - refused) + (1 - legacy_refused);

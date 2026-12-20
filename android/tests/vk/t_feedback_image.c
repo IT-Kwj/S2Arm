@@ -191,7 +191,7 @@ int main(int argc, char **argv) {
     if (mixed) printf("feedback-image mixed: rollback-bad=%u\n", rollback_bad);
     nvn_gpu_buf_release(rb, NULL, NULL);
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
     printf("feedback-image cases=1 failures=%u\n", failures);
     return failures ? 1 : 0;

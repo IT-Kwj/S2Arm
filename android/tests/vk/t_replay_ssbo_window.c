@@ -142,7 +142,7 @@ static int run_case(struct s2a_vk_device *d,const char *dir,uint64_t addr_off,ui
   for(unsigned i=0;i<64*64;i++)if(memcmp(q+i*4,px,4))bad++;
   if(bad){fprintf(stderr,"FAIL off=%#llx size=%#llx: %u pixels differ, pixel 0 = %u,%u,%u,%u\n",(unsigned long long)addr_off,(unsigned long long)size,bad,q[0],q[1],q[2],q[3]);failures+=bad;}}
  else{fprintf(stderr,"FAIL off=%#llx size=%#llx: segment failed rc=%d why=%s\n",(unsigned long long)addr_off,(unsigned long long)size,err.rc.code,err.why);failures++;}
- rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+ rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
  return ok?0:-1;
 }
 int main(int argc,char **argv){

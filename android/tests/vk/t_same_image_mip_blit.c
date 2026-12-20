@@ -149,7 +149,7 @@ int main(int argc, char **argv) {
     }
     rp_res_reset();
     nvn_gpu_err error = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &error)), "close: %s", error.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &error)), "close: %s", error.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("same-image-mip-blit: failures=%d\n", g_fail);
     return g_fail ? 1 : 0;
