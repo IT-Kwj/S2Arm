@@ -105,6 +105,9 @@ static inline struct shadow *shadow_lookup_locked(const uint8_t *mem) {
     return shadow_lookup_slow(mem);
 }
 static uint64_t g_sync_bytes, g_sync_runs;
+// 最近一段同步的起点与长度（游戏地址）。和上两个一样只在持 g_bmu 时写，但用原子存：rp_buf_progress 不取锁读它们——
+//   回放线程卡在同步里时多半正持着 g_bmu，取锁去读的读数会把调用方（异步回放的跑空等待，持着提交锁）一起卡住。
+static uint64_t g_sync_last_a, g_sync_last_n;
 static nvn_gpu_buf g_null_storage;
 _Alignas(64) static int g_gw_live;   // 所有池的未落地登记数（含正在落地的项）
 static uint64_t g_gw_ep;   // GPU 写登记代号（g_bmu）：每登记一次加一，跨对象拷贝的备忘按它作废（xo_resolve）
@@ -1254,7 +1257,9 @@ static inline int sync_cpu_run(struct shadow *s, struct mirror *m, const uint8_t
         }
         for (uint64_t k = i; k <= j; k++) { m->synced[k] = st; m->sub[k] = last; }
         m->xs_ser++;
-        g_sync_bytes += b - a; g_sync_runs++; rp_perf_add(RP_PERF_BUF_SYNC_KB, (b - a) / 1024);
+        __atomic_store_n(&g_sync_bytes, g_sync_bytes + (b - a), __ATOMIC_RELAXED); __atomic_store_n(&g_sync_runs, g_sync_runs + 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_sync_last_a, (uint64_t)a, __ATOMIC_RELAXED); __atomic_store_n(&g_sync_last_n, (uint64_t)(b - a), __ATOMIC_RELAXED);
+        rp_perf_add(RP_PERF_BUF_SYNC_KB, (b - a) / 1024);
         g_tl_sync++; g_tl_sync_at = a; g_tl_sync_how = (m->path == MP_LOG ? 1 : 0) | (s->untracked ? 2 : 0);
         return armed;
 }
@@ -1662,6 +1667,14 @@ void rp_buf_reset(void) {
     pthread_mutex_unlock(&g_bmu);
 }
 void rp_buf_stats(uint64_t *bytes, uint64_t *runs) { pthread_mutex_lock(&g_bmu); if (bytes) *bytes = g_sync_bytes; if (runs) *runs = g_sync_runs; pthread_mutex_unlock(&g_bmu); }
+// 不取锁的同步进度（累计字节 / 段数 / 最近一段的游戏地址与长度）：给「回放一次提交好几秒不出来」时的读数用，隔一会儿读两次看涨没涨。
+//   四个数各自原子读，彼此之间不保证是同一刻的（读数够用：要的是「在不在涨、涨多快、是不是老在同一段」）。
+void rp_buf_progress(uint64_t *bytes, uint64_t *runs, uint64_t *last_addr, uint64_t *last_len) {
+    if (bytes) *bytes = __atomic_load_n(&g_sync_bytes, __ATOMIC_RELAXED);
+    if (runs) *runs = __atomic_load_n(&g_sync_runs, __ATOMIC_RELAXED);
+    if (last_addr) *last_addr = __atomic_load_n(&g_sync_last_a, __ATOMIC_RELAXED);
+    if (last_len) *last_len = __atomic_load_n(&g_sync_last_n, __ATOMIC_RELAXED);
+}
 int rp_buf_mirrors(void) { pthread_mutex_lock(&g_bmu); int n = (int)g_shadow.n; pthread_mutex_unlock(&g_bmu); return n; }
 
 // ---------- 缓冲类命令：只改游戏内存（见文件头）----------
