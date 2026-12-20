@@ -678,6 +678,7 @@
 目录	pack
 文件	pack/app_bundle.py
 文件	pack/astc_pack.py
+文件	pack/banner_fetch.py
 文件	pack/container_custom.py
 目录	pack/contracts
 文件	pack/contracts/artifact.v2.schema.json
