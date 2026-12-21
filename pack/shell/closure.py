@@ -20,6 +20,11 @@ make ios 由 clang / dotnet / Python / cp 等多种进程组成，阶段键的 P
                                          入车两层都不出壳，到门禁「iOS 全量编译」才被出壳闭包拦红退回）：从「入」的 C 系文件起，顺着 #include / #import "…"（引号式，
                                          先按本文件目录、再按仓库根解析到 git 跟踪文件）递归，被引用到、表里没覆盖的点名、退 1。只看出壳（iOS）这一侧会编到的分支：
                                          #if 里只认表 SHELL_MACROS 的宏（平台宏 + 出壳不定义的单测 / 三方开关），其余宏一律当「可能」两边都算（宁宽不漏）
+  closure.py mkwild [<仓库根>]            不出壳的静态核对（12-21：graphics/gles-entry 新建 graphics/nvn/gfx/gles/gles_entry.c，「入」的 runtime/build.mk 里
+                                         S2A_DECL_SRCS := $(wildcard … graphics/nvn/gfx/*/*.c …) 把它收进来、pack/pkg_srcs.py 逐个读它的声明行，没登记；
+                                         上面三道核对都看不到 make 通配，到合入后的「iOS 全量编译」才红）：表里「入」的 Makefile / *.mk 里的 $(wildcard …)，
+                                         已经匹配到「入」文件的通配就是出壳输入通配，它匹配到的每个 git 跟踪文件都要登记（「入」「外」或「不」）；
+                                         一个「入」文件都没匹配到的通配（单测目标 runtime/tests/t_*.c 这类）不是出壳输入，不管。带变量的通配解析不了，跳过
   closure.py suggest [<仓库根>]           冷出壳后：把被读过的文件收成表行（目录里跟踪文件被读 ≥ 80% 的整目录收成一行，多收只会多重出壳、不会漏）
 
 新依赖只能经由已登记文件的改动引入（加 #include、加源文件都要改已登记的源码 / 构建脚本），而改动必然让那部分重编、新文件被读到，
@@ -261,6 +266,37 @@ def c_includes(repo, rows):
     return miss
 
 
+MK_WILD = re.compile(r'\$\(wildcard\s+([^()$]*)\)')
+
+
+def mk_wild(repo, rows):
+    """→ {没登记的文件: (构建文件, 通配)}。只看「入」的 Makefile / *.mk；顶层 include 的 *.mk 相对仓根，子目录 Makefile（make -C 进去跑）相对自己的目录。
+    make 的 * 不跨目录：按层数相同再 fnmatch。「不」行算已登记（同 csiblings）"""
+    import fnmatch
+    files = tracked(repo)
+    no = set()
+    with open(os.path.join(repo, TABLE), encoding='utf-8') as t:
+        for line in t:
+            parts = line.rstrip('\n').split('\t')
+            if len(parts) >= 2 and parts[0] == '不': no.add(parts[1].rstrip('/'))
+    inn = [(k, p) for k, p in rows if k == '入']
+    mks = sorted(f for f in files if (f == 'Makefile' or f.endswith(('.mk', '/Makefile'))) and covered(f, inn))
+    miss = {}
+    for mk in mks:
+        try:
+            with open(os.path.join(repo, mk), encoding='utf-8', errors='replace') as h: text = h.read().replace('\\\n', ' ')
+        except OSError: continue
+        base = os.path.dirname(mk) + '/' if mk.endswith('/Makefile') else ''
+        for m in MK_WILD.finditer(text):
+            for pat in m.group(1).split():
+                full = base + pat; n = full.count('/')
+                hits = [f for f in files if f.count('/') == n and fnmatch.fnmatchcase(f, full)]
+                if not any(covered(f, inn) for f in hits): continue   # 一个「入」都不匹配：不是出壳输入通配
+                for f in hits:
+                    if not covered(f, rows) and f not in no: miss.setdefault(f, (mk, pat))
+    return miss
+
+
 MSBUILD_LINK = re.compile(r'<(?:Compile|None|Content|EmbeddedResource|AdditionalFiles|ProjectReference)\b[^>]*?\bInclude="([^"]+)"|<Import\b[^>]*?\bProject="([^"]+)"')
 CS_ENTRY = re.compile(r'publish\s+"\$ROOT/([^"]+\.csproj)"')   # 出壳编进 C# 的入口工程：照 services/nxaot.sh 的 dotnet publish 行读，不另抄
 
@@ -317,7 +353,7 @@ def suggest(repo, seen, frac=0.8):
 
 
 def main(a):
-    if not a or a[0] not in ('mark', 'observed', 'check', 'suggest', 'pyimports', 'csiblings', 'cincludes'): print(__doc__, file=sys.stderr); return 2
+    if not a or a[0] not in ('mark', 'observed', 'check', 'suggest', 'pyimports', 'csiblings', 'cincludes', 'mkwild'): print(__doc__, file=sys.stderr); return 2
     repo = os.path.abspath(a[1]) if len(a) > 1 else R0
     if a[0] == 'csiblings':
         repo = a[1] if len(a) > 1 else '.'
@@ -330,6 +366,13 @@ def main(a):
         for f, by in sorted(miss.items()):
             print(f'【红】{f}：被「入」的 {by} #include 到（出壳会读），输入表 {TABLE} 却没登记（编进壳记「入」，只读不影响产物记「外」；和加 include 的改动同一笔登记）')
         print(f"壳输入表 C include 闭包核对：{'漏登记 ' + str(len(miss)) + ' 个' if miss else '0 个漏登记'}")
+        return 1 if miss else 0
+    if a[0] == 'mkwild':
+        miss = mk_wild(repo, table(repo))
+        for f, (mk, pat) in sorted(miss.items()):
+            print(f'【红】{f}：被「入」的 {mk} 里 $(wildcard {pat}) 收进来（这条通配已收了登记过的壳源码，出壳会读），输入表 {TABLE} 却没登记'
+                  '（编进壳记「入」，只读不影响产物记「外」，不编进壳记「不」；和加文件的改动同一笔登记）')
+        print(f"壳输入表 make 通配核对：{'漏登记 ' + str(len(miss)) + ' 个' if miss else '0 个漏登记'}")
         return 1 if miss else 0
     if a[0] == 'pyimports':   # 列车上的静态核对（不出壳）：Python 顶层 import 闭包 + MSBuild 隐式读的 Directory.Build.* 两类漏登记
         rows = table(repo); miss = py_imports(repo, rows); implicit = msbuild_implicit(repo, rows); links = msbuild_links(repo, rows)
