@@ -231,9 +231,47 @@ static int cmp_str(const void *a, const void *b) { return strcmp(*(const char *c
 
 struct gv_mod { gg_sym *syms; char *strs; unsigned nsym; size_t strsz; int loaded, replaced; };
 
+// 按名取的三个条件里要读映像 / 其它模块的两条（gfx_api.py VK_NAME / RO_LOOKUP / vk_lookup 同义）
+#define GV_RO_LOOKUP "_ZN2nn2ro12LookupSymbolEPmPKc"
+static const char GV_VK_NAME[] = "\0vkGetInstanceProcAddr\0";
+// main 映像里有没有 needle（定长字节串，可含 NUL）：1 有，0 扫完没有，-1 读不了
+static int scan_main_for(const struct s2a_loader_source *s, const char *needle, size_t len) {
+    uint64_t sz = 0;
+    if (!len || len > 64 || file_size(s, "main.patched.bin", &sz)) return -1;
+    uint8_t *buf = malloc(GG_SCAN_CHUNK + 64);
+    if (!buf) return -1;
+    size_t carry = 0; uint64_t off = 0; int found = 0, bad = 0;
+    while (off < sz && !found) {
+        uint64_t left = sz - off;
+        size_t want = left < GG_SCAN_CHUNK ? (size_t)left : GG_SCAN_CHUNK;
+        if (read_at(s, "main.patched.bin", off, buf + carry, want)) { bad = 1; break; }
+        size_t m = carry + want;
+        for (size_t i = 0; i + len <= m && !found; i++) found = !memcmp(buf + i, needle, len);
+        off += want;
+        size_t keep = m < len - 1 ? m : len - 1;   // 留 len-1 字节跨块
+        memmove(buf, buf + m - keep, keep);
+        carry = keep;
+    }
+    free(buf);
+    return found ? 1 : bad ? -1 : 0;
+}
 static int gv_is_exefs(const char *name) {
     return !strcmp(name, "main") || !strcmp(name, "sdk") ||
            (strlen(name) == 7 && !strncmp(name, "subsdk", 6) && name[6] >= '0' && name[6] <= '9');
+}
+
+// main 以外有模块定义（全局 / 弱绑定）vkGetInstanceProcAddr：LookupSymbol 按名取得到它（gfx_api.py exefs_defs 同义）
+static int gv_defines_gipa(const struct gv_mod *mods, const char *const *names, int n) {
+    for (int i = 1; i < n; i++) {
+        const struct gv_mod *m = &mods[i];
+        if (!m->loaded || !gv_is_exefs(names[i])) continue;
+        for (unsigned k = 1; k < m->nsym; k++) {
+            const gg_sym *y = &m->syms[k];
+            unsigned bind = y->st_info >> 4;
+            if (y->st_shndx != 0 && (bind == 1 || bind == 2) && name_eq(m->strs, m->strsz, y->st_name, "vkGetInstanceProcAddr")) return 1;
+        }
+    }
+    return 0;
 }
 
 int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const char *const *names, int n,
@@ -254,16 +292,25 @@ int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const cha
         m->loaded = load_symtab(source, fname, &m->syms, &m->nsym, &m->strs, &m->strsz);
         if (!m->loaded && i == 0) goto out;   // main 读不了：不猜
     }
-    // ①
-    int main_vk = 0;
+    // ① 是不是 Vulkan 客体：照 graphics/nvn/tools/gfx_api.py vulkan_why / vk_lookup（出包 android/tools/vulkan_modules.py 调的就是它们），
+    //   不导入 nvnBootstrapLoader，且 main 静态导入 vk[A-Z]*，或按名取：导入 nn::ro::LookupSymbol、映像里有 \0vkGetInstanceProcAddr\0、
+    //   另有模块定义 vkGetInstanceProcAddr（main 一个 vk* 都不导入，运行时按名从 subsdk0 取入口）。
+    //   两侧的用例同一份：android/tests/vk_guest_cases.tsv（vulkan_modules_test.py 与 guest_gl_test.c 都跑它）。
+    //   是 Vulkan 客体之后再要求 main 不导入 nvn* / egl*：换掉驱动模块只在 main 没有别的图形前端时成立（出包同一条）。
+    int main_vk = 0, main_nvn = 0, main_lookup = 0, other_front = 0;
     for (unsigned k = 1; k < mods[0].nsym; k++) {
         const gg_sym *y = &mods[0].syms[k];
         if (y->st_shndx != 0 || y->st_name >= mods[0].strsz) continue;
+        if (name_eq(mods[0].strs, mods[0].strsz, y->st_name, "nvnBootstrapLoader")) main_nvn = 1;
+        if (name_eq(mods[0].strs, mods[0].strsz, y->st_name, GV_RO_LOOKUP)) main_lookup = 1;
         if (has_prefix(mods[0].strs, mods[0].strsz, y->st_name, "nvn") ||
-            has_prefix(mods[0].strs, mods[0].strsz, y->st_name, "egl")) goto out;
-        if (has_prefix(mods[0].strs, mods[0].strsz, y->st_name, "vk")) main_vk = 1;
+            has_prefix(mods[0].strs, mods[0].strsz, y->st_name, "egl")) other_front = 1;
+        if (name_is_vk(mods[0].strs, mods[0].strsz, y->st_name)) main_vk = 1;
     }
-    if (!main_vk) goto out;
+    if (main_nvn) goto out;
+    int by_name = 0;
+    if (!main_vk && main_lookup && gv_defines_gipa(mods, names, n) && scan_main_for(source, GV_VK_NAME, sizeof GV_VK_NAME - 1) == 1) by_name = 1;
+    if ((!main_vk && !by_name) || other_front) goto out;
     // ②
     unsigned mask = 0;
     for (int i = 1; i < n; i++) {
@@ -331,7 +378,8 @@ int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const cha
     }
     if (skip_mask) *skip_mask = mask;
     if (why && why_n) {
-        size_t w = (size_t)snprintf(why, why_n, "main imports vk* without nvn/egl; driver modules replaced:");
+        size_t w = (size_t)snprintf(why, why_n, "%s; driver modules replaced:",
+                                    main_vk ? "main imports vk* without nvn/egl" : "main looks up vkGetInstanceProcAddr by name (nn::ro::LookupSymbol)");
         for (int i = 0; i < n && w < why_n; i++) if (mods[i].replaced) w += (size_t)snprintf(why + w, why_n - w, " %s", names[i]);
         if (!mask && w < why_n) snprintf(why + w, why_n - w, " (none)");
     }

@@ -409,7 +409,7 @@ static const char *const passthrough[] = {
     "vkFreeCommandBuffers", "vkGetBufferMemoryRequirements", "vkGetBufferMemoryRequirements2",
     "vkGetBufferMemoryRequirements2KHR", "vkGetImageMemoryRequirements2KHR",
     "vkGetDeviceQueue", "vkGetFenceStatus", "vkGetImageMemoryRequirements",
-    "vkGetImageMemoryRequirements2", "vkGetImageSparseMemoryRequirements", "vkGetPhysicalDeviceFeatures2",
+    "vkGetImageMemoryRequirements2", "vkGetImageSparseMemoryRequirements", "vkGetPhysicalDeviceFeatures", "vkGetPhysicalDeviceFeatures2",
     "vkGetPhysicalDeviceFormatProperties", "vkGetPhysicalDeviceImageFormatProperties",
     "vkGetPhysicalDeviceMemoryProperties", "vkGetPhysicalDeviceMemoryProperties2",
     "vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceQueueFamilyProperties",
@@ -418,6 +418,14 @@ static const char *const passthrough[] = {
     "vkGetSwapchainImagesKHR", "vkInvalidateMappedMemoryRanges", "vkMapMemory",
     "vkResetCommandPool", "vkResetFences", "vkUnmapMemory",
     "vkUpdateDescriptorSetWithTemplate", "vkUpdateDescriptorSetWithTemplateKHR",
+    // 12-21 一款按名取 Vulkan 入口的大型沙盒游戏建完设备后要的（只录命令 / 只读查询 / 不带分配器、不阻塞）：
+    "vkCmdBlitImage", "vkCmdClearAttachments", "vkCmdClearColorImage", "vkCmdClearDepthStencilImage",
+    "vkCmdCopyImage", "vkCmdCopyQueryPoolResults", "vkCmdDispatch", "vkCmdDispatchIndirect", "vkCmdDraw",
+    "vkCmdDrawIndexedIndirect", "vkCmdDrawIndirect", "vkCmdResetQueryPool", "vkCmdResolveImage",
+    "vkCmdSetBlendConstants", "vkCmdSetStencilReference", "vkCmdUpdateBuffer", "vkCmdWriteTimestamp",
+    "vkFreeDescriptorSets", "vkGetCalibratedTimestampsEXT", "vkGetImageSubresourceLayout",
+    "vkGetPipelineCacheData", "vkMergePipelineCaches", "vkResetCommandBuffer", "vkResetDescriptorPool",
+    "vkUpdateDescriptorSets",
 };
 
 static VkResult create_instance_admitted(const VkInstanceCreateInfo *info,

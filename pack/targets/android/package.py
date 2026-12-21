@@ -630,7 +630,7 @@ def package(root, out, engine=None, img_dir=None, consume=False):
                             if stamp.get(key) for arg in (flag, stamp[key])]
             if vulkan:
                 print('Vulkan 类游戏：包里带 direct-vulkan.txt（AUTO 据此判直连）。')
-            elif why_not and not why_not.startswith('ValueError: direct Vulkan requires Vulkan main imports'):
+            elif why_not and not why_not.startswith('ValueError: direct Vulkan requires a Vulkan guest'):
                 print('🟡 不带 direct-vulkan.txt（' + why_not + '）：本包照旧走通用路径。')
             # make_pack 输出不缓冲（同 python -u）：android.log 逐行实时到达，看得出改写各轮、拷贝、摘要的先后与时刻（原先块缓冲，改写到出包十几行在结束时一起到）。
             #   用环境变量不加 -u：参数表不变（调用方与单测按参数位置认 make_pack 与包目录）
