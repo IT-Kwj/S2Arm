@@ -6,23 +6,38 @@
 
 // 一段里的整池数组：pools[0] 是采样器池，其后每种贴图类型一个贴图池。翻译器按取样指令的贴图类型各建一个整池数组
 //   （BindlessElimination TryConvertBindlessToPool：同一池、不同 SamplerType 各是一个绑定），宿主按各绑定声明的类型分别建池表
-//   （rp_pool_table 按 dtt / dcls 取视图），所以一段可以同时有 2D、2D 深度、2D 数组、2D 数组深度四种贴图池。
+//   （rp_pool_table 按 dtt / dcls 取视图）。贴图类型名 = t<SamplerType.ShortTypeName>（1d/2d/3d/cube，可带 ms / a / s）：
+//   四种种子里再扩展 3D、立方体、立方体数组、多采样等（除 Buffer；Buffer 池目前按纹理数组合同不支持）。
 enum { LP_POOLS = 5 };
 struct lp_tex_pool {
     char name[64];
     uint32_t binding, count, var, array, elem, limit, limit_id;
-    uint8_t arrayed, depth;
+    uint8_t dim, ms, arrayed, depth;
 };
 
-// Dsh 的整池句柄是 c0 + Direct(0,0)。只接受可逐条证明的独立采样器和 2D 类纹理（名字后缀：a = 数组，s = 深度比较）。
-//   返回 1 = 采样器池，0 = 贴图池（*arrayed / *depth 由名字定），-1 = 不是整池数组
-static int lp_pool_half(const char *name, int stage, uint8_t *arrayed, uint8_t *depth) {
+// Dsh 的整池句柄是 c0 + Direct(0,0)。只接受可逐条证明的独立采样器和图形贴图池（名字 = t + ShortTypeName：
+//   1d/2d/3d/cube，可带 ms（多采样）/ a（数组）/ s（深度比较）。Buffer 池（tb）不在这一合同里）。
+//   返回 1 = 采样器池，0 = 贴图池（*dim / *ms / *arrayed / *depth 由名字定），-1 = 不是整池数组
+static int lp_pool_half(const char *name, int stage, uint8_t *dim, uint8_t *ms, uint8_t *arrayed, uint8_t *depth) {
     if ((stage != 0 && stage != 4) || strncmp(name, stage ? "fp_" : "vp_", 3)) return -1;
     if (!strcmp(name+3, "s_cb0_40000000")) return 1;
-    static const char *const tex[4] = { "t2d_cb0_40000000", "t2ds_cb0_40000000", "t2da_cb0_40000000", "t2das_cb0_40000000" };
-    for (int k = 0; k < 4; k++)
-        if (!strcmp(name+3, tex[k])) { *depth = (uint8_t)(k & 1); *arrayed = (uint8_t)(k >> 1); return 0; }
-    return -1;
+    const char *p = name + 3;
+    if (*p != 't') return -1;
+    p++;
+    uint8_t d = 0xff, m = 0, a = 0, dep = 0;
+    if (p[0] == '1' && p[1] == 'd') { d = SpvDim1D; p += 2; }
+    else if (p[0] == '2' && p[1] == 'd') { d = SpvDim2D; p += 2; }
+    else if (p[0] == '3' && p[1] == 'd') { d = SpvDim3D; p += 2; }
+    else if (!strncmp(p, "cube", 4)) { d = SpvDimCube; p += 4; }
+    else return -1;
+    if (p[0] == 'm' && p[1] == 's') { m = 1; p += 2; }
+    if (*p == 'a') { a = 1; p++; }
+    if (*p == 's') { dep = 1; p++; }
+    if (strcmp(p, "_cb0_40000000")) return -1;
+    if ((d == SpvDim1D || d == SpvDimCube) && m) return -1;
+    if (d == SpvDim3D && (a || m)) return -1;
+    *dim = d; *ms = m; *arrayed = a; *depth = dep;
+    return 0;
 }
 
 static int lp_pool_decl(const uint32_t *w, size_t n, struct lp_tex_pool *d, int sampler, uint32_t u32) {
@@ -63,10 +78,12 @@ static int lp_pool_decl(const uint32_t *w, size_t n, struct lp_tex_pool *d, int 
     d->array = a[1]; d->elem = a[2]; d->limit = c[3]-1;
     const uint32_t *t = lp_spv_decl(w,n,sampler ? SpvOpTypeSampler : SpvOpTypeImage,1,d->elem);
     if (sampler) return t && t[0] >> 16 == 2;
-    if (!t || t[0] >> 16 != 9 || t[3] != SpvDim2D || t[4] != d->depth ||
-        t[5] != d->arrayed || t[6] || t[7] != 1 || t[8] != SpvImageFormatUnknown) return 0;
+    if (!t || t[0] >> 16 != 9 || t[3] != d->dim || t[4] != d->depth ||
+        t[5] != d->arrayed || t[6] != d->ms || t[7] != 1 || t[8] != SpvImageFormatUnknown) return 0;
     const uint32_t *scalar = lp_spv_decl(w,n,SpvOpTypeFloat,1,t[2]);
-    return scalar && scalar[0] >> 16 == 3 && scalar[2] == 32;
+    if (scalar && scalar[0] >> 16 == 3 && scalar[2] == 32) return 1;
+    scalar = lp_spv_decl(w,n,SpvOpTypeInt,1,t[2]);
+    return scalar && scalar[0] >> 16 == 4 && scalar[2] == 32 && scalar[3] <= 1;
 }
 
 // 新建常量：4096 还可能是常量块长度，0xfffff 还负责取句柄低 20 位。只换数组和对应 UMin 的操作数。
@@ -127,19 +144,26 @@ static int lp_pool_specialize(uint8_t **bytes, size_t *size, struct lp_tex_pool 
         if (op == SpvOpAccessChain && pk >= 0) {
             int k = pk;
             uint32_t *min = w+prev2, *cast = w+prev;
-            // 索引经有符号位转换再取元素，链上任一处不符就保留现编回退。
-            if (loaded[k] || c != 5 || !prev2 || min[0] != ((7u<<16)|SpvOpExtInst) ||
-                min[1] != u32 || min[3] != glsl || min[4] != GLSLstd450UMin ||
-                cast[0] != ((4u<<16)|SpvOpBitcast) || cast[1] != i32 || cast[3] != min[2] || cast[2] != p[4] ||
-                n-i < 9 || p[5] != ((4u<<16)|SpvOpLoad) || p[6] != pool[k].elem || p[8] != p[2]) goto done;
-            // 翻译器复用同一个上限常量。一个片元程序可有数十次采样，常量定义只查一次。
-            if (!pool[k].limit_id) {
-                const uint32_t *limit = lp_spv_decl(w,n,SpvOpConstant,2,min[6]);
-                if (!min[6] || !limit || limit[0] >> 16 != 4 || limit[1] != u32 || limit[3] != pool[k].limit) goto done;
-                pool[k].limit_id = min[6];
+            if (loaded[k] || c != 5 || n-i < 9 || p[5] != ((4u<<16)|SpvOpLoad) ||
+                p[6] != pool[k].elem || p[8] != p[2]) goto done;
+            // 常量下标（翻译器常量折叠后的池访问，如 fp_t2d[0]）：不改下标，只把数组长特化；
+            //   常量须落在池长内且是 32 位有 / 无符号常量。动态下标仍要求 UMin → Bitcast 链完整。
+            const uint32_t *ci = lp_spv_decl(w,n,SpvOpConstant,2,p[4]);
+            const int const_index = ci && ci[0] >> 16 == 4 && (ci[1] == u32 || ci[1] == i32) && ci[3] < pool[k].count;
+            if (!const_index) {
+                // 索引经有符号位转换再取元素，链上任一处不符就保留现编回退。
+                if (!prev2 || min[0] != ((7u<<16)|SpvOpExtInst) ||
+                    min[1] != u32 || min[3] != glsl || min[4] != GLSLstd450UMin ||
+                    cast[0] != ((4u<<16)|SpvOpBitcast) || cast[1] != i32 || cast[3] != min[2] || cast[2] != p[4]) goto done;
+                // 翻译器复用同一个上限常量。一个片元程序可有数十次采样，常量定义只查一次。
+                if (!pool[k].limit_id) {
+                    const uint32_t *limit = lp_spv_decl(w,n,SpvOpConstant,2,min[6]);
+                    if (!min[6] || !limit || limit[0] >> 16 != 4 || limit[1] != u32 || limit[3] != pool[k].limit) goto done;
+                    pool[k].limit_id = min[6];
+                }
+                if (min[6] != pool[k].limit_id) goto done;
+                min[6] = base+2*LP_POOL_CI(k)+1;
             }
-            if (min[6] != pool[k].limit_id) goto done;
-            min[6] = base+2*LP_POOL_CI(k)+1;
             loaded[k] = p[7];
             marks[nm++] = p[2]; marks[nm++] = p[7];
         } else if (op == SpvOpSampledImage && c == 5) {

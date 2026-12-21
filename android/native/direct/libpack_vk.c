@@ -575,8 +575,8 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             return lp_fail(why, why_size, "%s bindings[%u] arg_id %u: binding number exceeds 16 bits", lib_stage, i, arg_id);
         uint32_t binding = arg_id * 6 + (uint32_t)stage_no;
         // 采样器半边：组合纹理在 .spv 只留一个合并变量、吃 texture 成员的号（dsh_vk ②）——v1 不出行
-        uint8_t arrayed = 0, depth = 0;
-        int half = lp_pool_half(msl, stage_no, &arrayed, &depth);
+        uint8_t dim = 0, ms = 0, arrayed = 0, depth = 0;
+        int half = lp_pool_half(msl, stage_no, &dim, &ms, &arrayed, &depth);
         if (half >= 0) {
             // 拒绝自相矛盾的反射。整池与单槽、组合纹理的读取语义不同。采样器池放 pools[0]，贴图池按出现顺序排在后面，
             //   同一种贴图类型只能有一个（名字相同即类型相同）
@@ -593,7 +593,7 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
                 return lp_fail(why, why_size, "%s %s: invalid pool length or source", lib_stage, msl);
             memcpy(pools[slot].name, msl, strlen(msl)+1);
             pools[slot].binding = binding;
-            pools[slot].arrayed = arrayed; pools[slot].depth = depth;
+            pools[slot].dim = dim; pools[slot].ms = ms; pools[slot].arrayed = arrayed; pools[slot].depth = depth;
             pools[slot].count = length < 2 ? 2 : length;
             emitted->uses_v2 = 1;
             lp_record_binding(emitted, binding, LP_BINDING_GUEST);
@@ -687,8 +687,9 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             //   驱动段供数：各阶段存储缓冲表 + 0x610 / 0x644 等宿主字）；c2 = 驱动句柄表被当常量缓冲读（vp_c2 / fp_c2；layout_ent
             //   slot 2 → NVN_RB_DRV2，rp_draw 按完整驱动表填组合 / 图像 / 分离贴图 / 分离采样器四张表，同 iOS nvn_mtl.m DRV2；现编结果同号）。
             //   出处（_b.json drvcb bank）之外还要 .spv 证实同一绑定号是 set 0 的 Uniform Block，对不上就具名拒、不出死绑定；
-            //   其余 bank 照旧无槽、落到下面的「无来源」拒。静态 c0 读数只认 bank 0（c0_count）。
-            else if (!compute && has_bank && (bank == 0 || bank == 2)) {
+            //   其余 bank（1 / 3..23 / >=32）照旧无槽、落到下面的「无来源」拒。静态 c0 读数只认 bank 0（c0_count）；
+            //   NVN2 推常量槽 k = c[24 + k]（bank 24..31）图形也共用同一 256 字节推区（layout_ent 映 NVN_RB_PUSH）。
+            else if (!compute && has_bank && (bank == 0 || bank == 2 || (bank >= 24 && bank < 32))) {
                 if (!lp_spv_binding_is_set0_ubo(spv, spv_size, binding))
                     return lp_fail_reflect(why, why_size, "%s bindings[%u] %s drvcb bank %u binding %u is not a set 0 Uniform Block in the SPIR-V",
                                    lib_stage, i, msl, bank, binding);
