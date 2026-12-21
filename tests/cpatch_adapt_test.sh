@@ -318,6 +318,8 @@ ck(f'⑲ 单份只改高半（32:9 只写 movk #0x4063）单份参数化：与 �
 g = lambda o: cpatch.fps_group({'origin': o})
 ga, gb, gc = g('t/r/Game/120FPS.rar/exefs/2.1.0.pchtxt'), g('t/r/Game/120FPS.rar/exefs/2.1.0v2.pchtxt'), g('f/x/Game/120fps/exefs/2.1.0.pchtxt')
 ck(f'⑳ 帧率补丁组：同包 main / sdk 同组、别的上游另组、8 位（{ga} {gb} {gc}）', ga == gb != gc and len(ga) == 8)
+ck('⑳ 条件锁列认 present_cap（#3117）', cpatch.fps_cond({'meta': {'fpsl': {'all_fps': [{'type': 'present_cap'}]}}})
+   and not cpatch.fps_cond({'meta': {'fpsl': {'all_fps': [{'type': 'compare'}]}}}) and not cpatch.fps_cond({'meta': {'fpsl': {'all_fps': []}}}))
 # ㉑ 组号走完整 plan()（审计 P1-193：单元原先只存缓存路径 f/<哈希>/文件名，组按缓存目录算 = 每份一组；⑳ 只拿带 origin 的字典调 fps_group，没经过 plan）。
 #   本机缓存按内容分目录（f/0、f/1、f/2），上游原路径：前两份在同一个压缩包的 exefs 下（一组），第三份另一个上游。期望手写：前两份第 13 列相同、第三份不同、都是 8 位
 r21 = T + '/root21'; shutil.copytree(r5, r21, ignore=shutil.ignore_patterns('cpatch*'))

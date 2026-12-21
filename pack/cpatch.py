@@ -15,7 +15,7 @@
       10 = 剔了：调用方重跑 plan（冲突重新判：被剔的那份让出位置，先前因与它冲突落选的可以轮上）再重跑改写
 cpatch_rows.tsv：w|p <模块> <偏移> <原字> <新字> [位] # <编号>
   v <模块> <偏移> <原字> <新字> # <编号[,编号…]>：代码洞（补丁写在代码段外、从代码直接跳过去的新代码，见 caves）的代码字，改写器整组搬进补丁区（rewriter.c gen_caves）
-cpatch.tsv：编号 / 模块 / 位 / 类别 / 段名 / 许可 / 来源 / 数据写入（偏移:原字节:新字节，空格分隔；偏移是模块映像偏移）/ 缺省开（0/1）/ 目标帧率 / 画幅（宽 ÷ 高）
+cpatch.tsv：编号 / 模块 / 位 / 类别 / 段名 / 许可 / 来源 / 数据写入（偏移:原字节:新字节，空格分隔；偏移是模块映像偏移）/ 缺省开（0/1）/ 目标帧率 / 画幅（宽 ÷ 高）/ 模式 / 组 / 方向 / 条件锁（1 = FPSLocker 配置带 present_cap 条件锁帧，运行时同档优先选这组）
 编号：<widescreen|fps|gfx>:<补丁内容 sha256 前 16 位，没有用包内路径散列>，与启动器 pack/jobs/community.py 同一算法
 pchtxt：@nsobid-<构建号>；行首偏移是含 0x100 文件头的偏移，@flag offset_shift <整数> 从该行起加位移（常见 0x100 即行首就是映像偏移）；@enabled / @disabled 开一段、空行收段、@stop 整个文件到此为止；
   只收字节行（偏移 + 十六进制），字符串行 / 模板占位（{hex1}）/ 其他写法的段整段不收。IPS / IPS32：文件名是构建号，偏移含 0x100 文件头"""
@@ -2009,7 +2009,7 @@ def plan(root, default_on, index_dirs):
         #   宿主按它定出图上限（runtime/src/cpatch.c：> 60 开 120 Hz 出图）；别的类与认不出的写空
         # 画幅（第 11 列）：宽屏类写补丁画幅（宽 ÷ 高，aspect_of），宿主在开着的几份里按当前屏幕比例只开最近的一份、上屏按它铺满（runtime/src/cpatch.c）；认不出的写空（照旧单独开关）
         # 方向（第 14 列，11-16）：画面类写 load / quality（统一包条目 dir），宿主在 iOS 上只开 load（runtime/src/cpatch.c cp_ios_blocked）；别的类与认不出的写空
-        f.write('编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\t模式\t组\t方向\n')
+        f.write('编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\t模式\t组\t方向\t条件锁\n')
         for uid, mod, bit, u, dw in table:
             tf = (u.get('meta') or {}).get('fps') if uid.startswith('fps:') else None
             ta = (u.get('meta') or {}).get('aspect') if uid.startswith('widescreen:') else None
@@ -2017,10 +2017,18 @@ def plan(root, default_on, index_dirs):
             #   金手指写 memw = 这条把读内存换成了写内存（cheat_memw），宿主打开时单独提示
             md = ('both' if '@y4/' in dw else 'docked') if uid.startswith('wsauto:') and '@x4' in dw else 'memw' if uid in memw else ''
             f.write('\t'.join([uid, mod, str(bit), u['cat'], re.sub(r'[\t\n]', ' ', u['name']), u['license'], u['path'], dw, '1' if uid in on else '0', str(tf) if tf else '', f'{ta:.4f}' if ta else '', md,
-                               fps_group(u) if uid.startswith('fps:') else '', (u.get('meta') or {}).get('dir', '') if uid.startswith('gfx:') else '']) + '\n')
+                               fps_group(u) if uid.startswith('fps:') else '', (u.get('meta') or {}).get('dir', '') if uid.startswith('gfx:') else '',
+                               '1' if uid.startswith('fps:') and fps_cond(u) else '']) + '\n')
     with open(os.path.join(root, 'cpatch_plan.log'), 'a') as f: f.write('\n'.join(log) + '\n')
     print(f'社区补丁 {len(units)} 份匹配，进包 {len(table)} 份', file=sys.stderr)
     return 0
+
+
+def fps_cond(u):
+    """第 15 列「条件锁」：FPSLocker 配置（meta.fpsl.all_fps）带 present_cap 条件锁帧（如预渲染过场退回 30 帧）。
+    同一档里有它时运行时优先选这组（runtime/src/cpatch.c fps_group_pick），不再被排前的静态 pchtxt 挡掉（#3117）。"""
+    fpsl = (u.get('meta') or {}).get('fpsl')
+    return bool(fpsl and any(e.get('type') == 'present_cap' for e in fpsl.get('all_fps') or ()))
 
 
 def fps_group(u):

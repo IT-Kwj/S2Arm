@@ -106,6 +106,28 @@ static void run_group(int g2_def, char *out, size_t n) {
     }
     close(pp[1]); ssize_t r = read(pp[0], out, n - 1); out[r > 0 ? r : 0] = 0; close(pp[0]); waitpid(c, NULL, 0); unlink(p); rmdir(dir);
 }
+// ⑯ #3117：同档一组静态 pchtxt（缺省开）+ 一组 FPSLocker 配置（缺省关、带第 15 列条件锁）→ 条件锁组优先；
+//    FPSLocker 没有条件锁时照旧按缺省开 / 表序选中静态组。
+static void run_group_cond(int fpsl_cond, char *out, size_t n) {
+    char dir[] = "/tmp/t_cpatch_grpcond.XXXXXX"; if (!mkdtemp(dir)) { out[0] = 0; return; }
+    char p[256]; snprintf(p, sizeof p, "%s/cpatch.tsv", dir); FILE *f = fopen(p, "w");
+    fprintf(f, "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\t模式\t组\t方向\t条件锁\n");
+    fprintf(f, "fps:P\tmain\t1\tfps\t60 p\t\tp.pchtxt\t40:00:55\t1\t60\t\t\tgP\t\t\n");
+    fprintf(f, "fps:F\tmain\t2\tfps\tFPSLocker\t\tf.yaml\t44:00:66\t0\t60\t\t\tgF\t\t%d\n", fpsl_cond);
+    fclose(f);
+    int pp[2]; pipe(pp); pid_t c = fork();
+    if (c == 0) {
+        close(pp[0]); unsetenv("DM_PRESENT_LINK"); unsetenv("DM_PRESENT_HZ"); unsetenv("S2A_CPATCH_ON"); unsetenv("S2A_FPS_PICK"); unsetenv("DM_PRESENT_FI");
+        module_t m; memset(&m, 0, sizeof m); snprintf(m.name, sizeof m.name, "%s", "main");
+        m.size = 0x8000; m.base = mmap(NULL, m.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); m.key_page_off = 0x4000; m.key_page_size = 0x4000;
+        s2a_cpatch_load(&m, dir); s2a_cpatch_fps_follow(1);
+        uint64_t *slot = (uint64_t *)(m.base + m.key_page_off) + 2046; char b[96];
+        int k = snprintf(b, sizeof b, "%llx %02x %02x 份 %d %d", (unsigned long long)(*slot & 0x06), m.base[0x40], m.base[0x44],
+                         s2a_cpatch_fps_unit("fps:P"), s2a_cpatch_fps_unit("fps:F"));
+        write(pp[1], b, (size_t)k); _exit(0);
+    }
+    close(pp[1]); ssize_t r = read(pp[0], out, n - 1); out[r > 0 ? r : 0] = 0; close(pp[0]); waitpid(c, NULL, 0); unlink(p); rmdir(dir);
+}
 // ⑧ D-36F4：帧率补丁改在 sdk 模块（enabler_sdk 一类改驱动交换间隔，直连层接管 NVN 后那段驱动不执行）→ 跟随开时出图间隔上限 1、关时 0；
 //   改在 main 的帧率补丁不封（游戏自己的步长补丁，出图间隔照游戏）。期望手写：sdk 模块「开 1 关 0」，main 模块「开 0 关 0」
 // ⑨ #1517：段名 FPSLocker（pack/cpatch.py 给 FPSLocker 配置的段名）的帧率补丁在 main 也封——真机 NX-FPS 插件按目标锁游戏设的间隔：
@@ -289,6 +311,10 @@ int main(void) {
     CHECK(!strcmp(got, "6 11 22 00 份 60 60 0"), "⑥⑦ 同档两组、都没验过 → 只开第一组、按份问只有它选中：期望 6 11 22 00 份 60 60 0，实得 %s", got);
     run_group(1, got, sizeof got);
     CHECK(!strcmp(got, "8 00 00 33 份 0 0 60"), "⑥⑦ 第二组我方验过 → 只开它、按份问只有它选中：期望 8 00 00 33 份 0 0 60，实得 %s", got);
+    run_group_cond(1, got, sizeof got);
+    CHECK(!strcmp(got, "4 00 66 份 0 60"), "⑯ 条件锁组优先：期望只开 FPSLocker 组（位 4、0x44=66、x40 未写），实得 %s", got);
+    run_group_cond(0, got, sizeof got);
+    CHECK(!strcmp(got, "2 55 00 份 60 0"), "⑯ 无条件锁照旧按缺省开：期望只开静态组（位 2、0x40=55、x44 未写），实得 %s", got);
     run_itv("sdk", "60 帧", 60, got, sizeof got);
     CHECK(!strcmp(got, "开 1 关 0"), "⑧ sdk 模块的帧率补丁：期望 开 1 关 0，实得 %s", got);
     run_itv("main", "60 帧", 60, got, sizeof got);
