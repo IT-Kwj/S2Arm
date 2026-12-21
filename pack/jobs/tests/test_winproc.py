@@ -303,6 +303,16 @@ class WindowsBoundaries(OriginalContracts):
             self.assertEqual(caught.exception.code,'job_pid_reused');self.assertIsNone(p.poll())
         self.w.cancel_verified(p.pid,actual,'TERM');p.wait(timeout=5)
 
+    def test_cancel_unreadable_creation_time_no_signal(self):
+        # 期望手写：句柄拿到了、GetProcessTimes 却读不到启动时刻（满载 / 被拒）→ 不发信号、报无法确认，子进程还活着
+        from errors import Failure
+        p=self.child('import time;time.sleep(30)',managed=False)
+        actual=self.w.pid_start(p.pid)
+        with patch.object(self.w,'_creation_time',side_effect=OSError(5,'GetProcessTimes 失败')), self.assertRaises(Failure) as caught:
+            self.w.cancel_verified(p.pid,actual,'TERM')
+        self.assertEqual(caught.exception.code,'job_pid_unverified');time.sleep(0.2);self.assertIsNone(p.poll())
+        self.w.cancel_verified(p.pid,actual,'TERM');p.wait(timeout=5)
+
     def test_core_cancel_verifies_before_signalling_and_supports_kill(self):
         from errors import Failure
         p=self.child('import time;time.sleep(30)',managed=False)

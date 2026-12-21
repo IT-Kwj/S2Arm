@@ -5140,6 +5140,10 @@
   "en": "This process does not belong to the task, so no stop signal was sent. Check the task list rather than terminating another process."
  },
  {
+  "source": "这会儿核不上任务进程的身份，没有停止它；任务会按自己的时限收尾，稍后刷新任务列表再看。",
+  "en": "Couldn't confirm the task's process right now, so it wasn't stopped; the task will finish on its own time limit. Refresh the task list later."
+ },
+ {
   "source": "原任务进程已经结束，当前进程号属于另一进程；刷新任务列表，不要按旧进程号停止任务。",
   "en": "The original task ended and its process ID was reused. Refresh the task list; do not stop a task using the old process ID."
  },
@@ -8378,6 +8382,10 @@
  {
   "source": "记录的进程号已不是这个任务，未发送信号。",
   "en": "The recorded process ID no longer belongs to this task, so no signal was sent."
+ },
+ {
+  "source": "无法确认记录的进程号还是这个任务（读不到它的启动时刻），未发送信号；任务会按自己的时限收尾。",
+  "en": "Couldn't confirm the recorded process ID still belongs to this task (its start time couldn't be read), so no signal was sent; the task will finish on its own time limit."
  },
  {
   "source": "这个进程不属于当前用户，未发送信号。",

@@ -824,7 +824,7 @@ class Context:
         previous = read(self.jobpath) or {}
         attempt = dict(previous.get("attempts") or {}) if previous.get("id") == self.task else {}
         self.job = dict(schema=1, id=self.task, operation=self.operation, gameId=request.get("gameId"),
-                        state="running", started=time.time(), diagnostics=[], pid=os.getpid(), pidStart=pid_start(os.getpid()),
+                        state="running", started=time.time(), diagnostics=[], pid=os.getpid(), pidStart=pid_start(os.getpid()), pidBirth=pid_birth(os.getpid()),
                         attempts=attempt)
         if previous.get("id") == self.task:
             # Every new run of the same task is another attempt, whether the last one was killed or finished (`resume --force`); what the last
@@ -1700,27 +1700,64 @@ def read_events(private, task, since=0, limit=None):
     return out
 
 
-def pid_start(pid):
-    """Process start time as ps prints it: a reused pid has a different one, so a journal cannot signal a stranger."""
+def pid_start(pid, timeouts=(5,)):
+    """Process start time as ps prints it: a reused pid has a different one, so a journal cannot signal a stranger.
+    timeouts：ps 每次的时限，没回就按下一个重试（取消前核身份给 (5, 30)：机器最忙时 ps 最慢，也正是进程号最容易被复用的时候）"""
     if os.name == "nt":
         return winproc.pid_start(pid)
+    for limit in timeouts:
+        try:
+            result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=limit, check=False)
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            break   # 沙箱/受限运行时可能连 /bin/ps 都不许 exec（构建期 bundle-engine 就在这类环境里）
+        return result.stdout.strip()
+    return ""   # 判不出：调用方按「不知道」处理（process_identity）
+
+
+def pid_birth(pid):
+    """进程的内核启动时刻，不起子进程、机器满载也读得到：Linux /proc/<pid>/stat 第 22 项（开机后的时钟滴答）；
+    macOS libproc proc_pidinfo(PROC_PIDTBSDINFO) 的 pbi_start_tvsec.tvusec。读不到（别的系统 / 没权限 / 进程不在）→ 空串。
+    只跟同一来源比（记录里的 pidBirth），不跟 ps 的 lstart 互换"""
     try:
-        result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        # 沙箱/受限运行时可能连 /bin/ps 都不许 exec；机器满载时 ps 也可能 5 秒没回：都退化为空串，辨陌生人检查自动跳过（构建期 bundle-engine 就在这类环境里）。
-        return ""
-    return result.stdout.strip()
+        pid = int(pid)
+        if sys.platform.startswith("linux"):
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            return "linux:" + stat[stat.rindex(")") + 2:].split()[19]
+        if sys.platform == "darwin":
+            import ctypes
+            info = ctypes.create_string_buffer(136)   # struct proc_bsdinfo
+            n = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, 136)   # 3 = PROC_PIDTBSDINFO
+            if n != 136 or int.from_bytes(info.raw[12:16], "little") != pid:   # pbi_pid 对得上才算读到的是它
+                return ""
+            sec, usec = int.from_bytes(info.raw[120:128], "little"), int.from_bytes(info.raw[128:136], "little")
+            return f"darwin:{sec}.{usec:06d}"
+    except (OSError, ValueError, IndexError, AttributeError):
+        pass
+    return ""
 
 
-def same_process(pid, recorded):
-    """进程号 pid 现在还是记录里那个进程（recorded = 当时的 pid_start）吗：对不上才返回 False。
-    没记录，或这会儿判不出（pid_start 退化成空串：ps 5 秒没回 / 不许 exec）都返回 True——辨陌生人检查跳过，与 pid_start 的约定一致。
-    原先各处直接拿 pid_start(pid) == / != 记录值比，判不出的空串被当成「换了人」：门禁满载时取消报「进程号已不是这个任务」退 2、
-    抢占等退出把还活着的任务当成已退出（12-21 Linux 门禁机偶发红）"""
-    if not recorded:
+def process_identity(pid, started, birth=""):
+    """进程号 pid 现在还是不是记录里那个进程：'same' / 'other' / 'unknown'。
+    先比内核启动时刻（pidBirth，不起子进程）；记录里没有或读不到，再比 ps 的启动时刻（pidStart，带重试）；都判不出 → 'unknown'"""
+    if birth:
+        now = pid_birth(pid)
+        if now:
+            return "same" if now == birth else "other"
+    if started:
+        now = pid_start(pid, timeouts=(5, 30))
+        if now:
+            return "same" if now == started else "other"
+    return "unknown"
+
+
+def same_process(pid, recorded, birth=""):
+    """只读的判活（抢占等退出、S 级队列活着判定）：对得上或判不出都当还是它——判不出时多等一会儿是安全的一边。
+    会发信号的 cancel 不用这个：判不出就不杀（见 cancel）"""
+    if not recorded and not birth:
         return True
-    now = pid_start(pid)
-    return not now or now == recorded
+    return process_identity(pid, recorded, birth) != "other"
 
 
 WIN_RUNTIME_PATH = ["python", r"python\Scripts", r"git\usr\bin", "zstd"]   # 同 bundle_runtime_win.env_cmd 的 PATH（tests 核两处一致）
@@ -2091,7 +2128,7 @@ def preempt_jobs(c, operations, wait=PREEMPT_WAIT_S, say=None):
     left = list(done)
     while left and time.monotonic() < end:
         c.check()
-        left = [r for r in left if pid_alive(r.get("pid")) and same_process(r["pid"], r.get("pidStart"))]
+        left = [r for r in left if pid_alive(r.get("pid")) and same_process(r["pid"], r.get("pidStart"), r.get("pidBirth", ""))]
         if left:
             time.sleep(0.2)
     if left:
@@ -2115,10 +2152,13 @@ def cancel(private, task, sig="TERM"):
         return dict(cancelled=True, pid=int(pid), signal=sig)
     if not pid_alive(pid):
         return dict(cancelled=False, reason="任务进程已不在，记录停在未收尾状态。", state=record.get("state"), interrupted=True)
-    started = record.get("pidStart")
-    if started:
-        if not same_process(pid, started):
+    started, birth = record.get("pidStart"), record.get("pidBirth")
+    if started or birth:
+        who = process_identity(pid, started, birth)
+        if who == "other":
             raise Failure("记录的进程号已不是这个任务，未发送信号。", code="job_pid_reused")
+        if who == "unknown":   # 读不到正是机器最忙、进程号最容易被复用的时候：核不上就不杀，任务按自己的时限收尾
+            raise Failure("无法确认记录的进程号还是这个任务（读不到它的启动时刻），未发送信号；任务会按自己的时限收尾。", code="job_pid_unverified")
     else:
         command = subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False)
         if "jobs/main.py" not in command.stdout:

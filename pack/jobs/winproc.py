@@ -112,7 +112,12 @@ def cancel_verified(pid, started, sig):
             _checked(_api('kernel32', 'GetExitCodeProcess', W.BOOL, W.HANDLE, C.c_void_p)(handle, C.byref(code)))
             if code.value != 259:
                 raise ProcessLookupError(errno.ESRCH, 'process exited')
-            if _creation_time(handle) != started:
+            try:
+                now = _creation_time(handle)   # GetProcessTimes 读同一个已钉住的句柄，不起子进程
+            except OSError:   # 读不到：核不上就不杀，任务按自己的时限收尾（与 core.cancel 的 job_pid_unverified 同一判法）
+                raise Failure('无法确认记录的进程号还是这个任务（读不到它的启动时刻），未发送信号；任务会按自己的时限收尾。',
+                              code='job_pid_unverified') from None
+            if now != started:
                 raise Failure('记录的进程号已不是这个任务，未发送信号。', code='job_pid_reused')
             # Deliver to the exact verified object, without another numeric
             # PID lookup. SIGKILL is not defined by Python on Windows.
