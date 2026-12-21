@@ -92,6 +92,9 @@ GL(eglTerminate, EGLBoolean, EGLDisplay d) { if (d != (EGLDisplay)1) { g_err = E
 GL(eglGetError, EGLint, void) { EGLint e = g_err; g_err = EGL_SUCCESS; return e; }
 GL(eglBindAPI, EGLBoolean, EGLenum api) {
     if (api != EGL_OPENGL_ES_API && api != EGL_OPENGL_API) { g_err = EGL_BAD_PARAMETER; return 0; }
+    // 游戏要哪种接口（GLES / 桌面 GL）每种只记一行：判一款要不要桌面 GL 差异层（GL 直通原生 GLES 的范围）靠这行，不用再挂调试器
+    static _Atomic unsigned said; unsigned bit = api == EGL_OPENGL_API ? 2u : 1u;
+    if (!(atomic_fetch_or(&said, bit) & bit)) GLOG("eglBindAPI %#x（%s）", (unsigned)api, api == EGL_OPENGL_API ? "桌面 GL" : "GLES");
     g_api = api; snap_tb_note(); return 1;
 }
 GL(eglQueryAPI, EGLenum, void) { return g_api; }
@@ -116,7 +119,11 @@ GL(eglGetConfigAttrib, EGLBoolean, EGLDisplay d, EGLConfig c, EGLint attr, EGLin
 }
 // 只有一个配置；配置的查询值以 config_value 为准。
 GL(eglChooseConfig, EGLBoolean, EGLDisplay d, const EGLint *attrib, EGLConfig *cfg, EGLint size, EGLint *num) {
-    (void)d; (void)attrib; if (num) *num = 1; if (cfg && size > 0) cfg[0] = (EGLConfig)1; return 1;
+    (void)d;
+    // 要的渲染类型（EGL_RENDERABLE_TYPE 0x3040：ES2 4 / 桌面 GL 8 / ES3 0x40）变了才记一行，同上
+    EGLint want = 0; for (const EGLint *a = attrib; a && a[0] != EGL_NONE; a += 2) if (a[0] == 0x3040) want = a[1];
+    static _Atomic EGLint said = -1; if (atomic_exchange(&said, want) != want) GLOG("eglChooseConfig 要的渲染类型 %#x", (unsigned)want);
+    if (num) *num = 1; if (cfg && size > 0) cfg[0] = (EGLConfig)1; return 1;
 }
 GL(eglGetConfigs, EGLBoolean, EGLDisplay d, EGLConfig *cfg, EGLint size, EGLint *num) { (void)d; if (num) *num = 1; if (cfg && size > 0) cfg[0] = (EGLConfig)1; return 1; }
 // 窗口表面的颜色轮换贴图与深度（建表面、即时存档恢复都走这里）
@@ -244,6 +251,13 @@ GL(eglCreateContext, EGLContext, EGLDisplay d, EGLConfig c, EGLContext share, co
         default: egl_fail("eglCreateContext", EGL_BAD_ATTRIBUTE, a[0], a[1]); return NULL;
     }
     if (g_api == EGL_OPENGL_ES_API ? maj > 3 || (maj == 3 && min > 2) : maj > 4 || (maj == 4 && min > 5)) { egl_fail("eglCreateContext", EGL_BAD_MATCH, maj, min); return NULL; }
+    {   // 每种（接口、版本、配置档、标志）只记一行，同 eglBindAPI
+        EGLint prof = 0, flags = 0; for (const EGLint *a = attrib; a && a[0] != EGL_NONE; a += 2) { if (a[0] == 0x30FD) prof = a[1]; if (a[0] == 0x30FC) flags = a[1]; }
+        static uint64_t said[8]; static int nsaid; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        uint64_t key = (uint64_t)(g_api & 0xffff) << 48 | (uint64_t)(maj & 0xff) << 40 | (uint64_t)(min & 0xff) << 32 | (uint64_t)(prof & 0xffff) << 16 | (uint64_t)(flags & 0xffff);
+        int fresh = 1; pthread_mutex_lock(&mu); for (int i = 0; i < nsaid; i++) if (said[i] == key) fresh = 0; if (fresh && nsaid < 8) said[nsaid++] = key; pthread_mutex_unlock(&mu);
+        if (fresh) GLOG("eglCreateContext %s %d.%d 配置档 %#x 标志 %#x%s", g_api == EGL_OPENGL_API ? "桌面 GL" : "GLES", maj, min, (unsigned)prof, (unsigned)flags, share ? "（共享）" : "");
+    }
     if (share && ((context_t *)share)->dead) { egl_fail("eglCreateContext", EGL_BAD_CONTEXT, 0, 0); return NULL; }   // 共享组：对象名字表全进程一张（文件头），无须另建
     context_t *x = calloc(1, sizeof *x); if (!x) die("[gl] 上下文分配失败");
     x->st.api = g_api; x->st.depth_mask = 1; x->st.default_draw[0] = 0x0405; /* GL_BACK */
