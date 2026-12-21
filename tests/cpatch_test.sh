@@ -372,8 +372,9 @@ lg13 = open(r13 + '/cpatch_plan.log').read().splitlines() if os.path.exists(r13 
 tab13 = {l.split('\t')[0]: l.split('\t') for l in open(r13 + '/cpatch.tsv').read().splitlines()[1:]} if os.path.exists(r13 + '/cpatch.tsv') else {}
 ck(f'⑬ 满屏优先：W 收、L 落选「与 {W13} 改同一处」（实得 {[l for l in lg13 if l.startswith(("收", "不收"))]}）',
    W13 in tab13 and L13 not in tab13 and any(l.startswith('不收\t' + L13) and f'与 {W13} 改同一处' in l for l in lg13))
-ck(f'⑬ 第 14 列方向：M = load、W 空（实得 {[(k, v[13] if len(v) > 13 else None) for k, v in tab13.items()]}）',
-   len(tab13.get(M13, [])) == 14 and tab13[M13][13] == 'load' and len(tab13.get(W13, [])) == 14 and tab13[W13][13] == '')
+ck(f'⑬ 第 14 列方向：M = load、W 空；第 15 列条件锁：非 FPSLocker 空（实得 {[(k, v[13] if len(v) > 13 else None, v[14] if len(v) > 14 else None) for k, v in tab13.items()]}）',
+   len(tab13.get(M13, [])) == 15 and tab13[M13][13] == 'load' and tab13[M13][14] == ''
+   and len(tab13.get(W13, [])) == 15 and tab13[W13][13] == '' and tab13[W13][14] == '')
 sys.exit(bad)
 EOF
 [ $bad = 0 ] && echo "✅ cpatch_test 全过" || { echo "🔴 cpatch_test 有不通项"; exit 1; }
