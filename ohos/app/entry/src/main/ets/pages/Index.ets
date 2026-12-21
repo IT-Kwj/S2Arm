@@ -4,7 +4,7 @@ import { Game } from '../ui/LibraryModel';
 import { Tokens } from '../ui/DesignTokens';
 import { Glass, IMMERSIVE } from '../ui/Theme';
 import { bundleManager } from '@kit.AbilityKit';
-import engine from 'libs2aprobehost.so';
+import engine, { RuntimeStatus, ControllerStatus, UiRequest } from 'libs2aprobehost.so';
 import { TouchDeck } from '../controls/TouchDeck';
 import { common } from '@kit.AbilityKit';
 import { display, window } from '@kit.ArkUI';
@@ -176,7 +176,7 @@ struct Index {
       if (!this.playing) return;
       this.pollKeyboard();
       if (this.showFps) this.sampleFps();
-      const s = engine.status();
+      const s: RuntimeStatus = engine.status();
       if (this.playing && !this.firstFrame && !this.launchFailed) {
         if (engine.presentCount() > this.presentBaseline) {
           this.firstFrame = true; this.syncInputGate();
@@ -306,7 +306,7 @@ struct Index {
     this.syncInputGate();
   }
   private pollController(): void {
-    const status = engine.controllerStatus();
+    const status: ControllerStatus = engine.controllerStatus();
     const wasUsable = this.controllerAvailable && this.controllerConnected;
     this.controllerAvailable = status.available;
     this.controllerConnected = status.connected;
@@ -367,7 +367,7 @@ struct Index {
   }
   private pollKeyboard() {
     if (this.keyboardVisible) return;
-    const pending = engine.uiTake();
+    const pending: UiRequest = engine.uiTake();
     if (pending.error === -6 || pending.error === -4) return;
     if (pending.error !== 0 || !/^[1-9][0-9]{0,19}$/.test(pending.id)) {
       this.message = str($r('app.string.keyboard_request_read_failed'), pending.error); return;
@@ -408,7 +408,7 @@ struct Index {
       this.keyboardError = str($r('app.string.keyboard_length_hint'), this.keyboardMin, this.keyboardMax);
       return;
     }
-    const result = engine.uiReply(this.keyboardId, JSON.stringify({
+    const result: number = engine.uiReply(this.keyboardId, JSON.stringify({
       version: 1, type: 'keyboard', accepted: accepted, text: accepted ? this.keyboardText : ''
     }));
     this.keyboardVisible = false; this.keyboardId = ''; this.keyboardText = ''; this.syncInputGate();
@@ -613,9 +613,9 @@ struct Index {
     if (this.profileBusy || !this.storeReady || this.profileError.length > 0 || this.playing || AppStorage.get<boolean>('s2armPlaying') || !this.ready || this.selected >= this.games.length) return;
     engine.powerSave(this.powerSave);
     engine.allowTall(this.selected < this.games.length && allowTallScreen(this.games[this.selected].titleId));
-    const settingError = engine.displaySettings('1', 'Bilinear', 'off');
+    const settingError: string = engine.displaySettings('1', 'Bilinear', 'off');
     if (settingError.length > 0) { this.message = settingError; return; }
-    const error = engine.configure(i18n.System.getSystemLanguage(), i18n.System.getSystemRegion(),
+    const error: string = engine.configure(i18n.System.getSystemLanguage(), i18n.System.getSystemRegion(),
       i18n.getTimeZone().getID(), display.getDefaultDisplaySync().refreshRate, this.files);
     if (error.length > 0) { this.message = error; return; }
     const game = this.games[this.selected];
@@ -630,7 +630,7 @@ struct Index {
     // 引擎只读 graphics_mode 文件：推荐模式也要落盘。
     try { setGraphicsMode(this.files, game.titleId, this.gfxMode); } catch (error) { this.message = str($r('app.string.gfx_mode_write_failed')); return; }
     this.presentBaseline = Math.max(0, engine.presentCount());
-    const result = engine.start(root + '/game', state, root + '/' + this.moduleDirectory, this.preparedModules, game.titleId);
+    const result: string = engine.start(root + '/game', state, root + '/' + this.moduleDirectory, this.preparedModules, game.titleId);
     if (result.length > 0) { this.message = result; return; }
     this.player.lastGame = game.key; this.persistPlayer();
     markSessionStart(this.files, { key: game.key, title: game.title, titleId: game.titleId, mode: this.gfxMode, started: Date.now() });
@@ -646,7 +646,7 @@ struct Index {
   private sampleFps(): void {
     const now = Date.now();
     if (now - this.fpsLastTime < 1000) return;
-    const count = engine.presentCount();
+    const count: number = engine.presentCount();
     if (count < 0) { this.fpsText = ''; return; }
     if (this.fpsLastCount >= 0 && now > this.fpsLastTime) {
       this.fpsText = Math.round((count - this.fpsLastCount) * 1000 / (now - this.fpsLastTime)).toString();
