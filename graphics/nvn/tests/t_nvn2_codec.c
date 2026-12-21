@@ -133,6 +133,7 @@ static int av1_mt_take(void *ctx, uint8_t **pl, int32_t *st, int32_t *info, int6
 int s2a_vpx_linked(void) __attribute__((weak));
 int nvn2_vp9_vt_probe(void);
 unsigned long long nvn2_vp9_vt_frames(void);
+unsigned long long nvn2_cv_ahead_in(void);
 // 4:2:0 三平面按 ffmpeg framemd5 的字节序（行连续，Y 后 U 后 V；>8 位为 16 位小端）算 MD5，十六进制
 static void md5_420(uint8_t **pl, const int32_t *st, int w, int h, int bps, char out[33]) {
     CC_MD5_CTX x; CC_MD5_Init(&x);
@@ -1005,9 +1006,12 @@ int main(int argc, char **argv) {
         for (int on = 0; on < 2; on++) {
             setenv("S2A_VIDEO_CATCHUP", on ? "1" : "0", 1);
             atomic_store(&g_vclk, 0); atomic_store(&g_vclk, now_ns());   // 游戏时钟从此刻冻住，只由下面取帧推进
-            rig r; rig_up(&r, &AV1, 96, 64); uint64_t id; const unsigned vf0 = atomic_load(&g_vframes);
+            rig r; rig_up(&r, &AV1, 96, 64); uint64_t id; const unsigned vf0 = atomic_load(&g_vframes); const unsigned long long ah0 = nvn2_cv_ahead_in();
             for (int i = 0; i < 6; i++) CHECK(((f_sub)E(AV1.sub))(&id, r.obj, ts_av1[i], ts_av1_n[i], (int64_t)i * 1000000, i == 5) == 0);
-            usleep(300000);   // 解码线程把 6 帧都解进先解队列；出帧线程先填满两格缓冲
+            // 等解码线程把 6 帧都解进先解队列、出帧线程填满两格缓冲，再推进游戏时钟（兜底 30 秒）。原先睡 300 ms 猜它解完：门禁机内存紧时解码慢于 300 ms，
+            //   游戏取帧时队列里只有一帧、没有「下一帧都到时」可比，追帧一帧不丢，开追帧也交出 6 帧，判红（12-21 main 上先红后绿）
+            for (int t = 0; t < 30000 && !(nvn2_cv_ahead_in() - ah0 >= 6 && atomic_load(&g_vframes) - vf0 >= 2); t++) usleep(1000);
+            CHECK(nvn2_cv_ahead_in() - ah0 >= 6 && atomic_load(&g_vframes) - vf0 >= 2);
             int frames = 0, mono = 1, eos_seen = 0; int64_t last = -1;
             for (int k = 0; k < 10 && !eos_seen; k++) {
                 sync_h h; uint32_t idx = take(&r, &AV1, &spev, &h);
