@@ -6,6 +6,7 @@
 import contextlib
 import errno
 import io
+import json
 import os
 import stat
 from pathlib import Path
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -133,6 +135,45 @@ class RootsTest(unittest.TestCase):
             cur = refresh.seed(self.store, '原创', src)
         self.assertNotEqual(cur, first)
         self.assertEqual(((cur / 'aoc/1/dlc.nmeta').read_bytes(), (first / 'aoc/1/dlc.nmeta').read_bytes()), (b'v2 longer', b'v1'))   # 旧版本那份不受影响
+
+    def share_image(self, version, real):   # 同 pack/jobs/build.py park_root_std：版本的 romfs.std 换成指向 real 的软链 + 身份记录（pack/share_std.py 格式）
+        st = real.stat()
+        (version / '.romfs.std.src').write_text(json.dumps({'path': str(real), 'size': st.st_size, 'mtime_ns': st.st_mtime_ns}), encoding='utf-8')
+        (version / 'romfs.std').unlink()
+        os.symlink(str(real), version / 'romfs.std')
+
+    @unittest.skipIf(os.name == 'nt' and not hasattr(os, 'symlink'), 'no symlink')
+    def test_shared_romfs_image_link(self):   # 12-21 #2896：Windows / Linux 同一款第二次出包播种「版本中有非法链接 …romfs.std」整单失败。期望（手写）：
+        # ① 带身份记录、身份对得上的 romfs.std 软链照常开下一版：不拥有 RomFS 的事务拿同目标软链 + 同一份记录，提交通过
+        # ② 拥有 RomFS 的事务拿私有副本（普通文件、字节同原件），不带记录
+        # ③ 记录对不上（目标修改时间变了）/ 没有记录 → UnsafeRoot，不放行
+        # ④ Windows 的 os.readlink 给带扩展前缀的目标（\\?\D:\…），记录里是不带前缀的 realpath：同一个文件照常放行（12-21 Windows 实测第二次出包撞的）
+        real = self.home / 'extract' / 'romfs.std'; real.parent.mkdir(); real.write_bytes(b'IMG!' * 4096)
+        tx = self.store.begin('原创', 'seed')
+        (tx.path / 'exefs').mkdir(); (tx.path / 'exefs/main').write_bytes(b'm'); (tx.path / 'romfs.std').write_bytes(b'IMG!' * 4096)
+        first = tx.commit()
+        self.share_image(first, real)
+        rec = (first / '.romfs.std.src').read_text(encoding='utf-8')
+        tx = self.store.begin('原创', 'next'); (tx.path / 'b').write_bytes(b'B'); second = tx.commit()   # ①
+        self.assertTrue(os.path.islink(second / 'romfs.std'))
+        self.assertEqual(os.path.realpath(second / 'romfs.std'), os.path.realpath(real))
+        self.assertEqual((second / '.romfs.std.src').read_text(encoding='utf-8'), rec)
+        self.assertEqual((second / 'b').read_bytes(), b'B')
+        from pack import share_std
+        plain = os.readlink
+        with mock.patch.object(share_std.os, 'readlink', lambda p: '\\\\?\\' + plain(p)):              # ④
+            tx = self.store.begin('原创', 'winlink'); tx.abort()
+        tx = self.store.begin('原创', 'own', own_romfs=True)                                               # ②
+        self.assertFalse(os.path.islink(tx.path / 'romfs.std'))
+        self.assertEqual((tx.path / 'romfs.std').read_bytes(), b'IMG!' * 4096)
+        self.assertFalse(os.path.lexists(tx.path / '.romfs.std.src'))
+        tx.abort()
+        st = real.stat(); os.utime(real, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))             # ③ 身份对不上
+        with self.assertRaises(roots.UnsafeRoot):
+            self.store.begin('原创', 'stale')
+        os.utime(real, ns=(st.st_atime_ns, st.st_mtime_ns)); (second / '.romfs.std.src').unlink()         # ③ 没有记录
+        with self.assertRaises(roots.UnsafeRoot):
+            self.store.begin('原创', 'norec')
 
     def test_commit_abort_keeps_previous_and_reuses_store(self):
         first = self.seed()

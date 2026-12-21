@@ -76,12 +76,21 @@ def share(src, dst):
     return '软链'
 
 
+def link_target(path):
+    """软链的目标，按写进身份记录时的样子：Windows 的 os.readlink 给的是带扩展前缀的 \\\\?\\D:\\…（UNC 是 \\\\?\\UNC\\服务器\\…），
+    记录里是 os.path.realpath 的 D:\\…——去掉前缀再比（12-21 Windows 同一款第二次出包：两边其实是同一个文件，被判「指向不同」整单失败）"""
+    t = os.readlink(path)
+    if t.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + t[8:]
+    return t[4:] if t.startswith('\\\\?\\') else t
+
+
 def check(root):
     std, rec = os.path.join(root, 'romfs.std'), os.path.join(root, REC)
     if not os.path.islink(std) or not os.path.isfile(rec):
         return None
     want = json.load(open(rec, encoding='utf-8'))
-    target = os.readlink(std)
+    target = link_target(std)
     if target != want['path']:
         return f'{std} 指向 {target}，身份记录是 {want["path"]}'
     try:

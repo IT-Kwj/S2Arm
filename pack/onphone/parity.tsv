@@ -64,6 +64,7 @@
 文件	tools/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
 文件	tools/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
 文件	tools/*.md	手机用不上	文档
+文件	tools/win_py_ok.tsv	手机用不上	Windows 随包 Python 静态检查（tools/win_py_lint.py，门禁用）的豁免表，出包不读
 文件	translator/*.py	有替代	手机会跑到的脚本由静态闭包算全（subset_manifest.py ①②③），不在闭包里的是电脑编排 / 开发工具
 文件	translator/*.sh	手机用不上	手机起不了子进程，shell 编排都改写成 driver.py 的步骤
 文件	translator/*.md	手机用不上	文档

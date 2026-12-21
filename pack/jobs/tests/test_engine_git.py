@@ -119,6 +119,7 @@ class ReaderValuesPassesPython(unittest.TestCase):
             shutil.copy2(self.ROOT / "pack/stage_keyfiles.sh", snap / "pack/stage_keyfiles.sh")
             shutil.copy2(self.ROOT / "pack/roots.sh", snap / "pack/roots.sh")
             shutil.copytree(self.ROOT / "pack/orch", snap / "pack/orch")
+            shutil.copy2(self.ROOT / "pack/share_std.py", snap / "pack/share_std.py")   # pack/orch/roots.py 认共用 RomFS 镜像软链用它（12-21）
             shutil.copy2(self.ROOT / "pack/jobs/filelock.py", snap / "pack/jobs/filelock.py")
             shutil.copy2(self.ROOT / "graphics/nvn/tools/romfs_list.py", snap / "graphics/nvn/tools/romfs_list.py")
             shutil.copy2(self.ROOT / "tools/stage_deps.py", snap / "tools/stage_deps.py")
