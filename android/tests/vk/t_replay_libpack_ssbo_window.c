@@ -1046,7 +1046,9 @@ done:
 
 // 只要绑定反射（rp_shader_reflect_compute，张量核网络顶替）：同 cs-old-unaligned 的局面（旧库无窗口合同 + 非对齐基址，执行取库必拒）。
 //   反射只要绑定表，库里这份记录就该给出绑定：返回 0、不现编、库命中 +1、不派发（客体逐字节不变）、绑定表里有 NVN 存储槽 0（夹具绑的那个槽）。
-static void run_cs_reflect_case(const char *tag, uint32_t dev_align, uint32_t rem) {
+//   failed_first：反射之前先走一次执行解析（rp_shader_resolve_compute：拒库 → 现编被拒 → 发布失败项进 g_progs），同真机上
+//   推演取库线程抢先现编这份网络层被拒（#3130：张量程序带 HMMA，现编译不出）。失败项是「本设备执行不了」，不是「没有绑定表」：反射照样要从库里拿到。
+static void run_cs_reflect_case(const char *tag, uint32_t dev_align, uint32_t rem, int failed_first) {
     if (!open_session(tag, dev_align, dev_align)) return;
     make_library_cs(tag, &csrc, V_OLD_ABI);
     const uint64_t B_off = SB_BASE + dev_align + rem, gbase = (uint64_t)(uintptr_t)guest;
@@ -1056,6 +1058,12 @@ static void run_cs_reflect_case(const char *tag, uint32_t dev_align, uint32_t re
     memcpy(rp_S.skey[5], guest_keys[0], 8); rp_S.skey_ok |= 1u << 5;
     p_bind_buf ubo = {5, 0, gbase + UBO_OFF, 16}, s0 = {5, 0, gbase + B_off, SB_BOUND};
     CHECK(rp_state_op(OP_BIND_UBO, &ubo, sizeof ubo) && rp_state_op(OP_BIND_SSBO, &s0, sizeof s0), "%s: CS UBO 0 / SSBO 0 bound", tag);
+    if (failed_first) {
+        compile_calls = 0;
+        const struct rp_prog *fp = NULL;
+        const int frc = rp_shader_resolve_compute(&fp);
+        CHECK(frc != 0 && !fp && compile_calls == 1, "%s: execution resolve refuses the library, live compile rejected (rc %d, compiles %d)", tag, frc, compile_calls);
+    }
     const uint64_t h0 = s2a_libpack_hits();
     compile_calls = 0;
     const struct rp_prog *p = NULL;
@@ -1372,7 +1380,8 @@ int main(int argc, char **argv) {
         struct result b = run_cs_case("cs-old-unaligned", 64, 4, V_OLD_ABI);
         CHECK(b.hit == 0 && b.mismatches != 0 && compile_calls == 1, "old CS library, unaligned base: library refused, live compile requested (hit %d compiles %d)", b.hit, compile_calls);
     }
-    run_cs_reflect_case("cs-old-unaligned-reflect", 64, 4);
+    run_cs_reflect_case("cs-old-unaligned-reflect", 64, 4, 0);
+    run_cs_reflect_case("cs-reflect-after-failed", 64, 4, 1);
     // 门：旧库（无窗口合同）。对齐基址照旧用库；非对齐基址必须拒库、走现编（现编桩无结果 = 不画），不返回成功兜底
     {
         compile_calls = 0;
