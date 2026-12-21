@@ -3511,15 +3511,18 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     if (!g_prog->read_mask_ready) { draw_plan_fill(g_prog, &local_plan); plan = &local_plan; }
     const int has_img_write = plan->has_img_write;
     // GMEM / 写日志要在本笔绑定前同步好池表；一阶段至多调用一次 gm_prepare（同一提交内不重复扫描池片）。
-    { int gm_st = -1, gm_wr = 0;
+    //   用到池表的每个阶段都要过「该阶段可写存储 / 原子」的能力闸（gm_prepare 只核传给它的那一个阶段）。
+    { int gm_st = -1, gm_wr = 0; uint32_t gm_mask = 0;
       for (int st = 0; st < RP_PROG_STAGES; st++)
         for (uint32_t i = 0; i < g_prog->nent[st]; i++) {
             const uint8_t k = rp_prog_ent(g_prog, st)[i].src_kind;
             if (k != NVN_RB_GMEM && k != NVN_RB_GMEML) continue;
             if (gm_st < 0) gm_st = st;
+            gm_mask |= 1u << st;
             if (k == NVN_RB_GMEML) gm_wr = 1;
         }
       if (gm_st >= 0) {
+          if (gm_mask & ~caps_cached()->storage_stages) { skip("pool_map_stage_atomics_unsupported", rec); return; }
           const char *why = gm_prepare(c, (unsigned)gm_st, gm_wr);
           if (why) { skip(why, rec); return; }
       } }
