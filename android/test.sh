@@ -841,6 +841,9 @@ s2a_gate_step "$PY" "$android_dir/tests/ingame_gear_test.py"
 # 首次进入游戏库的引导（同 iOS S2ArmGuideView，读源码 / 资源核，含负对照）：三页键六语齐、iOS 译文逐字、看过不再弹（guide_seen_v1）、
 #   跳过 / 开始玩 / 返回键 / 手柄 B 记看过、onCreate 首次弹、手柄左右 / A / B、高度不到 520 dp 左图右文
 s2a_gate_step "$PY" "$android_dir/tests/first_run_guide_test.py"
+# 会进驱动着色器编译器的宿主线程必须经 nvk_driver_thread_create 开 8 MiB 栈（读源码核 android/native 每个 pthread_create 调用点，含负对照）：
+#   12-20 推演取库线程 nvk-peek-fetch 用缺省栈，Adreno 830 首遇进 3D 场景驱动编译器递归栈溢出
+s2a_gate_step "$PY" "$android_dir/tests/driver_thread_stack_test.py"
 # 两件套导入的游戏库界面：结果码 → 玩家句、空库导入说明与刷新、回前台扫描、用 S2Arm 打开的过场、导入中状态行
 s2a_gate_step "$PY" "$android_dir/tests/import_ui_test.py"
 # 故障报修（ReportDialog / DiagReport，同 iOS 上传换短码）：入口接线、必填、后台线程、日志不记说明原文、协议常量 / 文案对 iOS；

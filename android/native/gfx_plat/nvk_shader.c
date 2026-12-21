@@ -38,6 +38,7 @@
 #include "s2a_direct_host.h"
 #include "nvn/nvn_vk_program_result.h"
 #include "nvn/nvn_vk_warp_lanes.h"
+#include "nvn/nvn_vk_thread.h"   // 推演取库线程会进驱动编译器（取到后在本线程建图形 / 计算管线），显式开大栈
 #include "nvn/nvn_vk_compute_request.h"
 #include "nvn/nvn_vk_warm_options.h"
 #include "nvn/nvn_vk_pipe_warm.h"   // 管线建累计（rp_shader_tally_window）
@@ -5414,8 +5415,10 @@ static int pf_push(struct peek_fetch_job j, _Atomic uint64_t *full) {
         unsigned made = 0;
         for (unsigned i = 0; i < want; i++) {
             pthread_t t;
-            if (pthread_create(&t, NULL, peek_fetch_main, NULL)) break;
-            pthread_detach(t); made++;
+            // 取到程序后 pk_fetch_done / pk_cs_done 在本线程建管线，驱动编译器递归可超安卓缺省栈：
+            // 12-20 vivo Adreno 830 首遇进 3D 场景 nvk-peek-fetch 栈溢出（libllvm-qgl.so 同帧递归 512 帧，SEGV_ACCERR）
+            if (nvk_driver_thread_create(&t, peek_fetch_main, NULL, 1)) break;
+            made++;
         }
         if (!made) { pthread_mutex_unlock(&g_pf_mu); return -1; }
         atomic_store_explicit(&g_pf_threads, made, memory_order_relaxed); g_pf_started = 1;
