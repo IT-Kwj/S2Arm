@@ -115,7 +115,7 @@ public struct StateHelpView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .foregroundStyle(.white)
     }
-    private var message: String {
+    var message: String {
         switch game.state {
         case .broken(_, let detail, _) where !detail.isEmpty: detail
         case .broken: ShellStrings.text("Build this game again on your Mac and install it on this device. The Mac app checks every file while it builds, so the new copy is complete.")
@@ -124,7 +124,7 @@ public struct StateHelpView: View {
         case .needsLegacyUpdate: ShellStrings.text("This game was installed with an older S2Arm. Its saves and game data are still on this iPhone; it only needs its program once. Import this game's .s2arm file here (exported from S2Arm on a computer, or shared by a friend), or update your older games once in S2Arm on your computer.")
         case .sourceOffline: GameState.sourceOffline.explanation
         case .needsProgram: ShellStrings.text("This game's data is on this iPhone, but its program, the game's .s2arm file, isn't yet. Import the .s2arm here, or put it in the Import Here folder in Files. If your computer is sending it, it arrives on its own.")
-        default: ""
+        default: game.state.explanation   // 传输中断 / 解包失败 / 缺签名证书等：说明文字已在 GameState.explanation，别让弹窗只有标题
         }
     }
 }

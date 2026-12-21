@@ -24527,42 +24527,42 @@
         }
       }
     },
-    "Connect this iPhone to the computer, then click “Push to iPhone” for this game in S2Arm. It picks up from what was already copied, so it won’t start over.": {
+    "Connect this device to the computer (with a cable, or on the same Wi-Fi and unlocked), then in S2Arm click “Push to iPhone” for this game. With a cable it picks up from what was already copied, so it won’t start over.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connect this iPhone to the computer, then in S2Arm click “Export…” for this game, tick this iPhone and start. It picks up from what was already copied, so it won’t start over."
+            "value": "Connect this device to the computer (with a cable, or on the same Wi-Fi and unlocked), then in S2Arm click “Push to iPhone” for this game. With a cable it picks up from what was already copied, so it won’t start over."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "连上电脑，在 S2Arm 启动器里对这款点「导出…」，勾上这台 iPhone 后开始，会从已传的部分接着继续，不用从头来。"
+            "value": "让这台设备连上这台电脑（数据线，或同一 Wi-Fi 并解锁），再在 S2Arm 里点这款的「推到 iPhone」。用数据线时会接着已传的部分继续，不用从头来。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "連上電腦，在 S2Arm 啟動器裡對這款點「匯出…」，勾上這台 iPhone 後開始，會從已傳的部分接著繼續，不用從頭來。"
+            "value": "讓這台裝置連上這台電腦（傳輸線，或同一個 Wi-Fi 並解鎖），再在 S2Arm 裡點這款的「推到 iPhone」。用傳輸線時會接著已傳的部分繼續，不用從頭來。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "コンピュータにつないで、S2Arm ランチャーでこのゲームの「書き出す…」をクリックし、この iPhone にチェックを入れて開始してください。転送済みの部分から続きを送るので、最初からやり直す必要はありません。"
+            "value": "この端末をコンピュータにつなぎ（ケーブル、または同じ Wi-Fi でロック解除）、S2Arm でこのゲームの「iPhone に送る」をクリックしてください。ケーブルを使うと転送済みの部分から続きを送るので、最初からやり直す必要はありません。"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Conecta el iPhone al ordenador y, en el lanzador de S2Arm, haz clic en «Exportar…» en este juego, marca este iPhone y empieza. Continúa desde lo que ya se copió, sin empezar de cero."
+            "value": "Conecta este dispositivo al ordenador (con cable, o en la misma red Wi-Fi y desbloqueado) y, en S2Arm, haz clic en «Enviar al iPhone» en este juego. Con cable continúa desde lo que ya se copió, sin empezar de cero."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connectez l'iPhone à l'ordinateur, puis dans le lanceur S2Arm, cliquez sur « Exporter… » pour ce jeu, cochez cet iPhone et lancez. La copie reprend là où elle s'était arrêtée, sans repartir de zéro."
+            "value": "Connectez cet appareil à l’ordinateur (par câble, ou sur le même réseau Wi-Fi et déverrouillé), puis dans S2Arm cliquez sur « Envoyer sur l'iPhone » pour ce jeu. Par câble, la copie reprend là où elle s’était arrêtée, sans repartir de zéro."
           }
         }
       }
