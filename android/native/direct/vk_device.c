@@ -197,8 +197,18 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
         extern const char *s2a_android_vk_driver_origin(void) __attribute__((weak));
         if (s2a_android_vk_driver_origin) fprintf(stderr, "[s2a] GPU 驱动来源：%s\n", s2a_android_vk_driver_origin());
     }
-    if (vkCreateInstance(&info, NULL, &out->instance) != VK_SUCCESS)
-        return fail(why, why_size, "vkCreateInstance failed");
+    VkResult ir = vkCreateInstance(&info, NULL, &out->instance);
+#if defined(__ANDROID__) || defined(__OHOS__)
+    if (ir != VK_SUCCESS && validate) {   // 调试开关不能让局起不来：带层建不成就记下结果码、不带层再建一次（与开关没开时相同）
+        VAL_LOG_E("【红】vk 校验：带校验层建实例失败（VkResult %d），不带层照常起局；本局没有校验", (int)ir);
+        validate = 0; info.enabledLayerCount = 0; info.ppEnabledLayerNames = NULL; info.enabledExtensionCount = --enabled_count;   // 去掉末尾补的 VK_EXT_debug_utils
+        ir = vkCreateInstance(&info, NULL, &out->instance);
+    }
+#endif
+    if (ir != VK_SUCCESS) {
+        char m[64]; snprintf(m, sizeof m, "vkCreateInstance failed (VkResult %d)", (int)ir);
+        return fail(why, why_size, m);
+    }
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (validate) {
         PFN_vkCreateDebugUtilsMessengerEXT mk = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(out->instance, "vkCreateDebugUtilsMessengerEXT");
