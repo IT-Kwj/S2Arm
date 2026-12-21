@@ -3,7 +3,7 @@
 #include "../native/gfx_plat/nvk_shader.c"
 #include <assert.h>
 
-enum { CAP = 1024 };
+#define CAP 1024   // 宏而非匿名枚举：与 nvk_shader.c 的匿名枚举比较，gcc -Wenum-compare 会报错（门禁 Linux）
 static _Atomic int callbacks;
 static void queue_done(void *ctx, const struct rp_prog *p) {
     const int i = atomic_load(&callbacks);
