@@ -70,6 +70,7 @@
 入	graphics/nvn/Makefile
 入	graphics/nvn/fe_stat.h
 入	graphics/nvn/gfx/gl
+入	graphics/nvn/gfx/gles
 入	graphics/nvn/gfx/nvn
 入	graphics/nvn/gfx/tex/nvn_bcd_msl.h
 入	graphics/nvn/gfx/tex/nvn_bcdec.c
