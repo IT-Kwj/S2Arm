@@ -680,7 +680,7 @@ void *s2a_gl_entry(const char *name) {
     return fn;
 }
 // 装载器找遍直连层 / 游戏模块 / libc / romfs NRO 都没定义的 gl* 导入（runtime/src/gfxmode.c s2a_direct_stub）：核心名给安全空实现，其余回 NULL
-void *gl_stub(const char *name);   // graphics/nvn/gfx/gl/gl_core.m
+void *gl_stub(const char *name);   // graphics/nvn/gfx/gl/gl_names.c（与安卓 / 鸿蒙 GLES 直通层共用）
 void *s2a_gl_stub(const char *name) { return gl_stub(name); }
 
 // 直连帧数 / 每帧绘制数：NVN 层与 Vulkan 层各自计数，一局只有一层出帧，相加即本局的数（只数 NVN 时 Vulkan 款起局 90 秒就被看门判「没出首帧」）

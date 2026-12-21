@@ -250,6 +250,8 @@ lib graphics/nvn/gfx/gl/gl_core.m
 lib graphics/nvn/gfx/gl/gl_draw.m
 lib graphics/nvn/gfx/gl/gl_fb.m
 lib graphics/nvn/gfx/gl/gl_int.h
+lib graphics/nvn/gfx/gl/gl_names.c
+lib graphics/nvn/gfx/gl/gl_names.h
 lib graphics/nvn/gfx/gl/gl_prog.m
 lib graphics/nvn/gfx/gl/gl_tex.m
 lib graphics/nvn/gfx/gl/gl_widen.inc

@@ -17,11 +17,11 @@ mkdir -p "$T/romfs/shaders"; cp "$H/texture100.vs" "$H/texture100.fs" "$T/romfs/
 "$PY" "$NV/../../translator/gl_shaders.py" "$T/cap" "$T/romfs" "$T/lib" > "$T/lib.log" 2>&1 || { echo "✗ t_gl_min：出库失败"; cat "$T/lib.log"; exit 1; }
 # GL 各片先打成静态库再链（同宿主链 libnvn.a 的方式）：哪片没被引用、整片被链接器丢掉，这里就取不到它的入口（gl_int.h「分片锚」）
 CF=(-std=gnu11 -fobjc-arc -O1 -g -Wall -Wno-unused-function -I"$NV/gfx/nvn/include" -I"$NV/host" -I"$R/runtime/include")
-mkdir -p "$T/o"; for f in "$NV"/gfx/gl/*.m; do
+mkdir -p "$T/o"; for f in "$NV"/gfx/gl/*.m "$NV"/gfx/gl/gl_names.c; do   # gl_names.c：名字规则 + 空实现（共用 C，同进库）
     # Gen/Create 与默认纹理各用自己的测试钩子，互不覆盖；产品构建不含替换。
     ALLOC=(-Dcalloc=t_gl_calloc)
     [ "$(basename "$f")" = gl_tex.m ] && ALLOC=(-Dcalloc=t_gl_tex_calloc -Dfree=t_gl_tex_free)
-    clang "${CF[@]}" "${ALLOC[@]}" -c "$f" -o "$T/o/$(basename "$f" .m).o" || { echo "✗ t_gl_min：编译失败（${f}）"; exit 1; }
+    clang "${CF[@]}" "${ALLOC[@]}" -c "$f" -o "$T/o/$(basename "${f%.*}").o" || { echo "✗ t_gl_min：编译失败（${f}）"; exit 1; }
 done
 ar rcs "$T/libgl.a" "$T"/o/*.o
 clang "${CF[@]}" -o "$T/t_gl_min" "$H/t_gl_min.m" "$T/libgl.a" "$NV/gfx/nvn/nvn_fps.c" "$NV/nvn_helper.m" "$NV/gfx/tex/nvn_bcdec.c" $(python3 "$R/tools/weak_link_decl.py" flags nvntest) -framework Metal -framework Foundation || { echo "✗ t_gl_min：编译失败"; exit 1; }

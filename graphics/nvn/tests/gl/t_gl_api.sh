@@ -14,7 +14,9 @@ for name in tri api_inst api_uni api_vol texture api_es300 api_desk120 api_sampa
 done
 "$PY" "$NV/../../translator/gl_shaders.py" "$T/cap" "$T/lib" > "$T/lib.log" 2>&1 || { echo "✗ t_gl_api：出库失败"; cat "$T/lib.log"; exit 1; }
 CF=(-std=gnu11 -fobjc-arc -O1 -g -Wall -Wno-unused-function -Wno-unused-variable -I"$NV/gfx/nvn/include" -I"$NV/host" -I"$R/runtime/include")
-for f in "$SRC"/*.m; do clang "${CF[@]}" -c "$f" -o "$T/o/$(basename "$f" .m).o" || { echo "✗ t_gl_api：编译失败（${f}）"; exit 1; }; done
+# gl_names.c：名字规则 + 空实现（共用 C，同进库）；反证用的旧源码目录没有它时只编 .m（旧源码里这些还在 gl_core.m）
+GLN=(); [ -f "$SRC/gl_names.c" ] && GLN=("$SRC/gl_names.c")
+for f in "$SRC"/*.m ${GLN[@]+"${GLN[@]}"}; do clang "${CF[@]}" -c "$f" -o "$T/o/$(basename "${f%.*}").o" || { echo "✗ t_gl_api：编译失败（${f}）"; exit 1; }; done
 ar rcs "$T/libgl.a" "$T"/o/*.o
 clang "${CF[@]}" -o "$T/t_gl_api" "$H/t_gl_api.m" "$T/libgl.a" "$NV/gfx/nvn/nvn_fps.c" "$NV/nvn_helper.m" "$NV/gfx/tex/nvn_bcdec.c" $(python3 "$R/tools/weak_link_decl.py" flags nvntest) -framework Metal -framework Foundation || { echo "✗ t_gl_api：编译失败"; exit 1; }
 S2A_WIDEN_DIRECT=0 MTL_DEBUG_LAYER=1 T_GL_DIR=$H DM_MSL_DIR=$T/lib "$T/t_gl_api"; rc=$?
