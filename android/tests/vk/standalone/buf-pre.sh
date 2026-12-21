@@ -30,7 +30,7 @@ done
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_BUF_PRE_TEST "${inc[@]}" "${src[@]}" \
     "${S2A_BUF_PRE_BACKEND:-$repo/android/native/nvn/backend_vulkan.c}" \
-    -Wl,--gc-sections -Wl,--wrap=vkAllocateMemory,--wrap=vkFreeMemory,--wrap=vkBindBufferMemory,--wrap=vkMapMemory,--wrap=fopen,--wrap=clock_gettime -lvulkan -lpthread -lm -o "$out/test"
+    -Wl,--gc-sections -Wl,--wrap=vkAllocateMemory,--wrap=vkFreeMemory,--wrap=vkBindBufferMemory,--wrap=vkMapMemory,--wrap=fopen,--wrap=clock_gettime,--wrap=fsync -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 . "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_VALIDATE_SYNC=1
