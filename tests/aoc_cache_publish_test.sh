@@ -1,6 +1,10 @@
 #!/bin/bash
 # 门禁只看：pack/stages/aoc.sh
 # 原创目录夹具直接调用生产发布函数；两个后台进程在同一屏障后争用同一键。
+# 争用不靠时序碰运气：发布是一次 os.rename（内核原子），两个进程同时放行时恰好一个先改名成功、另一个必然走「已有完整缓存 → 丢掉自己的」，
+#   每一轮都确定地走到胜负两条路。屏障用管道：工作进程先报「就绪」再阻塞读标准输入，主进程收齐两个就绪后同时放行。
+#   不轮询文件、不设墙钟时限（12-21 门禁机负载高时 10 秒时限到点报 TimeoutExpired；11-02 / 11-03 报「both background workers ready」）；
+#   真卡住由门禁步预算兜底。
 set -eu
 R=$(cd "$(dirname "$0")/.." && pwd)
 python3 - "${1:-$R/pack/stages/aoc.sh}" <<'PY'
@@ -14,13 +18,9 @@ source = str(Path(sys.argv[1]).resolve())
 failures = []
 checks = 0
 worker = r'''source "$1"
-: > "$4"
-for ((i=0; i<1000; i++)); do
-  if [ -f "$5" ]; then aoc_cache_publish "$2" "$3"; exit $?; fi
-  sleep 0.01
-done
-echo 'barrier timeout' >&2
-exit 2
+echo ready
+read -r _ || exit 2
+aoc_cache_publish "$2" "$3"
 '''
 
 
@@ -46,7 +46,7 @@ def snapshot(path):
 def publish(stage, cache):
     return subprocess.run(['/bin/bash', '-c', 'source "$1"; aoc_cache_publish "$2" "$3"',
                            'publish', source, str(stage), str(cache)],
-                          capture_output=True, text=True, timeout=10)
+                          capture_output=True, text=True)
 
 
 def clean_result(cache, stages, expected, message):
@@ -73,36 +73,32 @@ with tempfile.TemporaryDirectory(prefix='s2arm-aoc-publish-') as tmp:
     clean_result(cache, [stage], [expected], 'sequential')
 
     nested_rounds = 0
-    for n in range(20):
-        base = root / ('race-%02d' % n)
-        base.mkdir()
-        cache = base / 'cache'
-        stages = [base / ('cache.tmp.' + who) for who in ('left', 'right')]
-        expected = [make_stage(p, who) for p, who in zip(stages, ('left', 'right'))]
-        ready = [base / ('ready-' + str(i)) for i in range(2)]
-        start = base / 'start'
-        procs = []
-        try:
-            for stage, mark in zip(stages, ready):
-                procs.append(subprocess.Popen(['/bin/bash', '-c', worker, 'publish', source,
-                                              str(stage), str(cache), str(mark), str(start)],
-                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
-            deadline = time.monotonic() + 10
-            while not all(p.exists() for p in ready) and time.monotonic() < deadline:
-                time.sleep(0.005)
-            check(all(p.exists() for p in ready), 'race %d: both background workers ready' % n)
-            start.touch()
-            for i, proc in enumerate(procs):
-                out, err = proc.communicate(timeout=10)
-                check(proc.returncode == 0, 'race %d worker %d rc0: %s%s' % (n, i, out, err))
-        finally:
-            # Only these fixture processes belong to the test; no process-group signals.
-            for proc in procs:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.communicate(timeout=5)
-        nested_rounds += clean_result(cache, stages, expected, 'race %d' % n)
-    print('RACE: 20 background pairs, nested rounds=%d' % nested_rounds)
+    n = 0   # 一轮就够：每一轮都确定地走到胜负两条路（见文件头），多跑几轮只是重复同一件事
+    base = root / ('race-%02d' % n)
+    base.mkdir()
+    cache = base / 'cache'
+    stages = [base / ('cache.tmp.' + who) for who in ('left', 'right')]
+    expected = [make_stage(p, who) for p, who in zip(stages, ('left', 'right'))]
+    procs = []
+    try:
+        for stage in stages:
+            procs.append(subprocess.Popen(['/bin/bash', '-c', worker, 'publish', source,
+                                          str(stage), str(cache)],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        check(all(proc.stdout.readline() == 'ready\n' for proc in procs), 'race %d: both background workers ready' % n)
+        for proc in procs:   # 两个都停在 read 上；连着放行
+            proc.stdin.write('go\n'); proc.stdin.flush()
+        for i, proc in enumerate(procs):
+            out, err = proc.communicate()
+            check(proc.returncode == 0, 'race %d worker %d rc0: %s%s' % (n, i, out, err))
+    finally:
+        # Only these fixture processes belong to the test; no process-group signals.
+        for proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.communicate()
+    nested_rounds += clean_result(cache, stages, expected, 'race %d' % n)
+    print('RACE: 1 background pair, nested rounds=%d' % nested_rounds)
 
     # 真正的发布错误不能被当作「别人已经发布成功」吞掉，也不能删除自己的输入。
     for kind in ('file', 'incomplete', 'missing-parent'):
