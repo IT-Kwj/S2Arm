@@ -8,8 +8,10 @@
 #include "direct/attempt.h"
 #include "direct/graphics.h"
 #include "direct_session.h"
+#include "loader.h"
 #include <assert.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +59,7 @@ static const char *mode;
 static char trace[2048];
 static int service_calls, guest_calls, stop_calls, argc_calls, guest_entered;
 static char g_v2_state[512];
+static char g_mod_dir[512] = "/frozen/modules";   // 起局的模块目录；v2-dir-gl 换成真目录（目录读面探针真读文件）
 static pthread_t boot_thread;
 static const uint64_t session = 37, pid = 0x0100000000001234ull;
 static void record(const char *s) { assert(strlen(trace)+strlen(s)+2 < sizeof trace); strcat(trace,s); strcat(trace," "); }
@@ -82,7 +85,7 @@ void s2a_crash_install(void) { record("crash"); }
 void s2a_term_install(void) { record("term"); }
 void s2a_det_init(void) { record("det"); }
 void load_modules(const char *dir, const char **names, int n) {
-    assert(!strcmp(dir,"/frozen/modules") && n == 2 && !strcmp(names[0],"main") && !strcmp(names[1],"sdk"));
+    assert(!strcmp(dir,g_mod_dir) && n == 2 && !strcmp(names[0],"main") && !strcmp(names[1],"sdk"));
     record("load"); if (is("stop-load")) assert(!s2a_android_runtime_request_stop(session));
 }
 void load_modules_from_source(const struct s2a_loader_source *source, const char **names, int count) {
@@ -90,10 +93,25 @@ void load_modules_from_source(const struct s2a_loader_source *source, const char
            source==(const struct s2a_loader_source *)0x789 && count==2 && !strcmp(names[0],"main"));
     record("load");
 }
-// GL 客体判定桩：只有新增两例回 1，其余照原直连路径（真实判法由 android/tests/guest_gl_test.c 覆盖）。
+// GL 客体判定桩：读面起局只有新增两例回 1，其余照原直连路径（真实判法由 android/tests/guest_gl_test.c 覆盖）。
+//   按目录起局（鸿蒙宿主只给 module_dir）：runtime 交来的是模块目录的只读探针，这里核它真按 <目录>/<名> 读文件
+//   （长度、偏移读、缺文件、带斜杠的名字），v2-dir-gl 回 1；其余目录起局的例回 0 照原路径。
+static char g_dir_npdm[600];
 int s2a_loader_source_guest_gl(const struct s2a_loader_source *source, const char *const *names, int n,
                                char *why, size_t why_n) {
-    assert(source==(const struct s2a_loader_source *)0x789 && n==2 && names && !strcmp(names[0],"main"));
+    assert(n==2 && names && !strcmp(names[0],"main") && source);
+    if (source != (const struct s2a_loader_source *)0x789) {
+        assert(source->read_at && source->size && source->context && !strcmp((const char *)source->context, g_mod_dir));
+        if (!is("v2-dir-gl")) return 0;
+        uint64_t sz = 0; char got[9] = {0};
+        assert(source->size(source->context, "main.patched.bin", &sz) == 0 && sz == 32);
+        assert(source->read_at(source->context, "main.patched.bin", 4, got, 8) == 0 && !strcmp(got, "MOD0-gl!"));
+        assert(source->read_at(source->context, "main.patched.bin", 30, got, 8) != 0);   // 越过文件尾：读不全就失败，不拿半截冒充
+        assert(source->size(source->context, "sdk.patched.bin", &sz) != 0);              // 目录里没有的文件
+        assert(source->size(source->context, "../main.patched.bin", &sz) == EINVAL);     // 只认目录里的文件名
+        if (why && why_n) snprintf(why, why_n, "fixture OpenGL guest from module dir");
+        return 1;
+    }
     if (!is("v2-source-gl") && !is("v2-source-gl-direct")) return 0;
     if (why && why_n) snprintf(why, why_n, "fixture OpenGL guest");
     return 1;
@@ -118,7 +136,7 @@ int s2a_android_vk_guest_derived(unsigned skip_mask, const char *why) {
 unsigned s2a_unresolved_count(void) { return is("unresolved"); }
 uint64_t s2a_mem_init(const char *npdm) {
     assert(!strcmp(npdm, (is("source-ready") || is("v2-source-gl") || is("v2-source-gl-direct") || is("v2-source-vk-old") || is("v2-source-vk-old-direct"))
-                         ? "/verified/input/main.npdm" : "/frozen/modules/main.npdm"));
+                         ? "/verified/input/main.npdm" : !strcmp(g_mod_dir, "/frozen/modules") ? "/frozen/modules/main.npdm" : g_dir_npdm));
     record("memory"); return is("stack") ? 3 : 0x10000;
 }
 uint64_t s2a_program_id(void) { return is("identity") ? pid+1 : pid; }
@@ -282,7 +300,21 @@ int main(int argc,char **argv) {
         char key[65];
         assert(!s2a_direct_implementation_key(&parsed, parsed.profile_hashes[0], key, why, sizeof why));
 
-        if (is("v2-source-gl") || is("v2-source-gl-direct")) {
+        if (is("v2-dir-gl")) {
+            // 按目录起局（鸿蒙）、判出 OpenGL 客体：描述有效、前端就绪，也必须经模块目录探针判出、自动改走通用 GPU（#3323 鸿蒙 OpenGL 款起局即崩）。
+            int w = snprintf(g_mod_dir, sizeof g_mod_dir, "%.400s/modules", g_v2_state);
+            assert(w > 0 && (size_t)w < sizeof g_mod_dir);
+            assert(mkdir(g_mod_dir, 0700) == 0);
+            char fp[600]; snprintf(fp, sizeof fp, "%s/main.patched.bin", g_mod_dir);
+            FILE *f = fopen(fp, "wb"); assert(f);
+            assert(fwrite("head" "MOD0-gl!" "0123456789abcdefghij", 1, 32, f) == 32); fclose(f);
+            snprintf(g_dir_npdm, sizeof g_dir_npdm, "%s/main.npdm", g_mod_dir);
+            r2.module_dir = g_mod_dir;
+            r2.graphics.json = (const uint8_t *)descriptor_json;
+            r2.graphics.bytes = descriptor_bytes;
+            g_provider_available = 1; g_frontend_ready = 1;
+            expect_generic = 1; g_v2_seen_direct = 0;
+        } else if (is("v2-source-gl") || is("v2-source-gl-direct")) {
             // Android 读面起局、判出 OpenGL 客体：即使描述有效、默认直连（MainActivity 传 direct），也自动改走通用 GPU。
             r2.module_dir = NULL; r2.module_source = (const struct s2a_loader_source *)0x789;
             r2.npdm_path = "/verified/input/main.npdm";
