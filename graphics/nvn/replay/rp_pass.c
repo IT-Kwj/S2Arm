@@ -422,7 +422,7 @@ static int shadow_cvt(nvn_gpu_cmd c, int i, int back) {
     nvn_gpu_bind(c, NVN_GPU_SH_CS, bd, 2);
     nvn_gpu_push(c, NVN_GPU_SH_CS, 0, job, sizeof job);
     nvn_gpu_dispatch(c, g_cvt.pipe, gx, gy, 1, NULL, 0);
-    rp_draw_pipe_lost();   // 后端的当前管线换成了计算管线：下一笔绘制的管线与绑定全部重发
+    rp_dirty_all();   // 后端的当前管线换成了计算管线：rp_pso_dirty 让下一笔绘制重取并重设管线、绑定全部重发（同 rp_draw_tex.c 内置管线）
     nvn_gpu_barrier(c, 0);
     if (!back) nvn_gpu_copy_buf_tex(c, B.buf, B.off, srow, simg, g_sh[i].g, 0, 0, &r);
     else nvn_gpu_copy_buf_tex(c, A.buf, A.off, brow, bimg, g_shu[i].base, g_shu[i].level, g_shu[i].layer, &r);

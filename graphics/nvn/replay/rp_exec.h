@@ -330,7 +330,6 @@ void rp_perf_replay(int active);   // 帧回放作用域，允许独立采集
 void rp_perf_take(uint64_t out[RP_PERF_N]);
 long rp_sub_tid(void);   // 最近一次提交所在线程（三条时间线：比对是不是上屏那条线程）
 void rp_draw_reset(void);
-void rp_draw_pipe_lost(void);   // 通道层录了计算派发：下一笔绘制的管线与绑定全部重发（rp_pass.c 转换影子）
 int rp_draw_prewarm_c1(void);   // 会话预建 C1 常驻 slab 并逐页预触首 1 MiB（nvk_bind_dq_headroom=1 且 nvk_stg_pretouch=1；幂等、OOM 不锁死）
 void rp_draw_log_arm(int lines);   // 接下来的 lines 笔绘制（含被跳过的）各出一行日志；0 = 关
 
