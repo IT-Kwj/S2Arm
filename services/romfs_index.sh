@@ -23,7 +23,7 @@ if [ -n "${S2A_PREBUILT_TOOLS:-}" ]; then
 fi
 DN=${DOTNET:-$(command -v dotnet || echo "$HOME/.dotnet/dotnet")}
 DLL="$HERE/romfs_index/bin/Release/net10.0/romfs_index.dll"
-BUILD_ARGS=(-c Release -nologo -v q)
+BUILD_ARGS=(-c Release -nologo -v m)   # -v m：每个工程编完打一行「工程 -> 产物」，超时时据此报卡在哪一步（-v q 只剩警告，12-20 超时那几局看不出进度）
 if [ "$(uname -s)" = Linux ]; then
   BUILD_ARGS+=(-m:1)
   if [ -n "${S2A_ROMFS_ARTIFACTS:-}" ]; then
@@ -35,7 +35,18 @@ LOG=${TMPDIR:-/tmp}/romfs_index_build.$$.log   # 不用 mktemp -t：macOS 与 GN
 trap 'rm -f "$LOG"' EXIT
 ERRPAT=" error |rror\(s\)"   # 与旧写法同一个挑错规则，只改「失败怎么报」不改造哪些行
 RC=0
+# 300 秒是卡死判据，不是慢的判据：真冷构建（26 个工程含 Ryujinx.HLE）一台 32 核 Linux 门禁机实测 17–22 秒、4 份并发各 37 秒（12-20）。
+#   12-19 / 12-20 门禁在同一台 Linux 门禁机上撞过 4 次 300 秒超时（orch_stages_light_test，当时同台 13–20 个步在跑），原因没定；超时时把进度和同机编译进程打出来，下次能定
+t0=$(date +%s)
 timeout 300 "$DN" build "$HERE/romfs_index" "${BUILD_ARGS[@]}" > "$LOG" 2>&1 || RC=$?
+if [ "$RC" -eq 124 ]; then
+  echo "【红】services/romfs_index.sh：构建超时（$(( $(date +%s) - t0 )) 秒被杀；正常冷构建 20–40 秒），没有更新 romfs_index.dll——不运行旧 DLL" >&2
+  echo "  已编完的工程 $(grep -c ' -> ' "$LOG") 个，最后一个：$(grep ' -> ' "$LOG" | tail -1 | sed 's/ -> .*//; s/^ *//')" >&2
+  echo "  同机在跑的 .NET 编译进程（共用编译服务 / MSBuild 节点）：" >&2
+  ps -eo pid,etime,pcpu,args 2>/dev/null | grep -E '[V]BCSCompiler|[M]SBuild\.dll|[d]otnet build' | cut -c1-160 | head -12 | sed 's/^/    /' >&2 || echo '    （没有）' >&2   # 一个都没有时 grep 退 1，pipefail 下别让它把脚本带走
+  tail -n 5 "$LOG" | sed 's/^/  ┊ /' >&2
+  exit 124
+fi
 if [ "$RC" -ne 0 ]; then
   echo "【红】services/romfs_index.sh：构建失败（退出 ${RC}），没有更新 romfs_index.dll——不运行旧 DLL" >&2
   if grep -qE "$ERRPAT" "$LOG"; then grep -E "$ERRPAT" "$LOG" | sort -u >&2; else tail -n 5 "$LOG" >&2; fi
