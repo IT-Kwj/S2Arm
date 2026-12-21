@@ -771,7 +771,17 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
 #else
     out->native_image_import_enabled = out->ahb_import_enabled;
 #endif
-    out->external_semaphore_fd_enabled = has_device_extension(out->physical, "VK_KHR_external_semaphore_fd");
+    // 只有扩展名不够：要确认 SYNC_FD 这一种句柄既能导出又能导入（有的驱动只给 OPAQUE_FD），否则带 SYNC_FD 导出建信号量就违规。
+    //   这条查询是 1.1 核心；查不了 / 不支持就当没有，上屏走主机等（见 backend_vulkan_native_import.inc）。
+    out->external_semaphore_fd_enabled = 0;
+    if (out->properties.apiVersion >= VK_API_VERSION_1_1 && has_device_extension(out->physical, "VK_KHR_external_semaphore_fd")) {
+        VkPhysicalDeviceExternalSemaphoreInfo esi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+                                                     .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+        VkExternalSemaphoreProperties esp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+        vkGetPhysicalDeviceExternalSemaphoreProperties(out->physical, &esi, &esp);
+        const VkExternalSemaphoreFeatureFlags need = VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+        out->external_semaphore_fd_enabled = (esp.externalSemaphoreFeatures & need) == need;
+    }
     S2A_DLOG( "[s2a] native image import=%d semaphore fd=%d\n", out->native_image_import_enabled, out->external_semaphore_fd_enabled);
 
     // host_import 仍默认关（本机驱动不支持）；AHB 默认开（第 ② 片接线，debug.s2a.mem_shared=0 可关）：

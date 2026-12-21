@@ -159,7 +159,10 @@ float rp_pass_rscale(void);            // 内部分辨率：当前开着的通�
 void rp_present_set_surface(nvn_gpu_surface s, int display_hz);   // 平台件：窗口挂上（s 非空）/ 摘下（NULL）
 void rp_present_stats(uint64_t *shown, uint64_t *dropped);
 // B′ GL 直通（安卓 / 鸿蒙）：上屏一张外部图——nvn_gpu_tex_import_native 导入的平台原生缓冲的视图（视图归调用方，本函数不放）。
-//   wait_fd：GL 侧这一帧画完的同步 fd，所有权交出（-1 = 已等过）；done_fd 非空时回一个同步 fd，GL 侧复用这张缓冲前等它（-1 = 这帧没读这张图，不用等）。
+//   wait_fd：GL 侧这一帧画完的同步 fd，所有权交出（-1 = 已等过）；done_fd 非空时回一个同步 fd，GL 侧复用这张缓冲前等它
+//   （-1 = 已读完或这帧没读这张图，可直接复用：后端导不出 fd 时已在主机上等合成段做完）。
+//   寿命：GL 侧再往这张缓冲写，要先等它最后一次的 done_fd（这是唯一要守的次序）。视图 / 贴图任何时候都能放：合成段对源视图持引用，
+//   段完成才真正销毁；导入的显存对原生缓冲持引用，GL 侧删 EGLImage / 缓冲也不会让在途的读失效。
 //   与回放上屏（nvn_be_present）走同一条上屏路（铺满方式、触点换算、节拍、帧率行都同），只是源换成外部图；一个会话里两条入口只能用一条。线程：[上屏]。
 uint64_t rp_present_external(nvn_gpu_view v, uint32_t w, uint32_t h, int wait_fd, int *done_fd, double period_s);
 void rp_present_reset(void);

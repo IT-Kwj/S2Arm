@@ -41,11 +41,13 @@ struct nvn_gpu_surface_s {
     //   x_wait_fd / x_want_done 是挂给下一次 present 的，present 一进来就取走；x_done_fd 是上一次 present 导出的、还没被取走的完成 fd
     VkSemaphore *xwait, *xdone;
     int x_wait_fd, x_want_done, x_done_fd;
+    uint64_t x_done_seq;   // 要了完成 fd 却导不出（设备没有 sync fd 扩展 / 建信号量或导出失败）时，那一段的序号：取完成 fd 时主机上等它
 };
 static void wsi_xfd_close(struct nvn_gpu_surface_s *s) {   // 面拆掉前：挂着没用的等待 fd、没被取走的完成 fd 都关掉
     if (s->x_wait_fd >= 0) close(s->x_wait_fd);
     if (s->x_done_fd >= 0) close(s->x_done_fd);
     s->x_wait_fd = s->x_done_fd = -1;
+    s->x_done_seq = 0;   // 拆面前已排空在途段（wsi_wait_drained）
 }
 
 // 反馈快照池读数（缺省常开、只计数）：跟「分时（实际上屏）」同一个 5 秒节拍，紧挨着打一行，正式包 logcat 也能直接看到每帧新建几张快照图。
@@ -1202,6 +1204,15 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     }
     VkResult r = !ok ? VK_ERROR_UNKNOWN : !seg || !rotation_ok ? VK_ERROR_OUT_OF_HOST_MEMORY : vkEndCommandBuffer(c->cb);
     if (r == VK_SUCCESS) r = vkCreateFence(g.d, &fi, NULL, &fence);
+    // GL 侧交来的同步 fd：临时导入成这一张图的等待信号量。导入不了就在主机上等它发出再提交——不跳过等待，没同步就读会读到半帧。
+    //   放在拿提交锁之前：主机等最长 2 秒，不能让别的提交跟着等。
+    VkSemaphore xw = VK_NULL_HANDLE;
+    if (r == VK_SUCCESS && xwfd >= 0) {
+        VkSemaphore w = ni_sem(&s->xwait, s->nimages, idx, 0);
+        if (w && !ni_import_wait(w, xwfd)) xw = w;
+        else ni_host_wait(xwfd);
+        xwfd = -1;
+    }
     pthread_mutex_lock(&g_submit_mu);
     if (r == VK_SUCCESS) {
         VkPipelineStageFlags wait_stage = single ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT :
@@ -1214,12 +1225,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         VkPipelineStageFlags wstages[2] = {wait_stage, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT};
         si.waitSemaphoreCount = 1; si.pWaitSemaphores = waits; si.pWaitDstStageMask = wstages;
         si.signalSemaphoreCount = 1; si.pSignalSemaphores = sigs;
-        if (xwfd >= 0) {   // GL 侧交来的同步 fd：临时导入成这一张图的等待信号量（导入成败 fd 都归后端处理掉）
-            VkSemaphore w = ni_sem(&s->xwait, s->nimages, idx, 0);
-            const int bad = ni_import_wait(w, xwfd); xwfd = -1;
-            if (!bad) waits[si.waitSemaphoreCount++] = w;
-            else { static int warned; if (!warned++) nvn_plat_log(NVN_PLAT_LOG_RED, "present", "GL 侧同步 fd 导入失败：这一帧的合成不等 GL 画完（只报第一次）"); }
-        }
+        if (xw) waits[si.waitSemaphoreCount++] = xw;
         if (xwant && g.dev->external_semaphore_fd_enabled) {
             VkSemaphore dn = ni_sem(&s->xdone, s->nimages, idx, 1);
             if (dn) sigs[si.signalSemaphoreCount++] = dn;
@@ -1239,10 +1245,13 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         goto done;
     }
     s->acquire_pending[sem] = 0;   // 这把信号量已交给呈现段去等
-    if (xwant && s->xdone && s->xdone[idx]) s->x_done_fd = ni_export_done(s->xdone[idx]);   // 合成段已提交：导出完成 fd 给 GL 侧
     if (st->ext_native == 1) st->ext_native = 2;   // 首次取得已提交：之后按 GENERAL 取得
     seg->cmd = c; seg->cb = c->cb; seg->fence = fence; seg->submitted = 1; seg->executed = 1; seg->internal = 1; seg->hud_slot = hud_slot;
     seg->wsi_seq = s->acquire_waiter[sem] = ++g.wsi_seq;   // 持 g_submit_mu：序号与入队同序
+    if (xwant) {   // 合成段已提交：导出完成 fd 给 GL 侧；导不出就记下这一段，取完成 fd 时主机上等它做完（契约：-1 = 已读完）
+        s->x_done_fd = s->xdone && s->xdone[idx] ? ni_export_done(s->xdone[idx]) : -1;
+        s->x_done_seq = s->x_done_fd < 0 ? seg->wsi_seq : 0;
+    }
     if (isig) isig->seq = seg->wsi_seq;   // 完成线程等到这一段的栅栏（g.wsi_done ≥ 它）后签名可读
     enqueue_segment(&g, seg);
     VkPresentInfoKHR pi; memset(&pi, 0, sizeof pi);
@@ -1292,5 +1301,10 @@ void nvn_gpu_present_ext_sync(nvn_gpu_surface s, int wait_fd, int want_done) {
 int nvn_gpu_present_ext_done_fd(nvn_gpu_surface s) {
     if (!s) return -1;
     const int fd = s->x_done_fd; s->x_done_fd = -1;
+    const uint64_t seq = s->x_done_seq; s->x_done_seq = 0;
+    if (fd < 0 && seq) {   // 没有完成 fd：等合成段做完再回 -1，GL 侧拿到 -1 就能直接复用缓冲
+        const int w = wsi_wait_acquire_free(seq, 2000000000ull);
+        if (w == -1) { static int warned; if (!warned++) nvn_plat_log(NVN_PLAT_LOG_RED, "present", "合成段 2 秒没做完：GL 侧照常复用缓冲（只报第一次）"); }
+    }
     return fd;
 }

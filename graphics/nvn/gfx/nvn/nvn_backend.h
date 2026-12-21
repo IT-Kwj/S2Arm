@@ -803,10 +803,12 @@ typedef struct {
 enum { NVN_GPU_SHOWN_AT = 0, NVN_GPU_SHOWN_DROPPED = 1, NVN_GPU_SHOWN_UNKNOWN = 2 };
 // v33（B′ GL 直通，可选）：给这个面的下一次 nvn_gpu_present 挂外部同步。wait_fd ≥ 0：合成读源图前先等这个同步 fd（所有权交给后端，
 //   不论成败都由后端关；设备没有 VK_KHR_external_semaphore_fd 时后端在主机上等它发出再合成，不跳过等待）。want_done = 1：合成段完成时发一个
-//   同步 fd，present 返回后用 nvn_gpu_present_ext_done_fd 取走（调用方关；GL 侧复用这张缓冲前等它）。源是 nvn_gpu_tex_import_native 的贴图时，
+//   同步 fd，present 返回后用 nvn_gpu_present_ext_done_fd 取走（调用方关；GL 侧复用这张缓冲前等它）。导入等待 fd 失败时同样主机等。源是 nvn_gpu_tex_import_native 的贴图时，
 //   合成段首尾自己做外部队列族的取得 / 交还。线程：[上屏]。
 void nvn_gpu_present_ext_sync(nvn_gpu_surface s, int wait_fd, int want_done);
-int nvn_gpu_present_ext_done_fd(nvn_gpu_surface s);   // -1 = 没有（设备不能导出、或这一帧没提交合成段）。线程：[上屏]
+// 取完成 fd。-1 一律表示「已读完、可直接复用」：要了完成 fd 却导不出（没有扩展 / 导出失败）时，这里在主机上等合成段做完才回 -1；
+//   这一帧没提交合成段（没读源图）也回 -1。线程：[上屏]
+int nvn_gpu_present_ext_done_fd(nvn_gpu_surface s);
 typedef struct { uint64_t ticket; uint32_t status; double at; } nvn_gpu_shown;   // at 只在 SHOWN_AT 时有意义（主机单调秒）
 typedef void (*nvn_gpu_presented_fn)(void *user, const nvn_gpu_shown *s);
 // 把 src 画进 drawable 并呈现。后端自己持有内部 blit / present 命令，排在同一 owner 之前提交的段之后，寿命归 close 管（定稿 #8）。

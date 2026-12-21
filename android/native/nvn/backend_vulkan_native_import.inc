@@ -2,7 +2,8 @@
 //   这里把它导入成只给上屏合成用的贴图，并在上屏合成段里接上两边的同步：
 //   ① 先等 GL 侧交来的同步 fd（EGL_ANDROID_native_fence_sync 导出的那个），再读这张图；
 //   ② 合成段对这张图做外部队列族的「取得 / 交还」（VK_EXT_queue_family_foreign）：段首从 FOREIGN 取得、段末交还 FOREIGN；
-//   ③ 合成段完成时发一个可导出成同步 fd 的信号量，交给 GL 侧在复用这张缓冲前等（GL 侧不交同步就不许交图，见 vk_device.h）。
+//   ③ 合成段完成时发一个可导出成同步 fd 的信号量，交给 GL 侧在复用这张缓冲前等（GL 侧不交同步就不许交图，见 vk_device.h）；
+//     导不出（没有扩展 / 建信号量或导出失败）时，取完成 fd 那一步在主机上等合成段做完再回 -1：-1 一律表示「已读完、可直接复用」。
 // 布局：段与段之间按 GENERAL 静止（同全后端约定）。第一次取得时 Vulkan 里这张图还是 UNDEFINED（导入时的初始布局），
 //   按 UNDEFINED 取得（最坏第一帧内容被丢、看着是黑的一帧）；之后每帧都按上一帧交还时的 GENERAL 取得，内容保留。
 #if defined(__ANDROID__)
@@ -158,15 +159,14 @@ static VkSemaphore ni_sem(VkSemaphore **arr, uint32_t n, uint32_t idx, int expor
     }
     return (*arr)[idx];
 }
-// 把 fd 临时导入成等待信号量的载荷（成功后 fd 归驱动；失败时这里关掉 fd，调用方不再碰它）。0 = 成功。
+// 把 fd 临时导入成等待信号量的载荷。0 = 成功（fd 归驱动）；失败时 fd 仍归调用方，由它在主机上等（ni_host_wait），不跳过等待。
 static int ni_import_wait(VkSemaphore sem, int fd) {
     static PFN_vkImportSemaphoreFdKHR imp;
     if (!imp) imp = (PFN_vkImportSemaphoreFdKHR)vkGetDeviceProcAddr(g.d, "vkImportSemaphoreFdKHR");
     VkImportSemaphoreFdInfoKHR ii = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, .semaphore = sem,
                                      .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, .fd = fd};
-    if (sem && imp && imp(g.d, &ii) == VK_SUCCESS) return 0;
-    close(fd);
-    return -1;
+    if (sem && imp && imp(g.d, &ii) == VK_SUCCESS) return 0;   // 成功：fd 归驱动
+    return -1;   // 失败：fd 仍归调用方（它在主机上等这个 fd，不跳过等待）
 }
 // 导出完成信号量成同步 fd（要在发它的那批已提交之后调）；-1 = 没有。
 static int ni_export_done(VkSemaphore sem) {
@@ -178,7 +178,7 @@ static int ni_export_done(VkSemaphore sem) {
     if (!sem || !get || get(g.d, &gi, &fd) != VK_SUCCESS) return -1;
     return fd;
 }
-// 设备不能把同步 fd 导入成信号量时：在主机上等它发出（同步 fd 发出即可读），再合成。不跳过等待——没同步就读 GL 侧缓冲会读到半帧。
+// 设备不能把同步 fd 导入成信号量（没有扩展 / 这一次导入失败）时：在主机上等它发出（同步 fd 发出即可读），再合成。不跳过等待——没同步就读 GL 侧缓冲会读到半帧。
 //   上限 2 秒：GL 侧一帧画不完 2 秒已经是卡死，报红一次、照常合成（不让上屏线程永远挂住）。fd 用完关掉。
 static void ni_host_wait(int fd) {
     struct pollfd p = {.fd = fd, .events = POLLIN};
