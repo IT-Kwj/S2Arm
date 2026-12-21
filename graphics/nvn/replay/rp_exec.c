@@ -1347,8 +1347,11 @@ void rp_lrw_present(void) {   // 上屏线程：每 600 帧一行读数
     if (!lrw_cap() || !nvn_dirty_rw_stats) return;
     static uint64_t n; if (++n % 600) return;
     uint64_t v[NVN_DIRTY_RW_ST_N]; nvn_dirty_rw_stats(v);
-    char b[260]; snprintf(b, sizeof b, "回写读时等（nvk_lwb_readwait=%d，累计）：武装 %llu、没武装成 %llu；真等 %llu 次共 %.1f 毫秒、最长 %.1f 毫秒、超时 %llu；RW_LOCKED_FAULT=%llu；过期缺页重执行 %llu",
-        lrw_cap(), (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (double)v[3] / 1e3, (double)v[4] / 1e3, (unsigned long long)v[5], (unsigned long long)v[6], (unsigned long long)v[7]);
+    char b[480]; snprintf(b, sizeof b, "回写读时等（nvk_lwb_readwait=%d，累计）：武装 %llu、没武装成 %llu；真等 %llu 次共 %.1f 毫秒、最长 %.1f 毫秒、超时 %llu；RW_LOCKED_FAULT=%llu；过期缺页重执行 %llu；"
+        "缺页 %llu 次（落回陷阱 %llu、命中槽 %llu、解不开交还 %llu、跟踪范围里不可读 %llu、不归这里 %llu），最近缺页 0x%llx",
+        lrw_cap(), (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (double)v[3] / 1e3, (double)v[4] / 1e3, (unsigned long long)v[5], (unsigned long long)v[6], (unsigned long long)v[7],
+        (unsigned long long)v[NVN_DIRTY_RW_FAULT], (unsigned long long)v[NVN_DIRTY_RW_LW], (unsigned long long)v[NVN_DIRTY_RW_SLOT], (unsigned long long)v[NVN_DIRTY_RW_GIVEUP],
+        (unsigned long long)v[NVN_DIRTY_RW_UNREADABLE], (unsigned long long)v[NVN_DIRTY_RW_OTHER], (unsigned long long)v[NVN_DIRTY_RW_LAST_ADDR]);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
 }
 // 只串行化最后的翻镜像与发布。锁内不等 GPU，不武装页，也不执行完成回调。

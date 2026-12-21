@@ -27,7 +27,7 @@ CASES = (
      "收局后最后一个借用者退出即释放"),
     ("写故障按整局见过的页吞掉", "(g_alias_map && rwp_recent_off(r->base + (p << g_shift)))", "(g_alias_map && 1)",
      "过了窗口的真写故障交还"),
-    ("解除失败仍重执行", "if (tag != 1 && rwp_wait(q, tag) < 0) return -1;", "if (tag != 1) rwp_wait(q, tag);",
+    ("解除失败仍重执行", "if (tag != 1 && rwp_wait(q, tag) < 0) { atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_GIVEUP], 1); return -1; }", "if (tag != 1) rwp_wait(q, tag);",
      "解除失败交还故障处理器"),
     ("作用域内销池空转", "if (rw_nowait || rw_lock_depth) { rwp_force_off(a, e); break; }", "",
      "作用域内销池在 2 秒内返回"),
@@ -35,6 +35,8 @@ CASES = (
      "等待期间换底后销池仍摘掉跟踪"),
     ("落地只扫低号槽", "if (tag >= 2 && q->fence <= fence) rwp_disarm(q, tag);",
      "if (i < 4 && tag >= 2 && q->fence <= fence) rwp_disarm(q, tag);", "高号槽里的旧武装照样被 land 扫到"),
+    ("跟踪范围里不可读不报红", "if (!readable) rw_unreadable_red(a, uc, r, i); ", "",
+     "具名红行只报一次"),
 )
 
 

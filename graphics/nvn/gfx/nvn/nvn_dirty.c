@@ -1173,11 +1173,31 @@ static uintptr_t rw_pc(void *uc) {
 #endif
 }
 static int lw_wait(rw_t *q, uint64_t id, int ev, uint64_t cap_us, uintptr_t a, uintptr_t e); static void lw_touch(rw_t *q, uintptr_t a, uintptr_t e);
+// ESR 的数据故障状态码（低 6 位；0x04–0x07 转换故障 ≈ SEGV_MAPERR，0x0C–0x0F 权限故障 ≈ SEGV_ACCERR）。安卓 / 鸿蒙由 fault.c 给，苹果没有（弱链接为空）
+#if defined(__APPLE__)
+static int (*const s2a_android_fault_dfsc)(const void *, unsigned *) = 0;   // Mach-O 不认未定义的弱符号
+#else
+int s2a_android_fault_dfsc(const void *context, unsigned *dfsc) __attribute__((weak));
+#endif
+static _Atomic int g_unreadable_red;
+// 跟踪范围里的读缺页、槽表没有、这一刻也不可读：既不是陷阱页也不是过期缺页，交还后会按真非法访问崩。崩之前具名报一次现场（信号里只读原子量与本模块的表）
+static void rw_unreadable_red(uintptr_t a, void *uc, range_t *r, int idx) {
+    atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_UNREADABLE], 1);
+    if (atomic_exchange(&g_unreadable_red, 1)) return;
+    const uintptr_t pg = a & ~(g_pg - 1), p = (pg - r->base) >> g_shift;
+    unsigned dfsc = 0; const int has = s2a_android_fault_dfsc && uc && s2a_android_fault_dfsc(uc, &dfsc);
+    LOG("【红】 RW_FAULT_UNREADABLE addr=%p page=%p %s DFSC=0x%02x；池 #%d [%p, %p) live=%d fault_mask=%u；本页登记 state=%u gen=%llu 刚解除=%d；回写读时等活槽 %d：读缺页落在跟踪范围、槽表没有、当下不可读，交还故障处理器",
+        (void *)a, (void *)pg, !has ? "si_code 等价未知" : (dfsc & 0x3c) == 0x04 ? "≈SEGV_MAPERR（转换故障）" : (dfsc & 0x3c) == 0x0c ? "≈SEGV_ACCERR（权限故障）" : "其它故障", dfsc,
+        idx, (void *)r->base, (void *)r->end, atomic_load(&r->live), atomic_load(&r->fault_mask),
+        (unsigned)atomic_load(&r->state[p]), (unsigned long long)atomic_load(&r->gen[p]), g_alias_map ? rwp_recent_off(pg) : -1, atomic_load(&g_rwp_live));
+}
 // 返回 1 = 已处理（重执行）；-1 = 交还故障处理器；0 = 不是陷阱页
 static int rw_fault(uintptr_t a, int is_write, void *uc) {
+    atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_FAULT], 1); atomic_store(&g_rw_st[NVN_DIRTY_RW_LAST_ADDR], (uint64_t)a);
     for (int i = 0, hw = atomic_load(&g_rw_live) ? atomic_load(&g_rw_hw) : 0; i < hw; i++) {   // 落回读陷阱：当场等落完再重执行。宿主代码可能正拿着落回要用的锁：等到上限就放行并报红
         rw_t *q = &g_rw[i]; const int st = atomic_load(&q->st);
         if ((st != 2 && st != 3) || a < q->lo || a >= q->hi) continue;
+        atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_LW], 1);
         if (st == 3) { sched_yield(); return 1; }   // 别人正在解除
         const uint64_t fence = q->fence;
         const uintptr_t pc = rw_pc(uc);
@@ -1198,21 +1218,25 @@ static int rw_fault(uintptr_t a, int is_write, void *uc) {
             if (!atomic_exchange(&g_locked_red, 1)) LOG("【红】 RW_LOCKED_FAULT page=%p fence=%llu：持回放锁 / 完成线程直接碰了等回写的客体页（该走 rp_rw_ptr 别名），交还故障处理器", (void *)pg, (unsigned long long)atomic_load(&q->fence));
             return -1;
         }
-        if (tag != 1 && rwp_wait(q, tag) < 0) return -1;   // 解不开（RW_DISARM_FAILED 已报）：重执行只会无限缺页
+        if (tag != 1 && rwp_wait(q, tag) < 0) { atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_GIVEUP], 1); return -1; }   // 解不开（RW_DISARM_FAILED 已报）：重执行只会无限缺页
+        atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_SLOT], 1);
         return 1;
     }
-    if (!is_write && rw_readable(a)) {   // 过期读缺页（见段首）：这一刻已可读才重执行；写交给原路径
+    if (!is_write) {   // 过期读缺页（见段首）：这一刻已可读才重执行；写交给原路径
         // 只重试活池刚刚解除的页，已归还地址上的新故障不归这里处理。
+        const int readable = rw_readable(a);
         unsigned bit = fault_phase_bit(atomic_fetch_add(&g_fault_walks, 1));
         int ours = 0;
         for (int i = 0; i < atomic_load(&g_nr); i++) {
             range_t *r = rg(i);
-            if ((atomic_load(&r->fault_mask) & bit) && pg >= r->base && pg < r->end) { ours = 1; break; }
+            if ((atomic_load(&r->fault_mask) & bit) && pg >= r->base && pg < r->end) { ours = 1; if (!readable) rw_unreadable_red(a, uc, r, i); break; }
         }
         atomic_fetch_sub(&g_fault_walks, 1);
-        if (ours) atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_STALE], 1);
-        return ours;
+        if (ours && readable) { atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_STALE], 1); return 1; }
+        if (!ours) atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_OTHER], 1);
+        return 0;
     }
+    atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_OTHER], 1);
     return 0;
 }
 static int on_fault(void *addr, int is_write, void *uc) {

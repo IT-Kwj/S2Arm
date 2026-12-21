@@ -50,6 +50,7 @@ int s2a_android_fault_redirect_call(void *context, void (*callback)(void *), voi
 // Android full readback always passes skip=0: an address-only skip cannot prove
 // that a later GPU write to the same page belongs to the just-completed callback.
 int s2a_android_fault_handle(int signal, void *address, void *context, int is_guest_pc);
+int s2a_android_fault_dfsc(const void *context, unsigned *dfsc);   // 数据中止的故障状态码（ESR 低 6 位）：0x04–0x07 转换故障、0x0C–0x0F 权限故障
 int s2a_android_fault_ec(const void *context, unsigned *ec);   // ESR 异常类别（esr_context 记录在才返回 1）
 
 // Run on each actual guest pthread after managed signal installation/attachment,

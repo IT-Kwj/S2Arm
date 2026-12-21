@@ -244,6 +244,16 @@ int s2a_android_fault_ec(const void *pointer, unsigned *ec) {
     *ec = (unsigned)(esr >> 26) & 63;
     return 1;
 }
+// 数据故障状态码（ESR 低 6 位，只在数据中止 0x24 / 0x25 时有意义）：图形层的读时等在报 RW_FAULT_UNREADABLE 时用它区分转换故障 / 权限故障。信号里调
+int s2a_android_fault_dfsc(const void *pointer, unsigned *dfsc) {
+    if (!pointer || !dfsc) return 0;
+    uint64_t esr = 0; int found;
+    if (records(pointer, &esr, &found) || !found) return 0;
+    unsigned ec = (unsigned)(esr >> 26) & 63;
+    if (ec != 0x24 && ec != 0x25) return 0;
+    *dfsc = (unsigned)esr & 63;
+    return 1;
+}
 int s2a_android_fault_esr(const void *pointer, int *is_write) {
     if (!pointer || !is_write) return 0;
     uint64_t esr = 0; int found;

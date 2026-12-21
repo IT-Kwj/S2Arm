@@ -72,7 +72,11 @@ void *nvn_dirty_rw_alias(const void *addr, size_t len);
 void nvn_dirty_rw_written(const void *addr, size_t len);
 void nvn_dirty_rw_prep(uint64_t addr, uint64_t len);
 enum { NVN_DIRTY_RW_ARM, NVN_DIRTY_RW_SKIP, NVN_DIRTY_RW_WAIT_N, NVN_DIRTY_RW_WAIT_US, NVN_DIRTY_RW_WAIT_MAX,
-       NVN_DIRTY_RW_TIMEOUT, NVN_DIRTY_RW_HOST, NVN_DIRTY_RW_STALE, NVN_DIRTY_RW_ST_N };
+       NVN_DIRTY_RW_TIMEOUT, NVN_DIRTY_RW_HOST, NVN_DIRTY_RW_STALE,
+       // 缺页处理各分支（看门现场用：隔一会儿读两次，看哪一支在涨）：进缺页处理的总次数、落回读陷阱命中、回写读时等命中槽（等完 / 别人正改保护，重执行）、
+       //   槽解不开交还、跟踪范围里的读缺页当下不可读（RW_FAULT_UNREADABLE，交还）、不归这里（不在跟踪范围或写缺页）；最后一项是最近一次缺页的地址
+       NVN_DIRTY_RW_FAULT, NVN_DIRTY_RW_LW, NVN_DIRTY_RW_SLOT, NVN_DIRTY_RW_GIVEUP, NVN_DIRTY_RW_UNREADABLE, NVN_DIRTY_RW_OTHER, NVN_DIRTY_RW_LAST_ADDR,
+       NVN_DIRTY_RW_ST_N };
 void nvn_dirty_rw_enable(int (*done)(uint64_t fence));
 int nvn_dirty_rw_arm(const void *addr, size_t len, uint64_t fence);
 void nvn_dirty_rw_land(uint64_t fence);
