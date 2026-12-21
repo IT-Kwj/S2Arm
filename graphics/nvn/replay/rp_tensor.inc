@@ -190,21 +190,30 @@ static void tensor_standin(nvn_gpu_cmd c, struct tensor_ent *t, const uint8_t ke
     if (!(++g_tensor_up % 1800)) tensor_stats_line("累计");
 }
 
-// rp_dispatch 取程序之前调：1 = 这是张量核网络的一层，已处理（跳过 / 顶替 / 报红 / 诊断关），调用方不再派发；0 = 不是（或认不出），照普通程序走
-static int tensor_take(nvn_gpu_cmd c) {
-    if (!rp_shader_cs_tensor || !(rp_S.skey_ok >> 5 & 1)) return 0;
-    const uint8_t *key = rp_S.skey[5];
+// 计算阶段键 key 的识别结果（第一次见到当场认、记进 g_tensor_map）；NULL = 认不出（没有源快照 / 不是 NVN2 程序：不记，下次再认）。[提交线程]
+static struct tensor_ent *tensor_ent_of(const uint8_t key[8]) {
+    if (!rp_shader_cs_tensor) return NULL;
     struct tensor_ent *t = (struct tensor_ent *)nvn_hm_get(&g_tensor_map, key);
     if (!t) {
         unsigned cls[3] = {0, 0, 0};
-        if (!rp_shader_cs_tensor(key, cls)) return 0;   // 没有源快照 / 不是 NVN2 程序：不记（下次再认），普通路径自己报缺源
-        if (!(t = calloc(1, sizeof *t))) return 0;
+        if (!rp_shader_cs_tensor(key, cls)) return NULL;
+        if (!(t = calloc(1, sizeof *t))) return NULL;
         t->hmma = cls[0]; t->hsq = cls[1]; t->srgb = cls[2];
         (void)nvn_hm_put(&g_tensor_map, key, t);
         if (t->hmma) tensor_log(0, "张量核网络：程序键 %016llx 带 HMMA %u 条、带符号平方 %u 条、sRGB 门限 %u 条，是游戏自带的超分网络的一层：不派发、不编译（rp_tensor.inc）",
                                 (unsigned long long)tensor_key_u64(key), t->hmma, t->hsq, t->srgb);
     }
-    if (!t->hmma) return 0;
+    return t;
+}
+// 这一层是张量核网络（真派发由 tensor_take 接走、永不执行）：首遇推演（rp_peek.inc pk_dispatch）据此不推演取库 / 现编它。[提交线程]
+static int tensor_net(const uint8_t key[8]) { const struct tensor_ent *t = tensor_ent_of(key); return t && t->hmma; }
+
+// rp_dispatch 取程序之前调：1 = 这是张量核网络的一层，已处理（跳过 / 顶替 / 报红 / 诊断关），调用方不再派发；0 = 不是（或认不出），照普通程序走
+static int tensor_take(nvn_gpu_cmd c) {
+    if (!(rp_S.skey_ok >> 5 & 1)) return 0;
+    const uint8_t *key = rp_S.skey[5];
+    struct tensor_ent *t = tensor_ent_of(key);
+    if (!t || !t->hmma) return 0;
     if (g_tensor_on < 0) {
         g_tensor_on = nvn_plat_flag("nvn_tensor_standin", 1) != 0;
         tensor_log(0, "张量核网络顶替：%s（nvn_tensor_standin）", g_tensor_on ? "开，出口层用 FSR1 EASU 放大写输出图" : "关（诊断）：网络不派发，出口层不顶替，输出图不写");
