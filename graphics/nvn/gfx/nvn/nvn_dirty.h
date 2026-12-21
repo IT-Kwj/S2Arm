@@ -80,6 +80,7 @@ enum { NVN_DIRTY_RW_ARM, NVN_DIRTY_RW_SKIP, NVN_DIRTY_RW_WAIT_N, NVN_DIRTY_RW_WA
 void nvn_dirty_rw_enable(int (*done)(uint64_t fence));
 int nvn_dirty_rw_arm(const void *addr, size_t len, uint64_t fence);
 void nvn_dirty_rw_land(uint64_t fence);
+void nvn_dirty_rw_stall_dump(void);   // 看门现场的读时等一行（非苹果开读时等时由 nvn_dirty_rw_enable 挂到 s2a_crash_wait_dump_register）
 void nvn_dirty_rw_stats(uint64_t *out);   // 累计：武装、没武装成、真等次数 / 微秒 / 最长、超时、RW_LOCKED_FAULT、过期缺页重执行
 // GPU 写完不主动落回的贴图窗口（苹果直连，#2560）：读陷阱 + 读时当场落回。说明见 nvn_dirty.c「GPU 写完不主动落回的贴图窗口」
 //   enable：poke = 有人要落回时叫醒落回线程（信号安全）；backend = 当前线程是直连层自己的（提交 / 落回线程，不许等自己）
