@@ -1,7 +1,7 @@
 // 读回按需同步单测（帧率能耗线 10-21，暗黑2 / 塞尔达读回阻塞根因）：读回只等「被读的那块内存」对应的 GPU 工作，不等别的已提交工作。
 // 造法：主队列上排一道等测试事件（hold）的队列等待，其后提交一段与被读对象无关的工作——hold 不放，这段工作永远做不完；
 // 放 hold：①②⑥（不该等无关工作）在读线程返回之后才放，计时线程只作 10 秒防卡死上限（实现错误地等了无关工作 → 读线程堵到 10 秒后放 hold 才返回、判红）；
-// ④（必须等）计时线程 500 ms 后放。被读对象的 GPU 写在 hold 之前已提交并做完。
+// ④（必须等）放行线程见到读线程堵在等主栅栏（gal_waiting_fence 非 0）才放——不按计时猜：门禁低 QoS 下 500 次 1 ms 睡眠曾叠到 4–23 秒、3 秒卡死保护先退 86。被读对象的 GPU 写在 hold 之前已提交并做完。
 // 10-23 改：原先①②⑥也是 500 ms 定时放，机器负载高时一次正确的后台读回也可能超过 500 ms，被误判成「等了无关工作」（原生层线门禁偶发 13/14）
 // 期望（按定义手算，不跑被测实现）：
 //   ① 非录制线程读缓冲（Gpu 层 WaitForAndFlushRanges 已等过同步号之后的 GetBufferData）：返回时 hold 仍是 0（没等无关工作），内容 = 写进去的图样
@@ -24,6 +24,7 @@ GAL_MTL4_ZONE_BEGIN
 extern id<MTL4CommandQueue> g_gq; extern id<MTLDevice> g_gdev;
 uint64_t gal_buf_read_gpu(uint32_t bid, int32_t offset, int32_t len);
 uint64_t gal_committed_fence(void);
+uint64_t gal_waiting_fence(void);
 static int g_fail, g_checks;
 #define CHECK(cond, ...) do { g_checks++; if (!(cond)) { g_fail++; printf("  ✗ " __VA_ARGS__); printf("\n"); } } while (0)
 enum { N = 4096, TW = 16, TH = 16 };
@@ -38,13 +39,19 @@ static int pat_bad(const uint8_t *p, uint8_t seed) { int bad = 0; for (int k = 0
 // hold：主队列排一道等它的队列等待；计时线程到期（ms）或被叫放（hold_release）时放
 static id<MTLSharedEvent> g_hold;
 static volatile int g_hold_now;
-static void *releaser(void *a) { long ms = (long)a; for (long t = 0; t < ms && !g_hold_now; t++) usleep(1000); g_hold.signaledValue = 1; return NULL; }
-static pthread_t hold_arm_ms(long ms) {
-    g_hold = [g_gdev newSharedEvent]; g_hold.signaledValue = 0; g_hold_now = 0;
+static int g_hold_on_wait;   // 1：见到有线程堵在等主栅栏（gal_waiting_fence）就放——④ 用，证「读确实等了」，不按计时猜
+// 防卡死上限按单调钟截止判、不按睡眠次数（12-20：原先 ms 次 usleep(1 ms)，门禁低 QoS 下每次睡眠加定时器松弛，500 次叠到 4–23 秒）
+static void *releaser(void *a) {
+    uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC) + (uint64_t)(long)a * 1000000ull;
+    while (!g_hold_now && !(g_hold_on_wait && gal_waiting_fence()) && clock_gettime_nsec_np(CLOCK_MONOTONIC) < end) usleep(1000);
+    g_hold.signaledValue = 1; return NULL;
+}
+static pthread_t hold_arm_ms(long ms, int on_wait) {
+    g_hold = [g_gdev newSharedEvent]; g_hold.signaledValue = 0; g_hold_now = 0; g_hold_on_wait = on_wait;
     [g_gq waitForEvent:g_hold value:1];
     pthread_t t; pthread_create(&t, NULL, releaser, (void *)ms); return t;
 }
-static pthread_t hold_arm(void) { return hold_arm_ms(10000); }   // ①②⑥：读线程返回后 hold_release；10 秒只是防卡死
+static pthread_t hold_arm(void) { return hold_arm_ms(10000, 0); }   // ①②⑥：读线程返回后 hold_release；10 秒只是防卡死
 static void hold_release(pthread_t t) { g_hold_now = 1; pthread_join(t, NULL); }
 // 一段与被读对象无关、排在 hold 之后的已提交工作（C → D 拷贝）
 static uint32_t g_c, g_d;
@@ -122,12 +129,12 @@ int main(void) {
     printf("· ④ 正对照：录制线程读缓冲，它的 GPU 写排在 hold 之后（已提交未做完）→ 必须等它做完\n");
     {
         uint32_t s = mkbuf(0x60), a = mkbuf(0); gal_buf_read_gpu(a, 0, N); nxgal_flush(); gpu_wait();
-        pthread_t rel = hold_arm_ms(500);   // 必须等：计时放
+        pthread_t rel = hold_arm_ms(10000, 1);   // 必须等：见读线程堵在等主栅栏才放（10 秒只是防卡死：实现没等时读线程先返回、hold 仍 0 判红）
         nxgal_buf_copy(s, a, 0, 0, N); nxgal_flush();            // a 的写在 hold 之后
         uint8_t out[N]; nxgal_buf_get_data(a, 0, N, out); uint64_t h = g_hold.signaledValue;
         CHECK(h == 1, "录制线程读未做完的缓冲：期望等到写做完（返回时 hold = 1），实得 %llu", (unsigned long long)h);
         CHECK(!pat_bad(out, 0x60), "录制线程读未做完的缓冲：内容 %d 字节不符", pat_bad(out, 0x60));
-        pthread_join(rel, NULL); gpu_wait(); nxgal_buf_delete(s); nxgal_buf_delete(a);
+        hold_release(rel); gpu_wait(); nxgal_buf_delete(s); nxgal_buf_delete(a);
     }
 
     printf("· ⑤ 正对照：录制线程读缓冲，写在在录命令缓冲里 → 提交并等完\n");
