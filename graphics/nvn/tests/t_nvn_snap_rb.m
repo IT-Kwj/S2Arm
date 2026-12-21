@@ -91,6 +91,10 @@ static res_t run_rb(const char *tag) {
     snprintf(n, sizeof n, "%s_alias", tag); t0 = now(); r.al = snap_alias_save_rb(pth(n)); r.t[3] = now() - t0;
     return r;
 }
+// 系统内存紧时会随时清掉标成可清除的贴图（门禁机上偶发：预排布、已销毁环两张可清除的都成了「已清」，对照与成批张数各差 1、④ 判红）。
+//   清掉后只会是「已清」、不会回来。所以对照与成批要在同一种状态下比：一轮前后各看一次，中间被系统清了就整轮重来（每张最多被清一次，最多重来两次）；
+//   期望按这一轮开始时它们清没清算。被测件存完没把可清除改回去（停在不可清除）照样判红——系统不会把贴图改成不可清除
+static int gone_now(id<MTLTexture> t) { return [t setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty; }
 static int same4(const char *a, const char *b, unsigned long len[4]) {
     static const char *const k[4] = {"gpu", "plain", "pkg", "alias"}; int all = 1;
     for (int i = 0; i < 4; i++) { char x[64], y[64]; snprintf(x, sizeof x, "%s_%s", a, k[i]); snprintf(y, sizeof y, "%s_%s", b, k[i]);
@@ -156,23 +160,35 @@ int main(void) { @autoreleasepool {
     [ghVol setPurgeableState:MTLPurgeableStateVolatile]; [ghGone setPurgeableState:MTLPurgeableStateEmpty];
 
     // ② ③ ④
-    g_fr_read_lost = 0; g_fr_read_stop = 1;
-    res_t o = run_old("old"); int lost_old = g_fr_read_lost; unsigned long len[4];
+    g_fr_read_stop = 1; unsigned long len[4];
+    res_t o; int lost_old, pv, gv;
+    #define REF() do { for (int a_ = 0;; a_++) { pv = gone_now(pkVol); gv = gone_now(ghVol); g_fr_read_lost = 0; o = run_old("old"); lost_old = g_fr_read_lost; \
+                         if (gone_now(pkVol) == pv && gone_now(ghVol) == gv) break; REQUIRE(a_ < 2); } } while (0)
+    REF();
     printf("  逐张存法：GPU 私有 %d 张 %.1f MB（不存 %d）、只读普通 %d 张（不存 %d）、预排布 %d 张（内容没了 %d）、共享存储 %s；没读成 %d 次\n", o.gpu_n, o.gpu_b / 1048576.0, o.gpu_sk, o.plain_n, o.plain_sk, o.pkg_n, o.pkg_gone, o.al ? "失败" : "成", lost_old);
-    CHECK(o.gpu_n == 45 && o.gpu_sk == 1 && o.plain_n == 6 && o.plain_sk == 0 && o.pkg_n == 299 && o.pkg_gone == 1 && o.al == 0 && !lost_old,
-          "② 对照（逐张存法）自己是对的：GPU 私有 %d 张不存 %d（期望 45、1）、只读普通 %d 张（期望 6）、预排布 %d 张内容没了 %d（期望 299、1）", o.gpu_n, o.gpu_sk, o.plain_n, o.pkg_n, o.pkg_gone);
+    CHECK(o.gpu_n == 45 && o.gpu_sk == 1 && o.plain_n == 6 && o.plain_sk == 0 && o.pkg_n == 299 - pv && o.pkg_gone == 1 + pv && o.al == 0 && !lost_old,
+          "② 对照（逐张存法）自己是对的：GPU 私有 %d 张不存 %d（期望 45、1）、只读普通 %d 张（期望 6）、预排布 %d 张内容没了 %d（期望 %d、%d；可清除那张%s被系统清掉）",
+          o.gpu_n, o.gpu_sk, o.plain_n, o.pkg_n, o.pkg_gone, 299 - pv, 1 + pv, pv ? "已" : "没");
     static const struct { const char *tag; uint64_t cap; } caps[] = {{"rbdef", FR_RB_CAP}, {"rb300k", 300 << 10}, {"rb1", 1}};
     res_t first = {0};
     for (unsigned q = 0; q < sizeof caps / sizeof *caps; q++) {
-        g_rb_cap = caps[q].cap; g_fr_read_lost = 0; res_t r = run_rb(caps[q].tag); if (!q) first = r;
+        res_t r; int lost_rb;
+        for (int a = 0;; a++) {   // 对照之后系统清了可清除的：对照按新状态重做；成批期间被清：这一轮重来
+            if (gone_now(pkVol) != pv || gone_now(ghVol) != gv) REF();
+            g_rb_cap = caps[q].cap; g_fr_read_lost = 0; r = run_rb(caps[q].tag); lost_rb = g_fr_read_lost;
+            if (gone_now(pkVol) == pv && gone_now(ghVol) == gv) break;
+            REQUIRE(a < 2);
+        }
+        g_fr_read_lost = lost_rb; if (!q) first = r;
         int same = same4("old", caps[q].tag, len), rs = res_same(&o, &r);
         CHECK(same && rs && !g_fr_read_lost, "② 一批上限 %llu 字节：四份文件与逐张存法%s（%lu / %lu / %lu / %lu 字节），张数 / 字节数 / 不存张数%s，没读成 %d 次",
               (unsigned long long)caps[q].cap, same ? "逐字节相同" : "不同", len[0], len[1], len[2], len[3], rs ? "相同" : "不同", g_fr_read_lost);
         if (q == 0) CHECK(r.batches_pkg == 2, "③ 预排布 300 张、缺省上限：分 %d 批（期望 2：一批最多 256 张）", r.batches_pkg);
-        if (q == 2) CHECK(r.batches_pkg >= 299, "③ 预排布 300 张、上限 1 字节：分 %d 批（期望 ≥ 299：每张一批）", r.batches_pkg);
+        if (q == 2) CHECK(r.batches_pkg >= 299 - pv, "③ 预排布 300 张、上限 1 字节：分 %d 批（期望 ≥ %d：存下的每张一批）", r.batches_pkg, 299 - pv);
         MTLPurgeableState s1 = [pkVol setPurgeableState:MTLPurgeableStateKeepCurrent], s2 = [pkGone setPurgeableState:MTLPurgeableStateKeepCurrent], s3 = [ghVol setPurgeableState:MTLPurgeableStateKeepCurrent], s4 = [ghGone setPurgeableState:MTLPurgeableStateKeepCurrent];
-        CHECK(s1 == MTLPurgeableStateVolatile && s2 == MTLPurgeableStateEmpty && s3 == MTLPurgeableStateVolatile && s4 == MTLPurgeableStateEmpty,
-              "④ 存完：预排布 可清除的 %s、被清掉的 %s；已销毁环里 可清除的 %s、被清掉的 %s（期望 可清除、已清、可清除、已清）", st(s1), st(s2), st(s3), st(s4));
+        const MTLPurgeableState e1 = pv ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile, e3 = gv ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile;
+        CHECK(s1 == e1 && s2 == MTLPurgeableStateEmpty && s3 == e3 && s4 == MTLPurgeableStateEmpty,
+              "④ 存完：预排布 可清除的 %s、被清掉的 %s；已销毁环里 可清除的 %s、被清掉的 %s（期望 %s、已清、%s、已清）", st(s1), st(s2), st(s3), st(s4), st(e1), st(e3));
     }
     g_rb_cap = FR_RB_CAP;
     printf("  读数（Mac，不判）：逐张存法 gpu %.3f / plain %.3f / pkg %.3f / alias %.3f 秒；成批 gpu %.3f / plain %.3f / pkg %.3f / alias %.3f 秒\n", o.t[0], o.t[1], o.t[2], o.t[3], first.t[0], first.t[1], first.t[2], first.t[3]);
@@ -182,7 +198,9 @@ int main(void) { @autoreleasepool {
     int hs = same4("hold", "hrb", len);
     CHECK(lo >= 1 && lr >= 1 && hs && res_same(&ho, &hr) && hr.pkg_n == 0 && hr.plain_n == 0, "⑤ 安全停里存：逐张存法记没读成 %d 次、成批 %d 次（都应 ≥ 1），文件%s，预排布存下 %d 张（期望 0）", lo, lr, hs ? "相同" : "不同", hr.pkg_n);
     atomic_store(&g_gpu_halt, 0); g_fr_read_lost = 0;
-    res_t ok2 = run_rb("again"); int s2 = same4("old", "again", len);
+    res_t ok2;
+    for (int a = 0;; a++) { if (gone_now(pkVol) != pv || gone_now(ghVol) != gv) REF(); g_fr_read_lost = 0; ok2 = run_rb("again"); if (gone_now(pkVol) == pv && gone_now(ghVol) == gv) break; REQUIRE(a < 2); }
+    int s2 = same4("old", "again", len);
     CHECK(s2 && res_same(&o, &ok2) && !g_fr_read_lost, "⑤ 负对照：放开后成批照常，四份文件与逐张存法%s", s2 ? "逐字节相同" : "不同");
     g_fr_read_stop = 0;
     { NSString *d = @(g_dir); for (NSString *n in [NSFileManager.defaultManager contentsOfDirectoryAtPath:d error:nil]) unlink([d stringByAppendingPathComponent:n].fileSystemRepresentation); rmdir(g_dir); }
