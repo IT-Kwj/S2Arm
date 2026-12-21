@@ -1282,7 +1282,7 @@ static struct texture_snapshot lookup_texture_snapshot(struct texture_snapshots 
 // 把阶段 st 学到的每个坐标补成编译事实，接在 tex[n0..) 后面（tfmt / tsmp 是各项事实的字符串存放处），返回新的项数；最多填到 cap 项。
 // 图形（struct facts）和计算（resolve_compute_slow 的局部数组）共用这一份：口径只此一处，两边不会各自走样。
 static int ubo_facts_into(const struct rp_state *S, int st, struct s2a_compile_texture_src *tex, char (*tfmt)[S2A_TEX_FORMAT_MAX], char (*tsmp)[S2A_TEX_SAMPLER_MAX], int n0, int cap, struct texture_snapshots *cache) {
-    if (S == &rp_S) ubo_need_seed(st, stage_key_of(S, (unsigned)st));   // 建请求（慢路）时先照库种坐标；快路 input_sig 不查库；推演不学不落盘
+    ubo_need_seed(st, stage_key_of(S, (unsigned)st));   // 建请求（慢路）时先照库种坐标；快路 input_sig 不查库；推演也要种（键坐标与状态无关，否则推演快照缺句柄事实、后台取库核对失败）
     const struct ubo_need *e = ubo_need_find(S, st);
     int ntex = n0;
     for (unsigned i = 0; e && i < e->n && ntex < cap; i++) {

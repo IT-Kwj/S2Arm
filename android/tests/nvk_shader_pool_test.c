@@ -3113,6 +3113,7 @@ static void test_libpack_outputs(const uint8_t keys[3][8]) {
 #endif
 
 static const char *prepare_shape;
+static int fixture_ubo_peek;   // --lp-ubo-peek：推演（S != rp_S）快照也要带出库句柄坐标的 UBO 事实
 #ifdef S2A_TEST_LP_PREPARED
 int lp_prepared_facts_test(void);
 int lp_prepared_test_equal(const struct rp_prog *seed, const struct rp_prog *clone);
@@ -3392,6 +3393,54 @@ static void lib_fact_test(void) {
     CHECK(fact_hits_now() == h0 + (on ? 1u : 0u), "lib fact: base-key difference adds no reuse hit");
     rp_S.tex[1][1] = 0; sampled_fixture_format = 0; separate_fixture = 0; fake_gs_result_mode = 0;
 }
+struct ubo_peek_done { _Atomic int done; const struct rp_prog *p; };
+static void ubo_peek_cb(void *ctx, const struct rp_prog *p) {
+    struct ubo_peek_done *d = ctx;
+    d->p = p; atomic_store(&d->done, 1);
+}
+static int ubo_peek_wait(struct ubo_peek_done *d, int ms) {
+    const uint64_t t0 = pk_now_ms();
+    while (!atomic_load(&d->done) && pk_now_ms() - t0 < (uint64_t)ms) usleep(1000);
+    return atomic_load(&d->done);
+}
+// 首遇推演对模拟状态 S（非 rp_S）也会填 facts 并交给后台取库；出包预编库的句柄坐标必须同样种上，
+//   否则推演身份缺少 UBO 事实、后台库件数值核对失败（lib_sampled_numeric_unproven）、预览取不到库件。
+static void test_ubo_peek_library(void) {
+    rp_shader_reset();   // 库容器刚写好：按新会话清掉「库不在」那两次查过的负缓存
+    bind_pools(100);
+    separate_fixture = 1;
+    memset(ubo_mem, 0, sizeof ubo_mem);
+    ubo_mem[92] = 78;
+    rp_S.ubo[1][0].addr = (uint64_t)(uintptr_t)ubo_mem;
+    rp_S.ubo[1][0].size = sizeof ubo_mem;
+    // 推演只在最近解析过一份程序后算得出身份：先关库现编一笔垫上 profile（缺 UBO 事实，与本测身份不同）。
+    fixture_no_libpack = 1;
+    struct rp_shader_req qd = {0}; qd.prim = 4;
+    const struct rp_prog *dummy = NULL;
+    const int drc = rp_shader_resolve(&qd, &dummy);
+    CHECK(!drc && dummy, "ubo peek primes the session profile with another draw (rc=%d)", drc);
+    fixture_no_libpack = 0;
+    rp_S.bser[2] = 0;
+    compiler_calls = 0; shader_load_count = shader_release_count = 0;
+    nvn_unimpl_reset();
+    static struct rp_state local_s;
+    memcpy(&local_s, &rp_S, sizeof local_s);
+    struct rp_shader_req q = {0}; q.prim = 4;
+    const struct rp_prog *pp = NULL;
+    CHECK(rp_shader_peek(&local_s, &q, &pp) == 1 && !pp, "ubo peek: missing program is reported before fetch");
+    struct ubo_peek_done d = {0};
+    CHECK(rp_shader_peek_fetch(&local_s, &q, ubo_peek_cb, &d) == 0 && ubo_peek_wait(&d, 3000) && d.done,
+          "ubo peek fetch completes");
+    CHECK(d.p && d.p->lib_sourced && compiler_calls == 0 &&
+          nvn_unimpl_count("shader", "lib_sampled_numeric_unproven") == 0,
+          "ubo peek fetch admits the library program with seeded UBO facts (lib=%d calls=%d unproven=%llu)",
+          d.p ? (int)d.p->lib_sourced : -1, compiler_calls,
+          (unsigned long long)nvn_unimpl_count("shader", "lib_sampled_numeric_unproven"));
+    const struct rp_prog *rp = NULL;
+    CHECK(!rp_shader_resolve(&q, &rp) && rp == d.p && compiler_calls == 0 && rp && rp->lib_sourced,
+          "ubo peek published identity matches replay resolve (calls=%d)", compiler_calls);
+    separate_fixture = 0;
+}
 static int gs_libpack_test(int diagnose_refusals, int numeric) {
     // 准备复用档量的是「只差未用槽的身份」走库件克隆；事实复用登记库程序会先把这种身份领走（同一程序指针），
     //   本档开局关掉登记（在第一次取库之前关，fact_lib_on 首次读就定型）
@@ -3462,9 +3511,14 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         "{\"msl_name\":\"fp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
         "{\"msl_name\":\"fp_t_sep\",\"kind\":\"tex\",\"reg\":128,\"arg_id\":1},"
         "{\"msl_name\":\"fp_i0\",\"kind\":\"img\",\"reg\":2,\"arg_id\":2}]}", hx[1]);
+    if (fixture_ubo_peek) snprintf(jfs, sizeof jfs,
+        "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":["
+        "{\"msl_name\":\"fp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
+        "{\"msl_name\":\"fp_t_cb3_5C\",\"kind\":\"tex_ubo\",\"reg\":0,\"off\":368,\"arg_id\":1},"
+        "{\"msl_name\":\"fp_i0\",\"kind\":\"img\",\"reg\":2,\"arg_id\":2}]}", hx[1]);
     struct { uint64_t key; uint8_t kind; const uint8_t *d; size_t n; } rec[10] = {
         {lp_key(k[0]), 1, (const uint8_t *)jvs, strlen(jvs)}, {lp_key(k[0]), 52, (const uint8_t *)spv0, sizeof spv0},
-        {lp_key(k[1]), 1, (const uint8_t *)jfs, strlen(jfs)}, {lp_key(k[1]), 52, numeric ? libpack_frag_spv : (const uint8_t *)spv0, numeric ? sizeof libpack_frag_spv : sizeof spv0},
+        {lp_key(k[1]), 1, (const uint8_t *)jfs, strlen(jfs)}, {lp_key(k[1]), 52, numeric || fixture_ubo_peek ? libpack_frag_spv : (const uint8_t *)spv0, numeric || fixture_ubo_peek ? sizeof libpack_frag_spv : sizeof spv0},
         {lp_key(k[2]), 112, (const uint8_t *)jg0, strlen(jg0)}, {lp_key(k[2]), 115, (const uint8_t *)jg3, strlen(jg3)},
         {lp_key(k[2]), 120, (const uint8_t *)spv_vg0, sizeof spv_vg0}, {lp_key(k[2]), 123, (const uint8_t *)spv_vg3, sizeof spv_vg3},
     };
@@ -3535,6 +3589,10 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
     static const char prof_off[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16,\"supportsGeometryShader\":false}}";
     snprintf(external_profile, sizeof external_profile, "%s", prof_on);
     fake_gs_success = 1;
+    if (fixture_ubo_peek) {
+        test_ubo_peek_library();
+        goto cleanup_gs;
+    }
     if (prepare_shape) {
         if (!strcmp(prepare_shape, "scalar")) test_prepared_600();
         test_prepared_fragment(alternate_vs);
@@ -4517,6 +4575,7 @@ int main(int argc, char **argv) {
         return gs_libpack_test(0, 0);
     }
     if (argc == 2 && !strcmp(argv[1], "--lp-numeric")) return gs_libpack_test(0, 1);
+    if (argc == 2 && !strcmp(argv[1], "--lp-ubo-peek")) { fixture_ubo_peek = 1; return gs_libpack_test(0, 0); }
 #ifdef S2A_TEST_LP_PREPARED
     if (argc == 2 && !strcmp(argv[1], "--lp-prepared-facts")) return lp_prepared_facts_test();
 #endif
