@@ -959,6 +959,10 @@ class BatchCommandTests(unittest.TestCase):
                                                                  {"gameId": "0100B", "platforms": ["iphone"]}], "location": "/tmp/包"}))
         self.assertEqual(code, 0)
         self.assertIn("甲：mac completed；iphone completed", text)
+        calls, code, _ = self.run_batch(["0100a:mac,iphone,android", "0100b:android"], {"total": 2, "completed": 2, "failed": 0})
+        self.assertEqual(calls[0], ("POST", "/batch", {"games": [{"gameId": "0100A", "platforms": ["mac", "iphone", "android"]},
+                                                                 {"gameId": "0100B", "platforms": ["android"]}]}))
+        self.assertEqual(code, 0)
         _, code, _ = self.run_batch(["0100a"], {"total": 1, "completed": 0, "failed": 1})
         self.assertEqual(code, 1)
 
