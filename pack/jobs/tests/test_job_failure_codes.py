@@ -328,6 +328,7 @@ class InstallFailures(JobCase):
                  ("Developer Mode is disabled on this device", "developer_mode_required"),
                  ("The pairing record is invalid. Please pair the device again", "device_pairing_required"),
                  ("The provisioning profile has expired", "provisioning_expired"),
+                 ("Failed to find image for variant: DeveloperDiskImage", "xcode_device_image_missing"),
                  ("synthetic unknown installation error", "device_install_failed"))
         for raw, code in cases:
             with self.subTest(code=code):
@@ -346,6 +347,18 @@ class InstallFailures(JobCase):
             with self.assertRaises(Failure) as got: install.push_pack(self.c, "fixture", "fixture.app", pack)
         self.assertEqual(got.exception.code, "resource_transfer_failed")
         self.assertIn("synthetic cable disconnect", str(got.exception))
+
+    def test_resource_transfer_xcode_device_image_keeps_specific_code(self):
+        pack = self.root / "pack"; pack.mkdir(exist_ok=True); (pack / "manifest.json").write_text('{"version": 2, "index_sha256": "x"}')
+        def failed(*args, **kw):
+            log = Path(args[1]); log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("devicectl 原话（推 game.img，退出码 1）：ERROR: Failed to find image for variant: DeveloperDiskImage\n"
+                           "S2A_PUSH_CODE xcode_device_image_missing\tXcode 比设备系统旧：电脑上的 Xcode 找不到这台手机 / 平板系统版本需要的开发组件。\n", encoding="utf-8")
+            raise Failure("generic", code="tool_exit")
+        with patch.object(self.c, "run", side_effect=failed):
+            with self.assertRaises(Failure) as got: install.push_pack(self.c, "fixture", "fixture.app", pack)
+        self.assertEqual(got.exception.code, "xcode_device_image_missing")
+        self.assertIn("Xcode", str(got.exception)); self.assertNotIn("数据线", str(got.exception))
 
     def test_classification_does_not_guess_from_unrelated_expiry_or_maximum(self):
         for raw, expected in (("Your session has expired", "xcode_account_missing"),

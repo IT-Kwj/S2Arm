@@ -4764,6 +4764,7 @@
   "手机暂时没响应，正在等，恢复后自动接着传": "Le téléphone ne répond pas pour l’instant. En attente ; le transfert reprendra tout seul dès qu’il répondra",
   "手机恢复了，正在接着传": "Le téléphone répond de nouveau. Reprise du transfert",
   "手机上已传的部分不见了，正在重新传": "La partie déjà envoyée n’est plus sur le téléphone. Nouvel envoi en cours",
-  "手机断开了，请拔下数据线重新插上": "Le téléphone est déconnecté. Débranchez le câble, puis rebranchez-le"
+  "手机断开了，请拔下数据线重新插上": "Le téléphone est déconnecté. Débranchez le câble, puis rebranchez-le",
+  "Xcode 比设备系统旧": "Xcode est plus ancien que le système de l’appareil"
  }
 }

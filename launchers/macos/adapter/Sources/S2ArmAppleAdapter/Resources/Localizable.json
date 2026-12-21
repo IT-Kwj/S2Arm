@@ -11726,5 +11726,13 @@
  {
   "source": "Impactor 签名前要连的第三方登录辅助服务器回错误或不回应，而这台电脑能连上苹果的服务器：是那台服务器的故障，不是这台电脑的网络。",
   "en": "The third-party sign-in helper server Impactor contacts before signing answers with an error or not at all, while this computer can reach Apple's servers: the fault is on that server, not this computer's network."
+ },
+ {
+  "source": "在 App Store 把 Xcode 更新到支持这台手机 / 平板系统版本的最新版，打开一次 Xcode 等它装好开发者组件，再对这款点一次「推到 iPhone」，会接着已传的部分继续；App Store 里更新不到支持的系统版本时，先更新 macOS 或换一台 Xcode 够新的 Mac。手机上已装好的 App、存档和电脑上已出好的包都不受影响。",
+  "en": "Update Xcode from the App Store to the latest version that supports this phone's / tablet's iOS version, open Xcode once and let it finish installing the developer components, then push this game to the iPhone again; the transfer continues from where it stopped. If the App Store offers no update that supports that iOS version, update macOS first or use a Mac with a newer Xcode. The app already installed on the device, your saves, and the package already built on this computer are not affected."
+ },
+ {
+  "source": "Xcode 比设备系统旧：电脑上的 Xcode 找不到这台手机 / 平板系统版本需要的开发组件。",
+  "en": "Xcode is older than the device's iOS version: the Xcode on this computer does not have the developer components for this phone's / tablet's iOS version."
  }
 ]

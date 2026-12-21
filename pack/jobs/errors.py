@@ -196,6 +196,7 @@ RECOVERY = {
     'package_failed': '这一步的失败还没归类：点「故障报修」把诊断发给我们，里面带着失败阶段、退出码和错误原文。',   # 11-07 维护者：失败摘要不再带阶段 / 红行原文（只进复制诊断），原句「看摘要里的阶段」已无从看起
     'device_install_failed': '按安装错误检查设备连接与包的有效性；保持手机解锁后重试，保留原 App 和存档。',
     'resource_transfer_failed': '解锁手机并检查数据线及剩余空间后重试资源传输；保留已有 App、存档和电脑上的资源包。',
+    'xcode_device_image_missing': '在 App Store 把 Xcode 更新到支持这台手机 / 平板系统版本的最新版，打开一次 Xcode 等它装好开发者组件，再对这款点一次「推到 iPhone」，会接着已传的部分继续；App Store 里更新不到支持的系统版本时，先更新 macOS 或换一台 Xcode 够新的 Mac。手机上已装好的 App、存档和电脑上已出好的包都不受影响。',
     'developer_mode_required': '在 iPhone「设置 → 隐私与安全性 → 开发者模式」按系统提示开启开发者模式，再重新安装。',
     'device_pairing_required': '重新用数据线连接并解锁 iPhone，在手机上确认「信任此电脑」，然后重新检查设备并安装。',
     'free_team_capability': '免费个人开发者团队签不了这个 App 申请的某项权限（例如「扩展虚拟寻址」）；更新 S2Arm 后重新安装（新版对免费团队只申请能签的权限），或在 Xcode 改用付费开发者团队。',
@@ -453,6 +454,7 @@ PLAYER_REASON = {
     "graphics_api_unsupported": "这款游戏暂时出不了包：没认出它用的图形接口（NVN / Vulkan / OpenGL）。请把诊断发给我们，我们会核对是不是没认出来。",
     "game_structure_unsupported": "这款游戏暂不支持：出包工具还没适配这款游戏的程序结构。请把诊断发给我们，我们按它补上。",
     "tool_missing": "缺少工具：这条链上有个工具没装。",
+    "xcode_device_image_missing": "Xcode 比设备系统旧：电脑上的 Xcode 找不到这台手机 / 平板系统版本需要的开发组件。",
     "content_invalid": "文件内容不对：文件结构校验没通过，可能没下完整。",
     "volume_ops_unsupported": "存放位置所在磁盘格式不支持：这块盘不支持出包需要的文件操作（常见于 exFAT / FAT 格式的外接盘）。",
     "signing_failed": "签名没成：用你的 Apple ID 给这台 {0} 签名没成功。",   # 出包链拿不到是哪台：player_reason 填「iPhone / iPad」

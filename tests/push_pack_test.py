@@ -579,6 +579,43 @@ class DevicectlSaid(unittest.TestCase):
             self.assertIn("devicectl 原话（推 Documents/inbox/a.tar，退出码 1）：Copying... | ERROR: Lost connection (com.apple.dt.CoreDeviceError error 4)", out.getvalue())
 
 
+class DevicectlImageMissing(unittest.TestCase):
+    """#3365：Xcode 比手机系统旧，devicectl 推资源报 Failed to find image for variant: DeveloperDiskImage。
+    期望：归成 xcode_device_image_missing（报码给装机作业按 Xcode 旧说下一步），不再报成数据线/锁屏那套。"""
+    def test_device_image_missing_has_its_own_code(self):
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as t:
+            fake = Path(t) / "devicectl"
+            fake.write_text("#!/bin/sh\necho 'ERROR: Failed to find image for variant: DeveloperDiskImage' >&2\nexit 1\n")
+            fake.chmod(0o755)
+            src = Path(t) / "a.tar"; src.write_bytes(b"x")
+            d = push.Devicectl("DEV", "io.s2arm.games.t", t, env=dict(os.environ, S2A_DEVICECTL=str(fake)))
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(push.DeviceImageMissing) as e:
+                d.put(src, "Documents/资源包/a.tar")
+            self.assertEqual(getattr(e.exception, "code", ""), "xcode_device_image_missing")
+            self.assertIn("Xcode", str(e.exception))
+            self.assertNotIn("数据线", str(e.exception))
+
+    def test_main_emits_code_and_message_line(self):
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            fake = td / "devicectl"
+            fake.write_text("#!/bin/sh\necho 'ERROR: Failed to find image for variant: DeveloperDiskImage' >&2\nexit 1\n")
+            fake.chmod(0o755)
+            pk = td / "pack"; pk.mkdir(); (pk / "a").write_bytes(b"A")
+            (pk / "index.tsv").write_text(f"a\t1\t{sha(b'A')}\n")
+            (pk / "manifest.json").write_text('{"version": 2}')
+            # 假 devicectl 的 copy to 走 probe 就会失败（DeviceImageMissing），main 打机器读码行给装机作业
+            env = dict(os.environ, S2A_DEVICECTL=str(fake), S2A_PUSH_TMP=str(td))
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(push.time, "sleep"), contextlib.redirect_stdout(out):
+                rc = push.main(["run", "DEV", "io.s2arm.games.t", str(pk), "--via", "devicectl"])
+            self.assertEqual(rc, 1)
+            self.assertIn("S2A_PUSH_CODE xcode_device_image_missing\t" + push.DEVICE_IMAGE_MSG, out.getvalue())
+            self.assertNotIn("数据线", out.getvalue())
+
+
 class NoSpace(unittest.TestCase):
     """手机写满了：同一族报错各种说法都认，按写满报，不报成连接中断（11-17 Duo 实测：AFC「No space left」被说成「devicectl 退出码 1，确认数据线插稳」）。
     原文取自真机日志与工具输出，期望手写"""
