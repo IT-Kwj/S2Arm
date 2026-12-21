@@ -393,8 +393,17 @@ int main(void) {
                 fflush(stderr); dup2(saved, 2); close(saved); close(lp[1]);
                 const ssize_t rn = read(lp[0], red, sizeof red - 1); close(lp[0]); if (rn > 0) red[rn] = 0;
                 char want[64]; snprintf(want, sizeof want, "addr=%p ", (void *)never);
-                CK(strstr(red, "RW_FAULT_UNREADABLE") && strstr(red, want) && strstr(red, "live=1") && strstr(red, "state=") && !strstr(strstr(red, "RW_FAULT_UNREADABLE") + 1, "RW_FAULT_UNREADABLE"),
-                   "具名红行只报一次、带地址 %s、池活着（实得：%s）", want, red);
+                CK(strstr(red, "RW_FAULT_UNREADABLE") && strstr(red, want) && strstr(red, "映射在（无读权限）") && strstr(red, "live=1") && strstr(red, "state=") && !strstr(strstr(red, "RW_FAULT_UNREADABLE") + 1, "RW_FAULT_UNREADABLE"),
+                   "具名红行只报一次、带地址 %s、映射在（无读权限）、池活着（实得：%s）", want, red);
+                {   // 看门现场那一行带上同样的计数
+                    int dp[2]; char dump[2048] = {0}; const int sv = dup(2);
+                    if (pipe(dp) == 0) { fcntl(dp[0], F_SETFL, O_NONBLOCK); fflush(stderr); dup2(dp[1], 2); }
+                    nvn_dirty_rw_stall_dump();
+                    fflush(stderr); dup2(sv, 2); close(sv); close(dp[1]);
+                    const ssize_t dn = read(dp[0], dump, sizeof dump - 1); close(dp[0]); if (dn > 0) dump[dn] = 0;
+                    char wantn[64]; snprintf(wantn, sizeof wantn, "跟踪范围里不可读 %llu", (unsigned long long)st(NVN_DIRTY_RW_UNREADABLE));
+                    CK(strstr(dump, "看门现场") && strstr(dump, wantn), "看门现场一行带「%s」（实得：%s）", wantn, dump);
+                }
                 CK(st(NVN_DIRTY_RW_UNREADABLE) == u0 + 2 && st(NVN_DIRTY_RW_OTHER) == o0 && st(NVN_DIRTY_RW_FAULT) == f0 + 2 && st(NVN_DIRTY_RW_LAST_ADDR) == (uint64_t)(uintptr_t)(never + 8),
                    "分支计数：跟踪范围里不可读 +%llu（期望 +2）、不归这里 +%llu（期望 +0）、缺页 +%llu（期望 +2），最近缺页 %#llx（期望 %p）",
                    (unsigned long long)(st(NVN_DIRTY_RW_UNREADABLE) - u0), (unsigned long long)(st(NVN_DIRTY_RW_OTHER) - o0), (unsigned long long)(st(NVN_DIRTY_RW_FAULT) - f0),

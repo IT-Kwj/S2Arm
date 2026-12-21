@@ -698,7 +698,27 @@ static _Atomic int g_rw_to_red;
 static void rw_reset(void) { for (int i = 0; i < RW_N; i++) { atomic_store(&g_rw[i].st, 0); g_rw[i].lw = 0; atomic_store(&g_rwp[i].tag, 0); } atomic_store(&g_lw_live, 0); atomic_store(&g_lw_wo_live, 0); atomic_store(&g_rw_live, 0); atomic_store(&g_rwp_live, 0); atomic_store(&g_rw_to_red, 0);
 }
 static void rw_probe_init(void);
-void nvn_dirty_rw_enable(int (*done)(uint64_t fence)) { if (done) rw_probe_init(); g_rw_done = done; atomic_store(&g_rw_on, done != NULL); }
+// 看门现场（出图停住 / 崩溃时 crash.c 打完线程表后调）里的读时等一行：缺页各分支累计与最近缺页地址，隔一会儿看两次就知道在哪一支打转（#3309）。
+//   安卓 / 鸿蒙这个登记口没有别的主人；苹果由 Metal 后端占着（只许一个主人），读时等在苹果也不开，不挂
+void nvn_dirty_rw_stall_dump(void) {
+    uint64_t v[NVN_DIRTY_RW_ST_N]; nvn_dirty_rw_stats(v);
+    LOG("看门现场：回写读时等 活槽 %d；武装 %llu、没武装成 %llu、真等 %llu 次、超时 %llu、RW_LOCKED_FAULT %llu、过期重执行 %llu；"
+        "缺页 %llu 次（落回陷阱 %llu、命中槽 %llu、解不开交还 %llu、跟踪范围里不可读 %llu、不归这里 %llu），最近缺页 0x%llx",
+        atomic_load(&g_rwp_live), (unsigned long long)v[NVN_DIRTY_RW_ARM], (unsigned long long)v[NVN_DIRTY_RW_SKIP], (unsigned long long)v[NVN_DIRTY_RW_WAIT_N],
+        (unsigned long long)v[NVN_DIRTY_RW_TIMEOUT], (unsigned long long)v[NVN_DIRTY_RW_HOST], (unsigned long long)v[NVN_DIRTY_RW_STALE],
+        (unsigned long long)v[NVN_DIRTY_RW_FAULT], (unsigned long long)v[NVN_DIRTY_RW_LW], (unsigned long long)v[NVN_DIRTY_RW_SLOT], (unsigned long long)v[NVN_DIRTY_RW_GIVEUP],
+        (unsigned long long)v[NVN_DIRTY_RW_UNREADABLE], (unsigned long long)v[NVN_DIRTY_RW_OTHER], (unsigned long long)v[NVN_DIRTY_RW_LAST_ADDR]);
+}
+#if !defined(__APPLE__)
+extern void s2a_crash_wait_dump_register(void (*fn)(void)) __attribute__((weak));   // runtime/src/direct_host.c；只链本文件的单测没有它
+#endif
+void nvn_dirty_rw_enable(int (*done)(uint64_t fence)) {
+    if (done) rw_probe_init();
+#if !defined(__APPLE__)
+    if (done && s2a_crash_wait_dump_register) s2a_crash_wait_dump_register(nvn_dirty_rw_stall_dump);
+#endif
+    g_rw_done = done; atomic_store(&g_rw_on, done != NULL);
+}
 void nvn_dirty_rw_stats(uint64_t *out) { for (int i = 0; i < NVN_DIRTY_RW_ST_N; i++) out[i] = atomic_load(&g_rw_st[i]); }
 static void rw_probe_mk(void) {
     int p[2]; if (pipe(p)) return;
@@ -1186,8 +1206,10 @@ static void rw_unreadable_red(uintptr_t a, void *uc, range_t *r, int idx) {
     if (atomic_exchange(&g_unreadable_red, 1)) return;
     const uintptr_t pg = a & ~(g_pg - 1), p = (pg - r->base) >> g_shift;
     unsigned dfsc = 0; const int has = s2a_android_fault_dfsc && uc && s2a_android_fault_dfsc(uc, &dfsc);
-    LOG("【红】 RW_FAULT_UNREADABLE addr=%p page=%p %s DFSC=0x%02x；池 #%d [%p, %p) live=%d fault_mask=%u；本页登记 state=%u gen=%llu 刚解除=%d；回写读时等活槽 %d：读缺页落在跟踪范围、槽表没有、当下不可读，交还故障处理器",
-        (void *)a, (void *)pg, !has ? "si_code 等价未知" : (dfsc & 0x3c) == 0x04 ? "≈SEGV_MAPERR（转换故障）" : (dfsc & 0x3c) == 0x0c ? "≈SEGV_ACCERR（权限故障）" : "其它故障", dfsc,
+    const int e = errno, mapped = msync((void *)pg, g_pg, MS_ASYNC) == 0 ? 1 : errno == ENOMEM ? 0 : -1; errno = e;   // 没映射 = ENOMEM（Linux / 苹果同）：游戏内存已收回；MS_ASYNC 不动数据
+    LOG("【红】 RW_FAULT_UNREADABLE addr=%p page=%p %s %s DFSC=0x%02x；池 #%d [%p, %p) live=%d fault_mask=%u；本页登记 state=%u gen=%llu 刚解除=%d；回写读时等活槽 %d：读缺页落在跟踪范围、槽表没有、当下不可读，交还故障处理器",
+        (void *)a, (void *)pg, mapped == 1 ? "映射在（无读权限）" : mapped == 0 ? "没映射（内存已收回）" : "映射未知",
+        !has ? "si_code 等价未知" : (dfsc & 0x3c) == 0x04 ? "≈SEGV_MAPERR（转换故障）" : (dfsc & 0x3c) == 0x0c ? "≈SEGV_ACCERR（权限故障）" : "其它故障", dfsc,
         idx, (void *)r->base, (void *)r->end, atomic_load(&r->live), atomic_load(&r->fault_mask),
         (unsigned)atomic_load(&r->state[p]), (unsigned long long)atomic_load(&r->gen[p]), g_alias_map ? rwp_recent_off(pg) : -1, atomic_load(&g_rwp_live));
 }
