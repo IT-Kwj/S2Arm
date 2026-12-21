@@ -42,6 +42,14 @@ static void ms_abs(struct timespec *ts, int ms) {
     ts->tv_sec += ms / 1000; ts->tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
 }
+static int wait_last_low(float want, int ms) {   // 等到 apply 收到的左侧低频值等于 want（合并后「最后一帧」到达）
+    struct timespec ts; ms_abs(&ts, ms);
+    pthread_mutex_lock(&g_mu);
+    while (g_last[0].low_amp != want) if (pthread_cond_timedwait(&g_cv, &g_mu, &ts) != 0) break;
+    int ok = g_last[0].low_amp == want;
+    pthread_mutex_unlock(&g_mu);
+    return ok;
+}
 static int wait_seen(int kind, int want, int ms) {   // 等到某类 apply 出现够 want 次
     struct timespec ts; ms_abs(&ts, ms);
     pthread_mutex_lock(&g_mu);
@@ -72,11 +80,13 @@ int main(void) {
     for (int i = 0; i < 500; i++) { v[0].low_amp = (float)i / 500.0f; s2a_phone_rumble_mailbox_submit(v); }
     hold(0);
     check(wait_seen(S2A_PHONE_RUMBLE_PLAY, c0 + 1, 30000), "② 500 次连续提交后仍会消费");
-    { pthread_mutex_lock(&g_mu); float got = g_last[0].low_amp; int extra = g_seen[S2A_PHONE_RUMBLE_PLAY] - c0;
-      pthread_mutex_unlock(&g_mu);
+    // 等「最后一帧」到达再判，不能只等第 1 次消费：线程可能在挂住前已取走较早的一帧、卡在 apply 里，放行后先送到的是那一帧，
+    //   紧接着才送最新一帧（12-20 main 13b472d85 在高负载 Linux 门禁台偶发红：wait_seen 等到 c0+1 就读值，读到的是早一帧）。
+    //   合并坏了（最新一帧没送到）→ 30 秒兜底后照判红
+    check(wait_last_low(499.0f / 500.0f, 30000), "② 最后送到 apply 的是最新一帧的值");
+    { pthread_mutex_lock(&g_mu); int extra = g_seen[S2A_PHONE_RUMBLE_PLAY] - c0; pthread_mutex_unlock(&g_mu);
       // 至多 2 次：线程可能在挂住前已取走一帧，放行后再取走「最后一帧」；绝不能是 500 次
-      check(extra <= 2, "② 多消费的次数 ≤ 2（不是 500）");
-      check(got == 499.0f / 500.0f, "② 最后送到 apply 的是最新一帧的值"); }
+      check(extra <= 2, "② 多消费的次数 ≤ 2（不是 500）"); }
 
     // ③ STOP 压过 PLAY：pair 连写不得把停止饿死在后面
     hold(1);
