@@ -101,7 +101,8 @@ skip(16); skip(4)
 print(' '.join(f'{fr}:{"等长" if s == r else "压缩"}:{b[o + off:o + off + s][:6].decode("latin1")}:{s}' for off, s, r, fr in ents))
 PY
 }
-for k in 1 2 3 5 6; do "$PY" "$H/pack/ue_pak.py" $T/r$k $T/o$k > $T/l$k 2>&1; eval "r$k=\$?"; done
+for k in 1 2 5 6; do "$PY" "$H/pack/ue_pak.py" $T/r$k $T/o$k > $T/l$k 2>&1; eval "r$k=\$?"; done
+S2A_PROGRESS=$T/p3 "$PY" "$H/pack/ue_pak.py" $T/r3 $T/o3 > $T/l3 2>&1; r3=$?   # ③ 带进度文件跑：内嵌布局逐条报进度
 env -u DM_OODLE_HOST -u DM_OODLE_MODULES "$PY" "$H/pack/ue_pak.py" $T/r4 $T/o4 > $T/l4 2>&1; r4=$?
 DM_OODLE_HOST="$H/tests/fake_oodle_host.py" DM_OODLE_MODULES=$T/mods "$PY" "$H/pack/ue_pak.py" $T/r4 $T/o4b > $T/l4b 2>&1; r4b=$?
 LA=$(wc -c < $T/want_A | tr -d ' '); LB=$(wc -c < $T/want_B | tr -d ' ')
@@ -110,6 +111,8 @@ ck "① 共享库布局：LZ4 那支解开、两支等长、内容是原文（${
 ck "② 文件 zlib 分块存：照样解出（${o2}）" '[ $r2 = 0 ] && [ "$o2" = "0:等长:LSLGSV:$LA 3:等长:LSLGSP:$LB" ]'
 ck "③ 内嵌布局：两个 .uexp 里 3 条、去重后 2 支、阶段 0 / 3，合成存档（${o3}）" '[ $r3 = 0 ] && [ "$o3" = "0:等长:LSLGSV:$LA 3:等长:LSLGSP:$LB" ] && ls $T/o3 | grep -q "^ShaderArchive-Inline-g.ushaderbytecode$"'
 o4=$(rd $T/o4b/ShaderArchive-O.ushaderbytecode 2>/dev/null)
+p3h=$(head -1 $T/p3 2>/dev/null | cut -f2- | tr '\t' ' '); p3t=$(tail -1 $T/p3 2>/dev/null | cut -f2- | tr '\t' ' ')
+ck "③ 内嵌布局逐条写进度：首行 0/2、末行 2/2（两个 .uexp，.ini 不算；实得 ${p3h} → ${p3t}）" '[ "$p3h" = "Unreal 着色器存档 0 2" ] && [ "$p3t" = "Unreal 着色器存档 2 2" ]'
 ck "④ Oodle 块：没宿主 → 退出 1、点名 Oodle（rc=${r4}）；假宿主 → 退出 0、解回原文等长（rc=${r4b}，${o4}）" '[ $r4 = 1 ] && grep -q "Oodle" $T/l4 && [ $r4b = 0 ] && [ "$o4" = "3:等长:LSLGSP:$LB" ] && cmp -s <(tail -c $LB $T/o4b/ShaderArchive-O.ushaderbytecode) $T/want_B && grep -q "1 支由游戏解码器解出" $T/l4b'
 DM_OODLE_HOST="$H/tests/fake_oodle_host.py" DM_OODLE_MODULES=$T/mods "$PY" "$H/pack/ue_pak.py" $T/r7 $T/o7 > $T/l7 2>&1; r7=$?
 o7=$(rd "$(ls $T/o7/*.ushaderbytecode 2>/dev/null | head -1)" 2>/dev/null)
