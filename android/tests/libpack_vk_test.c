@@ -739,6 +739,67 @@ static void test_multi_pool_arrays(void) {
 }
 
 
+#include "libpack_pool_comp_spv.h"
+
+// 计算阶段整池数组：lp_pool_half 原先只认图形阶段，计算取库也把池长传 0，预编计算程序凡带整池数组整份拒收起。
+static void test_compute_pool_arrays(const char *tmpl) {
+    char saved_dir[sizeof g_dir]; memcpy(saved_dir, g_dir, sizeof g_dir);
+    const char *json =
+        "{\"key\":\"a1a2a3a4a5a6a7a8_b\",\"stage\":\"cs\",\"dm_ctl\":\"a1a2a3a4a5a6a7a8\",\"bindings\":["
+        "{\"msl_name\":\"cp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":0,\"rw\":true,\"arg_id\":0},"
+        "{\"msl_name\":\"cp_t2d_cb0_40000000\",\"kind\":\"tex\",\"arg_id\":1},"
+        "{\"msl_name\":\"cp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":2}]}";
+    const uint8_t key[8] = { 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8 };
+    snprintf(g_dir, sizeof g_dir, "%s/cpool", tmpl);
+    CHECK(mkdir(g_dir, 0700) == 0, "create compute pool pack directory");
+    size_t sizes[2] = { strlen(json), sizeof libpack_pool_comp_spv };
+    const uint8_t *payloads[2] = { (const uint8_t *)json, (const uint8_t *)libpack_pool_comp_spv };
+    struct trec records[2] = {
+        { .key = 0xa1a2a3a4a5a6a7a8, .kind = 1, .len = (uint32_t)sizes[0] },
+        { .key = 0xa1a2a3a4a5a6a7a8, .kind = 52, .len = (uint32_t)sizes[1] },
+    };
+    CHECK(mk_pack(records, 2, payloads, sizes, 1) == 0, "compute pool pack written");
+    struct s2a_libpack *pl = NULL;
+    CHECK(s2a_libpack_open(&pl, g_dir) == 1 && pl, "open compute pool pack");
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile),
+                                   .texture_array_length = 37, .sampler_array_length = 9 };
+    uint8_t *j = NULL; size_t jl = 0; char why[192] = ""; int reason = -1;
+    int rc = pl ? s2a_libpack_compute_v1(pl, key, 1, "h", "c", 32768, &gfx, &j, &jl, why, sizeof why, &reason) : -1;
+    if (rc) printf("compute pool array: rc=%d %s\n", rc, why);
+    CHECK(rc == 0 && j && has(j, "\"binding\":11,\"count\":37,\"pool\":\"texture\"")
+          && has(j, "\"binding\":17,\"count\":9,\"pool\":\"sampler\"") && reason == S2A_LIBPACK_WHY_NONE,
+          "计算整池数组按实际池长合成 v2 程序");
+    if (j && rc == 0) {
+        static struct nvn_vk_compute_program cp; char pw[192] = "";
+        int prc = nvn_vk_program_parse_compute(j, jl, &cp, pw, sizeof pw);
+        if (prc) printf("compute pool parse: %s\n", pw);
+        CHECK(prc == 0, "计算整池数组过 nvn_vk_program_parse_compute");
+        if (!prc) {
+            int spawned = 0, tplay = 0, samp = 0;
+            for (int i = 0; i < cp.binding_count; i++) {
+                const struct fd_binding *b = &cp.bindings[i];
+                spawned += b->binding == 5 && b->kind == 1;
+                tplay += b->binding == 11 && b->kind == 2 && b->pool == 1 && b->count == 37 && b->stage_idx == 5;
+                samp += b->binding == 17 && b->kind == 2 && b->pool == 2 && b->count == 9 && b->stage_idx == 5;
+            }
+            CHECK(spawned == 1 && tplay == 1 && samp == 1, "存储缓冲 + 贴图池 37 + 采样器池 9（阶段 cs）");
+        }
+        nvn_vk_program_free_compute(&cp);
+    }
+    free(j); j = NULL;
+    // 负控：计算池长为 0（取库调用方没接到池容量）→ 拒，不按空池假装命中
+    struct s2a_libpack_gfx nopool = gfx;
+    nopool.texture_array_length = 0;
+    rc = pl ? s2a_libpack_compute_v1(pl, key, 1, "h", "c", 32768, &nopool, &j, &jl, why, sizeof why, &reason) : -1;
+    CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(why, "invalid pool length"),
+          "计算池长未知（0）→ REJECT");
+    free(j); s2a_libpack_close(pl);
+    char path[400]; snprintf(path, sizeof path, "%s/lib.idx", g_dir); unlink(path);
+    snprintf(path, sizeof path, "%s/lib.000.pak", g_dir); unlink(path); rmdir(g_dir);
+    memcpy(g_dir, saved_dir, sizeof g_dir);
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
     char tmpl[TMPL_CAP];
@@ -1864,6 +1925,7 @@ int main(void) {
         test_pool_arrays();
     test_cube_pool_arrays();
     test_multi_pool_arrays();
+    test_compute_pool_arrays(tmpl);
         static const char *PS_C0_FMT =
             "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
             "{\"msl_name\":\"fp_c%u\",\"kind\":\"drvcb\",\"bank\":%u,\"arg_id\":%u}]}";

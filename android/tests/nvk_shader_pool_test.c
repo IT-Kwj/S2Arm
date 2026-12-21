@@ -114,6 +114,7 @@ static char captured[262144], last_red[512], last_diag[512], last_stats[512], la
 static int ubo_default_lines; static char last_ubo_default_line[512];   // 常量缓冲句柄指向没登记的贴图：每局首次的那一行（片 4）
 static char reason_history[8192];
 static char reject_lines[65536], last_trunc[512];   // #999：编译被拒的上下文日志（程序键 / 图像槽原因）；last_trunc：超预算时「已截断，共 N 条」那一行
+#include "libpack_pool_comp_spv.h"
 static const char profile[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16}}";
 static char external_profile[65536], external_closure[128];
 static char external_profile_hash[80];
@@ -3851,6 +3852,32 @@ static int cs_libpack_test(void) {
         CHECK(rc == 0 && p && p->lib_sourced && compiler_calls == calls,
               "window CS resolves from LibPack (remainder=%u rc=%d live compiles=%d)",
               remainder, rc, compiler_calls - calls);
+    }
+    // 计算整池数组（cp_t2d / cp_s_ 整池绑定）：取库要带本局绑定的池长（贴图 100 / 采样器 9）才合成得出 v2 池绑定；
+    //   池长传 0 库就按 invalid pool length 拒，退回现编——这条断言盯的就是计算取库传池长那一行。
+    {   char pool_root[256], pool_json[640];
+        snprintf(pool_json, sizeof pool_json,
+                 "{\"stage\":\"cs\",\"dm_ctl\":\"%s\",\"bindings\":["
+                 "{\"msl_name\":\"cp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":0,\"rw\":true,\"arg_id\":0},"
+                 "{\"msl_name\":\"cp_t2d_cb0_40000000\",\"kind\":\"tex\",\"arg_id\":1},"
+                 "{\"msl_name\":\"cp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":2}]}", khex);
+        const uint8_t *pool_data[2] = { (const uint8_t *)pool_json, (const uint8_t *)libpack_pool_comp_spv };
+        const size_t pool_len[2] = { strlen(pool_json), sizeof libpack_pool_comp_spv };
+        CHECK(cs_lib_root(pool_root, ck, ckind, pool_data, pool_len, 2) == 0, "compute pool-array library container written");
+        // 整池数组要设备支持非统一索引（libpack_texture_pool.h 的出库闸），夹具缺省 profile 没有这一项
+        snprintf(external_profile, sizeof external_profile, "%s",
+                 "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                 "\"capabilities\":{\"storageBufferOffsetAlignment\":16,\"supportsShaderNonUniformIndexing\":true}}");
+        rp_shader_reset();
+        rp_S.ssbo[5][0].addr = 0x10000;
+        p = NULL;
+        calls = compiler_calls;
+        const int rc = rp_shader_resolve_compute(&p);
+        CHECK(rc == 0 && p && p->lib_sourced && compiler_calls == calls,
+              "compute pool arrays resolve from LibPack with the bound pool lengths (tex %d / samp %d, rc=%d live compiles=%d red=%s)",
+              (int)rp_S.tex_pool_n, (int)rp_S.samp_pool_n, rc, compiler_calls - calls, last_red);
+        external_profile[0] = 0;
+        cs_lib_root_rm(pool_root);
     }
     cs_lib_root_rm(window_root);
     setenv("S2A_SHADER_REVISION_ROOT", root, 1);
