@@ -52,7 +52,13 @@ static uint64_t g_stall_ms; // 看门狗自己晚到多少算整机被饿着
 static void (*g_log)(const char *line);
 static void (*g_exit_hook)(int code);
 
-static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static uint64_t (*_Atomic g_clock)(void);   // 单测换成可控时钟（gal_gpuwd_test_set_clock）；生产为 NULL = 真钟
+static _Atomic uint64_t g_ticks;            // 看门狗已走的拍数（单测据此确认它真看过在途的栅栏）
+
+static uint64_t now_ns(void) {
+    uint64_t (*c)(void) = atomic_load(&g_clock);
+    return c ? c() : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
 
 // 原生层全线程现场（runtime/src/tdump.c，s2a_native.h v2.9）。运行时按名找、不在链接期留引用：
 //   显卡层单测不链原生层时 dlsym 返回 NULL、跳过；宿主 / iOS 包链原生层时取到真函数。只在判死那一拍查一次
@@ -190,6 +196,7 @@ static void *wd_main(void *a) {
         // 自己晚到多少：这一拍与上一拍的间隔超过 节拍 + 容忍量
         uint64_t late = gap > slice + g_stall_ms * 1000000ull ? gap - slice : 0;
         wd_tick(t, late);
+        atomic_fetch_add(&g_ticks, 1);
     }
     return NULL;
 }
@@ -243,6 +250,8 @@ void gal_gpuwd_test_reset(void) {
     g_log = NULL; g_exit_hook = NULL;
     // g_ms / g_started 不复位：环境变量只读一次、线程只起一次，复位会与在跑的线程打架
 }
+void gal_gpuwd_test_set_clock(uint64_t (*fn)(void)) { atomic_store(&g_clock, fn); }
+uint64_t gal_gpuwd_test_ticks(void) { return atomic_load(&g_ticks); }
 uint64_t gal_gpuwd_test_inflight(void) {
     uint64_t d = atomic_load(&g_done), c = atomic_load(&g_committed);
     return c > d ? c - d : 0;

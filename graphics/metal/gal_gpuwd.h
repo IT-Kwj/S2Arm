@@ -48,3 +48,7 @@ void gal_gpuwd_test_set_exit(void (*fn)(int code));
 void gal_gpuwd_test_reset(void);
 // 当前在途条数（已登记 − 已完成）
 uint64_t gal_gpuwd_test_inflight(void);
+// 换掉看门狗与登记用的时钟（纳秒）；要在第一次登记之前调。单测用可控时钟让「年龄」只随用例推进，不随本进程被调度得多慢
+void gal_gpuwd_test_set_clock(uint64_t (*fn)(void));
+// 看门狗线程已走完的拍数（每拍判一次）
+uint64_t gal_gpuwd_test_ticks(void);

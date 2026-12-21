@@ -10,6 +10,7 @@
 #include <mach-o/dyld.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,9 +73,20 @@ static int child_log(void) {
     usleep(400000);   // 只记不退：400 ms 后自己走，退出码 7（不是 86）
     return 7;
 }
+// 不误杀用可控时钟（12-20 门禁机被降到后台优先级时，usleep(5000) 实睡 170 ms，看门狗按真钟判了死）：每条只推进 5 ms，
+//   再等看门狗至少完整走两拍（它确实看过这条在途的栅栏、年龄 5 ms）才完成。年龄只随用例推进，跟本进程被调度得多慢无关
+static _Atomic uint64_t g_vt = 1000000000ull;
+static uint64_t vclock(void) { return atomic_load(&g_vt); }
 static int child_done(void) {
     setms("NXGAL_GPU_WD_MS", "150");
-    for (uint64_t f = 1; f <= 20; f++) { gal_gpuwd_on_commit(f, &(gal_gpuwd_scene){.draws = 10, .encs = 1}); usleep(5000); gal_gpuwd_on_done(f); }
+    gal_gpuwd_test_set_clock(vclock);
+    for (uint64_t f = 1; f <= 20; f++) {
+        gal_gpuwd_on_commit(f, &(gal_gpuwd_scene){.draws = 10, .encs = 1});
+        atomic_fetch_add(&g_vt, 5000000ull);
+        uint64_t k = gal_gpuwd_test_ticks(); double dl = mono() + 20.0;
+        while (gal_gpuwd_test_ticks() < k + 2) { if (mono() > dl) return 3; usleep(1000); }   // 看门狗 20 秒走不了两拍 = 线程没起来，退出 3
+        gal_gpuwd_on_done(f);
+    }
     return 0;
 }
 // 现场 = 提交时登记的数（审计 #772 F-gpuwd-scene-live）。g_live_* 冒充宿主全局：提交之后会被改掉
@@ -172,9 +184,9 @@ int main(int argc, char **argv) {
     CHECK(sec >= 0.15, "独立线程退出 用时下限（阈值 150 ms，不许提前判）期望 ≥ 0.15 秒 实得 %.2f 秒", sec);
 
     // 4：正常完成不误杀 —— 每条命令缓冲 5 ms 就完成，阈值 150 ms
-    printf("· 不误杀：20 条命令缓冲各 5 ms 完成（阈值 150 ms）→ 期望退出码 0\n");
-    rc = run_child("--done", 5.0, &sec, NULL, 0);
-    CHECK(rc == 0, "不误杀 退出码 期望 0 实得 %d（86 = 正常完成被误判成挂死）", rc);
+    printf("· 不误杀：20 条命令缓冲各 5 ms 完成（可控时钟，阈值 150 ms，每条在途时看门狗至少判两拍）→ 期望退出码 0\n");
+    rc = run_child("--done", 60.0, &sec, NULL, 0);
+    CHECK(rc == 0, "不误杀 退出码 期望 0 实得 %d（86 = 正常完成被误判成挂死；3 = 看门狗没走拍）", rc);
 
     // 5：MODE=log 只记不退
     printf("· 只记不退：NXGAL_GPU_WD_MODE=log → 期望退出码 7、stderr 有「GPU 挂死看门狗」\n");
