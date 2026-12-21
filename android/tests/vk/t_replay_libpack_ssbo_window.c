@@ -65,6 +65,7 @@ static int guest_near_neg1;   // S2A_TEST_ZREMAP_WINDOW：客体按 near = -w（
 int rp_depth_zero(void) { return guest_near_neg1 ? 0 : !g_dev.depth_clip_control_enabled; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_frame(void) { return 1; }
 uint64_t rp_seg_serial(void) { return serial_no; }
 uint64_t rp_sub_serial(void) { return serial_no; }

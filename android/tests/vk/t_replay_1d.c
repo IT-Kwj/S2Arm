@@ -25,6 +25,7 @@ void __wrap_nvn_gpu_pass_begin(nvn_gpu_cmd cmd, const nvn_gpu_pass_desc *pass) {
     __real_nvn_gpu_pass_begin(cmd, pass);
 }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_seg_serial(void) { return 1; }
 uint64_t rp_sub_serial(void) { return 1; }
 // Every recorded command is submitted once with the next value in rp_side_commit.

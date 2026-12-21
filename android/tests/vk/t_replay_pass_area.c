@@ -31,6 +31,7 @@ int nvn_plat_flag(const char *name, int dflt) {
 }
 static unsigned requested;
 void rp_perf_add(int index, uint64_t value) { if (index == RP_PERF_P_AREA) requested += (unsigned)value; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 int rp_origin_lower_left(void) { return 0; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 void rp_occl_pass_opened(int declared) { CHECK(!declared, "unexpected occlusion"); }

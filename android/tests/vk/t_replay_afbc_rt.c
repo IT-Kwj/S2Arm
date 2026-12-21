@@ -30,6 +30,7 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
 uint64_t nvn_ga2ca(uint64_t addr) { return addr; }
 int nvn_dpool_base(const void *pool, int type) { (void)pool; (void)type; return 0; }
 int rp_post_gpu_write(uint64_t addr, uint64_t size) { (void)addr; (void)size; CHECK(0, "unexpected buffer writeback"); return 0; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 static nvn_gpu_cmd active;
 static uint64_t fence_signal;
