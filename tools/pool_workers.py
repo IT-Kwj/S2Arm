@@ -16,9 +16,43 @@ def _windows():   # 单测在 Mac 上模拟 Windows 时只换这一处，不碰�
 
 
 def process_pool_size(n):
-    """要开 n 路的进程池 → 实际给几路：至少 1；Windows 上至多 61"""
+    """要开 n 路的进程池 → 实际给几路：至少 1；Windows 上至多 61。凡起进程池都先经这里，所以起池前的套接字目录也在这里核（_socket_dir_ready）"""
+    _socket_dir_ready()
     n = max(1, int(n or 1))
     return min(n, WINDOWS_MAX) if _windows() else n
+
+
+_socket_checked = False
+
+
+def _socket_dir_ready():
+    """multiprocessing 的 Unix 套接字（Linux 缺省 forkserver 的监听套接字）落在 <TMPDIR>/pymp-*/ 下。出包把 TMPDIR 指到工作盘
+    （oneclick_win.work_temp：编库大临时文件不落系统盘），工作盘是 WSL 的 /mnt/<盘>（DrvFs）、exFAT、FAT 这类放不了套接字文件的
+    文件系统时 bind 报「不支持」，进程池起不来（12-21 Linux 出安卓包抽取着色器失败、直连库 0 支）。
+    这里在 TMPDIR 真 bind 一次；放不了就只把本进程 multiprocessing 的临时目录建到系统临时目录 /tmp（套接字只是个名字、不占地方），
+    TMPDIR 不动（大文件照旧落工作盘）。每进程核一次；Windows 不走 Unix 套接字，不核"""
+    global _socket_checked
+    if _socket_checked or _windows():
+        return
+    _socket_checked = True
+    import multiprocessing.util, socket, tempfile
+    probe = os.path.join(tempfile.gettempdir(), f".s2a-sock-{os.getpid()}")
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.bind(probe)
+        return
+    except OSError:
+        pass
+    finally:
+        s.close()
+        if os.path.lexists(probe):
+            os.unlink(probe)
+    keep = tempfile.tempdir
+    tempfile.tempdir = "/tmp"   # get_temp_dir 按 tempfile.gettempdir() 建 pymp-*，建完记进本进程配置，之后的池都用它
+    try:
+        multiprocessing.util.get_temp_dir()
+    finally:
+        tempfile.tempdir = keep
 
 
 def cores():
