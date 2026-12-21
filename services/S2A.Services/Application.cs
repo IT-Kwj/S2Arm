@@ -208,7 +208,7 @@ namespace S2A.Services
 
             DeriveLanguages(given, nacp.Value);
 
-            Aoc.Register(gameDir);   // DLC：aoc.tsv 里的全部登记为已拥有（有数据的挂 aoc/<idx>/，仅授权的挂载时报红）
+            Aoc.Register(gameDir, ProgramId);   // DLC：aoc.tsv 里的全部登记为已拥有（有数据的挂 aoc/<idx>/，仅授权的挂载时报红）
 
             Saves.SelectUser(device);
             // 本地玩家（LocalPlayer.cs，#623）：游戏库里选的玩家定当前用户；没给玩家走旧规则——存档位置里记的用户号（SaveFolder.cs，审计 P1-162）。都在建存档之前
