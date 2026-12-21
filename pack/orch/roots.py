@@ -703,12 +703,14 @@ class Roots:
                 print(f'【黄】RomFS 镜像共用软链建不了（{error.strerror or error}）：按克隆 / 硬链接 / 实拷放 {dest.name}', file=sys.stderr)
         copy_file(real, dest / ROMFS_IMAGE, link_ok=not own_romfs)
 
-    def _validate(self, version, game):
+    def _validate(self, version, game, skip=()):
         if is_link(version) or version.parent != self.path:
             raise UnsafeRoot('版本必须是根下真实目录')
         target = self._romfs(version, game)
         for name in romfs_list.listdir(version):
             p = version / name
+            if name in skip:
+                continue
             if p == version / 'romfs' and target:
                 continue  # The immutable store was validated and sealed on intern.
             if p == version / ROMFS_IMAGE and self.shared_image(version):
@@ -835,12 +837,14 @@ class Roots:
         except OSError:
             return False
 
-    def _clone(self, source, dest, game, *, own_romfs=False, env=None, tx=None):
-        self._validate(source, game)
+    def _clone(self, source, dest, game, *, own_romfs=False, env=None, tx=None, skip=()):
+        self._validate(source, game, skip)
         target = self._romfs(source, game)
         dest.mkdir()
         for name in romfs_list.listdir(source):
             p = source / name
+            if name in skip:
+                continue
             if p.name == 'romfs' and target:
                 if own_romfs:
                     self._copy_tree(target, dest / 'romfs')
@@ -908,7 +912,9 @@ class Roots:
             subprocess.run([py, '-X', 'utf8', str(helper), 'inventory', str(path), '--label', label, '--log', log],
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
-    def begin(self, game, tag, *, own_romfs=False, _no_boot=False, env=None):
+    def begin(self, game, tag, *, own_romfs=False, reseed=False, _no_boot=False, env=None):
+        """reseed（播种，随后整个换掉 RomFS 镜像）：现行的 romfs.std 软链认不出（身份对不上 / 目标不在 / 没有身份记录——解包重做、
+        被删或挪了之后的旧根）时不克隆它、只说一句黄，由播种重建；不阻断玩家。别的阶段开工照旧拒绝"""
         component(game); component(tag)
         self._guard(game)
         dest = self.path / f'{game}@{tag}.tmp'
@@ -917,8 +923,15 @@ class Roots:
         current = None if _no_boot else self.cur(game)
         tx = Transaction(self, game, tag, dest, env=env)
         try:
+            skip = ()
+            if current and reseed:
+                try:
+                    self.shared_image(current)
+                except UnsafeRoot as why:
+                    print(f'【黄】{game} 现行 {current.name} 的 RomFS 镜像认不出（{why}）：这次播种重建', file=sys.stderr)
+                    skip = (ROMFS_IMAGE, share_std.REC)
             if current:
-                self._clone(current, dest, game, own_romfs=own_romfs, env=env, tx=tx)
+                self._clone(current, dest, game, own_romfs=own_romfs, env=env, tx=tx, skip=skip)
             else:
                 dest.mkdir()
             text(dest / '.root_base', (current.name if current else '无') + '\n')
