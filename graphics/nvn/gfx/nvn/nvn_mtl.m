@@ -7642,6 +7642,7 @@ static nvn_hmap g_eager_wo = {.klen = sizeof(alias_key)};
 enum { LAZY_WRITES = 2 };   // 写陷阱同时武装的上限见 nvn_dirty.h NVN_LW_WO_CAP（只数写陷阱，读陷阱占满不挤它）   // 写过、GPU 又重画了、又来写：是反复写，不是一次性的初始化
 static uint64_t g_lzt_ns, g_lzt_max, g_lzt_n, g_wo_n, g_wo_fail;   // g_wo_*：挂上 / 挂不上的写陷阱（提交线程上）   // 设 / 查陷阱自己的开销：累计、最长一帧、帧数（提交线程上）
 static int g_lazy_off = -1; static uint64_t g_lazy_id; static semaphore_t g_lazy_sem;
+static _Atomic int g_lazy_busy;   // 落回线程正在处理读 / 写陷阱事件：取到事件起，到这一批的落回、记账、标「读过」、放行都做完止。游戏线程在中途就被放行，单测等它归 0 再数，不按墙钟猜
 static void lazy_poke(void) { semaphore_signal(g_lazy_sem); }   // 缺页里调：mach 陷入，信号安全
 static int lazy_backend(void) { return t_lw_back || (atomic_load(&g_sub_thread_set) && on_sub_thread()); }
 // 碰到哪几页只算那几页上的贴图，同一窗口里别的贴图不跟着走（12-14 真机：0100ACB0187C0000 一局 3 次「写其中一段」把 46 张贴图全拉回主动落回，一局又落 475 MB）。
@@ -7662,7 +7663,7 @@ static void lazy_rel(const pool_t *p, uintptr_t a, uintptr_t e, uint64_t *lo, ui
 static void *lazy_thread(void *u) {
     (void)u; pthread_setname_np("s2a.land_read"); pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); t_lw_back = 1;   // 游戏线程正等着
     for (;;) { semaphore_wait(g_lazy_sem); uint64_t id; int ev; uintptr_t ta, te;
-        while (nvn_dirty_lw_take(&id, &ev, &ta, &te)) @autoreleasepool {
+        while (nvn_dirty_lw_take(&id, &ev, &ta, &te)) @autoreleasepool { atomic_store(&g_lazy_busy, 1);
             uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), b0 = __atomic_load_n(&g_lazy_b, __ATOMIC_RELAXED); lazy_win w = {0};
             pthread_mutex_lock(&g_lzw_mu); for (uint32_t i = 0; i < g_lzw_n; i++) if (g_lzw[i].id == id) { g_lzw[i].served = 1; w = g_lzw[i]; } pthread_mutex_unlock(&g_lzw_mu);
             if (w.id) {
@@ -7681,7 +7682,8 @@ static void *lazy_thread(void *u) {
             static uint64_t n; uint64_t c = ++n; if (c <= 64 || !(c & (c - 1))) { uint64_t v[NVN_LW_ST_N]; nvn_dirty_lw_stats(v);
                 MLOG("GPU content landed on the first read (%s): pool %p+%#llx..%#llx, %llu KB landed in %.2f ms, frame %llu, %llu KB of it touched; %s (%llu so far, waited %.1f ms in all, longest %.2f ms)",
                     ev & NVN_LW_EV_READ ? "game read" : ev & NVN_LW_EV_WRITE ? "write over part of it" : ev & NVN_LW_EV_SYS ? "a service takes it" : ev & NVN_LW_EV_SAVE ? "a save state, not counted as a read" : "host code", (void *)w.pool, (unsigned long long)w.lo, (unsigned long long)w.hi,
-                    (unsigned long long)((__atomic_load_n(&g_lazy_b, __ATOMIC_RELAXED) - b0) >> 10), (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)((te - ta) >> 10), ev == NVN_LW_EV_WRITE ? "the textures on that page still count as never read until it happens again" : ev == NVN_LW_EV_SAVE ? "its textures still count as never read" : "the textures on that page land ahead of reads from now on", (unsigned long long)c, v[NVN_LW_WAIT_US] / 1e3, v[NVN_LW_WAIT_MAX] / 1e3); } } }
+                    (unsigned long long)((__atomic_load_n(&g_lazy_b, __ATOMIC_RELAXED) - b0) >> 10), (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)((te - ta) >> 10), ev == NVN_LW_EV_WRITE ? "the textures on that page still count as never read until it happens again" : ev == NVN_LW_EV_SAVE ? "its textures still count as never read" : "the textures on that page land ahead of reads from now on", (unsigned long long)c, v[NVN_LW_WAIT_US] / 1e3, v[NVN_LW_WAIT_MAX] / 1e3); } }
+        atomic_store(&g_lazy_busy, 0); }
     return NULL;
 }
 static int lazy_on(void) {
