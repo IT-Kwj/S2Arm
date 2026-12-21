@@ -39,10 +39,10 @@ import pathlib, sys
 repo, out, mode = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 if mode == '--negative-synth':
     path, name = repo / 'android/native/direct/libpack_vk.c', 'libpack_mutant.c'
-    before, after = 'else if (!compute && has_bank && (bank == 0 || bank == 2)) {', 'else if (0 && !compute && has_bank && (bank == 0 || bank == 2)) {'
+    before, after = 'else if (!compute && has_bank && (bank == 0 || bank == 2 || (bank >= 24 && bank < 32))) {', 'else if (0 && !compute && has_bank && (bank == 0 || bank == 2 || (bank >= 24 && bank < 32))) {'
 elif mode == '--negative-bank2':
     path, name = repo / 'android/native/direct/libpack_vk.c', 'libpack_mutant.c'
-    before, after = 'else if (!compute && has_bank && (bank == 0 || bank == 2)) {', 'else if (!compute && has_bank && bank == 0) {'
+    before, after = 'else if (!compute && has_bank && (bank == 0 || bank == 2 || (bank >= 24 && bank < 32))) {', 'else if (!compute && has_bank && (bank == 0 || (bank >= 24 && bank < 32))) {'
 elif mode == '--negative-drv2':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
     before, after = 'else if (b->slot == 2) e->src_kind = NVN_RB_DRV2;', 'else if (b->slot == 2) e->src_kind = NVN_RB_DRV0;'
