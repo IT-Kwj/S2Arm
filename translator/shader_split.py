@@ -350,7 +350,7 @@ def glslc_shaders(d, label, need=True):
             ctl, code = sec; st = glslc_stage(ctl, code)
             if not st or check(label, st, ctl, code): continue
         out.append((f'{label}#GLSLC@{h:#x}', st, ctl, code))
-    out += ns2.glslc_shaders(d, label)   # the Switch 2's GLSLC (version 0x00220015): another header, read by ns2_shaders.py
+    out += ns2.glslc_shaders(d, label, at=at(d, ns2.GLSLC_MAGIC))   # the Switch 2's GLSLC (version 0x00220015): another header, read by ns2_shaders.py
     if not out and need: red(f'{label}: no GLSLC output')
     return out
 
