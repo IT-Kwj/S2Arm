@@ -425,12 +425,17 @@ class FreeAccountLimits(unittest.TestCase):
         self.assertEqual((install.classify(raw), impactor.explain(raw)), ("app_id_taken", "app_id_taken"))
         self.assertTrue(loc.get(RECOVERY["app_id_taken"]) and spec["app_id_taken"]["title"]["en"] and "app_id_taken" in guide)
         self.assertEqual(ctl.AI_NEXT["app_id_taken"][0], "human")
-        # apple_session_expired（玩家错误摘要原文，Windows v0.2.7 plumesign 恢复保存的会话时报）：认成登录过期、给 Impactor 重新登录的办法，各处都登记；
+        # apple_session_expired（玩家错误摘要原文，plumesign 恢复保存的会话时 Apple 1100，#3374 D-AY2J）：认成登录过期、按平台给两份办法，各处都登记；
         #   旁边的 9401 / 两步验证 / 密码错各自仍归原码，不被这条吞掉
         raw = "Error: Developer API error 1100 (HTTP Some(200)): Your session has expired. Please log in. (listTeams.action)"
         self.assertEqual(impactor.explain(raw), "apple_session_expired")
-        self.assertIn("移除账号", RECOVERY["apple_session_expired"]); self.assertIn("添加账号", RECOVERY["apple_session_expired"])
-        self.assertTrue(loc.get(RECOVERY["apple_session_expired"]) and spec["apple_session_expired"]["title"]["en"] and "apple_session_expired" in guide)
+        # Mac 通用壳（launcher 自带登录面板）：指向「登录 Apple ID / 换一个 Apple ID」+ 双重认证、不提 Impactor；Windows：自带 Impactor 界面（移除 / 添加账号）
+        self.assertNotIn("Impactor", RECOVERY["apple_session_expired"])
+        self.assertIn("换一个 Apple ID", RECOVERY["apple_session_expired"]); self.assertIn("双重认证", RECOVERY["apple_session_expired"])
+        self.assertIn("移除账号", WINDOWS_RECOVERY["apple_session_expired"]); self.assertIn("添加账号", WINDOWS_RECOVERY["apple_session_expired"]); self.assertIn("Impactor", WINDOWS_RECOVERY["apple_session_expired"])
+        for table in (RECOVERY, WINDOWS_RECOVERY):
+            self.assertTrue(loc.get(table["apple_session_expired"]))
+        self.assertTrue(spec["apple_session_expired"]["title"]["en"] and "apple_session_expired" in guide)
         self.assertEqual(ctl.AI_NEXT["apple_session_expired"][0], "human")
         # apple_team_not_chosen（D-QH77）：恢复会话之后的 not a terminal 是旧 plumesign 在多个团队时弹选单，不是登录过期；各处都登记，办法里不叫玩家重新登录
         raw = "[2026-12-01T11:11:40Z INFO  plumesign::commands::account] Restoring session for [EMAIL]...\n[x INFO omnisette::remote_anisette_v3] S2A_ANISETTE_IDENTITY\nError: IO error: not a terminal"

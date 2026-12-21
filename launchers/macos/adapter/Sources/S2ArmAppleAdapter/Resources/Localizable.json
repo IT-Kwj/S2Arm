@@ -10544,6 +10544,10 @@
   "en": "Your Apple ID sign-in has expired. Sign in again, then install: on the export page click Open Impactor → Settings, select your Apple ID and click Remove Account, then Add Account and sign in with the same Apple ID (email, password and the code on your devices; switch the keyboard to English first). Come back and click \"Retry\" for this device. You enter the password only in Impactor; S2Arm never sees it."
  },
  {
+  "source": "Apple ID 登录已过期：你点的「续签」用的是旧的登录状态，苹果已经不认（会提示 session expired），续签多少次都不会成。请做一次完整的重新登录——点「登录 Apple ID」，已登录的账号那一行写的是「换一个 Apple ID」（导出页、设置 →「签名身份」下面、失败这一行都有），用同一个 Apple ID 重新填邮箱和密码，并完成你苹果设备上弹出的双重认证验证码，再点这台的「重试」。密码只用于这次向 Apple 登录，S2Arm 不保存。",
+  "en": "Your Apple ID sign-in has expired. \"Renew\" reuses the old sign-in, which Apple no longer accepts (it reports \"session expired\"), so renewing will never succeed. Do a full re-sign-in instead: click \"Sign in with Apple ID\" — for an account already signed in the row reads \"Switch Apple ID\" (on the export page, under \"Signing identity\" in Settings, and on this failure row) — enter the email and password for the same Apple ID and complete the two-factor code on your Apple device, then click \"Retry\" for this device. The password is used only for this sign-in to Apple; S2Arm never stores it."
+ },
+ {
   "source": "手机上已经有一个用别的签名装的 S2Arm（包名相同、签名不同），系统不让覆盖。二选一：继续用你原来的签名工具更新它；或者在 iPhone 上长按 S2Arm 删掉它（里面的存档会一起删，先在 S2Arm 里导出存档），再点「推到 iPhone」。",
   "en": "Your iPhone already has an S2Arm installed with a different signature (same app ID, different signer), and iOS won't replace it. Either keep updating it with your own signing tool, or long-press S2Arm on the iPhone and delete it (its saves go with it, so export them in S2Arm first), then click Push to iPhone again."
  },
