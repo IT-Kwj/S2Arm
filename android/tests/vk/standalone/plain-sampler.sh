@@ -35,19 +35,25 @@ for f in android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.
 done
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_BCDEC_HOST_TEST \
-    "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=vkGetDeviceProcAddr -lvulkan -lpthread -lm -o "$out/test"
+    "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=vkGetDeviceProcAddr,--wrap=vkGetPhysicalDeviceFormatProperties -lvulkan -lpthread -lm -o "$out/test"
 
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 . "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 # 两档都跑：DQ 关（用例缺省）与 DQ 开（生产缺省，描述符更新经录制线程、函数指针走 vkGetDeviceProcAddr，#2718）
+# D32F 线性过滤两档都跑：nf=0 照 lavapipe 实报（有 FILTER_LINEAR）；nf=1 模拟 Adreno 730 这类设备不报，
+#   普通采样比较采样器要换最近点、比较采样保留线性（#3375）。lavapipe 自己报有，不注入的话最近点那条门禁上永远走不到
 for dq in 0 1; do
+  for nf in 0 1; do
     rc=0
     if [ "$dq" = 1 ]; then dqenv=(env S2A_TEST_NVK_DQ=1); else dqenv=(env -u S2A_TEST_NVK_DQ); fi   # 用例按 getenv 非空判开：关档要真删掉变量
-    "${dqenv[@]}" timeout 180 "$out/test" "$out" > "$out/run-dq$dq.log" 2>&1 || rc=$?
-    cat "$out/run-dq$dq.log"
-    [ "$rc" = 0 ] && grep -q '^device: llvmpipe' "$out/run-dq$dq.log" &&
-        grep -qx 'plain-sampler: failures=0' "$out/run-dq$dq.log" &&
-        ! grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/run-dq$dq.log" || { echo "【红】plain-sampler DQ=$dq"; exit 1; }
+    log="$out/run-dq$dq-nf$nf.log"
+    "${dqenv[@]}" S2A_TEST_D32F_NOFILTER=$nf timeout 180 "$out/test" "$out" > "$log" 2>&1 || rc=$?
+    cat "$log"
+    [ "$rc" = 0 ] && grep -q '^device: llvmpipe' "$log" &&
+        grep -qx "plain-sampler: d32f_filter_linear=$((1 - nf))" "$log" &&
+        grep -qx 'plain-sampler: failures=0' "$log" &&
+        ! grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log" || { echo "【红】plain-sampler DQ=$dq D32F_NOFILTER=$nf"; exit 1; }
+  done
 done

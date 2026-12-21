@@ -57,6 +57,7 @@ static VkFilter bound_min(void) {
 }
 int main(int argc, char **argv) {
     if (argc != 2) return 64;
+    g_d32f_nofilter = getenv("S2A_TEST_D32F_NOFILTER") && *getenv("S2A_TEST_D32F_NOFILTER") == '1';
     char why[256] = {0};
     if (s2a_vk_device_create(&g_dev, why, sizeof why)) { fprintf(stderr, "%s\n", why); return 2; }
     printf("device: %s\n", g_dev.properties.deviceName);
@@ -76,6 +77,8 @@ int main(int argc, char **argv) {
     sp.cmp_func = NVN_COMPARE_FUNC_ALWAYS;
     sp.magf = NVN_MAG_FILTER_LINEAR; sp.minf = NVN_MIN_FILTER_LINEAR;
     const int lin_ok = (nvn_gpu_format_caps(NVN_FORMAT_DEPTH32F) & NVN_GPU_FMT_FILTER) != 0;
+    printf("plain-sampler: d32f_filter_linear=%d\n", lin_ok);
+    CHECK(lin_ok == !g_d32f_nofilter, "D32F FILTER_LINEAR 注入没生效：caps=%d nofilter=%d", lin_ok, g_d32f_nofilter);
     nvn_gpu_samp s = NULL;
     CHECK(OK(nvn_gpu_samp_create(&sp, &s, &e)), "sampler: %s", e.why);
     const unsigned initial = created;

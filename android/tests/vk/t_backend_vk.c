@@ -523,11 +523,15 @@ static const VkFormat k_vertex_caps_formats[] = {
     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
 };
 static _Thread_local const VkFormatProperties *g_vertex_caps_props;
+// 模拟 Adreno 730 这类设备：D32F 采样不报 FILTER_LINEAR（plain-sampler 用例 S2A_TEST_D32F_NOFILTER=1 打开；lavapipe 本身报）
+static int g_d32f_nofilter;
 VKAPI_ATTR void VKAPI_CALL __real_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties *);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice device, VkFormat format, VkFormatProperties *props) {
     __real_vkGetPhysicalDeviceFormatProperties(device, format, props);
     if (g_texel_feature_mask && format == VK_FORMAT_R32_UINT)
         props->bufferFeatures &= ~g_texel_feature_mask;
+    if (g_d32f_nofilter && format == VK_FORMAT_D32_SFLOAT)
+        props->optimalTilingFeatures &= ~(VkFormatFeatureFlags)VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     if (g_vertex_caps_props)
         for (size_t i = 0; i < sizeof k_vertex_caps_formats / sizeof k_vertex_caps_formats[0]; i++)
             if (format == k_vertex_caps_formats[i]) *props = g_vertex_caps_props[i];
