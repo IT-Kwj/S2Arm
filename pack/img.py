@@ -615,7 +615,8 @@ def _same_std(a, b, size):
     with open(a, 'rb') as fa, open(b, 'rb') as fb:
         for at in sorted({0, max(0, size // 2 - TAKE_SAMPLE // 2), max(0, size - TAKE_SAMPLE)}):
             n = min(TAKE_SAMPLE, size - at)
-            if os.pread(fa.fileno(), n, at) != os.pread(fb.fileno(), n, at): return False
+            fa.seek(at); fb.seek(at)   # seek + read，不用 os.pread：Windows 的 Python 没有 os.pread（12-21 Windows 桌面出安卓包「打包 .s2arm」AttributeError 整单失败；同 merge_extract.py 12-10）
+            if fa.read(n) != fb.read(n): return False
     return True
 
 
