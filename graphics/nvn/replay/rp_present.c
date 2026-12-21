@@ -515,7 +515,7 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
     pf_vp vp = ca > 0 ? pf_viewport(dr.w, dr.h, ca, 1) : pf_viewport(dr.w, dr.h, cw, ch);
     // 游戏这一帧的画面矩形（铺满方式裁之前；游戏没给裁剪 = 整张），交给宿主把触点换回游戏坐标
     const int32_t game_rect[4] = {d.crop[2] > 0 ? d.crop[0] : 0, d.crop[3] > 0 ? d.crop[1] : 0, (int32_t)cw, (int32_t)ch};
-    if (!(ca > 0)) {   // 铺满方式（nvk_present_fill，缺省 0 = 等比加黑边，与改前相同）：1 = 拉伸到整屏（画面与屏的比例差 ≤ 15% 才拉）；
+    if (!(ca > 0)) {   // 铺满方式（nvk_present_fill，缺省 0 = 等比加黑边，与改前相同）：1 = 拉伸到整屏（不论比例差多少，玩家选了就拉满）；
         //   2 = 等比放大、裁掉多出的边（窄屏裁左右、宽屏裁上下，角上的界面可能被裁；比例差 1%–30% 才裁）。
         //   这是显示层的选项：游戏自己没有按屏幕比例出图时用，不改游戏的出图尺寸。矩形怎么算见 nvn_present_fit.h pf_fill。
         static int fill = -1; static unsigned tick;

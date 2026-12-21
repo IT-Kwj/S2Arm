@@ -42,7 +42,8 @@ static inline pf_vp pf_viewport(double dw, double dh, double cw, double ch) {
 
 // Fill modes for a target whose aspect differs from the picture's (replay presenter switch nvk_present_fill; mode 0 leaves pf_viewport's letterbox alone).
 // src = the source rectangle being shown (x, y, w, h with w, h > 0), dw x dh = the target, ta / sa = target / source aspect, off = max(ta/sa, sa/ta) - 1.
-//   mode 1, off <= 15%: stretch the whole source over the whole target (returns 1; crop = src)
+//   mode 1, any off: stretch the whole source over the whole target (returns 1; crop = src). No aspect cap: the player picked stretch, so it
+//           stretches however far the aspects differ (12-21: an 11-21 cap of 15% made it fall back to the letterbox silently on 3:2 tablets)
 //   mode 2, 1% <= off <= 30%: keep the aspect, enlarge until the target is covered and crop what overflows, centered: a narrower target loses the
 //           left / right edges (w = floor(src h * ta)), a wider one the top / bottom (h = floor(src w / ta)) (returns 2; crop = the part of src to sample)
 //   anything else: returns 0, crop = src and *vp is left as the caller set it (the letterbox)
@@ -52,7 +53,6 @@ static inline int pf_fill(int mode, double dw, double dh, const int src[4], int 
     if ((mode != 1 && mode != 2) || !(dw > 0) || !(dh > 0) || src[2] <= 0 || src[3] <= 0) return 0;
     const double cw = src[2], ch = src[3], ta = dw / dh, sa = cw / ch, off = ta > sa ? ta / sa - 1 : sa / ta - 1;
     if (mode == 1) {
-        if (off > 0.15) return 0;
         *vp = (pf_vp){0, 0, dw, dh};
         return 1;
     }
