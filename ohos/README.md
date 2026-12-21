@@ -4,7 +4,7 @@
 
 ## 配套与构建
 
-- 外壳见 PR #1297（ohos/app）；音频见 PR #1298（ohos/audio 与 ohos/cs/audio）。本运行时分支依赖音频片。
+- 鸿蒙 App 外壳在单独的仓库维护，不在本仓；音频见 PR #1298（ohos/audio 与 ohos/cs/audio）。本运行时分支依赖音频片。
 - 原生工具：官方 OHOS API26 native SDK，CMake/Ninja/Clang；不需要 Android NDK 运行库。
 - 托管项目：ohos/cs/S2A.Ohos.csproj，.NET10 NativeAOT linux-musl-arm64；引用仓库现有服务/兼容层/直连编译器。
 - Opus/VPX：ohos/codecs/build.py --help；版本与摘要引用 services 下固定依赖。工具需要显式传入，不附第三方源码或二进制。
