@@ -39,7 +39,7 @@ USAGE = """s2armctl —— 让 AI 助手操作 S2Arm（每条命令 = 玩家点�
   selfsign <游戏号>                  导出自签包（同游戏库按钮）：能直接导出的直接导出；没出过 / 旧格式的先打 iPhone 包再导出
   build <游戏号> [ios|mac|android|harmony] [--space-override] [--serial <安卓序列号>]   出包，按目标：ios = iPhone / iPad（缺省）、mac = Mac；
       android 在开关后（缺省开，S2A_ANDROID_EXPORT=0 关、关着回「即将上线」），--serial 出好接着装到那台手机，不给就只出 APK 不装；鸿蒙即将上线
-  batch <游戏号>[:mac,iphone] … [--location 文件夹]
+  batch <游戏号>[:mac,iphone,android] … [--location 文件夹]
                                     批量出包：几款一起，每款可指定平台（缺省 iphone；同一款先 Mac 后 iPhone，解包只做一次）、一批共用一个存放位置；
                                     一款接一款地出，失败不挡后面、磁盘满暂停；等到出完，打印每款结果和汇总，有失败退出码 1
   install-check <游戏号> [--device UDID或设备名] [--json]    装到 iPhone 前的清单（--device：查哪一台，同 install --device；s2armctl targets 列设备号）：iPhone 版做好没有、在 S2Arm 里登录 Apple ID、连上、信任、开发者模式；没好的写谁做什么
@@ -629,7 +629,7 @@ def show_task(t, t0, last):
     return last
 
 def batch(rest, limit=7200):
-    """批量出包（POST /batch）：<游戏号>[:mac,iphone] …；发起后每 5 秒看一次 GET /state 的 batch，出完 / 暂停就打印每款结果与汇总"""
+    """批量出包（POST /batch）：<游戏号>[:mac,iphone,android] …；发起后每 5 秒看一次 GET /state 的 batch，出完 / 暂停就打印每款结果与汇总"""
     games, location, i = [], None, 0
     while i < len(rest):
         if rest[i] == '--location' and i + 1 < len(rest):
@@ -637,7 +637,7 @@ def batch(rest, limit=7200):
         gid, _, ps = rest[i].partition(':')
         games.append({'gameId': gid.upper(), 'platforms': [p.strip() for p in ps.split(',') if p.strip()] or ['iphone']}); i += 1
     if not games:
-        sys.exit('用法：s2armctl batch <游戏号>[:mac,iphone] … [--location 文件夹]')
+        sys.exit('用法：s2armctl batch <游戏号>[:mac,iphone,android] … [--location 文件夹]')
     body = {'games': games}
     if location: body['location'] = location
     r = call('POST', '/batch', body) or {}   # 409（一款都不能出 / 建批次失败 / 上一批没出完，审计 P1-166）在 call 里带原因退出非 0

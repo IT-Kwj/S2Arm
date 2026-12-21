@@ -109,17 +109,20 @@ import S2ArmAppleAdapter
             if model.batchState != nil, model.batchSummary["done"] as? Bool != true {   // 上一批暂停着 / 没出完：不盖掉（审计 P2-270），同 Windows 回 409
                 return ControlReply(code: 409, body: ControlReply.json(["ok": false, "error": "上一批还没出完：在 S2Arm 的批量出包页「重试」/「继续」，或点「完成」清掉再建"]))
             }
-            guard let rows = a["games"] as? [[String: Any]], !rows.isEmpty else { return .bad("games 要给 [{gameId, platforms:[mac|iphone]}]") }
+            guard let rows = a["games"] as? [[String: Any]], !rows.isEmpty else { return .bad("games 要给 [{gameId, platforms:[mac|iphone|android]}]") }
             var want: [String: [String]] = [:]
             for row in rows {
                 guard let id = row["gameId"] as? String, model.games.contains(where: { $0.id == id }) else { return .bad("没有这个 gameId：\(row["gameId"] ?? "")") }
                 let ps = (row["platforms"] as? [String] ?? ["iphone"]).map { $0 == "ios" ? "iphone" : $0 }
-                guard !ps.isEmpty, ps.allSatisfy({ $0 == "iphone" || $0 == "mac" }) else { return .bad("platforms 只认 mac / iphone") }
+                if ps.contains("android") && !model.androidEnabled {
+                    return ControlReply(code: 409, body: ControlReply.json(["error": "即将上线，敬请期待", "comingSoon": true]))
+                }
+                guard !ps.isEmpty, ps.allSatisfy({ $0 == "iphone" || $0 == "mac" || $0 == "android" }) else { return .bad("platforms 只认 mac / iphone / android") }
                 want[id] = ps
             }
             if let loc = str("location") { model.batchLocation = loc }
             model.openBatch(rows.compactMap { $0["gameId"] as? String })
-            for i in model.batchDraft.indices { let ps = want[model.batchDraft[i].id] ?? []; model.batchDraft[i].iphone = ps.contains("iphone"); model.batchDraft[i].mac = ps.contains("mac") }
+            for i in model.batchDraft.indices { let ps = want[model.batchDraft[i].id] ?? []; model.batchDraft[i].iphone = ps.contains("iphone"); model.batchDraft[i].mac = ps.contains("mac"); model.batchDraft[i].android = ps.contains("android") }
             let skipped = model.batchDraft.filter { $0.problem != nil }.map { ["gameId": $0.id, "reason": $0.problem ?? ""] }
             // 一款都不能出 / 建批次失败：回 409、ok false（同 Windows），不先回成功让 s2armctl 空等或读上一批（审计 P1-166）
             if let why = await model.createBatch() { return ControlReply(code: 409, body: ControlReply.json(["ok": false, "error": why, "skipped": skipped])) }
@@ -381,7 +384,7 @@ import S2ArmAppleAdapter
         ["POST /games {paths:[…]}", "放入游戏（NSP / XCI 文件或文件夹；本体、更新、DLC 一起放）；放完会自动准备 Mac 运行"],
         ["POST /prepare {gameId}", "Mac 准备运行（出 Mac 版）"],
         ["POST /ipa {gameId, spaceOverride?}", "打 iPhone 包（出 IPA + 资源包）；没装 .NET SDK 会先自动装；spaceOverride = true 同界面「仍然继续」"],
-        ["POST /batch {games:[{gameId, platforms:[mac|iphone]}], location?}", "批量出包：一批几款、每款出哪些平台（同一款先 Mac 后 iPhone，解包只做一次），location = 一批共用的存放位置；一款接一款地出，失败不挡后面、磁盘满暂停；进度看 GET /state 的 batch（summary / items）"],
+        ["POST /batch {games:[{gameId, platforms:[mac|iphone|android]}], location?}", "批量出包：一批几款、每款出哪些平台（同一款先 Mac 后 iPhone，解包只做一次；android 走安卓包），location = 一批共用的存放位置；一款接一款地出，失败不挡后面、磁盘满暂停；进度看 GET /state 的 batch（summary / items）"],
         ["POST /build {gameId, target, spaceOverride?}", "出包：spaceOverride = true 同界面「仍然继续」，磁盘预检不够也照出；target = ios（iPhone / iPad，缺省）| mac | android | harmony；安卓、鸿蒙回 409「即将上线，敬请期待」"],
         ["POST /android-update {gameId}", "同游戏页安卓「更新这款」：重出这款的安卓包，连着唯一一台安卓手机就接着推；没出过 / 无需更新 / 这款在忙回 409"],
         ["POST /customize {gameId, name?, coverPath?}", "改游戏显示名 / 封面（JPG、PNG）；不传的不动，传空字符串恢复默认；下次装到 iPhone 时带上"],

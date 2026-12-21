@@ -213,6 +213,39 @@ final class ExportDevicePickTests: XCTestCase {
         XCTAssertNil(S2ArmLauncherModel.pickDevice([phone], chosen: "gone"))
         XCTAssertNil(S2ArmLauncherModel.pickDevice([], chosen: "A"))
     }
+
+    /// 控制口 /batch 的安卓门（#3124 第 1 项 / PR #3376）：android 关 → 同 /build 回 409「即将上线」、不报「只认 mac / iphone」、不起批次；
+    ///   android 开时非法平台仍 400，且错误串已带 android（证 android 进了白名单、不再被挡）。期望手写，只走校验分支、不起作业。
+    @MainActor func testBatchAndroidGate() async throws {
+        let r = FileManager.default.temporaryDirectory.appendingPathComponent("s2arm-ctl-batch-android-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: r.appendingPathComponent("Engine/pack/jobs"), withIntermediateDirectories: true)
+        try Data().write(to: r.appendingPathComponent("Engine/pack/jobs/main.py"))
+        let runner = AndroidShotRunner()
+        runner.games = [AndroidEntryShotTests.game("0100AAAA00000000", "Alpha")]
+        let m = S2ArmLauncherModel(client: JobClient(environment: JobEnvironment(
+            privateRoot: r, resources: r, library: r.appendingPathComponent("lib").path, libraryId: "ctl-batch-android"), runner: runner))
+        m.refresh()
+        for _ in 0..<300 where m.games.isEmpty { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(m.games.isEmpty, "测试游戏已载入")
+        let ctl = try S2ArmControl(model: m) { XCTFail($0) }
+        // android 关：同 /build 的 android，回 409「即将上线」，且 409 前没起批次
+        m.androidEnabled = false
+        let offRep = await ctl.handle(ControlRequest(method: "POST", path: "/batch", headers: [:],
+            body: ["games": [["gameId": "0100AAAA00000000", "platforms": ["android"]]]]))
+        XCTAssertEqual(offRep.code, 409, "android 关：回 409")
+        let offBody = (try? JSONSerialization.jsonObject(with: offRep.body) as? [String: Any]) ?? [:]
+        XCTAssertEqual(offBody["comingSoon"] as? Bool, true, "同 /build 的即将上线")
+        XCTAssertNil(m.batchState, "409 前没起批次")
+        // android 开：非法平台仍 400，错误串已带 android（白名单已含 android）
+        m.androidEnabled = true
+        let badRep = await ctl.handle(ControlRequest(method: "POST", path: "/batch", headers: [:],
+            body: ["games": [["gameId": "0100AAAA00000000", "platforms": ["pc"]]]]))
+        XCTAssertEqual(badRep.code, 400, "非法平台 400")
+        let badBody = (try? JSONSerialization.jsonObject(with: badRep.body) as? [String: Any]) ?? [:]
+        XCTAssertTrue((badBody["error"] as? String ?? "").contains("android"), "错误串已带 android")
+        ctl.stop()
+        try? FileManager.default.removeItem(at: r)
+    }
 }
 
 private struct PhoneUpdateCatalogRunner: JobProcessRunner {
