@@ -7276,6 +7276,23 @@ static void t_fmt_filter_blend(void) {
     g_samp_fail_nearest = 1;
     CHECK(rp_samp_for_tex(3, 7) == NULL);  // 最近点采样器分配失败，不能交原来的线性采样器
     g_samp_fail_nearest = 0; g_caps_nofilter = g_caps_noblend = ~0u;
+    // 深度比较采样器：Vulkan 规范说格式没有 FILTER_LINEAR 位时，depth compare 打开着的线性过滤仍受支持（实现相关，结果在 [0,1]），
+    //   只有 depth compare 关着才必须退回最近点。D32F / D16 在 Adreno 等设备上就是这一类：比较采样保留线性，非比较退回最近点并记账。
+    pass_fresh(); g_caps_nofilter = NVN_FORMAT_DEPTH32F;
+    {   tex_t z = mk_tex(153, 0x8000, NVN_FORMAT_DEPTH32F, 16, 16, 1, 0);
+        samp_par cmp; memset(&cmp, 0, sizeof cmp); cmp.minf = NVN_MIN_FILTER_LINEAR; cmp.magf = NVN_MAG_FILTER_LINEAR; cmp.ws = NVN_WRAP_MODE_CLAMP_TO_EDGE;
+        cmp.cmp_mode = NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE; cmp.cmp_func = NVN_COMPARE_FUNC_LEQUAL;
+        nvn_be_reg_tex(8, &z, NULL); nvn_be_reg_samp(4, &cmp);
+        nvn_gpu_samp cs = rp_samp_for_tex(4, 8);
+        CHECK(cs && g_samp_last.magf == NVN_MAG_FILTER_LINEAR && g_samp_last.minf == NVN_MIN_FILTER_LINEAR &&
+              g_samp_last.cmp_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE && nvn_unimpl_count("tex", "filter_unsupported_fmt_0x34") == 0);
+        pass_fresh(); g_caps_nofilter = NVN_FORMAT_DEPTH32F;
+        cmp.cmp_mode = NVN_COMPARE_MODE_NONE; nvn_be_reg_samp(4, &cmp); nvn_be_reg_tex(8, &z, NULL);
+        nvn_gpu_samp ps = rp_samp_for_tex(4, 8);
+        CHECK(ps && g_samp_last.magf == NVN_MAG_FILTER_NEAREST && g_samp_last.minf == NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST &&
+              nvn_unimpl_count("tex", "filter_unsupported_fmt_0x34") == 1);
+    }
+    g_caps_nofilter = g_caps_noblend = ~0u;
     pass_fresh();
 }
 
