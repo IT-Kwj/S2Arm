@@ -277,8 +277,10 @@ namespace S2A.Services.Tests
                     $"结果全 0、{OpusPackets} 包样本数 {frame}、consumed 对 {OpusPackets} 包、与直调 libopus 逐样本比 {n} 样本不一致 0",
                     $"结果{(rc == 0 ? "全 0" : $" 0x{rc:X}")}、{samplesOk} 包样本数 {frame}、consumed 对 {consumedOk} 包、与直调 libopus 逐样本比 {n} 样本不一致 {bad}{diff}");
 
-                // 错误码（期望按上游映射：坏包 → OpusInvalidPacket 0x10A6F、包头长度超出输入 / 输出缓冲不足 → InvalidLength 0x66F；
-                //   空包：包内样本数报 OPUS_BAD_ARG，上游 DecodeInterleaved 只在样本数成功时往下走、否则落到末尾回成功，consumed 0 / samples 0）
+                // 错误码映射：SDK 的 DecodeOpusInterleavedWithHardware 只把服务结果 0x226F（模块 111、描述 17）转成 OpusResult 4（坏包）交给游戏，
+                //   其余服务结果 AbortImpl；所以 libopus 解码失败统一回 OpusInvalidPacket（0x226F），不能再回 0x66F / 0x1046F。
+                //   包头长度超出输入 / 输出缓冲不足（SDK 调用服务前自己已核过，这里仍保留）→ InvalidLength 0x66F；
+                //   空包：包内样本数报 OPUS_BAD_ARG，上游 DecodeInterleaved 只在样本数成功时往下走、否则落到末尾回成功，consumed 0 / samples 0
                 if (c.Cmd == 8 || c.Cmd == 9)
                 {
                     // 坏包：TOC 0xFB（配置 31、码 3）、帧数字节 0x41（1 帧、带填充）、填充长度 0xFF（254 + 下一字节）却已到包尾——
@@ -288,7 +290,7 @@ namespace S2A.Services.Tests
                     uint r2 = Call(dec, OpusDecodeMsg(c.Cmd, inBuf, packets[0], packets[0].Length + 1, outBuf, outBytes, false)).Result;
                     uint r3 = Call(dec, OpusDecodeMsg(c.Cmd, inBuf, packets[0], packets[0].Length, outBuf, outBytes - 2, false)).Result;
                     Reply r4 = Call(dec, OpusDecodeMsg(c.Cmd, inBuf, Array.Empty<byte>(), 0, outBuf, outBytes, false));
-                    Check($"hwopus {c.Name} 错误码（坏包 / 包头超长 / 输出不足 / 空包）", "0x10A6F / 0x66F / 0x66F / 0x0 consumed 0 samples 0",
+                    Check($"hwopus {c.Name} 错误码（坏包 / 包头超长 / 输出不足 / 空包）", "0x226F / 0x66F / 0x66F / 0x0 consumed 0 samples 0",
                         $"0x{r1:X} / 0x{r2:X} / 0x{r3:X} / 0x{r4.Result:X} consumed {*(int*)r4.Data} samples {*(int*)(r4.Data + 4)}");
                 }
 

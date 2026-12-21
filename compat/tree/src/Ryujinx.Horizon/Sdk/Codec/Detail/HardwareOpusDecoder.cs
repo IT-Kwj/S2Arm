@@ -20,7 +20,6 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
 
         // libopus 错误码（opus_defines.h）
         private const int OpusBadArg = -1;
-        private const int OpusBufferTooSmall = -2;
         private const int OpusInvalidPacket = -4;
 
         [LibraryImport(Lib)] private static partial nint s2a_opus_open(int rate, int channels, int streams, int coupled, byte* mapping, int* err);
@@ -325,8 +324,8 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
             return result;
         }
 
-        // S2Arm：libopus 判坏包时游戏多半直接 abort（0x10A6F / 2111-0133，#3237 开局约 1 秒退出），诊断里只剩结果码。
-        //   每局前 3 次把解码器参数和包头 + 前 16 字节原样写进日志，下一份诊断能直接看出是哪种包、哪里不对。
+        // S2Arm：libopus 判坏包时回给游戏的码要走 SDK 认的 0x226F（OpusResult 4），回 0x10A6F 会让 SDK 在
+        //   DecodeOpusInterleavedWithHardware 里直接 AbortImpl（#3237 开局约 1 秒退出）。每局前 3 次把解码器参数和包头 + 前 16 字节写进日志。
         private static int s_invalidNoted;
 
         private void NoteInvalidPacket(ReadOnlySpan<byte> input, int outputSize)
@@ -367,7 +366,7 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
             return Result.Success;
         }
 
-        // S2Arm：解码失败回给游戏的结果多半让游戏当场中止（D-RF77 / D-4NKD：0100A00019DE0000 1.0.141667 开局 2111-0133），
+        // S2Arm：解码失败回给游戏的结果多半让游戏当场中止（SDK 只认 0x226F，其余 AbortImpl；#3237 开局 2111-0133），
         //   手边没有那一版、复现不了时只能靠玩家诊断里这一行：包长、TOC 字节、前 32 字节、解码器参数。每进程只记前 4 次
         private static int s_badPacketLogs;
 
@@ -436,27 +435,12 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
 
                 int decoded = decoder.Decode(opusData, outPcmData, numSamples);
 
-                // 错误码对应同上游（Concentus 抛 OpusException 时的分支）
+                // 解码失败一律回 SDK 唯一认的 0x226F（OpusResult 4）；回别的结果 SDK 在 DecodeOpusInterleavedWithHardware 里直接 AbortImpl
                 if (decoded < 0)
                 {
-                    LogBadPacket(decoder, decoded switch
-                    {
-                        OpusBadArg => CodecResult.OpusBadArg,
-                        OpusInvalidPacket => CodecResult.OpusInvalidPacket,
-                        _ => CodecResult.InvalidLength,
-                    }, opusData, streamSize, decoded, "这个结果");
-                }
+                    LogBadPacket(decoder, CodecResult.OpusInvalidPacket, opusData, streamSize, decoded, "这个结果");
 
-                switch (decoded)
-                {
-                    case OpusBufferTooSmall:
-                        return CodecResult.InvalidLength;
-                    case OpusBadArg:
-                        return CodecResult.OpusBadArg;
-                    case OpusInvalidPacket:
-                        return CodecResult.OpusInvalidPacket;
-                    case < 0:
-                        return CodecResult.InvalidLength;
+                    return CodecResult.OpusInvalidPacket;
                 }
 
                 outSamples = decoded;
