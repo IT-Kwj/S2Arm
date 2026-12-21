@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -95,9 +96,43 @@ int nvn_plat_flag(const char *name, int fallback) {
 }
 #include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 #include "vk_die.h"
+// 竞争窗口放大器（负对照用，缺省关；门禁不设）：两个时间点都在「哪条线程先跑到」的分叉处。
+//   S2A_BUF_PRE_JITTER_MS=N：前台、后台每打一条 buf_pre 日志都随机停 0..N 毫秒，把两边先后打散
+//   S2A_BUF_PRE_FSYNC_MS=N：后台线程对真盘文件 fsync（清单落盘，close 时也落）先停 N 毫秒，模拟门禁机磁盘忙；
+//     tmpfs 上不停（内核对 tmpfs 的 fsync 本来就是空操作）
+//   S2A_BUF_PRE_FORE_STALL_MS=N：前台每次建镜像前停 N 毫秒（不持任何锁），让后台先跑到
+static unsigned jitter_ms, fsync_ms, fore_stall_ms;
+static _Atomic uint64_t jitter_state;
+static void env_amplifier(void) {
+    const char *j = getenv("S2A_BUF_PRE_JITTER_MS"), *f = getenv("S2A_BUF_PRE_FSYNC_MS"), *seed = getenv("S2A_BUF_PRE_JITTER_SEED");
+    jitter_ms = j ? (unsigned)atoi(j) : 0;
+    fsync_ms = f ? (unsigned)atoi(f) : 0;
+    fore_stall_ms = getenv("S2A_BUF_PRE_FORE_STALL_MS") ? (unsigned)atoi(getenv("S2A_BUF_PRE_FORE_STALL_MS")) : 0;
+    atomic_store(&jitter_state, seed ? strtoull(seed, NULL, 10) : (uint64_t)getpid());
+    if (jitter_ms || fsync_ms || fore_stall_ms) fprintf(stderr, "buf_pre amplifier: jitter<=%ums fsync=%ums fore=%ums seed=%llu\n", jitter_ms, fsync_ms, fore_stall_ms,
+                                       (unsigned long long)atomic_load(&jitter_state));
+}
+static void sleep_ms(unsigned ms) {
+    const struct timespec d = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
+    nanosleep(&d, NULL);
+}
+static void jitter(void) {
+    if (!jitter_ms) return;
+    uint64_t x = atomic_fetch_add(&jitter_state, 0x9e3779b97f4a7c15ull) + 0x9e3779b97f4a7c15ull;   // splitmix64
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    sleep_ms((unsigned)((x ^ (x >> 31)) % (jitter_ms + 1)));
+}
+int __real_fsync(int);
+int __wrap_fsync(int fd) {
+    struct statfs fs;
+    if (!is_foreground && fsync_ms && !(fstatfs(fd, &fs) == 0 && fs.f_type == 0x01021994 /* TMPFS_MAGIC */)) sleep_ms(fsync_ms);
+    return __real_fsync(fd);
+}
 void nvn_plat_log(int level, const char *category, const char *line) {
     s2a_test_logf("[%s] %s\n", category, line);
     if (strcmp(category, "buf_pre")) return;
+    jitter();
     if (!strncmp(line, "manifest published", 18)) atomic_fetch_add(&published, 1);
     if (!strncmp(line, "worker-ready ", 13)) atomic_fetch_add(&ready, 1);
     if (!strncmp(line, "worker-begin ", 13) && strstr(line, " bytes=10485760 "))
@@ -216,6 +251,7 @@ static void add_pool(const void *mem, uint64_t size, uint32_t flags) {
 static nvn_gpu_buf create_mirror(const void *mem, uint64_t size, int used) {
     nvn_gpu_buf b = NULL;
     uint64_t proof = 0;
+    if (fore_stall_ms) sleep_ms(fore_stall_ms);
     if (nvn_vk_buf_pre_mirror_create) {
         GPU(nvn_vk_buf_pre_mirror_create(mem, size, &proof, &b, &err));
         if (used) nvn_vk_buf_pre_used(mem, proof);
@@ -406,9 +442,18 @@ static const void *scout_address(size_t i) {
     return (const void *)(uintptr_t)(0x100000000ull + i * 1024 * MIB);
 }
 
+// 清单目录放 tmpfs（有 /dev/shm 就用）：清单落盘走 nvk_atomic_write 两次 fsync，门禁机磁盘忙时一次能卡几秒，
+//   「等发布」10 秒、close 5 秒就会被磁盘拖红（12-19 0ad6e1973 断言 273 close 超时；放大器 fsync 6 秒稳定红在「等发布」）。
+//   本测试测的是预建的所有权 / 清单 / 预算，不测磁盘落盘耗时；tmpfs 上 fsync 是空操作，判定不再随磁盘忙闲变
+static void temp_dir(char *out, size_t n, const char *tag) {
+    const char *root = access("/dev/shm", W_OK) == 0 ? "/dev/shm" : "/tmp";
+    REQUIRE(snprintf(out, n, "%s/s2a-buf-pre-%sXXXXXX", root, tag) < (int)n);
+    REQUIRE(mkdtemp(out));
+}
+
 static void scout_shape(struct s2a_vk_device *dev) {
-    char dir[] = "/tmp/s2a-buf-pre-scout-XXXXXX";
-    REQUIRE(mkdtemp(dir));
+    char dir[64];
+    temp_dir(dir, sizeof dir, "scout-");
     char path[256];
     snprintf(path, sizeof path, "%s/buf_pre.tsv", dir);
     atomic_store(&available, 4 * 1024 * MIB);
@@ -493,6 +538,7 @@ int main(int argc, char **argv) {
     REQUIRE(argc == 2 || argc == 4);
     dq = atoi(argv[1]);
     is_foreground = 1;
+    env_amplifier();
     struct s2a_vk_device dev;
     char why[240];
     REQUIRE(!s2a_vk_device_create(&dev, why, sizeof why));
@@ -505,8 +551,8 @@ int main(int argc, char **argv) {
         printf("buf_pre DQ=%d resumed after process exit: worker=1 foreground=0 readback=match\n", dq);
         return 0;
     }
-    char dir[] = "/tmp/s2a-buf-pre-XXXXXX";
-    REQUIRE(mkdtemp(dir));
+    char dir[64];
+    temp_dir(dir, sizeof dir, "");
     char path[256];
     snprintf(path, sizeof path, "%s/buf_pre.tsv", dir);
     const void *pool = (const void *)(uintptr_t)0x10000000;
@@ -525,8 +571,10 @@ int main(int argc, char **argv) {
     nvn_gpu_buf off_buffer = create_mirror(pool, LARGE, 1);
     nvn_gpu_buf_release(off_buffer, NULL, NULL);
     close_backend();
-    REQUIRE(atomic_load(&async_allocs) == 0 && atomic_load(&sync_allocs) == 1);
+    // 先核「没读清单、没发布」再核分配数：close 已等后台线程退出，读清单是它起来后第一件事，读数此时已定；
+    //   分配数要看后台建镜像和前台谁先到（关了开关却照读清单时两种先后都可能），先核它红在哪条就随先后变（12-20 另一平台的门禁上 disabled-still-loads 就红在分配数那条）
     REQUIRE(atomic_load(&manifest_reads) == prior_reads && atomic_load(&published) == prior_publications);
+    REQUIRE(atomic_load(&async_allocs) == 0 && atomic_load(&sync_allocs) == 1);
     REQUIRE(!access(path, F_OK));
     enabled = 1;
     negative_input(&dev, dir, pool, 0x22);
