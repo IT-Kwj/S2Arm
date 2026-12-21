@@ -350,22 +350,87 @@ static size_t canon_key_find(const uint8_t vs[8], const uint8_t fs[8], size_t n)
 //   表还没装好（清单预热没做完）时来的信号先按原键存着，装表时按到达顺序压栈。
 //   每份的状态：0 没建、1 在建、2 建完；探针按它报「已建 / 在建 / 还没建」，不再按序号和进度比（顺序不再是键序）。
 static pthread_mutex_t g_hint_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t (*g_hint_raw)[2][8];
-static uint64_t *g_hint_raw_ms;
-static size_t g_hint_raw_n, g_hint_raw_cap;
+enum hint_phase { HINT_COLLECT, HINT_INSTALLED, HINT_CLOSED };
+static _Atomic enum hint_phase g_hint_phase = HINT_COLLECT;
+// 提示只影响选序。装表前最多存 4096 个有向键对（含两个方向），保留首次到达时刻。
+// 槽号加一，0 为空。满载时索引占用率至多 1/2，溢出不触发无表编译。
+enum { HINT_LIMIT = 4096 };
+static struct hint_buffer {
+    struct { uint8_t pair[2][8]; uint64_t ms; } entries[HINT_LIMIT];
+    uint16_t index[2 * HINT_LIMIT];
+} *g_hint_raw;
+static size_t g_hint_raw_n;
 static uint32_t *g_hint_stack;
 static size_t g_hint_top, g_hint_head;   // 已压几份；先进先出读到第几份
 static _Atomic uint64_t *g_canon_hint_ms;   // 每份首次收到程序创建信号的时刻（单调钟毫秒）；0 = 没收到
 static _Atomic uint8_t *g_canon_state;
+static void hint_clear_locked(void) {
+    free(g_hint_raw);
+    g_hint_raw = NULL;
+    g_hint_raw_n = 0;
+}
+void nvk_gfx_hints_open(void) {
+    pthread_mutex_lock(&g_hint_mu);
+    if (!g_canon_keys) atomic_store_explicit(&g_hint_phase, HINT_COLLECT, memory_order_release);
+    pthread_mutex_unlock(&g_hint_mu);
+}
+void nvk_gfx_hints_close(void) {
+    pthread_mutex_lock(&g_hint_mu);
+    atomic_store_explicit(&g_hint_phase, HINT_CLOSED, memory_order_release);
+    hint_clear_locked();
+    pthread_mutex_unlock(&g_hint_mu);
+}
+void nvk_gfx_hints_release(void) {
+    // 预热线程在池退出后调用。慢管线读数仍可并发查询，和这里在同一把锁下访问表。
+    pthread_mutex_lock(&g_hint_mu);
+    atomic_store_explicit(&g_hint_phase, HINT_CLOSED, memory_order_release);
+    hint_clear_locked();
+    atomic_store(&g_canon_nkeys, 0);
+    atomic_store(&g_canon_next, 0);
+    free(g_canon_keys); g_canon_keys = NULL;
+    free(g_hint_stack); g_hint_stack = NULL;
+    free(g_canon_hint_ms); g_canon_hint_ms = NULL;
+    free(g_canon_state); g_canon_state = NULL;
+    g_hint_top = g_hint_head = 0;
+    pthread_mutex_unlock(&g_hint_mu);
+}
+static void hint_collect_locked(const uint8_t a[8], const uint8_t b[8], uint64_t ms) {
+    if (g_hint_raw_n == HINT_LIMIT) return;
+    if (!g_hint_raw) {
+        g_hint_raw = calloc(1, sizeof *g_hint_raw);
+        if (!g_hint_raw) return;
+    }
+    uint32_t h = 2166136261u;
+    for (unsigned i = 0; i < 8; i++) h = (h ^ a[i]) * 16777619u;
+    for (unsigned i = 0; i < 8; i++) h = (h ^ b[i]) * 16777619u;
+    for (;;) {
+        uint16_t *slot = &g_hint_raw->index[h++ % (2 * HINT_LIMIT)];
+        if (!*slot) {
+            const size_t at = g_hint_raw_n++;
+            memcpy(g_hint_raw->entries[at].pair[0], a, 8);
+            memcpy(g_hint_raw->entries[at].pair[1], b, 8);
+            g_hint_raw->entries[at].ms = ms;
+            *slot = (uint16_t)(at + 1);
+            return;
+        }
+        const uint8_t (*pair)[8] = g_hint_raw->entries[*slot - 1].pair;
+        if (!memcmp(pair[0], a, 8) && !memcmp(pair[1], b, 8)) return;
+    }
+}
 static void canon_hint_push_locked(size_t index, uint64_t ms) {
     uint64_t none = 0;
     if (atomic_compare_exchange_strong_explicit(&g_canon_hint_ms[index], &none, ms, memory_order_relaxed, memory_order_relaxed))
         g_hint_stack[g_hint_top++] = (uint32_t)index;   // 每份最多压一次，栈容量 = 表份数，不会溢出
 }
 void nvk_gfx_canon_hint(const uint8_t (*keys)[8], int n) {
+    if (n < 2 || atomic_load_explicit(&g_hint_phase, memory_order_acquire) == HINT_CLOSED) return;
     static const uint8_t zero[8];
     const uint64_t ms = now_ns() / 1000000u + 1;   // 单调钟毫秒 + 1：0 留给「没收到」
     pthread_mutex_lock(&g_hint_mu);
+    if (atomic_load_explicit(&g_hint_phase, memory_order_relaxed) == HINT_CLOSED) {
+        pthread_mutex_unlock(&g_hint_mu);
+        return;
+    }
     const size_t nk = atomic_load_explicit(&g_canon_nkeys, memory_order_relaxed);
     for (int i = 0; i < n; ++i) {
         if (!memcmp(keys[i], zero, 8)) continue;
@@ -376,18 +441,7 @@ void nvk_gfx_canon_hint(const uint8_t (*keys)[8], int n) {
                 if (index < nk) canon_hint_push_locked(index, ms);
                 continue;
             }
-            if (g_hint_raw_n == g_hint_raw_cap) {
-                const size_t cap = g_hint_raw_cap ? 2 * g_hint_raw_cap : 1024;
-                uint8_t (*raw)[2][8] = realloc(g_hint_raw, cap * sizeof *raw);
-                if (raw) g_hint_raw = raw;
-                uint64_t *raw_ms = raw ? realloc(g_hint_raw_ms, cap * sizeof *raw_ms) : NULL;
-                if (raw_ms) g_hint_raw_ms = raw_ms;
-                if (!raw || !raw_ms) continue;   // 分配失败只丢这条提速信号
-                g_hint_raw_cap = cap;
-            }
-            memcpy(g_hint_raw[g_hint_raw_n][0], keys[i], 8);
-            memcpy(g_hint_raw[g_hint_raw_n][1], keys[j], 8);
-            g_hint_raw_ms[g_hint_raw_n++] = ms;
+            hint_collect_locked(keys[i], keys[j], ms);
         }
     }
     pthread_mutex_unlock(&g_hint_mu);
@@ -402,19 +456,22 @@ static int canon_install_keys(const struct nvk_gfx_warm_plan *p) {
     if (!keys || !hint_ms || !state || !stack) { free(keys); free(hint_ms); free(state); free(stack); return 0; }
     for (size_t i = 0; i < p->count; ++i) memcpy(keys[i], p->pairs[i].key, sizeof keys[i]);
     pthread_mutex_lock(&g_hint_mu);
+    if (atomic_load(&g_hint_phase) != HINT_COLLECT) {
+        pthread_mutex_unlock(&g_hint_mu);
+        free(keys); free(hint_ms); free(state); free(stack);
+        return 0;
+    }
     g_canon_keys = keys;
     g_canon_hint_ms = hint_ms;
     g_canon_state = state;
     g_hint_stack = stack;
     for (size_t r = 0; r < g_hint_raw_n; ++r) {
-        const size_t index = canon_key_find(g_hint_raw[r][0], g_hint_raw[r][1], p->count);
-        if (index < p->count) canon_hint_push_locked(index, g_hint_raw_ms[r]);
+        const uint8_t (*pair)[8] = g_hint_raw->entries[r].pair;
+        const size_t index = canon_key_find(pair[0], pair[1], p->count);
+        if (index < p->count) canon_hint_push_locked(index, g_hint_raw->entries[r].ms);
     }
-    free(g_hint_raw);
-    free(g_hint_raw_ms);
-    g_hint_raw = NULL;
-    g_hint_raw_ms = NULL;
-    g_hint_raw_n = g_hint_raw_cap = 0;
+    hint_clear_locked();
+    atomic_store_explicit(&g_hint_phase, HINT_INSTALLED, memory_order_release);
     atomic_store_explicit(&g_canon_nkeys, p->count, memory_order_release);
     pthread_mutex_unlock(&g_hint_mu);
     return 1;
@@ -469,17 +526,19 @@ static size_t canon_pick(struct nvk_gfx_warm_plan *p, size_t index, int *hinted,
 // 返回 1 = 在表里（*index 表里第几份、*built 预热已建几份、*state 0 没建 / 1 在建 / 2 建完、*hint_age_ms 程序创建信号到现在多少毫秒，没收到为 -1）；
 //   0 = 不在；-1 = 本局没有规范预热表
 int nvk_gfx_canon_pair_where(const uint8_t vs[8], const uint8_t fs[8], size_t *index, size_t *built, int *state, int64_t *hint_age_ms) {
+    pthread_mutex_lock(&g_hint_mu);
     const size_t n = atomic_load_explicit(&g_canon_nkeys, memory_order_acquire);
     *built = atomic_load_explicit(&g_canon_next, memory_order_relaxed);
     *state = 0;
     *hint_age_ms = -1;
-    if (!n) return -1;
+    if (!n) { pthread_mutex_unlock(&g_hint_mu); return -1; }
     const size_t at = canon_key_find(vs, fs, n);
-    if (at == n) return 0;
+    if (at == n) { pthread_mutex_unlock(&g_hint_mu); return 0; }
     *index = at;
     *state = atomic_load_explicit(&g_canon_state[at], memory_order_relaxed);
     if (*state == 3) *state = 0;   // 让开排队的大配方：还没建
     const uint64_t ms = atomic_load_explicit(&g_canon_hint_ms[at], memory_order_relaxed);
+    pthread_mutex_unlock(&g_hint_mu);
     if (ms) *hint_age_ms = (int64_t)(now_ns() / 1000000u + 1 - ms);
     return 1;
 }
@@ -589,10 +648,10 @@ static void canon_cost_note(struct nvk_gfx_warm_plan *p, size_t index, uint64_t 
 
 int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user) {
     *out = NULL;
-    if (!nvn_plat_flag("nvk_libpack_gfx_warm", 1) || nvn_plat_flag("no_libpack", 0) || shader_enter()) return 0;
+    if (!nvn_plat_flag("nvk_libpack_gfx_warm", 1) || nvn_plat_flag("no_libpack", 0) || shader_enter()) { nvk_gfx_hints_close(); return 0; }
     const char *root = getenv("S2A_SHADER_REVISION_ROOT");
     struct nvk_gfx_warm_plan *p = calloc(1, sizeof *p);
-    if (!p) { shader_leave(); return 0; }
+    if (!p) { nvk_gfx_hints_close(); shader_leave(); return 0; }
     p->start = now_ns();
     p->stopping = stopping;
     p->user = user;
@@ -658,10 +717,12 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     canon_cost_load(p);
     p->keys_owner = canon_install_keys(p);
     if (p->keys_owner) canon_order_build(p);
+    else if (!atomic_load(&g_canon_nkeys)) nvk_gfx_hints_close();
     *out = p;
     shader_leave();
     return (int)p->count;
 skip:
+    if (!atomic_load(&g_canon_nkeys)) nvk_gfx_hints_close();
     free(late_data);
     if (pairs_fd >= 0) close(pairs_fd);
     if (manifest_fd >= 0) close(manifest_fd);

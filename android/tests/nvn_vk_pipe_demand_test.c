@@ -409,6 +409,51 @@ static void check_urgent_workers(void) {
         pthread_mutex_unlock(&g_mu);
         CHECK(ok_order, "urgent-promote: promoted N2 runs ahead of N1");
     }
+    {   // 3) kick_peek：跳过同步 try_cached、进普通队（不插队到急活之前），并支持后续 kick_urgent 原地升档
+        nvn_gpu_pipe_desc dB = {0}, dN1 = {0}, dP2 = {0};
+        dB.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x63; dB.prim = 300;
+        dN1.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x63; dN1.prim = 301;
+        dP2.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x63; dP2.prim = 302;
+        uint8_t idB[32], idN1[32], idP2[32];
+        set_ident(idB, 0xC1); set_ident(idN1, 0xC2); set_ident(idP2, 0xC3);
+        uint64_t ups0 = nvn_vk_pipe_demand_urgent_ups();
+        pthread_mutex_lock(&g_mu);
+        g_has_inst = 0; g_fail_next = 0; g_gate_hold = 1; g_gate_prim = -1; g_gate_entered = 0; g_order_n = 0;
+        g_try_cached_enable = 1; g_try_cached_pipe = (nvn_gpu_pipe)(uintptr_t)0xDEAD;
+        int tc0 = g_try_cached_calls;
+        pthread_mutex_unlock(&g_mu);
+        CHECK(nvn_vk_pipe_demand_kick(&dB, idB, &cached) == NVK_DEMAND_PENDING || cached != NULL, "kick-peek: kick blocker");
+        // blocker may hit try_cached when g_try_cached_enable=1; disable try_cached for blocker so it occupies worker, then re-enable for kick_peek
+        pthread_mutex_lock(&g_mu); g_try_cached_enable = 0; g_try_cached_pipe = NULL; pthread_mutex_unlock(&g_mu);
+        nvn_gpu_pipe_desc dB2 = {0}; dB2.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x63; dB2.prim = 305;
+        uint8_t idB2[32]; set_ident(idB2, 0xC5);
+        CHECK(nvn_vk_pipe_demand_kick(&dB2, idB2, &cached) == NVK_DEMAND_PENDING, "kick-peek: kick real blocker");
+        CHECK(wait_gate_entered(HANG_MS), "kick-peek: real blocker occupies worker");
+        CHECK(nvn_vk_pipe_demand_kick(&dN1, idN1, &cached) == NVK_DEMAND_PENDING, "kick-peek: kick N1 into normal queue");
+        pthread_mutex_lock(&g_mu);
+        g_try_cached_enable = 1; g_try_cached_pipe = (nvn_gpu_pipe)(uintptr_t)0xDEAD;
+        tc0 = g_try_cached_calls;
+        pthread_mutex_unlock(&g_mu);
+        int fresh = -1;
+        CHECK(nvn_vk_pipe_demand_kick_peek(&dP2, idP2, &cached, &fresh) == NVK_DEMAND_PENDING && fresh == 1 && !cached,
+              "kick-peek: bypasses try_cached and enters normal queue with fresh=1");
+        pthread_mutex_lock(&g_mu);
+        int tc1 = g_try_cached_calls;
+        g_try_cached_enable = 0; g_try_cached_pipe = NULL;
+        pthread_mutex_unlock(&g_mu);
+        CHECK(tc1 == tc0, "kick-peek: zero try_cached invocations on submit thread");
+        fresh = -1;
+        CHECK(nvn_vk_pipe_demand_kick_urgent(&dP2, idP2, &cached, &fresh) == NVK_DEMAND_PENDING && fresh == 0,
+              "kick-peek: kick_urgent promotes queued peek item in place (fresh=0)");
+        CHECK(nvn_vk_pipe_demand_urgent_ups() == ups0 + 1, "kick-peek: urgent_ups increments on promotion");
+        gate_release();
+        CHECK(nvn_vk_pipe_demand_wait(&dP2, idP2, 2000, &out, why, sizeof why) == 0 && out != NULL, "kick-peek: P2 builds");
+        CHECK(nvn_vk_pipe_demand_wait(&dN1, idN1, 2000, &out, why, sizeof why) == 0 && out != NULL, "kick-peek: N1 builds");
+        pthread_mutex_lock(&g_mu);
+        int ok_order = g_order_n == 3 && g_order[0] == 305 && g_order[1] == 302 && g_order[2] == 301;
+        pthread_mutex_unlock(&g_mu);
+        CHECK(ok_order, "kick-peek: promoted P2 runs ahead of N1");
+    }
     // 4) 多 worker 并发（workers=3）：3 条配方同时进 nvn_gpu_pipe_get
     {
         nvn_vk_pipe_demand_stop();

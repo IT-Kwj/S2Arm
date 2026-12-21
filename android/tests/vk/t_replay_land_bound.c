@@ -22,6 +22,14 @@ uint64_t nvn_vk_dbg_dvb(int which);   // 建脏页变体：0/1 前台 / 后台�
 int nvn_gpu_vk_test_dirty_builds(void);
 void nvn_gpu_vk_test_dirty_state(nvn_gpu_pipe, int);
 void nvn_gpu_cpipe_prepare_dirty(nvn_gpu_pipe);
+void nvn_gpu_vk_test_dirty_prepare_gate(void (*gate)(int));
+static int prepare_entries;
+// 在已准入、还未访问变体时同步触发关闭，避免依赖线程调度或驱动编译耗时。
+static void close_during_prepare(int active_calls) {
+  REQUIRE(active_calls > 0);
+  REQUIRE(++prepare_entries == 1);
+  REQUIRE(nvn_gpu_close(100000000, &err).code == NVN_GPU_E_TIMEOUT);
+}
 #ifdef S2A_LAND_READBACK_TEST
 void nvn_gpu_vk_test_land_gate(VkResult (*gate)(uint64_t));
 void nvn_gpu_vk_test_land_invalidate(int on);
@@ -228,10 +236,24 @@ static void run_arm(const char* shaders, const char* arm) {
     rp_S.ssbo[5][1].size = 256 * 1024;
   }
   const int builds0 = nvn_gpu_vk_test_dirty_builds();
-  if (prepared || building) {
+  const int closing = !strcmp(arm, "dirty-close");
+  if (prepared || building || closing) {
     nvn_gpu_stage_desc cs = {.sh = prog.sh[0]};
     nvn_gpu_pipe cp = NULL;
     GPU(nvn_gpu_cpipe_get(&cs, NVN_GPU_PIPE_SYNC, &cp, &err));
+    if (closing) {
+      nvn_gpu_vk_test_dirty_prepare_gate(close_during_prepare);
+      nvn_gpu_cpipe_prepare_dirty(cp);
+      REQUIRE(prepare_entries == 1 && nvn_gpu_vk_test_dirty_builds() == builds0 + 1);
+      nvn_gpu_cpipe_prepare_dirty(cp);  // close 已封入口，不得再进
+      REQUIRE(prepare_entries == 1);
+      nvn_gpu_vk_test_dirty_prepare_gate(NULL);
+      nvn_gpu_shader_release(prog.sh[0]);
+      GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+      REQUIRE(!s2a_vk_device_destroy(&dev, 1));
+      puts("dirty-close: admitted build retained, late prepare rejected, retry closed");
+      return;
+    }
     if (prepared) nvn_gpu_cpipe_prepare_dirty(cp);
     else nvn_gpu_vk_test_dirty_state(cp, 1);
     REQUIRE(nvn_gpu_vk_test_dirty_builds() - builds0 == prepared);

@@ -444,10 +444,76 @@ static void inflight_done_locked(const uint8_t identity[32]) {
     f->used = 0;
     pthread_cond_broadcast(&g_progs_cv);
 }
+enum { PEEK_FETCH_Q = 1024, PEEK_SUB_MAX = 128, PEEK_NOTIFY_Q = 1024 };
+struct peek_sub { uint8_t used; uint8_t identity[32]; uint64_t epoch; void (*done)(void *, const struct rp_prog *); void *ctx; };
+struct peek_queued_ent { uint8_t identity[32]; uint64_t epoch; };
+static struct peek_sub g_peek_subs[PEEK_SUB_MAX];               // 受 g_progs_mu 保护：同程序多 PSO 订阅者
+static struct peek_queued_ent g_pf_queued[PEEK_FETCH_Q];        // 受 g_progs_mu 保护：已入 g_pf_q 待取的图形程序身份
+// 同一把 g_progs_mu。只走已占用的槽，队空时只看 16 个字；环绕、撤销和换代均允许留洞。
+_Static_assert(PEEK_FETCH_Q % 64 == 0, "whole occupancy words");
+static uint64_t g_pf_used[PEEK_FETCH_Q / 64];
+static int pf_queued_find_locked(const uint8_t identity[32], uint64_t epoch) {
+    for (int w = 0; w < PEEK_FETCH_Q / 64; w++) {
+        for (uint64_t bits = g_pf_used[w]; bits; bits &= bits - 1) {
+            const int i = w * 64 + __builtin_ctzll(bits);
+            if (g_pf_queued[i].epoch == epoch && !memcmp(g_pf_queued[i].identity, identity, 32)) return i;
+        }
+    }
+    return -1;
+}
+static int pf_queued_add_locked(const uint8_t identity[32], uint64_t epoch) {
+    for (int w = 0; w < PEEK_FETCH_Q / 64; w++) {
+        const uint64_t avail = ~g_pf_used[w];
+        if (!avail) continue;
+        const int bit = __builtin_ctzll(avail), i = w * 64 + bit;
+        g_pf_used[w] |= UINT64_C(1) << bit;
+        memcpy(g_pf_queued[i].identity, identity, 32); g_pf_queued[i].epoch = epoch;
+        return i;
+    }
+    return -1;
+}
+static void pf_queued_drop_locked(int i, const uint8_t identity[32], uint64_t epoch) {
+    if (i >= 0 && i < PEEK_FETCH_Q && g_pf_queued[i].epoch == epoch && !memcmp(g_pf_queued[i].identity, identity, 32))
+        g_pf_used[i / 64] &= ~(UINT64_C(1) << (i % 64));
+}
+static int peek_sub_add_locked(const uint8_t identity[32], uint64_t epoch, void (*done)(void *, const struct rp_prog *), void *ctx) {
+    for (int i = 0; i < PEEK_SUB_MAX; i++) {
+        if (g_peek_subs[i].used) continue;
+        g_peek_subs[i].used = 1; memcpy(g_peek_subs[i].identity, identity, 32);
+        g_peek_subs[i].epoch = epoch; g_peek_subs[i].done = done; g_peek_subs[i].ctx = ctx;
+        return 0;
+    }
+    return -1;
+}
+static int peek_subs_detach_locked(const uint8_t identity[32], struct peek_sub *out, int cap) {
+    int n = 0;
+    for (int i = 0; i < PEEK_SUB_MAX; i++) {
+        if (!g_peek_subs[i].used || memcmp(g_peek_subs[i].identity, identity, 32)) continue;
+        if (n < cap) out[n++] = g_peek_subs[i];
+        g_peek_subs[i].used = 0;
+    }
+    return n;
+}
+static int peek_subs_detach_all_locked(struct peek_sub *out, int cap) {
+    int n = 0;
+    for (int i = 0; i < PEEK_SUB_MAX; i++) {
+        if (!g_peek_subs[i].used) continue;
+        if (n < cap) out[n++] = g_peek_subs[i];
+        g_peek_subs[i].used = 0;
+    }
+    return n;
+}
+static void peek_subs_dispatch(const struct peek_sub *subs, int n, int ok, uint64_t cur_epoch);
+void rp_peek_on_shader_miss(void) __attribute__((weak));   // rp_peek.inc：前台现编前提前触发推演；隔离宿主用例不链它
+
 static void inflight_abort(const uint8_t identity[32]) {
+    struct peek_sub detached[PEEK_SUB_MAX]; int n_det = 0; uint64_t ep = 0;
     pthread_mutex_lock(&g_progs_mu);
     inflight_done_locked(identity);
+    ep = g_progs_epoch;
+    if (pf_queued_find_locked(identity, ep) < 0) n_det = peek_subs_detach_locked(identity, detached, PEEK_SUB_MAX);
     pthread_mutex_unlock(&g_progs_mu);
+    if (n_det) peek_subs_dispatch(detached, n_det, 0, ep);
 }
 // 绑定核对拒收（lib_bad）的出库程序被现编版顶替后，旧 entry 从身份表摘除但对象不立刻释放：
 // 预热后台可能还借用它（rp_prog* 在借用方手里）。登记到这里，收尾按借用判据统一回收；表满宁可泄漏不 UAF。
@@ -529,10 +595,11 @@ static int progs_publish(const uint8_t identity[32], struct entry *e, const stru
     const int from_warm = warm_rec != NULL;
     if (existing) *existing = NULL;
     if (failed) *failed = 0;
+    struct peek_sub detached[PEEK_SUB_MAX]; int n_det = 0; int sub_ok = 0; uint64_t pub_epoch = 0;
     pthread_mutex_lock(&g_progs_mu);
     struct entry *have = progs_get_locked(identity);
     int rc;
-    if (have && !have->prog.lib_bad) { if (existing) *existing = have; if (failed) *failed = have->failed; inflight_done_locked(identity); rc = 0; }
+    if (have && !have->prog.lib_bad) { if (existing) *existing = have; if (failed) *failed = have->failed; sub_ok = !have->failed; inflight_done_locked(identity); rc = 0; }
     else if (shader_stopped() || epoch != g_progs_epoch || (from_warm && g_warm_quiesced)) {
         // 发布被拒（停局 / 换代 / 预热已静默）：认领必须在这里结束——否则在途表里留一条永不完成的记录，
         // 之后同身份的 draw 会在 await_inflight 上一直等到停局，预热静默检查也会一直报「有在途」。
@@ -541,6 +608,7 @@ static int progs_publish(const uint8_t identity[32], struct entry *e, const stru
     } else {
         e->warm = from_warm;
         if (failed) *failed = e->failed;
+        sub_ok = !e->failed;
         if (!e->failed) {
             warm_rep_locked(e, identity);
             if (warm_rec && warm_rec->stage_mask != 32u && atomic_load_explicit(&g_prog_warm_fast, memory_order_relaxed))
@@ -556,7 +624,10 @@ static int progs_publish(const uint8_t identity[32], struct entry *e, const stru
         inflight_done_locked(identity);
         rc = 1;
     }
+    pub_epoch = g_progs_epoch;
+    if (rc >= 0 || pf_queued_find_locked(identity, pub_epoch) < 0) n_det = peek_subs_detach_locked(identity, detached, PEEK_SUB_MAX);
     pthread_mutex_unlock(&g_progs_mu);
+    if (n_det) peek_subs_dispatch(detached, n_det, sub_ok, pub_epoch);
     return rc;
 }
 // 结果合并的比对键（#1355）。除「结果摘要 + 负载长度」外，挂在程序对象上、**由身份推出来而不是由负载字节读出来**的东西都在这里比对，不一致就不合并：
@@ -3461,6 +3532,7 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
     }
     if (!bytes && mode == WR_BG_LIB) return NULL;   // 推演取库（peek_fetch_one）：只取库，不现编
     if (!bytes) {
+        if (mode == WR_FG && rp_peek_on_shader_miss) rp_peek_on_shader_miss();   // 前台即将现编：先往后推演，让后台并行编后续程序与管线
         if (mode == WR_FG) lp_gate_probe(s);   // 只读读数：被状态闸挡下的程序，库里其实有没有（nvk_gate_probe=1 才探）
         // 现场编译只读取已捕获的请求，回到原 owner 处理事实学习和结果发布。
         static _Thread_local struct s2a_compile_request_input in;   // 每线程一份（提交线程 + 推演取库线程各自现编）
@@ -5115,6 +5187,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         }
         if (!bytes && !lpe && t_cs_refl) { nvk_compute_request_release(&rq); return -1; }   // 只要反射：在手的来源里没有，不现编
         if (!bytes && !lpe) {
+            if (rp_peek_on_shader_miss) rp_peek_on_shader_miss();   // 计算前台即将现编：提前触发推演并行后续程序与管线
             struct s2a_compile_outcome oc; memset(&oc, 0, sizeof oc);
             const uint64_t tc0 = now_ns();
             enum live_status status = live_compile(rq.session, rq.generation, rq.json, rq.json_bytes, rq.identity, 32u, &oc, lf_reason, 0);
@@ -5233,8 +5306,20 @@ static int peek_stages(const struct rp_state *S, const struct rp_shader_req *q, 
 }
 static struct facts g_peek_f;                              // 提交线程独占（同 resolve_slow 那份）；推演另用一份，不覆盖回放正在用的
 static uint8_t g_peek_idbuf[S2A_INPUT_IDENTITY_MAX];
+// 提交线程最近一次 rp_shader_peek 返回 1（不在手）的身份缓存：紧接着的 rp_shader_peek_fetch 直接复用，省去重复 fill_facts + encode + sha256。
+static struct {
+    int valid;
+    const struct rp_state *S;
+    struct rp_shader_req q;
+    struct s2a_direct_compile_context pc;
+    uint32_t stages;
+    int nst;
+    struct s2a_input_identity id;
+    uint8_t sha[32];
+} g_peek_miss;
 static int shader_peek_graphics(const struct rp_state *S, const struct rp_shader_req *q, const struct rp_prog **out) {
     *out = NULL;
+    g_peek_miss.valid = 0;
     uint32_t stages; int nst; struct s2a_direct_compile_context pc;
     if (peek_stages(S, q, &pc, &stages, &nst)) return -1;
     uint64_t stage_keys[RP_PROG_STAGES];
@@ -5262,13 +5347,18 @@ static int shader_peek_graphics(const struct rp_state *S, const struct rp_shader
     const struct entry *e = progs_get_locked(sha);
     if (e && !e->failed && !e->prog.lib_bad) *out = &e->prog;
     pthread_mutex_unlock(&g_progs_mu);
-    if (e && !*out) return e->failed ? -1 : 1;
+    if (e && !*out) {
+        if (e->failed) return -1;
+        if (S != &rp_S) { g_peek_miss.valid = 1; g_peek_miss.S = S; g_peek_miss.q = *q; g_peek_miss.pc = pc; g_peek_miss.stages = stages; g_peek_miss.nst = nst; g_peek_miss.id = id; memcpy(g_peek_miss.sha, sha, 32); }
+        return 1;
+    }
     if (*out) return 0;
     const struct rp_prog *fa = nvn_hm_get(&g_fact_aliases, sha);
     if (fa && !fa->lib_bad) { *out = fa; return 0; }
     uint8_t fact_base[32];
     const int shape_ok = fact_cache_shape(&id);
     if (shape_ok && fact_cache_hash(&id, NULL, fact_base) && (fa = fact_cache_find(&id, fact_base, shape_ok)) && !fa->lib_bad) { *out = fa; return 0; }
+    if (S != &rp_S) { g_peek_miss.valid = 1; g_peek_miss.S = S; g_peek_miss.q = *q; g_peek_miss.pc = pc; g_peek_miss.stages = stages; g_peek_miss.nst = nst; g_peek_miss.id = id; memcpy(g_peek_miss.sha, sha, 32); }
     return 1;
 }
 int rp_shader_peek(const struct rp_state *S, const struct rp_shader_req *q, const struct rp_prog **out) {
@@ -5285,21 +5375,53 @@ int rp_shader_peek(const struct rp_state *S, const struct rp_shader_req *q, cons
 // 生命周期：认领走在途表的后台位（同预热：nvk_shader_warm_quiesce 等它归零；静默后认领失败，不再发布），建 / 发布期间登记「会话在工作」；
 //   回调时持程序借用。会话换代（g_progs_epoch 变了）后还排着的作业不取，直接回调 NULL。
 // 取库的线程安全同预热带（nvk_prog_warm_build → warm_work_run：库容器在 g_lp_mu 下、build 只建本条对象、发布在 g_progs_mu 下）。
-enum { PEEK_FETCH_Q = 64 };
-struct peek_fetch_job { struct work_snap *snap; struct nvk_prog_rec *crec; struct nvk_compute_request *crq; uint64_t epoch; void (*done)(void *, const struct rp_prog *); void *ctx; };   // snap：图形；crec：计算（rp_shader_peek_compute，带 c1 副本，一块 malloc）
+struct peek_fetch_job { struct work_snap *snap; struct nvk_prog_rec *crec; struct nvk_compute_request *crq; uint64_t epoch; int qslot; void (*done)(void *, const struct rp_prog *); void *ctx; };   // snap：图形；crec：计算（rp_shader_peek_compute，带 c1 副本，一块 malloc）
+struct peek_notify_job { uint8_t identity[32]; uint64_t epoch; int has_prog; void (*done)(void *, const struct rp_prog *); void *ctx; };
 static struct peek_fetch_job g_pf_q[PEEK_FETCH_Q]; static int g_pf_head, g_pf_n, g_pf_started;
+static struct peek_notify_job g_pf_nq[PEEK_NOTIFY_Q]; static int g_pf_nhead, g_pf_nn;
+// 两个队列只在 g_pf_mu 下改。回调只关心有无后续工作，不读取队列内容，也不计已经出队的任务。
+// 会话换代时排队的旧任务仍由取库线程出队并回调 NULL，不能提前清空待办数。
+static _Atomic int g_pf_pending;
+static void pf_pending_locked(void) {
+    atomic_store_explicit(&g_pf_pending, g_pf_n + g_pf_nn, memory_order_relaxed);
+}
+int rp_shader_peek_fetch_busy(void) {
+    return atomic_load_explicit(&g_pf_pending, memory_order_relaxed) != 0;
+}
 static int pf_push(struct peek_fetch_job j, _Atomic uint64_t *full);
+static int pf_notify_push(const uint8_t identity[32], uint64_t epoch, int has_prog, void (*done)(void *, const struct rp_prog *), void *ctx);
+static int peek_prog_borrow_epoch(const uint8_t identity[32], uint64_t epoch, const struct rp_prog **out);
 static const struct rp_prog *peek_compute_one(const struct nvk_prog_rec *rec, const struct nvk_compute_request *crq, uint64_t epoch);
 static pthread_mutex_t g_pf_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pf_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t g_pf_got, g_pf_miss, g_pf_full;
-static const struct rp_prog *peek_fetch_one(const struct work_snap *s, uint64_t epoch) {
+static const struct rp_prog *peek_fetch_one(const struct work_snap *s, uint64_t epoch, int qslot,
+                                            void (*done)(void *, const struct rp_prog *), void *ctx, int *handed_off) {
+    *handed_off = 0;
+    struct peek_sub detached[PEEK_SUB_MAX]; int n_det = 0; int det_ok = 0; uint64_t cur_ep = 0;
     pthread_mutex_lock(&g_progs_mu);
+    pf_queued_drop_locked(qslot, s->identity, epoch);
     struct entry *have = progs_get_locked(s->identity);
-    const int stale = epoch != g_progs_epoch;
-    int claim = stale || have || inflight_find_locked(s->identity) ? 0 : inflight_claim_locked(s->identity, 1);
+    cur_ep = g_progs_epoch;
+    const int stale = epoch != cur_ep;
+    const int inf = inflight_find_locked(s->identity) != NULL;
+    if (have) {
+        det_ok = !have->failed && !have->prog.lib_bad;
+        if (!inf && pf_queued_find_locked(s->identity, cur_ep) < 0) n_det = peek_subs_detach_locked(s->identity, detached, PEEK_SUB_MAX);
+        pthread_mutex_unlock(&g_progs_mu);
+        if (n_det) peek_subs_dispatch(detached, n_det, det_ok, cur_ep);
+        return det_ok ? &have->prog : NULL;   // 前面一条作业（或真回放）已经取到 / 建过
+    }
+    if (!stale && inf) {
+        if (!peek_sub_add_locked(s->identity, epoch, done, ctx)) *handed_off = 1;
+        pthread_mutex_unlock(&g_progs_mu);
+        return NULL;   // 已在途（真回放或另一线程正在编）：挂为订阅者，完成后再回调踢 PSO
+    }
+    int claim = stale ? 0 : inflight_claim_locked(s->identity, 1);
+    if (claim <= 0 && pf_queued_find_locked(s->identity, cur_ep) < 0)
+        n_det = peek_subs_detach_locked(s->identity, detached, PEEK_SUB_MAX);
     pthread_mutex_unlock(&g_progs_mu);
-    if (have) return have->failed || have->prog.lib_bad ? NULL : &have->prog;   // 前面一条作业（或真回放）已经取到 / 建过
-    if (claim <= 0) return NULL;   // 换代 / 在途（真回放正在自己取）/ 静默 / 表满
+    if (n_det) peek_subs_dispatch(detached, n_det, 0, cur_ep);
+    if (claim <= 0) return NULL;   // 换代 / 静默 / 表满
     if (shader_enter()) { inflight_abort(s->identity); return NULL; }
     struct entry *e = work_run(s, NVN_LF_CACHE_MISS, NULL, peek_live() ? WR_BG_LIVE : WR_BG_LIB);   // 库取不到就在本线程现编（nvk_peek_live=0：只取库）
     shader_leave();
@@ -5319,6 +5441,7 @@ static const struct rp_prog *peek_compute_one(const struct nvk_prog_rec *rec, co
     const int stale = epoch != g_progs_epoch;
     int claim = stale || have || inflight_find_locked(rec->identity) ? 0 : inflight_claim_locked(rec->identity, 1);
     pthread_mutex_unlock(&g_progs_mu);
+    if (stale) return NULL;
     if (have) return have->failed || have->prog.lib_bad ? NULL : &have->prog;
     if (claim <= 0) return NULL;
     if (shader_enter()) { inflight_abort(rec->identity); return NULL; }
@@ -5374,16 +5497,35 @@ static void *peek_fetch_main(void *arg) {
 #endif
     for (;;) {
         pthread_mutex_lock(&g_pf_mu);
-        while (!g_pf_n) pthread_cond_wait(&g_pf_cv, &g_pf_mu);
-        struct peek_fetch_job j = g_pf_q[g_pf_head]; g_pf_head = (g_pf_head + 1) % PEEK_FETCH_Q; g_pf_n--;
+        while (!g_pf_n && !g_pf_nn) pthread_cond_wait(&g_pf_cv, &g_pf_mu);
+        int is_notify = 0;
+        struct peek_notify_job nj = {0};
+        struct peek_fetch_job j = {0};
+        if (g_pf_nn) {
+            is_notify = 1;
+            nj = g_pf_nq[g_pf_nhead]; g_pf_nhead = (g_pf_nhead + 1) % PEEK_NOTIFY_Q; g_pf_nn--;
+        } else {
+            j = g_pf_q[g_pf_head]; g_pf_head = (g_pf_head + 1) % PEEK_FETCH_Q; g_pf_n--;
+        }
+        pf_pending_locked();
         pthread_mutex_unlock(&g_pf_mu);
-        const struct rp_prog *p = j.crec ? peek_compute_one(j.crec, j.crq, j.epoch) : peek_fetch_one(j.snap, j.epoch);
+        if (is_notify) {
+            const struct rp_prog *bp = NULL;
+            if (nj.has_prog && peek_prog_borrow_epoch(nj.identity, nj.epoch, &bp) != 1) bp = NULL;
+            atomic_fetch_add_explicit(bp ? &g_pf_got : &g_pf_miss, 1, memory_order_relaxed);
+            nj.done(nj.ctx, bp);
+            if (bp) rp_shader_prog_return(nj.identity);
+            continue;
+        }
+        int handed_off = 0;
+        const struct rp_prog *p = j.crec ? peek_compute_one(j.crec, j.crq, j.epoch) : peek_fetch_one(j.snap, j.epoch, j.qslot, j.done, j.ctx, &handed_off);
         uint8_t ident[32]; const struct rp_prog *bp = NULL;
-        if (p) { memcpy(ident, j.crec ? j.crec->identity : j.snap->identity, 32); if (rp_shader_prog_borrow(ident, &bp) != 1) bp = NULL; }
-        if (j.crec) atomic_fetch_add_explicit(bp ? &g_pfc_got : &g_pfc_miss, 1, memory_order_relaxed);
-        else atomic_fetch_add_explicit(bp ? &g_pf_got : &g_pf_miss, 1, memory_order_relaxed);
+        if (!handed_off && p) { memcpy(ident, j.crec ? j.crec->identity : j.snap->identity, 32); if (peek_prog_borrow_epoch(ident, j.epoch, &bp) != 1) bp = NULL; }
         snap_free(j.snap); free(j.crec);
         if (j.crq) { nvk_compute_request_release(j.crq); free(j.crq); }
+        if (handed_off) continue;
+        if (j.crec) atomic_fetch_add_explicit(bp ? &g_pfc_got : &g_pfc_miss, 1, memory_order_relaxed);
+        else atomic_fetch_add_explicit(bp ? &g_pf_got : &g_pf_miss, 1, memory_order_relaxed);
         j.done(j.ctx, bp);
         if (bp) rp_shader_prog_return(ident);
     }
@@ -5393,49 +5535,131 @@ int rp_shader_peek_fetch(const struct rp_state *S, const struct rp_shader_req *q
     if (!S || !q || !done || shader_enter()) return -1;
     uint32_t stages; int nst; struct s2a_direct_compile_context pc; int rc = -1;
     struct s2a_input_identity id; size_t idlen = 0; uint8_t sha[32]; struct work_snap *snap = NULL;
-    if (peek_stages(S, q, &pc, &stages, &nst) || peek_identity(S, q, &pc, stages, nst, &g_peek_f, &id, g_peek_idbuf, &idlen, sha)) goto out;
+    const int cache_hit = S != &rp_S && g_peek_miss.valid && g_peek_miss.S == S &&
+                          g_peek_miss.q.prim == q->prim && g_peek_miss.q.rt_count == q->rt_count &&
+                          !memcmp(g_peek_miss.q.rt_format, q->rt_format, sizeof q->rt_format);
+    g_peek_miss.valid = 0;
+    if (cache_hit) {
+        pc = g_peek_miss.pc; stages = g_peek_miss.stages; nst = g_peek_miss.nst; id = g_peek_miss.id;
+        memcpy(sha, g_peek_miss.sha, 32);
+    } else if (peek_stages(S, q, &pc, &stages, &nst) || peek_identity(S, q, &pc, stages, nst, &g_peek_f, &id, g_peek_idbuf, &idlen, sha)) {
+        goto out;
+    }
     pthread_mutex_lock(&g_progs_mu);
-    const int known = progs_get_locked(sha) || inflight_find_locked(sha);
+    const struct entry *have0 = progs_get_locked(sha);
     const uint64_t epoch = g_progs_epoch;
+    if (have0) {
+        const int ok = !have0->failed && !have0->prog.lib_bad;
+        pthread_mutex_unlock(&g_progs_mu);
+        if (ok && !pf_notify_push(sha, epoch, 1, done, ctx)) rc = 0;
+        goto out;
+    }
+    if (inflight_find_locked(sha) || pf_queued_find_locked(sha, epoch) >= 0) {
+        if (!peek_sub_add_locked(sha, epoch, done, ctx)) rc = 0;
+        else atomic_fetch_add_explicit(&g_pf_full, 1, memory_order_relaxed);
+        pthread_mutex_unlock(&g_progs_mu);
+        goto out;
+    }
     pthread_mutex_unlock(&g_progs_mu);
-    if (known) goto out;   // 已发布（推演那边没认出来的形状，如失败项 / 拒收项）或真回放正在取：不另取
     if (!(snap = snap_capture(&g_peek_f, &id, sha, &pc, stages, nst))) goto out;
     snap->epoch = epoch;
-    if (!pf_push((struct peek_fetch_job){snap, NULL, NULL, epoch, done, ctx}, &g_pf_full)) { snap = NULL; rc = 0; }
+    pthread_mutex_lock(&g_progs_mu);
+    if (epoch != g_progs_epoch) { pthread_mutex_unlock(&g_progs_mu); goto out; }
+    const struct entry *have1 = progs_get_locked(sha);
+    if (have1) {
+        const int ok = !have1->failed && !have1->prog.lib_bad;
+        pthread_mutex_unlock(&g_progs_mu);
+        if (ok && !pf_notify_push(sha, epoch, 1, done, ctx)) rc = 0;
+        goto out;
+    }
+    if (inflight_find_locked(sha) || pf_queued_find_locked(sha, epoch) >= 0) {
+        if (!peek_sub_add_locked(sha, epoch, done, ctx)) rc = 0;
+        else atomic_fetch_add_explicit(&g_pf_full, 1, memory_order_relaxed);
+        pthread_mutex_unlock(&g_progs_mu);
+        goto out;
+    }
+    const int qslot = pf_queued_add_locked(sha, epoch);
+    pthread_mutex_unlock(&g_progs_mu);
+    if (qslot < 0) { atomic_fetch_add_explicit(&g_pf_full, 1, memory_order_relaxed); goto out; }
+    if (!pf_push((struct peek_fetch_job){snap, NULL, NULL, epoch, qslot, done, ctx}, &g_pf_full)) { snap = NULL; rc = 0; }
+    else {
+        struct peek_sub detached[PEEK_SUB_MAX]; int n_det = 0; uint64_t cur_ep = 0;
+        pthread_mutex_lock(&g_progs_mu);
+        pf_queued_drop_locked(qslot, sha, epoch);
+        cur_ep = g_progs_epoch;
+        if (!inflight_find_locked(sha)) n_det = peek_subs_detach_locked(sha, detached, PEEK_SUB_MAX);
+        pthread_mutex_unlock(&g_progs_mu);
+        if (n_det) peek_subs_dispatch(detached, n_det, 0, cur_ep);
+    }
 out:
     snap_free(snap);
     shader_leave();
     return rc;
 }
+static int pf_ensure_started_locked(void) {
+    if (g_pf_started) return 0;
+    const unsigned want = peek_threads_want();
+    unsigned made = 0;
+    for (unsigned i = 0; i < want; i++) {
+        pthread_t t;
+        // 取到程序后 pk_fetch_done / pk_cs_done 在本线程建管线，驱动编译器递归可超安卓缺省栈：
+        // 12-20 vivo Adreno 830 首遇进 3D 场景 nvk-peek-fetch 栈溢出（libllvm-qgl.so 同帧递归 512 帧，SEGV_ACCERR）
+        if (nvk_driver_thread_create(&t, peek_fetch_main, NULL, 1)) break;
+        made++;
+    }
+    if (!made) return -1;
+    atomic_store_explicit(&g_pf_threads, made, memory_order_relaxed);
+    g_pf_started = 1;
+    return 0;
+}
 // 交给推演取库线程（第一次交时起线程）。0 = 交上；队满计 full
 static int pf_push(struct peek_fetch_job j, _Atomic uint64_t *full) {
     pthread_mutex_lock(&g_pf_mu);
-    if (!g_pf_started) {   // 条数 = 编译槽数（peek_threads_want）：库取不到时各自现编，一批首遇程序并行出
-        const unsigned want = peek_threads_want();
-        unsigned made = 0;
-        for (unsigned i = 0; i < want; i++) {
-            pthread_t t;
-            // 取到程序后 pk_fetch_done / pk_cs_done 在本线程建管线，驱动编译器递归可超安卓缺省栈：
-            // 12-20 vivo Adreno 830 首遇进 3D 场景 nvk-peek-fetch 栈溢出（libllvm-qgl.so 同帧递归 512 帧，SEGV_ACCERR）
-            if (nvk_driver_thread_create(&t, peek_fetch_main, NULL, 1)) break;
-            made++;
-        }
-        if (!made) { pthread_mutex_unlock(&g_pf_mu); return -1; }
-        atomic_store_explicit(&g_pf_threads, made, memory_order_relaxed); g_pf_started = 1;
-    }
+    if (pf_ensure_started_locked()) { pthread_mutex_unlock(&g_pf_mu); return -1; }
     if (g_pf_n == PEEK_FETCH_Q) { pthread_mutex_unlock(&g_pf_mu); atomic_fetch_add_explicit(full, 1, memory_order_relaxed); return -1; }
     g_pf_q[(g_pf_head + g_pf_n) % PEEK_FETCH_Q] = j;
     g_pf_n++;
+    pf_pending_locked();
     pthread_cond_signal(&g_pf_cv);
     pthread_mutex_unlock(&g_pf_mu);
     return 0;
+}
+static int pf_notify_push(const uint8_t identity[32], uint64_t epoch, int has_prog, void (*done)(void *, const struct rp_prog *), void *ctx) {
+    pthread_mutex_lock(&g_pf_mu);
+    if (pf_ensure_started_locked()) { pthread_mutex_unlock(&g_pf_mu); return -1; }
+    if (g_pf_nn == PEEK_NOTIFY_Q) { pthread_mutex_unlock(&g_pf_mu); return -1; }
+    struct peek_notify_job nj = {.epoch = epoch, .has_prog = has_prog, .done = done, .ctx = ctx};
+    memcpy(nj.identity, identity, 32);
+    g_pf_nq[(g_pf_nhead + g_pf_nn) % PEEK_NOTIFY_Q] = nj;
+    g_pf_nn++;
+    pf_pending_locked();
+    pthread_cond_signal(&g_pf_cv);
+    pthread_mutex_unlock(&g_pf_mu);
+    return 0;
+}
+static void peek_subs_dispatch(const struct peek_sub *subs, int n, int ok, uint64_t cur_epoch) {
+    int queued = 0;
+    for (int i = 0; i < n; i++) {
+        if (ok && subs[i].epoch == cur_epoch && !pf_notify_push(subs[i].identity, subs[i].epoch, 1, subs[i].done, subs[i].ctx)) {
+            queued++;
+            continue;
+        }
+        atomic_fetch_add_explicit(&g_pf_miss, 1, memory_order_relaxed);
+        subs[i].done(subs[i].ctx, NULL);
+    }
+    if (queued > 1) {
+        pthread_mutex_lock(&g_pf_mu);
+        pthread_cond_broadcast(&g_pf_cv);
+        pthread_mutex_unlock(&g_pf_mu);
+    }
 }
 // 推演（计算，rp_shader.h rp_shader_peek_compute）：状态 S 下这次派发会取到的计算程序，与 shader_resolve_compute 同一先后：快表 → 已发布 → 事实复用。
 //   全程只读（不采用、不记清单、不写快表、不学坐标、不打日志、不记读数）。在手的、不在手的都交推演取库线程（身份 + c1 副本）：
 //   不在手的那边按预热取法取库、取不到就地现编（nvk_peek_live，同图形）后发布，然后在那条线程上把程序借给 done（rp_peek.inc 在那里建计算管线）。
 //   0 = 交上；-1 = 没交（状态不全 / 请求建不出 / 已知失败 / 停局 / 队满）
 static struct cs_req_buf g_peek_crb;   // 提交线程独占（推演在回放线程上，与 resolve_compute_slow 的那份分开）
-int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx) {
+int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx,
+                           rp_cs_claim_fn claim) {
     if (!S || !done || !(S->skey_ok >> 5 & 1) || S->tex_pool_n <= 0 || shader_enter()) return -1;
     int rc = -1, have_rq = 0; struct nvk_prog_rec *rec = NULL;
     static struct nvk_compute_request rq;
@@ -5460,7 +5684,9 @@ int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, con
     const int failed = e && (e->failed || e->prog.lib_bad);
     const uint64_t epoch = g_progs_epoch;
     pthread_mutex_unlock(&g_progs_mu);
-    if (failed) goto out;
+    // 快表先按 compute_input_sig 过滤，未命中才构造规范请求。C1 由控制段和代码切出，
+    // 这两段的完整摘要与各自长度都进了请求身份。别名按实际借用的身份判重。
+    if (failed || (claim && !claim(ctx, ident))) goto out;
     if (!(rec = calloc(1, sizeof *rec + c1n))) goto out;
     memcpy(rec->identity, ident, 32); rec->stage_mask = 32u; memcpy(rec->keys[0], S->skey[5], 8);
     if (c1n) { memcpy(rec + 1, c1, c1n); (void)rec_c1_put(rec, 0, (const uint8_t *)(rec + 1), c1n); }
@@ -5468,7 +5694,7 @@ int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, con
     rec->texture_array_length = (uint32_t)S->tex_pool_n; rec->sampler_array_length = (uint32_t)S->samp_pool_n;
     struct nvk_compute_request *crq = NULL;   // 程序不在手：请求（源快照钉 + 请求原文）整份交给后台，库里取不到就在那边现编（nvk_peek_live，同图形）
     if (have_rq && !e && peek_live() && (crq = malloc(sizeof *crq))) { memcpy(crq, &rq, sizeof rq); memset(&rq, 0, sizeof rq); have_rq = 0; }
-    if (!pf_push((struct peek_fetch_job){NULL, rec, crq, epoch, done, ctx}, &g_pfc_full)) { rec = NULL; crq = NULL; rc = 0; }
+    if (!pf_push((struct peek_fetch_job){NULL, rec, crq, epoch, -1, done, ctx}, &g_pfc_full)) { rec = NULL; crq = NULL; rc = 0; }
     if (crq) { nvk_compute_request_release(crq); free(crq); }
 out:
     if (have_rq) nvk_compute_request_release(&rq);
@@ -5605,9 +5831,14 @@ void rp_shader_reset(void) {
     free(g_res_tab.slots); nvn_hm_init(&g_res_tab, 32);   // 结果表只借用 entry，随上面的释放一起清
     atomic_store_explicit(&g_res_ready, 0, memory_order_release);
     memset(g_inflight, 0, sizeof g_inflight);
+    memset(g_pf_used, 0, sizeof g_pf_used);
+    struct peek_sub reset_subs[PEEK_SUB_MAX];
+    const int n_reset_subs = peek_subs_detach_all_locked(reset_subs, PEEK_SUB_MAX);
     g_inflight_n = g_inflight_bg = 0;
     g_warm_quiesced = 0;   // 下一局重新允许（open 也会清）
     pthread_mutex_unlock(&g_progs_mu);
+    for (int i = 0; i < n_reset_subs; i++) reset_subs[i].done(reset_subs[i].ctx, NULL);
+    g_peek_miss.valid = 0;
     lp_prepared_reset();
     g_profile.ok = 0;
     // 快路的表随会话释放：里面存的是 rp_prog*，跨会话留着就是悬空指针。计算程序的快路也存在这张表里
@@ -5664,6 +5895,32 @@ int rp_shader_prog_by_identity(const uint8_t identity[32], const struct rp_prog 
 //   1 = 借到（*out 有效，跨线程只读；必须配一次 rp_shader_prog_return 同一个身份）
 //   0 = 这个身份还没发布（含解析失败项：失败项不是可用程序，口径同 rp_shader_prog_by_identity）
 //  -1 = 会话已停 / 参数错 / 借用表满（表满如实失败并计数，绝不静默降级成裸指针）
+static int peek_prog_borrow_epoch(const uint8_t identity[32], uint64_t epoch, const struct rp_prog **out) {
+    if (out) *out = NULL;
+    if (!identity || !out) return -1;
+    pthread_mutex_lock(&g_progs_mu);
+    if (shader_stopped() || epoch != g_progs_epoch) { pthread_mutex_unlock(&g_progs_mu); return 0; }
+    struct entry *e = progs_get_locked(identity);
+    if (!e || e->failed || e->prog.lib_bad) { pthread_mutex_unlock(&g_progs_mu); return 0; }
+    struct borrow_ent *slot = NULL;
+    for (unsigned i = 0; i < BORROW_SLOTS && !slot; i++)
+        if (g_borrow[i].n && !memcmp(g_borrow[i].identity, identity, 32)) slot = &g_borrow[i];
+    if (!slot) for (unsigned i = 0; i < BORROW_SLOTS; i++)
+        if (!g_borrow[i].n) { memset(&g_borrow[i], 0, sizeof g_borrow[i]); memcpy(g_borrow[i].identity, identity, 32); slot = &g_borrow[i]; break; }
+    if (!slot) {
+        g_borrow_rejected++;
+        int said = g_borrow_full_said; g_borrow_full_said = 1;
+        pthread_mutex_unlock(&g_progs_mu);
+        if (!said) nvn_plat_log(NVN_PLAT_LOG_RED, "shader", "【红】程序借用表满（256 格）：这次不交给调用方裸指针，按取不到处理（读数里记「拒绝」）");
+        return -1;
+    }
+    slot->n++;
+    g_borrowed++;
+    if (g_borrowed > g_borrow_peak) g_borrow_peak = g_borrowed;
+    *out = &e->prog;
+    pthread_mutex_unlock(&g_progs_mu);
+    return 1;
+}
 int rp_shader_prog_borrow(const uint8_t identity[32], const struct rp_prog **out) {
     if (out) *out = NULL;
     if (!identity || !out) {

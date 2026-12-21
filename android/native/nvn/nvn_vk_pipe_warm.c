@@ -33,6 +33,8 @@
 const char *nvk_session_cache_dir(void) __attribute__((weak));
 // 后端协作（backend_vulkan.c）。宿主单测不链后端：缺了就跳过打标 / 计数，其余照做。
 void nvn_gpu_pipe_warm_scope(int on) __attribute__((weak));
+// 与首遇推演共用后端认领。只链接清单的宿主单测不带 Vulkan 后端。
+void nvn_gpu_cpipe_prepare_dirty(nvn_gpu_pipe p) __attribute__((weak));
 uint64_t nvn_gpu_pipe_warm_hits(void) __attribute__((weak));
 uint64_t nvn_gpu_pipe_warm_created(void) __attribute__((weak));
 uint64_t nvn_gpu_pipe_warm_tag(nvn_gpu_pipe p) __attribute__((weak));
@@ -871,6 +873,8 @@ int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
         nvn_gpu_pipe pipe = NULL; nvn_gpu_err err = {0};
         if (nvn_gpu_pipe_warm_scope) nvn_gpu_pipe_warm_scope(1);
         nvn_gpu_rc r = nvn_gpu_cpipe_get(&cs, NVN_GPU_PIPE_SYNC, &pipe, &err);
+        // 借用和预热归因一直保持到变体准备结束。变体不可用时基础管线仍可整段回写。
+        if (nvn_gpu_ok(r) && pipe && nvn_gpu_cpipe_prepare_dirty) nvn_gpu_cpipe_prepare_dirty(pipe);
         if (nvn_gpu_pipe_warm_scope) nvn_gpu_pipe_warm_scope(0);
         if (!nvn_gpu_ok(r) || !pipe) {
             __atomic_fetch_add(&g.st.failed, 1, __ATOMIC_RELAXED);

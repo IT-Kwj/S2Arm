@@ -140,6 +140,12 @@ int s2a_program_cache_probe(const char *dir, const uint8_t identity[32], uint8_t
     if (len) *len = 0;
     return 1;   // 没有文件（返回值口径见 program_cache.h）
 }
+// 异步落盘：这个夹具没有缓存目录，不写盘、按「已交出」回 0。#3371 起推演取库线程取到后会走到这条（原先 --gc-sections 剪掉），
+//   不给替身时 host_link 会为它补链整份 program_cache.c，和上面三个替身重复定义（门禁 b27b6e602b284a35 链接红）
+int s2a_program_cache_store_async(const char *dir, const uint8_t identity[32], const uint8_t *bytes, size_t len) {
+    (void)dir; (void)identity; (void)bytes; (void)len;
+    return 0;
+}
 int s2a_offline_library_fetch(const char *revision_root, const struct s2a_offline_request *request,
                               struct s2a_offline_program *out, char *why, size_t why_size) {
     (void)revision_root; (void)request; (void)why; (void)why_size;
