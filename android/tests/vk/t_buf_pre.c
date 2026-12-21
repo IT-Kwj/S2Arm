@@ -442,9 +442,18 @@ static const void *scout_address(size_t i) {
     return (const void *)(uintptr_t)(0x100000000ull + i * 1024 * MIB);
 }
 
+// 清单目录放 tmpfs（有 /dev/shm 就用）：清单落盘走 nvk_atomic_write 两次 fsync，门禁机磁盘忙时一次能卡几秒，
+//   「等发布」10 秒、close 5 秒就会被磁盘拖红（12-19 0ad6e1973 断言 273 close 超时；放大器 fsync 6 秒稳定红在「等发布」）。
+//   本测试测的是预建的所有权 / 清单 / 预算，不测磁盘落盘耗时；tmpfs 上 fsync 是空操作，判定不再随磁盘忙闲变
+static void temp_dir(char *out, size_t n, const char *tag) {
+    const char *root = access("/dev/shm", W_OK) == 0 ? "/dev/shm" : "/tmp";
+    REQUIRE(snprintf(out, n, "%s/s2a-buf-pre-%sXXXXXX", root, tag) < (int)n);
+    REQUIRE(mkdtemp(out));
+}
+
 static void scout_shape(struct s2a_vk_device *dev) {
-    char dir[] = "/tmp/s2a-buf-pre-scout-XXXXXX";
-    REQUIRE(mkdtemp(dir));
+    char dir[64];
+    temp_dir(dir, sizeof dir, "scout-");
     char path[256];
     snprintf(path, sizeof path, "%s/buf_pre.tsv", dir);
     atomic_store(&available, 4 * 1024 * MIB);
@@ -542,8 +551,8 @@ int main(int argc, char **argv) {
         printf("buf_pre DQ=%d resumed after process exit: worker=1 foreground=0 readback=match\n", dq);
         return 0;
     }
-    char dir[] = "/tmp/s2a-buf-pre-XXXXXX";
-    REQUIRE(mkdtemp(dir));
+    char dir[64];
+    temp_dir(dir, sizeof dir, "");
     char path[256];
     snprintf(path, sizeof path, "%s/buf_pre.tsv", dir);
     const void *pool = (const void *)(uintptr_t)0x10000000;
@@ -562,8 +571,10 @@ int main(int argc, char **argv) {
     nvn_gpu_buf off_buffer = create_mirror(pool, LARGE, 1);
     nvn_gpu_buf_release(off_buffer, NULL, NULL);
     close_backend();
-    REQUIRE(atomic_load(&async_allocs) == 0 && atomic_load(&sync_allocs) == 1);
+    // 先核「没读清单、没发布」再核分配数：close 已等后台线程退出，读清单是它起来后第一件事，读数此时已定；
+    //   分配数要看后台建镜像和前台谁先到（关了开关却照读清单时两种先后都可能），先核它红在哪条就随先后变（12-20 另一平台的门禁上 disabled-still-loads 就红在分配数那条）
     REQUIRE(atomic_load(&manifest_reads) == prior_reads && atomic_load(&published) == prior_publications);
+    REQUIRE(atomic_load(&async_allocs) == 0 && atomic_load(&sync_allocs) == 1);
     REQUIRE(!access(path, F_OK));
     enabled = 1;
     negative_input(&dev, dir, pool, 0x22);

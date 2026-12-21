@@ -42,7 +42,8 @@ run_t() { timeout 300 "$@"; local rc=$?; [ $rc = 124 ] && echo "buf_pre: 进程 
 for dq in ${S2A_BUF_PRE_DQ:-0 1}; do
     log="$out/dq$dq.log"
     if run_t "$out/test" "$dq" >"$log" 2>&1; then
-        cache=$(mktemp -d "$out/cache.XXXXXXXX")
+        shm=$out; [ -w /dev/shm ] && shm=/dev/shm   # 清单目录放 tmpfs：落盘的 fsync 不随门禁机磁盘忙闲（t_buf_pre.c temp_dir 同理）
+        cache=$(mktemp -d "$shm/s2a-buf-pre-cache.XXXXXXXX")
         if run_t "$out/test" "$dq" persist "$cache" >>"$log" 2>&1; then
             run_t "$out/test" "$dq" resume "$cache" >>"$log" 2>&1 || failed=1
         else
