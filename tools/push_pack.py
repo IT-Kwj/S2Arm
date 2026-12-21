@@ -161,6 +161,16 @@ class DeveloperModeOff(Fail):
 DEV_MODE_OFF = re.compile(r"Developer\s*Mode\s*(?:is\s*)?(?:disabled|not enabled)|CoreDeviceError error 10005")
 
 
+class DeviceImageMissing(Fail):
+    """#3365：devicectl 原话「Failed to find image for variant: DeveloperDiskImage」——Xcode 比手机系统旧（或组件还没装好），
+    电脑这边没有这台设备需要的开发者组件，资源包传不进去；不是数据线 / 锁屏问题。装机作业按码 xcode_device_image_missing 收尾。"""
+    code = "xcode_device_image_missing"
+
+
+DEVICE_IMAGE_MISSING = re.compile(r"Failed to find image for variant:\s*DeveloperDiskImage", re.I)
+DEVICE_IMAGE_MSG = "Xcode 比设备系统旧：电脑上的 Xcode 找不到这台手机 / 平板系统版本需要的开发组件。"
+
+
 class LowSpace(Fail):
     """推之前估算手机空间不够（估算值偏小：AFC 报的空闲不含 iOS 随时能清掉的空间，「设置 → 储存空间」里的「可用」含它）：
     认得出的风险让玩家确认——调用方报 device_space_low，界面「仍然继续」带 acceptLowSpace 重来就照推，真写满了才停"""
@@ -454,6 +464,8 @@ class Devicectl:
         if rc and DEV_MODE_OFF.search(out or ""):
             dev = "Apple TV" if tv(self.env) else "iPhone"
             raise DeveloperModeOff(f"{dev} 没开开发者模式，资源包推不进去：在 {dev} 上打开「设置 → 隐私与安全性 → 开发者模式」，按提示重启，解锁后再点一次")
+        if rc and DEVICE_IMAGE_MISSING.search(out or ""):
+            raise DeviceImageMissing(DEVICE_IMAGE_MSG)
         if rc:
             # devicectl 的原话只写进工作目录的 cp.log，诊断包不带它：玩家报「devicectl 退出码 1」时查不到真原因（D-CB3B：Apple TV 三款都推不进）。末几行打进作业日志
             said = [l.strip() for l in (out or "").splitlines() if l.strip()][-3:]
@@ -1159,6 +1171,10 @@ def probe(dev, work, sleep=None):
         return (getattr(dev, "dp", None) or dev).put(str(src), rel)
     except Fail as e:
         second = e
+    # 带明确错误码的（手机没开开发者模式 / Xcode 比手机系统旧 / 机上目录写不进 / 空间写满）：不是锁屏或数据线，原码原话交给装机作业
+    for e in (first, second):
+        if getattr(e, "code", None) in ("developer_mode_required", "xcode_device_image_missing", "ios_install_dir_unwritable", "ios_install_no_space"):
+            raise e
     why = str(second).splitlines()[-1][:200] if str(second) else type(second).__name__
     if locked or (locked is None and any(k in str(first) + str(second) for k in LOCKED_SIGNS)):   # 锁着、或判不了时按报错原文认
         raise DeviceLocked(LOCKED_MSG) from second
