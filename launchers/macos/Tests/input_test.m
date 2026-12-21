@@ -95,9 +95,10 @@ static void test_cheat_shortcut(void) {
     expect(cheat_panel == opened, "repeat and key up leave the panel open");
     expect(![delegate routeCheatKey:down] && !cheat_panel, "second Option-Z closes the panel");
 }
-// 用真实 AppKit 开关与轮询视图；合成服务回写用于验证界面不会用勾选状态冒充生效。
-static BOOL wait_cheat_ui(BOOL (^ready)(void)) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2];
+// 跑 runloop 直到条件成立：判的是条件，30 秒只是兜底（原先 2 秒，负载高的门禁机上 runloop 一轮就可能被拖过去，到点没成立就误报红）。
+//   用真实 AppKit 开关与轮询视图；合成服务回写用于验证界面不会用勾选状态冒充生效。
+static BOOL run_until(BOOL (^ready)(void)) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:30];
     while (!ready() && deadline.timeIntervalSinceNow > 0)
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     return ready();
@@ -134,22 +135,22 @@ static void test_cheat_files(void) {
     expect(table.selectedRow == 1 && [switchAt(1).title isEqual:@"Guest register"] && switchAt(1).enabled,
            "library entry matches the first 16 build ID digits regardless of case or suffix");
     [panel toggleSelection];
-    expect(wait_cheat_ui(^BOOL{ return [enabled() isEqual:[activeKey stringByAppendingString:@"\n"]]; }), "game toggle writes the shared enabled.txt");
+    expect(run_until(^BOOL{ return [enabled() isEqual:[activeKey stringByAppendingString:@"\n"]]; }), "game toggle writes the shared enabled.txt");
     NSTextField *(^statusAt)(NSInteger) = ^NSTextField *(NSInteger row) {
         return (NSTextField *)[table viewAtColumn:1 row:row makeIfNecessary:YES];
     };
     expect([statusAt(1).stringValue isEqual:@"Waiting to take effect…"], "checked without engine acknowledgement stays pending");
     expect(write(@"status.txt", [activeKey stringByAppendingString:@"\t生效中\n"]), "simulate engine acknowledgement");
-    expect(wait_cheat_ui(^BOOL{ return [statusAt(1).stringValue isEqual:@"Active"]; }), "UI shows real status after the engine file changes");
+    expect(run_until(^BOOL{ return [statusAt(1).stringValue isEqual:@"Active"]; }), "UI shows real status after the engine file changes");
     // 启动器保留本条并另开一条；窗口一直开着，界面必须读到新的第二个开关。
     expect(write(@"enabled.txt", [NSString stringWithFormat:@"%@\n%@\n", activeKey, otherKey]), "simulate launcher adding another entry");
-    expect(wait_cheat_ui(^BOOL{
+    expect(run_until(^BOOL{
         return switchAt(2).state == NSControlStateValueOn;
     }), "open game panel reflects launcher changes");
     [panel toggleSelection];
-    expect(wait_cheat_ui(^BOOL{ return [enabled() isEqual:[otherKey stringByAppendingString:@"\n"]]; }), "disabling one item preserves launcher selection");
+    expect(run_until(^BOOL{ return [enabled() isEqual:[otherKey stringByAppendingString:@"\n"]]; }), "disabling one item preserves launcher selection");
     expect(write(@"status.txt", [activeKey stringByAppendingString:@"\t关\n"]), "simulate engine off acknowledgement");
-    expect(wait_cheat_ui(^BOOL{ return [statusAt(1).stringValue isEqual:@"Off"]; }), "off acknowledgement is rendered");
+    expect(run_until(^BOOL{ return [statusAt(1).stringValue isEqual:@"Off"]; }), "off acknowledgement is rendered");
     [table selectRowIndexes:[NSIndexSet indexSetWithIndex:4] byExtendingSelection:NO];
     [panel toggleSelection];
     expect([switchAt(4).title isEqual:@"Wrong version"] && !switchAt(4).enabled &&
@@ -610,11 +611,13 @@ static void test_fullscreen_esc(void) {
     reset_input(); fake_fullscreen = YES; fake_toggles = 0;
     physical_keys[53] = YES; [view keyDown:capture_key_event(NSEventTypeKeyDown, 53, NO)];
     expect(s2a_vpad_read(sticks) == (1u << 10) && fake_toggles == 0, "mapped Esc short press sends PLUS and stays full screen");
-    run_loop_for(0.4); physical_keys[53] = NO; [view keyUp:capture_key_event(NSEventTypeKeyUp, 53, NO)];
-    run_loop_for(0.9);
+    // 1 秒定时器只在 runloop 里触发：按下与松开之间不跑 runloop，松开时它必然还没触发（短按与墙钟无关，负载再高也一样）
+    physical_keys[53] = NO; [view keyUp:capture_key_event(NSEventTypeKeyUp, 53, NO)];
+    run_loop_for(1.2);
     expect(fake_toggles == 0 && fake_fullscreen && s2a_vpad_read(sticks) == 0, "released before 1 s: no full-screen change");
     physical_keys[53] = YES; [view keyDown:capture_key_event(NSEventTypeKeyDown, 53, NO)];
-    run_loop_for(1.2);
+    run_until(^BOOL{ return fake_toggles > 0; });   // 等它触发（判条件，不按 1.2 秒到点判）
+    run_loop_for(0.1);   // 已触发：再跑一轮确认只切一次
     expect(fake_toggles == 1 && !fake_fullscreen && s2a_vpad_read(sticks) == 0, "mapped Esc held 1 s leaves full screen once and releases PLUS");
     physical_keys[53] = NO; [view keyUp:capture_key_event(NSEventTypeKeyUp, 53, NO)];
     window_fullscreen = window_fullscreen_now; fullscreen_toggle = window_fullscreen_toggle;
@@ -1341,15 +1344,15 @@ static void test_pad_fast_path(void) {
     [pad1.extendedGamepad.buttonB setValue:1];
     read_ex(&snap); uint64_t seq1 = snap.notification_seq;
     dispatch_async(pad1.handlerQueue, ^{ pad1.extendedGamepad.valueChangedHandler(pad1.extendedGamepad, pad1.extendedGamepad.buttonB); });
-    run_loop_for(0.05);   // 改前排主队列：跑 runloop 才执行（红）；改后排专用队列：早执行完
+    int32_t ps[4];
+    run_until(^BOOL{ int32_t p[4]; return s2a_vpad_read_pad(1, p) == 2; });   // 等派发块执行完（判条件；原先固定等 0.05 秒，负载下块还没跑就判）
     read_ex(&snap);
     expect(snap.buttons == 0, "player 2 events do not leak into the player 1 snapshot");
-    int32_t ps[4];
     expect(s2a_vpad_read_pad(1, ps) == 2, "player 2 slot atomics carry the pad B bit");
     expect(snap.notification_seq != seq1, "player 2 event wakes the HID pump");
     [pad1.extendedGamepad.buttonB setValue:0];
     dispatch_async(pad1.handlerQueue, ^{ pad1.extendedGamepad.valueChangedHandler(pad1.extendedGamepad, pad1.extendedGamepad.buttonB); });
-    run_loop_for(0.05);
+    run_until(^BOOL{ int32_t p[4]; return s2a_vpad_read_pad(1, p) == 0; });   // 松开落地再往下（不按 0.05 秒到点算）
 
     // ⑤ 失焦静音：快速路径发零
     focused = NO; input_mute_refresh(); sample_input(); slot_fake_pad(0, pad0);
