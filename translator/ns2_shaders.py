@@ -59,11 +59,11 @@ def compute_facts(ctl):
     return struct.unpack_from('<3I', ctl, 0x58), struct.unpack_from('<I', ctl, 0x64)[0]
 
 
-def glslc_shaders(d, label):
-    """The version-0x00220015 GLSLC outputs in d → [(where, stage, control section, code area)]; outputs that do not hold together are skipped (the magic is only 4 bytes)"""
+def glslc_shaders(d, label, at=None):
+    """The version-0x00220015 GLSLC outputs in d → [(where, stage, control section, code area)]; outputs that do not hold together are skipped (the magic is only 4 bytes).
+    at = the magic's offsets in d when the caller already has them (shader_split.at: a big mapped file's are noted in its one pass, so this does not scan the whole mapping again, #3323)"""
     out = []
-    for m in re.finditer(re.escape(GLSLC_MAGIC), d):
-        h = m.start()
+    for h in (at if at is not None else [m.start() for m in re.finditer(re.escape(GLSLC_MAGIC), d)]):
         if h + 0xa8 > len(d) or struct.unpack_from('<I', d, h + 8)[0] != GLSLC_VERSION: continue
         size, nsec = struct.unpack_from('<I', d, h + 0x5c)[0], struct.unpack_from('<I', d, h + 0x64)[0]
         if not (0xa8 < size <= len(d) - h and 0 < nsec <= 16 and 0xa8 + 0x98 * nsec <= size): continue

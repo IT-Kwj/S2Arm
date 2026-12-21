@@ -83,6 +83,19 @@ with tempfile.TemporaryDirectory(prefix="s2a-ss1p-") as d:
     ck("⑤ 再取位置：0 次 find（不再扫）", 0, len(calls))
     ck("⑤ bytes 的 at() 同 re.finditer", want5, {x: ss.at(bytes(q), x) for x in ss._where_needles()})
     wm.close(); wc.close()
+    # ⑥ 整条 scan_file 走一遍大文件（#3323 12-21：GLSLC 头只是 4 字节标记，十几 GB 的文件里碰巧出现几乎必然；scan_blob 没找到着色器时
+    #   scan_plain 转去 glslc_shaders，第 1 代按 at() 取 one_pass 记下的位置，第 2 代 ns2.glslc_shaders 却直接 re.finditer，对整份映射再扫一遍、不报进度，
+    #   Mac 上同版本大游戏 16.8 GB 扫完后 180 秒没进展，取栈停在 ns2_shaders glslc_shaders）：对映射做 re.finditer 一次都不许有
+    real_finditer, whole = re.finditer, []
+    def spy(pat, string, *a, **k):
+        if isinstance(string, ss.onepass.OnePass): whole.append(pat)
+        return real_finditer(pat, string, *a, **k)
+    big_old = ss.BIG; ss.BIG = ss.CHUNK
+    re.finditer = spy
+    try: r6 = ss.scan_file((str(g), "where.bin"))
+    finally: re.finditer = real_finditer; ss.BIG = big_old
+    ck("⑥ scan_file 读大文件：对整份映射 re.finditer 0 次", [], whole)
+    ck("⑥ 构造里没有成形的着色器：0 支", 0, len(r6[1]))
 
     # ④ 常驻有上限、与文件大小无关（#3323：13.6 GB CPK 两个工作进程各 12 GB 常驻、换页 19.6 GB）：
     #   256 MB 文件、块 8 MB，map_big 映射还开着时扫完一遍，本进程常驻涨幅 < 4 块（经映射扫时涨 ≈ 整份 256 MB）
