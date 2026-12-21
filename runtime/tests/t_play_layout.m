@@ -9,6 +9,14 @@ static int bad, checks;
 static BOOL rect(CGRect a, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     return fabs(a.origin.x-x)<.001 && fabs(a.origin.y-y)<.001 && fabs(a.size.width-w)<.001 && fabs(a.size.height-h)<.001;
 }
+// 测试方向开关逐次写偏好的记录：每写一次当场记下「写成什么 / 读偏好读成什么」，判先后顺序，不按墙钟去取某一刻的值
+@interface OrientRec : NSObject { @public NSMutableArray<NSString *> *seen; NSUserDefaults *d; } @end
+@implementation OrientRec
+- (void)observeValueForKeyPath:(NSString *)k ofObject:(id)o change:(NSDictionary *)c context:(void *)x {
+    [seen addObject:[NSString stringWithFormat:@"%@/%d", [d stringForKey:S2APlayOrientationKey] ?: @"-", (int)S2APlayReadOrientation(d)]]; }
+@end
+// 跑主运行循环直到条件成立，兜底 30 秒（门禁机负载高时 dispatch_after 的块晚到，也可能两条到时的块在同一轮里接连执行）
+static BOOL run_until(BOOL (^done)(void)) { for (int i = 0; i < 3000 && !done(); i++) [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]]; return done(); }
 int main(void) { @autoreleasepool {
     CGRect b=CGRectMake(0,0,669,951), safe=CGRectMake(0,62,669,855), fold=CGRectMake(0,455.5,669,40);
     for (int half=0;half<2;half++) {
@@ -120,14 +128,17 @@ int main(void) { @autoreleasepool {
     //   秒不是数、方向不认识、缺冒号的项跳过（排 1 条）。撤掉写偏好那句 → 键一直没有，红。读这个套件自己存的值（persistentDomainForName）：objectForKey 会查到进程默认域里前面用例写的方向键
     { NSString *os=@"s2a.t_play_layout.orient"; NSUserDefaults *od=[[NSUserDefaults alloc] initWithSuiteName:os]; [od removePersistentDomainForName:os];
       CK(S2APlayTestOrientSchedule(od,NULL)==0 && S2APlayTestOrientSchedule(od,"")==0 && ![od persistentDomainForName:os][S2APlayOrientationKey],"方向开关：没设不排、不写偏好");
+      OrientRec *rec=[OrientRec new]; rec->seen=[NSMutableArray new]; rec->d=od; [od addObserver:rec forKeyPath:S2APlayOrientationKey options:0 context:NULL];
       CK(S2APlayTestOrientSchedule(od,"0:portrait,0.3:landscape")==2,"方向开关：两项都排上");
-      [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-      CK([[od stringForKey:S2APlayOrientationKey] isEqual:@"portrait"] && S2APlayReadOrientation(od)==S2APlayOrientationPortrait,"方向开关：第 0 秒写成竖屏（读偏好同玩家选的竖屏）");
-      [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
-      CK([[od stringForKey:S2APlayOrientationKey] isEqual:@"landscape"] && S2APlayReadOrientation(od)==S2APlayOrientationLandscape,"方向开关：第 0.3 秒转成横屏");
+      // 期望（手写）：按排的先后写两次——先竖屏（读偏好同玩家选的竖屏），再横屏；原先睡 0.1 秒取值，负载高时两块同一轮执行、读到的已是横屏（12-21 main 先红后绿）
+      run_until(^{ return (BOOL)(rec->seen.count >= 2); });
+      NSString *want=[NSString stringWithFormat:@"%@/%d,%@/%d",@"portrait",(int)S2APlayOrientationPortrait,@"landscape",(int)S2APlayOrientationLandscape];
+      { BOOL ok=rec->seen.count==2 && [[rec->seen componentsJoinedByString:@","] isEqual:want]; if (!ok) printf("  实得 %s，期望 %s\n",[rec->seen componentsJoinedByString:@","].UTF8String,want.UTF8String);
+        CK(ok,"方向开关：先写成竖屏（读偏好同玩家选的竖屏）、再转成横屏"); }
+      [od removeObserver:rec forKeyPath:S2APlayOrientationKey];
       [od removePersistentDomainForName:os];
       CK(S2APlayTestOrientSchedule(od,"x:portrait,1:sideways,2,0:landscape")==1,"方向开关：不合法的项跳过，只排合法的 1 条");
-      [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+      run_until(^{ return [[od stringForKey:S2APlayOrientationKey] isEqual:@"landscape"]; });
       CK([[od stringForKey:S2APlayOrientationKey] isEqual:@"landscape"],"方向开关：合法那条照写");
       [od removePersistentDomainForName:os]; }
     [d removePersistentDomainForName:suite];
