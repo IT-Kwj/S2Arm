@@ -47,7 +47,11 @@ int g_s2a_logfd = 2, g_s2a_confd = -1;
 int s2a_platform_ounce(void) { return 1; }
 // nvn2.c 的 nn::vi 部分要它（本单测不用）
 int dm_opmode(void) { return 0; }
-uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+// 追帧小节的游戏时钟：非 0 时 now_ns 返回它（被测件里只有追帧判定和耗时统计读 now_ns；等待一律走 mono_now_ns，不受影响）。
+//   原先游戏按墙钟每 20 ms 取一格：门禁机降优先级时测试线程一次被停上百毫秒，被测件据实判这些帧过时丢掉，而单测每 8 格才送一批包，
+//   丢帧后取帧等不到下一帧、每格兜底 30 秒，整组被 timeout 60 杀掉。改由单测推进游戏时钟：判定只看游戏时间与片源时间，不看调度
+static _Atomic uint64_t g_vclk;
+uint64_t now_ns(void) { uint64_t v = atomic_load(&g_vclk); if (v) return v; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 void s2a_core_block_begin(void) {}
 void s2a_core_block_end(void) {}
 uint8_t *s2a_far_g2h(uint64_t a) { (void)a; return NULL; }
@@ -1000,6 +1004,7 @@ int main(int argc, char **argv) {
         unsigned reported[2] = {0, 0};
         for (int on = 0; on < 2; on++) {
             setenv("S2A_VIDEO_CATCHUP", on ? "1" : "0", 1);
+            atomic_store(&g_vclk, 0); atomic_store(&g_vclk, now_ns());   // 游戏时钟从此刻冻住，只由下面取帧推进
             rig r; rig_up(&r, &AV1, 96, 64); uint64_t id; const unsigned vf0 = atomic_load(&g_vframes);
             for (int i = 0; i < 6; i++) CHECK(((f_sub)E(AV1.sub))(&id, r.obj, ts_av1[i], ts_av1_n[i], (int64_t)i * 1000000, i == 5) == 0);
             usleep(300000);   // 解码线程把 6 帧都解进先解队列；出帧线程先填满两格缓冲
@@ -1010,7 +1015,7 @@ int main(int argc, char **argv) {
                 CHECK(((f_props)E(AV1.props))(&w, &hh, &w2, &h2, &pts, &eos, r.obj, idx) == 0);
                 if (eos) eos_seen = 1; else { frames++; mono &= pts > last; last = pts; }
                 ((f_rel)E(AV1.rel))(r.obj, idx, 0, 0);
-                usleep(20000);   // 游戏取得慢：每格之间 20 ms，后面的帧早已到时
+                atomic_fetch_add(&g_vclk, 20000000);   // 游戏取得慢：每格之间 20 ms（游戏时钟），后面的帧早已到时
             }
             printf("AV1 追帧%s：交出 %d 帧（片源 6 帧），时间戳递增 %d，最后一帧片源 %.0f ms，结束标记 %d\n", on ? "开" : "关", frames, mono, last / 1e6, eos_seen);
             CHECK(eos_seen && mono && last == 5000000 && (on ? frames < 6 && frames >= 2 : frames == 6));
@@ -1024,13 +1029,14 @@ int main(int argc, char **argv) {
         //   片源相隔 20 ms：落后在片源送得晚、不在游戏取帧，追帧不该丢。原先按 Start 锚，每批 8 包解出来全都过时，丢到只剩每批 2–3 帧（实机 7101 帧丢 6193）
         {
             setenv("S2A_VIDEO_CATCHUP", "1", 1);
+            atomic_store(&g_vclk, 0); atomic_store(&g_vclk, now_ns());
             rig r; rig_up(&r, &AV1, 96, 64); uint64_t id;
-            usleep(300000);
-            struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+            atomic_fetch_add(&g_vclk, 300000000);   // 开局卡 300 ms：游戏时钟比 Start 晚 300 ms 起
+            const uint64_t t0 = atomic_load(&g_vclk);
             enum { N = 32, B = 8 }; const int64_t P = 20000000;
             int sent = 0, got = 0, mono = 1, eos_seen = 0; int64_t last = -1;
             for (int k = 0; k < N + 8 && !eos_seen; k++) {
-                for (;;) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); if ((t.tv_sec - t0.tv_sec) * 1000000000ll + (t.tv_nsec - t0.tv_nsec) >= (int64_t)k * P) break; usleep(1000); }
+                atomic_store(&g_vclk, t0 + (uint64_t)k * (uint64_t)P);   // 游戏按自己的时钟走到第 k 格
                 if (k % B == 0) for (int b = 0; b < B && sent < N; b++, sent++)
                     CHECK(((f_sub)E(AV1.sub))(&id, r.obj, ts_av1[sent % 6], ts_av1_n[sent % 6], (int64_t)sent * P, sent == N - 1) == 0);
                 sync_h h; uint32_t idx = take(&r, &AV1, &spev, &h);
@@ -1043,6 +1049,7 @@ int main(int argc, char **argv) {
             CHECK(eos_seen && mono && got >= N - 2);   // 第一批到时最多丢 2 帧；之后不丢
             rig_down(&r, &AV1);
             setenv("S2A_VIDEO_CATCHUP", "0", 1);
+            atomic_store(&g_vclk, 0);   // 之后的小节照用墙钟
         }
         unsetenv("S2A_AV1_SOFT");
     } else printf("AV1 强制软解 / 整条路径：宿主没链 dav1d 垫片（本机走 AV1 硬解路线），两段跳过\n");
