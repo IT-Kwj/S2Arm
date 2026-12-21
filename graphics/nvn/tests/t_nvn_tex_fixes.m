@@ -893,7 +893,11 @@ extern uint8_t game_code_lo[] __asm("section$start$__TEXT$__s2a_game"), game_cod
 static void game_code_on(int on) { static module_t m; m.base = game_code_lo; m.size = (size_t)(game_code_hi - game_code_lo); REQUIRE(m.size > 0); g_mod = on ? &m : NULL; g_nmod = on; }
 GAME_CODE static void *peek_th(void *p) { return (void *)(uintptr_t)*(volatile uint8_t *)p; }
 GAME_CODE static void *poke9_th(void *p) { *(volatile uint8_t *)p = 9; return NULL; }
-static uint8_t game_rd(uint8_t *p) { pthread_t t; void *r = NULL; REQUIRE(!pthread_create(&t, NULL, peek_th, p)); pthread_join(t, &r); return (uint8_t)(uintptr_t)r; }   // 「游戏线程」直接拿指针读：本单测主线程就是提交线程，另开一条
+// 「游戏线程」做完一次读 / 写后：落回线程在放行游戏线程之后还要记账、标「读过」（下一帧据此主动落）。等它把这一批做完再往下判，兜底 30 秒。
+//   原先 join 完就数：门禁机内存紧时落回线程在放行后被挂起，数到「落 0 次」（12-21 main 先红后绿 ⑪b）
+static void game_join(pthread_t t, void **r) { pthread_join(t, r); for (int i = 0; i < 30000 && atomic_load(&g_lazy_busy); i++) usleep(1000); REQUIRE(!atomic_load(&g_lazy_busy)); }
+static void game_wr9(uint8_t *p) { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, p)); game_join(t, NULL); }
+static uint8_t game_rd(uint8_t *p) { pthread_t t; void *r = NULL; REQUIRE(!pthread_create(&t, NULL, peek_th, p)); game_join(t, &r); return (uint8_t)(uintptr_t)r; }   // 「游戏线程」直接拿指针读：本单测主线程就是提交线程，另开一条
 static uint8_t *g_gap_p; static int g_gap_got = -1; static void gap_read(void) { if (g_gap_got < 0) g_gap_got = game_rd(g_gap_p); }   // 合并窗口的停顿点里，游戏正好来读
 static void test_land_on_read(void) {
     // 没人读就不落，有人读才落（#2560）。期望值全部手算：整张清成一个字节值，块线性只换顺序，所以存储里每个字节都是那个值
@@ -934,11 +938,11 @@ static void test_land_on_read(void) {
     // ⑪f CPU 只改一个字节：其余仍是 GPU 的内容（先落再写）
     const size_t o3 = 10u * (1u << 20) + 0x40000; API(nvnTextureBuilderSetSize2D)(&b, 64, 64); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o3); memset(memory + o3, 0, 16384);
     NVNtexture a3 = {0}; REQUIRE(API(nvnTextureInitialize)(&a3, &b)); clear_rgba8(&a3, 64, 64, 0x5A, 5400); tick(5401); int armed3 = nvn_dirty_lw_hit(memory + o3, 16384);
-    { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, memory + o3 + 7)); pthread_join(t, NULL); }
+    game_wr9(memory + o3 + 7);
     CHECK(armed3 && memory[o3 + 7] == 9 && count_of(memory + o3, 16384, 0x5A) == 16383, "⑪f 只改一个字节：其余 0x5A %zu 个（期望 16383）", count_of(memory + o3, 16384, 0x5A));
     // ⑪i 写不算读：⑪f 是第 1 次写，GPU 再画仍压着不落；画完又被写（第 2 次）说明是反复写，才回主动落回
     n0 = land_total(); clear_rgba8(&a3, 64, 64, 0x61, 5430); tick(5431); int held = nvn_dirty_lw_hit(memory + o3, 16384); uint64_t extra = land_total() - n0;
-    { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, memory + o3 + 7)); pthread_join(t, NULL); }
+    game_wr9(memory + o3 + 7);
     size_t rest = count_of(memory + o3, 16384, 0x61); clear_rgba8(&a3, 64, 64, 0x62, 5600); an = g_land_async_n; tick(5601);
     CHECK(held && extra == 0 && memory[o3 + 7] != 9 && rest == 16383 && !nvn_dirty_lw_hit(memory + o3, 16384) && g_land_async_n == an + 1 && count_of(memory + o3, 16384, 0x62) == 16384,
           "⑪i 写不算读：写 1 次后再画仍压着 %d（期望 1）、提前落 %llu（期望 0）；第 2 次写后其余是 GPU 的 %zu（期望 16383）、之后主动落 +%llu（期望 1）", held, (unsigned long long)extra, rest, (unsigned long long)(g_land_async_n - an));
@@ -970,7 +974,7 @@ static void test_land_on_read(void) {
         g_lazy_off = arm;   // 臂 0 按读落回，臂 1 关掉它（= main 现行主动落回）
         API(nvnTextureBuilderSetSize2D)(&b, 64, 64); API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)o8); REQUIRE(API(nvnTextureInitialize)(&a8, &b));
         clear_rgba8(&a8, 64, 64, 0x5A, 5640 + 10 * (uint64_t)arm);
-        { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, memory + o8 + 7)); pthread_join(t, NULL); }
+        game_wr9(memory + o8 + 7);
         n0 = land_total(); tick(5641 + 10 * (uint64_t)arm); (void)game_rd(memory + o8 + 8000); ln8[arm] = land_total() - n0;
         memcpy(arm ? eg8 : lz8, memory + o8, 16384);
         API(nvnTextureFinalize)(&a8);
@@ -994,7 +998,7 @@ static void test_land_on_read(void) {
       uint64_t lv[NVN_LW_ST_N]; nvn_dirty_lw_stats(lv); const uint64_t ww0 = lv[NVN_LW_WO_WAIT];
       clear_rgba8(&a9, 64, 64, 0x67, 5812); tick(5813); int wo = nvn_dirty_lw_hit(memory + o9, 16384);   // 冷却期：不落，挂写陷阱
       n0 = land_total(); uint8_t r1 = game_rd(memory + o9 + 200); uint64_t rl = land_total() - n0;
-      { pthread_t t; REQUIRE(!pthread_create(&t, NULL, poke9_th, memory + o9 + 7)); pthread_join(t, NULL); }
+      game_wr9(memory + o9 + 7);
       nvn_be_land_drain(); size_t c67 = count_of(memory + o9, 16384, 0x67); nvn_dirty_lw_stats(lv);
       CHECK(r0 == 0x5A && c66 == 16384 && wo && r1 == 0x66 && rl == 0 && memory[o9 + 7] == 9 && c67 == 16383 && lv[NVN_LW_WO_WAIT] == ww0 + 1,
             "⑪m 读过的贴图两轮之间写 1 字节：先读 %#x / 主动落 0x66 %zu（期望 0x5a / 16384）；挂写陷阱 %d、两轮间读 %#x 落 %llu（期望 1 / 0x66 / 0）；写后字节 7 = %u、0x67 %zu 个（期望 9 / 16383）、写陷阱等 %llu 次（期望 1）",
