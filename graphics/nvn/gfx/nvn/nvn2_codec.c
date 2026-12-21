@@ -755,6 +755,9 @@ static int cv_ahead_slots(cvdec *d, size_t frame) {
     d->ah_frame = frame;
     return n;
 }
+// 进过先解队列的帧数（累计，所有解码器合计；单测据此等解码线程把片源都解完再推进游戏时钟，不按墙钟睡一段猜它解完）
+static _Atomic unsigned long long g_cv_ahead_in;
+unsigned long long nvn2_cv_ahead_in(void) { return atomic_load(&g_cv_ahead_in); }
 // 解码线程：转好的一帧进先解队列（满了等出帧线程取走）；0 = 解码器要退 / 换代（同 cv_emit_now）
 static int cv_emit(cvdec *d, void (*wr)(const cv_img *, void *), void *arg, uint16_t fw, uint16_t fh, int64_t pts_ns, int eos, int gen) {
     cv_img tpl;
@@ -777,7 +780,7 @@ static int cv_emit(cvdec *d, void (*wr)(const cv_img *, void *), void *arg, uint
     }
     a->fw = fw; a->fh = fh; a->pts = pts_ns; a->eos = eos; a->gen = gen;
     pthread_mutex_lock(&d->mu);
-    d->ah_n++; if ((uint64_t)d->ah_n > d->ah_peak) d->ah_peak = (uint64_t)d->ah_n;
+    d->ah_n++; if ((uint64_t)d->ah_n > d->ah_peak) d->ah_peak = (uint64_t)d->ah_n; atomic_fetch_add(&g_cv_ahead_in, 1);
     pthread_cond_broadcast(&d->cv);
     pthread_mutex_unlock(&d->mu);
     return 1;
@@ -793,7 +796,7 @@ static int cv_emit_take(cvdec *d, struct cv_ahead *x, int gen) {
     struct cv_ahead *a = &d->ah[(d->ah_h + d->ah_n) % CV_AHEAD_MAX];
     uint8_t *p = a->p; size_t c = a->cap;
     *a = *x; a->gen = gen; x->p = p; x->cap = c;
-    d->ah_n++; if ((uint64_t)d->ah_n > d->ah_peak) d->ah_peak = (uint64_t)d->ah_n;
+    d->ah_n++; if ((uint64_t)d->ah_n > d->ah_peak) d->ah_peak = (uint64_t)d->ah_n; atomic_fetch_add(&g_cv_ahead_in, 1);
     pthread_cond_broadcast(&d->cv);
     pthread_mutex_unlock(&d->mu);
     return 1;
