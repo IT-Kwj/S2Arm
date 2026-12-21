@@ -102,7 +102,7 @@ void nvn_vk_pd_non_replay_submit(void) {
 #include "spirv_gather_bias.h"
 #include "../capprobe/capprobe.h"
 #include "../../../runtime/src/s2a_sha256.h"
-_Static_assert(NVN_GPU_CONTRACT_VERSION == 33, "核对 Vulkan 后端与新版 NVN GPU 契约");
+_Static_assert(NVN_GPU_CONTRACT_VERSION == 34, "核对 Vulkan 后端与新版 NVN GPU 契约");
 #include "nvn_vk_pass_dep.h"
 // 通道外部依赖只挡片元阶段（pass_deps）：下一个通道的顶点 / 分块可以和上一个通道的片元重叠，不再每开一个通道排空一次
 //   （0100F2C0115B6000 洞穴每帧 130 个通道，小通道每个 0.05–0.07 ms 固定开销；放松上限 GPU 忙 31.4 → 27.8 ms）。
