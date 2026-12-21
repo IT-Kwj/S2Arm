@@ -62,6 +62,9 @@ __attribute__((visibility("hidden"))) int s2a_android_session_log_start(const ch
 __attribute__((weak)) int s2a_android_ui_bind_session(uint64_t);
 // 弱链接[runtime]：s2a_direct_diag_start
 __attribute__((weak)) int s2a_direct_diag_start(const char *, uint64_t);
+// B′ GL 直通的 EGL 层（graphics/nvn/gfx/gles）：链着就是 GL 款走直连的 GL 一种的前提；没链照旧通用。
+// 弱链接[runtime]：s2a_gles_egl_entry
+__attribute__((weak)) void *s2a_gles_egl_entry(const char *);
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct s2a_android_runtime_status g_status;
@@ -280,10 +283,16 @@ static int run_common(const struct s2a_android_runtime_request *r,
         const struct s2a_loader_source *gl_probe = r->module_source ? r->module_source : r->module_dir ? &dir_probe : NULL;
         int gl_guest = !vk_guest && gl_probe && s2a_loader_source_guest_gl
             && s2a_loader_source_guest_gl(gl_probe, r->module_names, (int)r->module_count, gl_why, sizeof gl_why);
-        if (gl_guest) fprintf(stderr, "[s2a] graphics selection: OpenGL guest auto-switch to generic GPU (%s)\n", gl_why[0] ? gl_why : "detected");
+        // B′ GL 直通：EGL 层链着就定直连的 GL 一种（设备 + 上屏器，帧经外部图入口上屏）；准备不成报红停，不退通用——
+        //   通用 GPU 路径画不了这类款（#3283 / #3284），退回去只是把报红换成黑屏。层没链（还没接上的构建）照旧通用。
+        const int gl_direct = gl_guest && s2a_gles_egl_entry != NULL;
+        if (gl_guest) fprintf(stderr, "[s2a] graphics selection: OpenGL guest -> %s (%s)\n",
+                              gl_direct ? "GL direct (GLES layer + Vulkan present)" : "generic GPU (GLES layer not linked)", gl_why[0] ? gl_why : "detected");
         int32_t selected = vk_guest
             ? s2a_direct_select_generic(r->services.session_id, vk_pack ? "Vulkan guest (direct-vulkan.txt): NVN direct not frozen"
                                         : "Vulkan guest (module symbols, no direct-vulkan.txt): NVN direct not frozen", &selection)
+            : gl_direct
+            ? s2a_direct_select_gl(r->services.session_id, r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why)
             : gl_guest
             ? s2a_direct_select_generic(r->services.session_id, "OpenGL guest on Android: no direct GL frontend, automatic generic GPU path", &selection)
             : s2a_direct_select(descriptor, mode_preference, r->services.session_id,
@@ -310,7 +319,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
             frozen->counts.consumers);
 #endif
         if (frozen->mode == 1) {
-            if (!s2a_direct_frontend_ready || !s2a_direct_frontend_ready())
+            if (frozen->kind != S2A_DIRECT_KIND_GL && (!s2a_direct_frontend_ready || !s2a_direct_frontend_ready()))
                 return failed(S2A_RUNTIME_DIRECT, S2A_DIRECT_RES_UNSUPPORTED,
                     "direct committed without an NVN frontend");
             services_v2->graphics = &frozen->table;

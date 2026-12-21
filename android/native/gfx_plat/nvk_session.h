@@ -22,6 +22,9 @@ int nvk_shader_open(void);
 uint64_t nvk_shader_cs_fast_hits(void);   // 计算程序快路的累计命中次数（会话清空时归零）；单测断言「没再走完整请求」用
 // 打开：后端接管 dev（不另建、不拥有其寿命）。cache_dir 可为 NULL。0 = 成功；失败 why 写原因。
 int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why, size_t why_size);
+// B′ GL 直通会话：只开后端（完成线程照起，上屏要它），NVN 回放用的预热 / 写跟踪 / 首用管线后台线程都不起；
+//   上屏器切到「只收外部图」（补帧线程不起：外部图入口是这条队列唯一的提交者）。其余（窗口 / 关闭）同 nvk_session_open。
+int nvk_session_open_gl(struct s2a_vk_device *dev, char *why, size_t why_size);
 int nvk_session_ready(void);
 // 停局但会话保留（不关后端）时：把驱动管线缓存交后台写盘一次，不等写完。会话没开就什么也不做。
 void nvk_session_flush_pipe_cache(void);

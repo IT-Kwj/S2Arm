@@ -101,6 +101,7 @@ struct provider_context {
 #endif
     uint32_t direct_abi;
     uint64_t generation;
+    int gl_kind;   // B′ GL 直通会话（prepare_gl 建的）：激活只开后端 + 窗口，不碰着色器目录 / 编译缓存 / 编译器登记
 };
 // F4.4 owner 控制片：managed owner 循环调用 poll。没有在途编译/窗口事件时不能忙等，
 // 用条件变量睡满一个控制片；activate/Stop/窗口 offer/revoke 都发布 epoch 唤醒。
@@ -478,11 +479,41 @@ static int available(void) { return 1; }
 void nvn_vk_buf_pre_start(const char *, const char *, const char *, const char *);
 #endif
 
+// 窗口：从外壳的 WSI lease 取当前 generation。拿不到不算激活失败（会话可以无窗口跑），
+// 上屏路径会继续要；租约持有到窗口撤销或 Stop，由同一套归还路径收尾。
+static void activate_window(struct provider_context *ctx) {
+    pthread_mutex_lock(&g_window_mu);
+    int wrc = atomic_load(&g_stop_published) ? 1 : take_and_attach_window_locked(ctx, -1);
+    pthread_mutex_unlock(&g_window_mu);
+    if (wrc > 0)
+        __android_log_print(ANDROID_LOG_WARN, TAG, "direct activate: no window offered by the WSI lease yet");
+    else if (wrc < 0)
+        __android_log_print(ANDROID_LOG_ERROR, TAG, "direct activate: %s; present will retry the lease",
+                            ctx->window_error[0] ? ctx->window_error : "window attach failed");
+}
+
+// B′ GL 直通会话的激活：后端接管 prepare_gl 建好的设备、挂窗口。着色器目录 / 编译缓存 / 诊断目录 / 编译器登记都是 NVN 回放用的，不碰。
+static int32_t activate_gl(struct provider_context *ctx) {
+    char why[192] = "";
+    if (nvk_session_open_gl(&ctx->device, why, sizeof why)) {
+        snprintf(ctx->reason, sizeof ctx->reason, "nvk session open (GL direct) failed: %s", why[0] ? why : "unknown");
+        ctx->state = S2A_DIRECT_FAILED;
+        ctx->error = S2A_DIRECT_RES_DRIVER;
+        __android_log_print(ANDROID_LOG_ERROR, TAG, "direct activate refused: %s", ctx->reason);
+        return S2A_DIRECT_RES_DRIVER;
+    }
+    activate_window(ctx);
+    snprintf(ctx->reason, sizeof ctx->reason, "GL direct: nvk backend active on %s (window=%d)", ctx->device.driver_name, ctx->has_window);
+    __android_log_print(ANDROID_LOG_INFO, TAG, "direct activate: GL direct backend ready, window=%d", ctx->has_window);
+    return S2A_DIRECT_RES_OK;
+}
+
 static int32_t activate_impl(void *context) {
     struct provider_context *ctx = (struct provider_context *)context;
     if (!ctx) return S2A_DIRECT_RES_ARGUMENT;
     if (ctx->state != S2A_DIRECT_PREPARED) return S2A_DIRECT_RES_STOPPED;
     unsetenv("S2A_DIRECT_DIAG_DIR");  // a failed activation must not inherit the previous session
+    if (ctx->gl_kind) return activate_gl(ctx);
     if (!g_context.game_data_dir || !g_context.game_data_dir[0]) {
         snprintf(ctx->reason, sizeof ctx->reason, "direct activate needs the revision directory");
         ctx->state = S2A_DIRECT_FAILED;
@@ -542,18 +573,7 @@ static int32_t activate_impl(void *context) {
     if (!nvk_session_stop_deadline())
         nvn_vk_buf_pre_start(ctx->cache_dir, ctx->buf_pre_title, ctx->buf_pre_content, ctx->buf_pre_modules);
 #endif
-    // 窗口：从外壳的 WSI lease 取当前 generation。拿不到不算激活失败（会话可以无窗口跑），
-    // mtl_present 的 sync 路径会继续要；租约持有到窗口撤销或 Stop，由同一套归还路径收尾。
-    {
-        pthread_mutex_lock(&g_window_mu);
-        int wrc = atomic_load(&g_stop_published) ? 1 : take_and_attach_window_locked(ctx, -1);
-        pthread_mutex_unlock(&g_window_mu);
-        if (wrc > 0)
-            __android_log_print(ANDROID_LOG_WARN, TAG, "direct activate: no window offered by the WSI lease yet");
-        else if (wrc < 0)
-            __android_log_print(ANDROID_LOG_ERROR, TAG, "direct activate: %s; present will retry the lease",
-                                ctx->window_error[0] ? ctx->window_error : "window attach failed");
-    }
+    activate_window(ctx);
     // Published by activate() under the same lock as Stop.
     // Activate 之后冻结登记：本局用哪个编译器从此不能再被换掉（W2.6 的身份前提）。
     // 没有登记时只告警：诊断构建（无 managed 服务）本来就绑不上，不能因此拒绝激活。
@@ -1050,8 +1070,90 @@ static int32_t prepare(const struct s2a_graphics_descriptor_v1 *descriptor, uint
     return S2A_DIRECT_RES_OK;
 }
 
+// 准备失败时回收候选设备：拆不干净就留作「退休未完成」，下一局拒绝新会话（同 prepare 的各条失败路径）
+static int32_t gl_prepare_fail(struct provider_context *ctx, int32_t rc) {
+    if (s2a_vk_device_destroy(&ctx->device, 0)) {
+        pthread_mutex_lock(&g_window_mu); g_retained_context = ctx; pthread_mutex_unlock(&g_window_mu);
+        return S2A_DIRECT_RES_RETIREMENT;
+    }
+    free(ctx);
+    return rc;
+}
+
+// B′ GL 直通准备（selection.c s2a_direct_select_gl 调）：只建 Vulkan 设备与上屏器会话，窗口租约 / 撤销 / 停止 / 销毁与 NVN 直连同一套。
+//   NVN 直连 prepare 里的三步这里不做，理由各一句：
+//   - storage_admit：管的是翻译后的 NVN 着色器在顶点阶段写存储；GL 款的着色器是 GLSL，由系统 GLES 驱动编、在 GL 侧跑，不经这台 Vulkan 设备。
+//   - closure（翻译器身份）：GL 款没有离线翻译的 NVN 着色器库，没有要核对的翻译器身份。
+//   - profile 合成：profile 是给 NVN 着色器现编请求用的设备能力快照；GL 会话不发编译请求。
+//   多核一项 NVN 直连没有的：设备要能导入平台原生缓冲（GL 侧每帧画到它，上屏器导入后合成），没有就报不支持、不起会话。
+static int32_t prepare_gl(uint64_t session, const char *state_dir, void *user, struct s2a_direct_api_v1 *table,
+                          struct s2a_direct_counts *counts, char *why, size_t why_size) {
+    (void)user;
+    if (!session || !table || !counts || !state_dir) return S2A_DIRECT_RES_ARGUMENT;
+    pthread_mutex_lock(&g_window_mu);
+    const int retained = g_retained_context != NULL;
+    pthread_mutex_unlock(&g_window_mu);
+    if (retained) { snprintf(why, why_size, "previous Vulkan device retirement incomplete; refusing new session"); return S2A_DIRECT_RES_RETIREMENT; }
+    struct provider_context *ctx = (struct provider_context *)calloc(1, sizeof *ctx);
+    if (!ctx) { snprintf(why, why_size, "provider context allocation failed"); return S2A_DIRECT_RES_INTERNAL; }
+    char device_why[192] = "";
+    if (s2a_vk_device_create(&ctx->device, device_why, sizeof device_why)) {
+        snprintf(why, why_size, "Vulkan device: %s", device_why[0] ? device_why : "unknown");
+        return gl_prepare_fail(ctx, S2A_DIRECT_RES_DRIVER);
+    }
+    ctx->device_ok = 1;
+    if (!ctx->device.native_image_import_enabled) {
+        snprintf(why, why_size, "GL direct needs native buffer import (AHardwareBuffer / OH_NativeBuffer) + VK_EXT_queue_family_foreign");
+        return gl_prepare_fail(ctx, S2A_DIRECT_RES_UNSUPPORTED);
+    }
+    __android_log_print(ANDROID_LOG_INFO, TAG, "GL direct prepare: storage_admit / closure / profile skipped (GLSL runs in the system GLES driver; "
+                        "no offline NVN shader library; no NVN compile requests); semaphore fd=%d",
+                        ctx->device.external_semaphore_fd_enabled);
+    ctx->session = session;
+    if (nvk_session_prepare()) {
+        snprintf(why, why_size, "previous shader resolution is still in flight");
+        return gl_prepare_fail(ctx, S2A_DIRECT_RES_RETIREMENT);
+    }
+    atomic_store(&g_stop_published, 0);
+    atomic_store(&g_session_active, 0);
+    atomic_store(&g_owner_slices, 0);
+    atomic_store(&g_owner_stop_seen, 0);
+    pthread_mutex_lock(&g_window_mu);
+    g_active_context = ctx;
+    pthread_mutex_unlock(&g_window_mu);
+    atomic_store(&g_owner_suspended_slices, 0);
+    atomic_store(&g_owner_window_actions, 0);
+    ctx->state = S2A_DIRECT_PREPARED;
+    ctx->blockers = S2A_DIRECT_BLOCK_ALL;
+    ctx->generation = 1;
+    ctx->direct_abi = S2A_DIRECT_ABI;
+    ctx->gl_kind = 1;
+    snprintf(ctx->reason, sizeof ctx->reason, "prepared (GL direct) with %s", ctx->device.driver_name);
+    memset(table, 0, sizeof *table);
+    table->size = S2A_DIRECT_TABLE_SIZE;
+    table->version = S2A_DIRECT_ABI;
+    table->session = session;
+    table->context = ctx;
+    table->activate = activate;
+    table->request_stop = request_stop;
+    table->query = query;
+    table->poll = poll;
+    table->destroy = destroy;
+    counts->devices = 1; counts->queues = 1; counts->workers = 0; counts->consumers = 0;
+    {   // 同 prepare：身份行与驱动来源行只在准备走完后打（READY 准入的 GPU 身份门按它判）
+        char identity[512];
+        if (s2a_vk_identity_line(ctx->device.properties.deviceName, ctx->device.properties.apiVersion,
+                                 s2a_vk_vendor_name(ctx->device.properties.vendorID), ctx->device.driver_info,
+                                 identity, sizeof identity) == 0)
+            fprintf(stderr, "[s2a] %s\n", identity);
+        extern const char *s2a_android_vk_driver_origin(void) __attribute__((weak));
+        fprintf(stderr, "[s2a] GPU 驱动来源：%s\n", s2a_android_vk_driver_origin ? s2a_android_vk_driver_origin() : "未知（没链接驱动选择）");
+    }
+    return S2A_DIRECT_RES_OK;
+}
+
 static const struct s2a_direct_provider g_provider = {
-    "android-vulkan-direct", available, prepare, NULL,
+    "android-vulkan-direct", available, prepare, NULL, prepare_gl,
 };
 
 const struct s2a_direct_provider *s2a_direct_provider_default(void) { return &g_provider; }

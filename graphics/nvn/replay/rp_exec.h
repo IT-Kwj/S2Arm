@@ -165,6 +165,8 @@ void rp_present_stats(uint64_t *shown, uint64_t *dropped);
 //   段完成才真正销毁；导入的显存对原生缓冲持引用，GL 侧删 EGLImage / 缓冲也不会让在途的读失效。
 //   与回放上屏（nvn_be_present）走同一条上屏路（铺满方式、触点换算、节拍、帧率行都同），只是源换成外部图；一个会话里两条入口只能用一条。线程：[上屏]。
 uint64_t rp_present_external(nvn_gpu_view v, uint32_t w, uint32_t h, int wait_fd, int *done_fd, double period_s);
+// 会话开时由平台件定：1 = 本会话只收外部图（GL 直通），补帧线程不起；0 = NVN 回放会话（补帧照开关）。挂窗口之前调。线程：[平台]
+void rp_present_external_only(int on);
 void rp_present_reset(void);
 void rp_present_tc_note(uint64_t wall_ns, uint64_t cpu_ns);   // 上屏线程 CPU：记一次成功上屏（rp_present.c，宿主单测直接驱动）
 void rp_present_tc_take(uint64_t out[4]);                      // 取走窗口累计：墙钟纳秒、CPU 纳秒、同线程样本、跨线程样本

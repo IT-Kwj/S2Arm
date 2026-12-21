@@ -86,7 +86,7 @@ double s2a_direct_vk_display_refresh(void);   // provider_nvk.c：窗口租约�
 
 const char *nvk_session_cache_dir(void) { return g_cache_dir[0] ? g_cache_dir : NULL; }
 
-int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why, size_t why_size) {
+static int session_open(struct s2a_vk_device *dev, const char *cache_dir, int gl, char *why, size_t why_size) {
     pthread_mutex_lock(&g_mu);
     if (g_ready) { pthread_mutex_unlock(&g_mu); return 0; }
     if (!nvn_vk_pipe_demand_quiescent()) {
@@ -104,6 +104,16 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
         pthread_mutex_unlock(&g_mu);
         return -1;
     }
+    if (gl) {   // GL 直通：没有 NVN 回放，下面的预热 / 写跟踪 / 首用管线线程都用不上
+        rp_present_external_only(1);
+        g_ready = 1;
+        __android_log_print(ANDROID_LOG_INFO, TAG, "nvk session: backend open for GL direct on %s (replay prewarm / write tracking / "
+                            "first-use pipeline threads not started; present accepts external images only)",
+                            dev && dev->driver_name[0] ? dev->driver_name : "?");
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    rp_present_external_only(0);
     // Step 2D10-B1：与暂存池同节奏预建 C1 常驻 slab 并预触首 1 MiB（弱符号：不链回放层的宿主单测跳过）
     {
         extern int rp_draw_prewarm_c1(void) __attribute__((weak));
@@ -152,6 +162,12 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
     nvk_warm_start();
     nvn_vk_pipe_demand_start();
     return 0;
+}
+int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why, size_t why_size) {
+    return session_open(dev, cache_dir, 0, why, why_size);
+}
+int nvk_session_open_gl(struct s2a_vk_device *dev, char *why, size_t why_size) {
+    return session_open(dev, NULL, 1, why, why_size);
 }
 
 // 会话保留到进程退出时，在 Stop 的剩余时限内等驱动缓存最终代际，并兜底落盘/汇总跨局贴图预上传清单。

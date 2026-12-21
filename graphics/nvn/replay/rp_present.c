@@ -261,6 +261,12 @@ static void on_shown_dup(void *ctx, const nvn_gpu_shown *sh) { (void)ctx; (void)
 //   补帧线程在没有新帧的时候按目标节奏把最近一帧再交一次（同一张图，画面不变），让系统看到目标帧率的上屏节奏，从而给够频率。
 //   交上屏和真帧共用 g_pmu（取窗口图 / 交上屏对同一个窗口必须串行）。补的那几次不回调、不计入我们自己的帧数。
 static int g_pump_ready; static uint64_t g_pump_last_ns; static int g_pump_hz = -1; static uint64_t g_pump_n;
+void rp_present_external_only(int on) {
+    pthread_mutex_lock(&g_pmu);
+    if (on) g_pump_hz = 0;      // 补帧线程会在另一条线程上重交上一帧：外部图入口必须是这条队列唯一的提交者
+    else if (!g_pump_hz) g_pump_hz = -1;   // 回到 NVN 回放会话：下次挂窗口照开关重读
+    pthread_mutex_unlock(&g_pmu);
+}
 static uint64_t pump_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void *pump_main(void *arg) {
     (void)arg;

@@ -68,7 +68,21 @@ static int32_t fake_prepare(const struct s2a_graphics_descriptor_v1 *descriptor,
     return 0;
 }
 
-static struct s2a_direct_provider provider = { "fake", fake_available, fake_prepare, NULL };
+static struct s2a_direct_provider provider = { "fake", fake_available, fake_prepare, NULL, NULL };
+
+// B′ GL 直通准备的假实现：只记次数、按开关失败 / 交坏表；不冒充 Vulkan。
+static int gl_prepare_calls, gl_prepare_rc, gl_bad_session;
+static int32_t fake_prepare_gl(uint64_t session, const char *state_dir, void *user, struct s2a_direct_api_v1 *table,
+                               struct s2a_direct_counts *counts, char *why, size_t why_size) {
+    (void)state_dir; (void)user;
+    gl_prepare_calls++;
+    fill_table(table);
+    table->session = gl_bad_session ? session + 1 : session;
+    if (gl_prepare_rc) { snprintf(why, why_size, "fake gl failure"); return gl_prepare_rc; }
+    counts->devices = 1; counts->queues = 1; counts->workers = 0; counts->consumers = 0;
+    return 0;
+}
+static struct s2a_direct_provider gl_provider = { "fake-gl", fake_available, fake_prepare, NULL, fake_prepare_gl };
 
 static char json[2048];
 static struct s2a_graphics_descriptor_v1 descriptor;
@@ -121,6 +135,49 @@ int main(void) {
         CHECK_RC(s2a_direct_select_generic(0, "x", &s), S2A_DIRECT_RES_ARGUMENT, "vk guest generic session 0");
         CHECK_RC(s2a_direct_select_generic(7, "", &s), S2A_DIRECT_RES_ARGUMENT, "vk guest generic empty reason");
         CHECK_RC(s2a_direct_select_generic(7, "x", NULL), S2A_DIRECT_RES_ARGUMENT, "vk guest generic null out");
+    }
+
+    // B′ GL 直通准入：GL 客体 + 层在才走这里。不读描述符、不写 attempt 锁、不调 NVN prepare；
+    //   provider 不在 / 没有 prepare_gl / 不可用 / 准备失败 / 交坏表都返回负码（调用方报红停），失败时回收候选。期望值手写。
+    {
+        char gl_state[600];
+        snprintf(gl_state, sizeof gl_state, "%s/gl-state", template);
+        const int nvn_calls = prepare_calls;
+        reset(); gl_prepare_calls = 0; gl_prepare_rc = 0; gl_bad_session = 0;
+        why[0] = 0;
+        CHECK_RC(s2a_direct_select_gl(session, gl_state, NULL, &s, why, sizeof why), S2A_DIRECT_RES_UNSUPPORTED, "gl no provider");
+        CHECK(s.decision == S2A_DIRECT_DECISION_PENDING && s.mode == 0 && strstr(why, "no direct Vulkan provider"), "gl no provider fields");
+        CHECK_RC(s2a_direct_select_gl(session, gl_state, &provider, &s, why, sizeof why), S2A_DIRECT_RES_UNSUPPORTED, "gl provider without prepare_gl");
+        available = 0;
+        CHECK_RC(s2a_direct_select_gl(session, gl_state, &gl_provider, &s, why, sizeof why), S2A_DIRECT_RES_UNSUPPORTED, "gl provider unavailable");
+        CHECK(gl_prepare_calls == 0, "gl unavailable does not prepare");
+        available = 1;
+        CHECK_RC(s2a_direct_select_gl(0, gl_state, &gl_provider, &s, why, sizeof why), S2A_DIRECT_RES_ARGUMENT, "gl session 0");
+        CHECK_RC(s2a_direct_select_gl(session, "relative", &gl_provider, &s, why, sizeof why), S2A_DIRECT_RES_ARGUMENT, "gl relative state");
+        CHECK_RC(s2a_direct_select_gl(session, gl_state, &gl_provider, NULL, why, sizeof why), S2A_DIRECT_RES_ARGUMENT, "gl null out");
+
+        memset(&s, 0x5a, sizeof s);
+        CHECK_RC(s2a_direct_select_gl(session, gl_state, &gl_provider, &s, why, sizeof why), S2A_DIRECT_RES_OK, "gl ok");
+        CHECK(s.decision == S2A_DIRECT_DECISION_DIRECT && s.mode == 1 && s.kind == S2A_DIRECT_KIND_GL && s.session == session &&
+              s.table.context == &owner && s.table.session == session && s.counts.devices == 1 && s.counts.queues == 1 &&
+              s.counts.workers == 0 && s.implementation_key[0] == 0 && s.effective_profile_hash[0] == 0 &&
+              !strcmp(s.reason, "GL direct committed before relocation"), "gl ok fields");
+        CHECK(gl_prepare_calls == 1 && prepare_calls == nvn_calls && destroy_calls == 0, "gl ok calls only prepare_gl");
+        CHECK(access(gl_state, F_OK) != 0, "gl ok writes no attempt state");
+        CHECK_RC(s2a_direct_finish(1), S2A_DIRECT_RES_OK, "gl finish without lock");
+
+        gl_prepare_rc = S2A_DIRECT_RES_DRIVER;
+        CHECK_RC(s2a_direct_select_gl(session, gl_state, &gl_provider, &s, why, sizeof why), S2A_DIRECT_RES_DRIVER, "gl prepare failure");
+        CHECK(destroy_calls == 1 && !strcmp(why, "GL direct prepare: fake gl failure") && s.mode == 0, "gl prepare failure rolls back");
+        destroy_ok = 0;
+        CHECK_RC(s2a_direct_select_gl(session, gl_state, &gl_provider, &s, why, sizeof why), S2A_DIRECT_RES_RETIREMENT, "gl failure cleanup fails");
+        destroy_ok = 1; gl_prepare_rc = 0;
+
+        gl_bad_session = 1; destroy_calls = 0;
+        CHECK_RC(s2a_direct_select_gl(session, gl_state, &gl_provider, &s, why, sizeof why), S2A_DIRECT_RES_IDENTITY, "gl bad table");
+        CHECK(destroy_calls == 1 && s.mode == 0 && strstr(why, "invalid table"), "gl bad table rolls back");
+        gl_bad_session = 0;
+        reset();
     }
 
     // 空库用真实 live profile 建锁。模拟 commit 后进程被强杀，下一次 AUTO 必须

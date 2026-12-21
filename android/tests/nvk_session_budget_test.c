@@ -50,6 +50,7 @@ void nvn_vk_frame_log_dump(void) {}   // nvk_session.c 弱引用：本夹具调�
 size_t nvn_unimpl_dump(char *b, size_t n) { if (n) *b=0; return 0; }
 int nvn_unimpl_kinds(void) { return 0; }
 void rp_present_set_surface(nvn_gpu_surface s, int hz) { (void)s; (void)hz; }
+void rp_present_external_only(int on) { (void)on; }
 void rp_present_stats(uint64_t *s, uint64_t *d) { *s = *d = 0; }
 nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *e) { (void)d; (void)e; atomic_fetch_add(&backend_open_calls,1); return (nvn_gpu_rc){NVN_GPU_OK}; }
 void nvn_gpu_caps_get(nvn_gpu_caps *c) { memset(c, 0, sizeof *c); }
