@@ -18,6 +18,11 @@ static int pkg_has(const char *path, uint64_t ser, int *n) {   // gfx_pkg.bin �
     while (fread(&hd, sizeof hd, 1, f) == 1) { (*n)++; hit |= hd.ser == ser; REQUIRE(fr_skip_tex(f, &hd)); }
     fclose(f); return hit;
 }
+// 系统随时会清掉标成可清除的贴图（不一定要内存紧；门禁机、开发机上进后台后几毫秒就可能被清）。单测不能假设可清除的还在：
+//   系统只清可清除的，不动不可清除的，也不会把已清改回可清除。所以「已清」证明它曾被标成可清除；被测件自己登记的重传（g_up_lost，
+//   标回不可清除时由 setPurgeableState 的返回值原子地得知）是「后台里被清过」的唯一见证。每项期望按单测看到的清没清来定；
+//   B、C 一直该是不可清除，照判
+static int up_lost(id<MTLTexture> t) { os_unfair_lock_lock(&g_up_lost_lk); int r = g_up_lost && [g_up_lost containsObject:t]; os_unfair_lock_unlock(&g_up_lost_lk); return r; }
 static const char *st(MTLPurgeableState s) { return s == MTLPurgeableStateNonVolatile ? "不可清除" : s == MTLPurgeableStateVolatile ? "可清除" : s == MTLPurgeableStateEmpty ? "已清" : "?"; }
 int main(void) { @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0); alarm(60); unsetenv("S2A_BG_PURGE");
@@ -32,11 +37,11 @@ int main(void) { @autoreleasepool {
     pthread_mutex_lock(&g_smu); hm_put_id(&g_by_serial, &ka, pa); hm_put_id(&g_by_serial, &kb, B); hm_put_id(&g_by_serial, &kc, pc); pthread_mutex_unlock(&g_smu);
     nvn_be_background_purge(1);
     MTLPurgeableState sa = [A setPurgeableState:MTLPurgeableStateKeepCurrent], sb = [B setPurgeableState:MTLPurgeableStateKeepCurrent], sc = [C setPurgeableState:MTLPurgeableStateKeepCurrent];
-    CHECK(sa == MTLPurgeableStateVolatile && sb == MTLPurgeableStateNonVolatile && sc == MTLPurgeableStateNonVolatile,
-          "① 进后台：打包贴图 A %s（应可清除）、纯 GPU 贴图 B %s、GPU 写过的打包贴图 C %s（都应不可清除）", st(sa), st(sb), st(sc));
+    CHECK((sa == MTLPurgeableStateVolatile || sa == MTLPurgeableStateEmpty) && sb == MTLPurgeableStateNonVolatile && sc == MTLPurgeableStateNonVolatile,
+          "① 进后台：打包贴图 A %s（应可清除；已被系统清掉也对）、纯 GPU 贴图 B %s、GPU 写过的打包贴图 C %s（都应不可清除）", st(sa), st(sb), st(sc));
     uint64_t g0 = atomic_load(&g_ser_gen); nvn_be_background_purge(0); uint64_t g1 = atomic_load(&g_ser_gen);
-    sa = [A setPurgeableState:MTLPurgeableStateKeepCurrent];
-    if (sa == MTLPurgeableStateNonVolatile) CHECK(g1 == g0, "⑤a 回前台没有贴图被清：序号表代数 %llu → %llu（应不变）", (unsigned long long)g0, (unsigned long long)g1);
+    sa = [A setPurgeableState:MTLPurgeableStateKeepCurrent]; int a_gone1 = up_lost(A);
+    CHECK(a_gone1 ? g1 > g0 : g1 == g0, "⑤a 回前台%s贴图在后台被系统清掉：序号表代数 %llu → %llu（应%s）", a_gone1 ? "有" : "没有", (unsigned long long)g0, (unsigned long long)g1, a_gone1 ? "前进" : "不变");
     CHECK(sa == MTLPurgeableStateNonVolatile || sa == MTLPurgeableStateEmpty, "② 回前台：A %s（应标回不可清除；被系统清了则为已清、登记重传）", st(sa));
     // ③ 前置：建 D → 进后台 → 系统清掉 A → 回前台，A 登记重传、还没取用；C（GPU 写过）、D 内容都在
     id<MTLTexture> D = [g_dev newTextureWithDescriptor:d]; REQUIRE(D);
@@ -44,19 +49,25 @@ int main(void) { @autoreleasepool {
     NvPkg *pd = [NvPkg new]; pd->tex = D; uint64_t kd = 104;
     pthread_mutex_lock(&g_smu); hm_put_id(&g_by_serial, &kd, pd); pthread_mutex_unlock(&g_smu);
     nvn_be_background_purge(1);
-    REQUIRE([A setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile && [D setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
+    REQUIRE([A setPurgeableState:MTLPurgeableStateKeepCurrent] != MTLPurgeableStateNonVolatile && [D setPurgeableState:MTLPurgeableStateKeepCurrent] != MTLPurgeableStateNonVolatile);
     [A setPurgeableState:MTLPurgeableStateEmpty];                 // 模拟后台里系统清掉 A
     g0 = atomic_load(&g_ser_gen); nvn_be_background_purge(0); g1 = atomic_load(&g_ser_gen);
     CHECK(g1 > g0, "⑤b 回前台有贴图被清（A）：序号表代数 %llu → %llu（应前进，贴图编号缓存走慢路重传）", (unsigned long long)g0, (unsigned long long)g1);
     os_unfair_lock_lock(&g_up_lost_lk); int a_lost = g_up_lost && [g_up_lost containsObject:A]; os_unfair_lock_unlock(&g_up_lost_lk);
     REQUIRE(a_lost && [D setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+    const int d_gone = up_lost(D);                                // D 在这次后台里被系统清掉了：登记了重传、还没取用，和 A 一样不进文件
     char path[256]; snprintf(path, sizeof path, "%s/t_nvn_bg_purge_pkg.%d.bin", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     uint64_t pb = 0; int n = 0, np = snap_dump_pkg(path, &pb);
     int ha = pkg_has(path, ka, &n), hc = pkg_has(path, kc, &n), hd3 = pkg_has(path, kd, &n);
-    CHECK(np == 2 && n == 2 && !ha && hc && hd3, "③a 存快照：存下 %d 张、文件里 %d 条（都应 2）；被清掉的 A %s文件（应不在）、C %s、D %s（都应在）", np, n, ha ? "在" : "不在", hc ? "在" : "不在", hd3 ? "在" : "不在");
+    CHECK(np == 2 - d_gone && n == np && !ha && hc && hd3 == !d_gone, "③a 存快照：存下 %d 张、文件里 %d 条（都应 %d）；被清掉的 A %s文件（应不在）、C %s（应在）、D %s（应%s）",
+          np, n, 2 - d_gone, ha ? "在" : "不在", hc ? "在" : "不在", hd3 ? "在" : "不在", d_gone ? "不在：后台里被系统清了" : "在");
     nvn_be_background_purge(1);                                   // 进后台：D 可清除、内容还在
+    MTLPurgeableState sd0 = [D setPurgeableState:MTLPurgeableStateKeepCurrent];
     np = snap_dump_pkg(path, &pb); hd3 = pkg_has(path, kd, &n); MTLPurgeableState sd = [D setPurgeableState:MTLPurgeableStateKeepCurrent];
-    CHECK(np == 2 && hd3 && sd == MTLPurgeableStateVolatile, "③b 进后台后存快照：存下 %d 张（应 2），D %s文件（应在），存完 D %s（应仍可清除）", np, hd3 ? "在" : "不在", st(sd));
+    {   // D 存不存：存之前已被清 → 不存；存完还可清除 → 存；存的当中被清 → 两样都对，但张数与在不在文件要一致。存完不能是不可清除（存快照不许让瘦身失效）
+        int in_ok = d_gone || sd0 == MTLPurgeableStateEmpty ? !hd3 : sd == MTLPurgeableStateVolatile ? hd3 : 1;
+        CHECK(np == 1 + hd3 && in_ok && sd != MTLPurgeableStateNonVolatile && sd0 != MTLPurgeableStateNonVolatile,
+              "③b 进后台后存快照：存下 %d 张、D %s文件（存前 D %s、存完 %s；可清除就该存，已清就不该存，张数 = 1 + D），存完 D 应仍可清除或已被系统清掉", np, hd3 ? "在" : "不在", st(sd0), st(sd)); }
     [D setPurgeableState:MTLPurgeableStateEmpty];                 // 模拟后台里系统清掉 D
     np = snap_dump_pkg(path, &pb); hd3 = pkg_has(path, kd, &n); hc = pkg_has(path, kc, &n); sd = [D setPurgeableState:MTLPurgeableStateKeepCurrent];
     nvn_be_background_purge(0);
