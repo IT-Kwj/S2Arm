@@ -421,6 +421,13 @@ def cover_table(tests, files, by_name):
 
 def main():
     mode, changed = sys.argv[1], [f for f in sys.argv[2:] if f]
+    # 一个参数里带换行 = 多个路径被当成一个参数（12-21：zsh 里 F=$(git diff --name-only …); gate_route.py tests $F 不按行拆，
+    #   16 个改动文件成了一个「不存在的文件」，原先安静地只选出几个通配单测，两条线各误判一次「门禁选不上 roots_*」）。报红退出，不按一个文件算
+    bad = [f for f in changed if '\n' in f or '\r' in f]
+    if bad:
+        n = len(bad[0].splitlines())
+        sys.exit(f'【红】gate_route.py：参数里带换行（第一个这样的参数含 {n} 行）——多个路径被当成一个参数，检查 shell 引号'
+                 f'（zsh 不按行拆 $F：用 ${{(f)F}} 或在 bash 里跑；bash 里别写 "$F"）')
     if mode == 'nohook':   # 过渡的无钩子路径（tools/test_wired_lint.py 读：这些前缀下的单测暂无钩子接线，不报没接线）
         if NOHOOK: print('\n'.join(NOHOOK))
         return
