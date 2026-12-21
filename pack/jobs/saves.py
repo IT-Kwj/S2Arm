@@ -158,7 +158,7 @@ def scan(c, root):
 
 
 def file_chunks(c, path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)   # win-ok：存档备份 / 还原只在 Mac 启动器，Windows 启动器不发 save* 操作
     with os.fdopen(fd, "rb") as f:
         before = os.fstat(f.fileno())
         if not stat.S_ISREG(before.st_mode):
@@ -407,7 +407,7 @@ def bounded_zip(source):
     """打开 zip 前先核中央目录的大小、条目数、ZIP64 记录（不让 ZipFile 先把超大目录读进内存）；之后才交 ZipFile。"""
     if source.is_symlink() or not source.is_file():
         raise ValueError("not a regular backup")
-    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:   # win-ok：存档备份 / 还原只在 Mac 启动器，Windows 启动器不发 save* 操作
         # Bound the central directory before ZipFile loads it into memory.
         size = os.fstat(f.fileno()).st_size
         if size > MAX_BYTES + (64 << 20):

@@ -7,6 +7,7 @@
   ④ write 带 take：资源包里的 RomFS 行写 IMG 前先删、rom 换成本版本的软链、build 收 take=True、写完在解包目录留 TAKEN（段偏移 / 段长 / 原修改时间）
   ⑤ 交付后 park_romfs：TAKEN → 指针，拷回逐字节同原件、修改时间同原件，产物根 share_std check 照过
   ⑥ TAKEN 与 IMG 头段长对不上 → 不记指针、TAKEN 删掉，解包快照判不能复用（下次重新解包）
+  ⑦ 没有 os.pread 的 Python（Windows）：①⑤ 照样走通（12-21 Windows 桌面出安卓包 _same_std 用 os.pread，「打包 .s2arm」AttributeError 整单失败）
 期望值都按造的字节手算，不跑被测实现推导"""
 import importlib.util
 import json
@@ -153,6 +154,25 @@ class Take(unittest.TestCase):
         for v in (self.cur, self.old):
             self.assertIsNone(share_std.check(str(v)))
             self.assertEqual((v / "romfs.std").read_bytes(), self.romfs)
+
+    def test_without_pread_like_windows(self):
+        saved = getattr(os, "pread", None)
+        if saved is not None:
+            del os.pread
+        try:
+            self.test_take_swaps_clones_to_links()          # take_romfs → _same_std
+            for v in (self.cur, self.old):                 # 回到接走前：产物根各版本换回同字节的普通文件
+                os.unlink(v / "romfs.std"); os.unlink(v / ".romfs.std.src")
+                (v / "romfs.std").write_bytes(self.romfs)
+            self.test_park_taken_then_restore_round_trip()  # park_romfs 走 TAKEN；restore_romfs 拷回
+            a, b = self.tmp / "a.bin", self.tmp / "b.bin"   # _same_bytes（park_romfs 无 TAKEN 时比 IMG 段与解包那份）：a 的 [7, 7+300000) 对 b 的 [0, 300000)
+            a.write_bytes(b"x" * 7 + self.romfs); b.write_bytes(self.romfs)
+            self.assertTrue(build._same_bytes(a, 7, b, 0, 300_000))
+            b.write_bytes(self.romfs[:-1] + bytes([self.romfs[-1] ^ 1]))   # 尾块最后一字节不同
+            self.assertFalse(build._same_bytes(a, 7, b, 0, 300_000))
+        finally:
+            if saved is not None:
+                os.pread = saved
 
     def test_taken_mismatch_leaves_no_pointer(self):
         g = self.tmp / "game.img"

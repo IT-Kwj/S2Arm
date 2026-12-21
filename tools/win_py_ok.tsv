@@ -1,0 +1,22 @@
+# tools/win_py_lint.py 的整文件豁免：<仓库相对路径><TAB><理由（必填：为什么这个文件不在 Windows 上跑）>。没有命中的条目算过期，同样报红
+android/tools/direct_prepare.py	W2 解包审计开发工具：只由 android/test.sh 与门禁调用，出包流程不调
+android/tools/direct_qa_compare.py	程序对拍开发工具：只由 android/test.sh 与门禁调用，出包流程不调
+android/tools/frozen_input.py	W7 冻结边界开发工具：仓库里没有调用方，出包流程不调
+pack/jobs/save_previous.py	「回到上一份存档」只在 Mac 启动器（renamex_np / F_FULLFSYNC）；Windows 启动器不发 savePrevious / saveRestorePrevious
+pack/jobs/tvos.py	Apple TV 装机与存档：只在 Mac（devicectl）
+pack/jobs/usbmuxd.py	随包 usbmuxd：只在 Linux 装 iPhone 时起
+pack/metal/toolchain.py	Linux 上取 Apple Metal 工具链：Windows 启动器 LinuxMetalSetup 只给 Linux 命令（EnvironmentProbe.Arguments 的 Windows 段为空）
+pack/onphone/audit_files.py	iPhone 端出包子集审计：只由 pack/onphone/stage_ios.sh（Mac）调用
+tools/arm64_aspect_locator.py	开发分析工具：只被 tools/arm64_loops.py / tools/sdk_mem_loc.py 引用，出包流程不调
+tools/arm64_loops.py	开发分析工具：出包流程不调
+tools/cc_cache.py	编译缓存：只由门禁（tools/gate.sh、runtime/gate.sh、android/test.sh）与 CI 用
+tools/census/dcache_gc.py	开发机缓存回收：只在共享开发机上跑
+tools/cpatch_rejections.py	开发分析工具：出包流程不调
+tools/disk_admit.py	开发机出包准入（tools/disk_admit_gate.sh）：pack/jobs/library.py 只在注释里提到它的格式
+tools/export_guard.py	开发用导出检查：仓库里没有调用方，出包流程不调
+tools/flock_hold.py	内核文件锁持有进程：只由门禁脚本与 android/tools/device_lock.py（开发用 run_game.py）调用
+tools/gate_reap.py	门禁收尸：只由 tools/gate.sh 调用
+tools/metal_compile_prof.py	开发分析工具：出包流程不调
+tools/sdk_mem_loc.py	开发分析工具：出包流程不调
+tools/shader_split_ab.py	开发对拍工具：出包流程不调
+tools/tm.py	计时包装：只由 pack/ipa.sh / pack/ipa_tail.py（Mac 出 iPhone 包）调用

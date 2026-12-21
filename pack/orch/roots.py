@@ -27,6 +27,7 @@ import sys
 import time
 
 from pack.jobs import filelock
+from pack import share_std
 from graphics.nvn.tools import romfs_list
 
 REPO = Path(__file__).resolve().parents[2]
@@ -672,6 +673,36 @@ class Roots:
                 raise UnsafeRoot('RomFS 必须使用约定相对链接')
         return target
 
+    @staticmethod
+    def shared_image(version):
+        """版本里的 RomFS 镜像 romfs.std 是带身份记录的软链（pack/share_std.py 格式：12-16 桌面出包接走 / 腾 RomFS 时换的，pack/img.py take_romfs、
+        pack/jobs/build.py park_root_std）→ 它指向的真实文件；不是链接 → None。是链接但没有身份记录、或身份对不上（目标不在 / 不是普通文件 / 大小或修改时间变了）
+        → UnsafeRoot（原因同 share_std check）。Mac 的 roots.sh 按同一判据放行；Windows / Linux 的本编排原先一律当非法链接，同一款第二次出包播种就中止（12-21 #2896）"""
+        p = Path(version) / ROMFS_IMAGE
+        if not is_link(p):
+            return None
+        if not os.path.islink(p) or not (Path(version) / share_std.REC).is_file():
+            raise UnsafeRoot(f'版本中有非法链接：{p}（不是带身份记录 {share_std.REC} 的 RomFS 镜像软链）')
+        bad = share_std.check(str(version))
+        if bad:
+            raise UnsafeRoot(f'版本里的 RomFS 镜像软链失效：{bad}')
+        return Path(os.path.realpath(p))
+
+    def _image_copy(self, source, dest, own_romfs):
+        """版本 source 的 romfs.std 是共用软链（shared_image）时放进 dest：不拥有 RomFS 的阶段照样共用（同目标的软链 + 身份记录，不另占）；
+        拥有 RomFS 的阶段（会原地改它）拿私有副本（克隆 / 实拷，同 _clone 断链的规矩），不带身份记录。建不了软链（Windows 无权限）→ 同私有副本走 copy_file"""
+        real = self.shared_image(source)
+        if not own_romfs:
+            try:
+                os.symlink(os.readlink(source / ROMFS_IMAGE), dest / ROMFS_IMAGE)   # 原样抄链接内容：身份记录核的是这串（share_std check 比 readlink），不能换成解析后的路径
+                shutil.copyfile(source / share_std.REC, dest / share_std.REC)
+                return
+            except OSError as error:
+                for q in (dest / ROMFS_IMAGE, dest / share_std.REC):
+                    if os.path.lexists(q): q.unlink()
+                print(f'【黄】RomFS 镜像共用软链建不了（{error.strerror or error}）：按克隆 / 硬链接 / 实拷放 {dest.name}', file=sys.stderr)
+        copy_file(real, dest / ROMFS_IMAGE, link_ok=not own_romfs)
+
     def _validate(self, version, game):
         if is_link(version) or version.parent != self.path:
             raise UnsafeRoot('版本必须是根下真实目录')
@@ -680,6 +711,8 @@ class Roots:
             p = version / name
             if p == version / 'romfs' and target:
                 continue  # The immutable store was validated and sealed on intern.
+            if p == version / ROMFS_IMAGE and self.shared_image(version):
+                continue  # 共用 RomFS 镜像软链：身份已核（shared_image），不对就上面抛了
             if is_link(p):
                 raise UnsafeRoot(f'版本中有非法链接：{p}')
             # v0.2.3 清理：不再递归扫每个子目录查链接 / 特殊文件——版本根全是本流水线自己生成的，每个阶段都整棵扫一遍防的是不现实的情况
@@ -706,7 +739,11 @@ class Roots:
                             p = source / name
                             if p.name in ('.root_base', '.root_src', '.root_pid', '.root_base_stages'):
                                 continue
-                            if p.is_dir():
+                            if p.name == share_std.REC and is_link(source / ROMFS_IMAGE):
+                                continue   # 跟着镜像软链走（_image_copy）
+                            if p.name == ROMFS_IMAGE and is_link(p):
+                                self._image_copy(source, tx.path, own_romfs=False)
+                            elif p.is_dir():
                                 self._copy_tree(p.resolve(), tx.path / p.name)
                             else:
                                 copy_file(p, tx.path / p.name, link_ok=p.name == ROMFS_IMAGE)
@@ -809,6 +846,10 @@ class Roots:
                     self._copy_tree(target, dest / 'romfs')
                 else:
                     directory_link(target, dest / 'romfs', relative=f'../.romfs_store/{game}/{target.name}')
+            elif p.name == share_std.REC and is_link(source / ROMFS_IMAGE):
+                pass   # 跟着镜像软链走（_image_copy）：拥有 RomFS 的阶段拿私有副本，不带记录
+            elif p.name == ROMFS_IMAGE and is_link(p):
+                self._image_copy(source, dest, own_romfs)
             elif p.name == ROMFS_IMAGE and tx and not own_romfs and tx.borrow(p, dest):
                 pass
             elif p.is_dir():

@@ -828,7 +828,8 @@ def _same_bytes(a, a_at, b, b_at, length):
     with open(a, "rb") as fa, open(b, "rb") as fb:
         for at in sorted({0, max(0, length // 2 - SAMPLE // 2), max(0, length - SAMPLE)}):
             n = min(SAMPLE, length - at)
-            if os.pread(fa.fileno(), n, a_at + at) != os.pread(fb.fileno(), n, b_at + at):
+            fa.seek(a_at + at); fb.seek(b_at + at)   # seek + read，不用 os.pread：Windows 的 Python 没有 os.pread（12-21 Windows 桌面出安卓包「打包 .s2arm」AttributeError 整单失败；同 merge_extract.py 12-10）
+            if fa.read(n) != fb.read(n):
                 return False
     return True
 
@@ -918,9 +919,10 @@ def restore_romfs(c, extraction, p):
         tmp.unlink(missing_ok=True)
         with open(p["img"], "rb") as src, open(tmp, "xb") as dst:
             at, left, block = p["offset"], p["length"], 8 << 20
+            src.seek(at)   # 顺序读，不用 os.pread（Windows 的 Python 没有，见 _same_bytes）
             while left:
                 c.check()
-                b = os.pread(src.fileno(), min(block, left), at)
+                b = src.read(min(block, left))
                 if not b:
                     raise OSError(errno.EIO, f"游戏 IMG 在偏移 {at} 提前读完，比记录的短 {left} 字节", p["img"])  # 非玩家句
                 dst.write(b)
