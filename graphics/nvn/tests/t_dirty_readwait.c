@@ -384,10 +384,27 @@ int main(void) {
             CK(handled == np, "刚解除的页上的宿主读缺页：%d / %d 次当过期缺页重执行（第一次没认出在第 %d 页，期望全认出）", handled, np, first_bad);
             uint8_t *never = g_big_a + (size_t)np * pg;   // 范围最后一页：从没武装过
             mprotect(never, pg, PROT_NONE);
-            CK(g_hook && g_hook(never, 0, NULL) == 0, "从没武装过的不可访问页：缺页处理返回 0（交原路径）");
+            {   // 交原路径之前具名报一次现场（RW_FAULT_UNREADABLE：地址、池、本页登记），分支计数与最近缺页地址跟着走。截 fd 2 读红行
+                const uint64_t u0 = st(NVN_DIRTY_RW_UNREADABLE), o0 = st(NVN_DIRTY_RW_OTHER), f0 = st(NVN_DIRTY_RW_FAULT);
+                int lp[2]; char red[2048] = {0}; const int saved = dup(2);
+                if (pipe(lp) == 0) { fcntl(lp[0], F_SETFL, O_NONBLOCK); fflush(stderr); dup2(lp[1], 2); }
+                CK(g_hook && g_hook(never, 0, NULL) == 0, "从没武装过的不可访问页：缺页处理返回 0（交原路径）");
+                CK(g_hook && g_hook(never + 8, 0, NULL) == 0, "同页再缺一次：照样交原路径");
+                fflush(stderr); dup2(saved, 2); close(saved); close(lp[1]);
+                const ssize_t rn = read(lp[0], red, sizeof red - 1); close(lp[0]); if (rn > 0) red[rn] = 0;
+                char want[64]; snprintf(want, sizeof want, "addr=%p ", (void *)never);
+                CK(strstr(red, "RW_FAULT_UNREADABLE") && strstr(red, want) && strstr(red, "live=1") && strstr(red, "state=") && !strstr(strstr(red, "RW_FAULT_UNREADABLE") + 1, "RW_FAULT_UNREADABLE"),
+                   "具名红行只报一次、带地址 %s、池活着（实得：%s）", want, red);
+                CK(st(NVN_DIRTY_RW_UNREADABLE) == u0 + 2 && st(NVN_DIRTY_RW_OTHER) == o0 && st(NVN_DIRTY_RW_FAULT) == f0 + 2 && st(NVN_DIRTY_RW_LAST_ADDR) == (uint64_t)(uintptr_t)(never + 8),
+                   "分支计数：跟踪范围里不可读 +%llu（期望 +2）、不归这里 +%llu（期望 +0）、缺页 +%llu（期望 +2），最近缺页 %#llx（期望 %p）",
+                   (unsigned long long)(st(NVN_DIRTY_RW_UNREADABLE) - u0), (unsigned long long)(st(NVN_DIRTY_RW_OTHER) - o0), (unsigned long long)(st(NVN_DIRTY_RW_FAULT) - f0),
+                   (unsigned long long)st(NVN_DIRTY_RW_LAST_ADDR), (void *)(never + 8));
+            }
             mprotect(never, pg, PROT_READ | PROT_WRITE);
             uint8_t *outside = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);   // 可读、但不在任何跟踪范围：不是我们的缺页
-            CK(g_hook && g_hook(outside, 0, NULL) == 0, "跟踪范围外的地址：缺页处理返回 0（不吞别处的缺页）");
+            { const uint64_t o0 = st(NVN_DIRTY_RW_OTHER), u0 = st(NVN_DIRTY_RW_UNREADABLE);
+              CK(g_hook && g_hook(outside, 0, NULL) == 0, "跟踪范围外的地址：缺页处理返回 0（不吞别处的缺页）");
+              CK(st(NVN_DIRTY_RW_OTHER) == o0 + 1 && st(NVN_DIRTY_RW_UNREADABLE) == u0, "跟踪范围外：记「不归这里」、不报不可读"); }
             munmap(outside, pg);
             g_guest = 1;
         }
