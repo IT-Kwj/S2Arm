@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// 只由 rp_draw.c 包含。NVN_RB_GMEM 只读回放沿用 GlobalToStorage 的二分查表和冷热协议。
-// 表、访问位、命中的数据在同一个 SSBO 内。差值指向表内偏移，绝不把 CPU 地址当 GPU 指针。
+// 只由 rp_draw.c 包含。NVN_RB_GMEM / GMEML 回放沿用 GlobalToStorage 的二分查表和冷热协议。
+// 表、访问位、写日志位、命中的数据在同一个 SSBO 内。差值指向表内偏移，绝不把 CPU 地址当 GPU 指针。
 // 共享缓冲按提交轮换，栅栏完成前既不读反馈也不改写。所有状态只在提交线程触碰。
 #pragma once
 
 enum {
     GM_ENTRIES = 1 << 13, GM_WORDS = 8, GM_TABLE = GM_ENTRIES * GM_WORDS * 4,
-    GM_HEADER = GM_TABLE + GM_ENTRIES / 8, GM_LIMIT = 32 << 20, GM_SLOTS = 4
+    GM_LOG = GM_TABLE + GM_ENTRIES / 8, GM_LOG_BYTES = GM_ENTRIES / 8,
+    GM_HEADER = GM_LOG + GM_LOG_BYTES, GM_LIMIT = 32 << 20, GM_SLOTS = 4
 };
 struct gm_piece {
     struct rp_pool_range r;
@@ -18,6 +19,7 @@ struct gm_piece {
 struct gm_slot {
     nvn_gpu_buf buf;
     uint64_t capacity, used, fence, sub, epoch, dirty, cpu_gen, buf_gen, mapping, wmark;   // wmark：上次同步完的写入记号（rp_write_mark，只给计数用）
+    uint64_t wb_sub;   // 已经给哪一次提交挂过写回回调（同一次提交只挂一条）
     int count, unarmed;
     struct gm_piece *pieces;
 };
@@ -287,15 +289,44 @@ static int gm_inherit(nvn_gpu_cmd c, struct gm_slot *s, struct gm_slot *prev) {
     return n;
 }
 
-static const char *gm_prepare(nvn_gpu_cmd c, unsigned st) {
+
+// 本次提交做完（完成回调线程、栅栏已过）后按写日志位把改过的池片镜像写回游戏内存。
+// 写日志是覆盖在池表 SSBO 后的一段位图（绑定偏移 1）；每条位对应 gm_plan 的片号，只写真正被 Store / 原子碰过的片。
+int nvn_gpu_buf_invalidate_cpu(nvn_gpu_buf b, uint64_t offset, uint64_t bytes) __attribute__((weak));
+static void gm_writeback(void *arg, int ok) {
+    struct gm_slot *s = (struct gm_slot *)arg;
+    if (!ok || !s || !s->buf || !s->pieces) return;
+    if (nvn_gpu_buf_invalidate_cpu && !nvn_gpu_buf_invalidate_cpu(s->buf, 0, s->used)) return;
+    const uint8_t *cpu = nvn_gpu_buf_cpu(s->buf);
+    if (!cpu) return;
+    for (int i = 1; i <= s->count; i++) {
+        if (!(cpu[GM_LOG + (i >> 3)] & (1u << (i & 7)))) continue;
+        const struct gm_piece *v = &s->pieces[i];
+        if (!v->offset || !v->r.bytes || v->r.bytes > GM_LIMIT) continue;
+        if (!rp_pool_find(v->r.guest, v->r.bytes, NULL, NULL)) continue;   // 池在提交期间退役：不写已还给系统的地址
+        rp_rw_copy((void *)(uintptr_t)v->r.guest, cpu + v->offset, (size_t)v->r.bytes);
+    }
+}
+
+static const char *gm_arm_writeback(struct gm_slot *s, uint64_t sub) {
+    if (!s || s->wb_sub == sub) return NULL;
+    if (!rp_sub_defer(gm_writeback, s)) return "pool_map_writeback_register";
+    s->wb_sub = sub;
+    return NULL;
+}
+
+static const char *gm_prepare(nvn_gpu_cmd c, unsigned st, int writes) {
     const nvn_gpu_caps *caps = caps_cached();
     if (!(caps->storage_stages & (1u << st))) return "pool_map_stage_atomics_unsupported";
     // 回放核心的部分夹具只链绘制模块。没有提交完成、脏页或池快照钩子时，不能使用裸池表。
     if (!rp_pool_mirror_epoch || !rp_pool_ranges || !rp_sub_fence || !rp_fence_done || !nvn_dirty_since)
         return "pool_map_optional_hooks_missing";
     uint64_t sub = rp_sub_serial(), epoch = rp_pool_mirror_epoch(NULL, 0);
-    if (gm_current && gm_current->sub == sub && gm_current->epoch == epoch)
-        return gm_sync(c, gm_current, 0);
+    if (gm_current && gm_current->sub == sub && gm_current->epoch == epoch) {
+        const char *why = gm_sync(c, gm_current, 0);
+        if (why) return why;
+        return writes ? gm_arm_writeback(gm_current, sub) : NULL;
+    }
 
     struct gm_slot *const prev = gm_current;
     gm_current = NULL;
@@ -327,6 +358,10 @@ static const char *gm_prepare(nvn_gpu_cmd c, unsigned st) {
     if (why) return why;
     if (s->epoch != rp_pool_mirror_epoch(NULL, 0)) return "pool_map_range_retired";
     memcpy(gm_history+1, s->pieces+1, (size_t)s->count * sizeof *s->pieces);
+    if (writes) {
+        const char *why = gm_arm_writeback(s, sub);
+        if (why) return why;
+    }
     gm_count = s->count; gm_current = s;
     return NULL;
 }

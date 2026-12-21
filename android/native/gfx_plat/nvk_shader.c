@@ -1572,10 +1572,17 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
         return 1;
     }
     // 存储缓冲：NVN 存储槽（反射里的 nvnSlot）。
-    if (b->kind == 1 && b->storage_kind == NVK_STORAGE_GMEM && !b->storage_writable) {
-        // 只读游戏数据，访问位图有原子写，后端仍须按可写 SSBO 建立依赖。
+    if (b->kind == 1 && b->storage_kind == NVK_STORAGE_GMEM) {
+        // 游戏内存池表 + 数据镜像：物理指针降级后的读写与访问位图原子都落在这块 SSBO，后端须按可写建立依赖。
         e->cls = NVN_GPU_RES_SSBO;
         e->src_kind = NVN_RB_GMEM;
+        e->access = NVN_GPU_ACC_RW;
+        return 1;
+    }
+    if (b->kind == 1 && b->storage_kind == NVK_STORAGE_GMEM_LOG) {
+        // 池表写日志位图（编译器 GmemLogCbOffset）：回放绑本轮池表镜像里的位图区间，完成后按位置回写。
+        e->cls = NVN_GPU_RES_SSBO;
+        e->src_kind = NVN_RB_GMEML;
         e->access = NVN_GPU_ACC_RW;
         return 1;
     }
@@ -4911,8 +4918,10 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
             if (sg->index < 16) {
                 memset(le, 0, sizeof *le); le->set = (uint8_t)b->set; le->binding = (uint16_t)b->binding; le->count = 1;
                 le->cls = NVN_GPU_RES_SSBO; le->access = sg->writable ? NVN_GPU_ACC_RW : NVN_GPU_ACC_R;
-                if (sg->mapping == NVK_STORAGE_GMEM && !sg->writable) {
+                if (sg->mapping == NVK_STORAGE_GMEM) {
                     le->src_kind = NVN_RB_GMEM; le->access = NVN_GPU_ACC_RW; ok = 1;
+                } else if (sg->mapping == NVK_STORAGE_GMEM_LOG) {
+                    le->src_kind = NVN_RB_GMEML; le->access = NVN_GPU_ACC_RW; ok = 1;
                 } else if (sg->mapping == NVK_STORAGE_NVN && !sg->offset) {
                     // NVN 存储槽：按槽取地址（核心按 NVN 阶段 5 的存储槽绑定解析）
                     le->src_kind = NVN_RB_SBUFP; le->src_reg = (uint16_t)sg->index; ok = 1;

@@ -144,7 +144,7 @@ int nvn_vk_spirv_link_ok(const uint8_t *producer, size_t producer_bytes, const u
 #endif
 
 /* Compute keeps its own stage layout; graphics stage indices remain unchanged. */
-enum nvn_vk_storage_mapping { NVK_STORAGE_UNKNOWN, NVK_STORAGE_NVN, NVK_STORAGE_UBO_PTR, NVK_STORAGE_UBO_ADDRESS, NVK_STORAGE_PUSH, NVK_STORAGE_GMEM };   /* PUSH：NVN2 推常量槽 index、槽内偏移 offset（c[24 + index]） */
+enum nvn_vk_storage_mapping { NVK_STORAGE_UNKNOWN, NVK_STORAGE_NVN, NVK_STORAGE_UBO_PTR, NVK_STORAGE_UBO_ADDRESS, NVK_STORAGE_PUSH, NVK_STORAGE_GMEM, NVK_STORAGE_GMEM_LOG };   /* PUSH：NVN2 推常量槽 index、槽内偏移 offset（c[24 + index]）；GMEM：池表与数据镜像；GMEM_LOG：池表写日志位图（cbOffset 4） */
 struct nvn_vk_compute_storage {
     uint32_t cb_slot, cb_offset; /* source constant buffer and byte offset */
     int writable; /* proven BufferUsageFlags.Write */
