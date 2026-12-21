@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -97,15 +98,18 @@ int nvn_plat_flag(const char *name, int fallback) {
 #include "vk_die.h"
 // 竞争窗口放大器（负对照用，缺省关；门禁不设）：两个时间点都在「哪条线程先跑到」的分叉处。
 //   S2A_BUF_PRE_JITTER_MS=N：前台、后台每打一条 buf_pre 日志都随机停 0..N 毫秒，把两边先后打散
-//   S2A_BUF_PRE_FSYNC_MS=N：后台线程每次 fsync（清单落盘，close 时也落）先停 N 毫秒，模拟门禁机磁盘忙
-static unsigned jitter_ms, fsync_ms;
+//   S2A_BUF_PRE_FSYNC_MS=N：后台线程对真盘文件 fsync（清单落盘，close 时也落）先停 N 毫秒，模拟门禁机磁盘忙；
+//     tmpfs 上不停（内核对 tmpfs 的 fsync 本来就是空操作）
+//   S2A_BUF_PRE_FORE_STALL_MS=N：前台每次建镜像前停 N 毫秒（不持任何锁），让后台先跑到
+static unsigned jitter_ms, fsync_ms, fore_stall_ms;
 static _Atomic uint64_t jitter_state;
 static void env_amplifier(void) {
     const char *j = getenv("S2A_BUF_PRE_JITTER_MS"), *f = getenv("S2A_BUF_PRE_FSYNC_MS"), *seed = getenv("S2A_BUF_PRE_JITTER_SEED");
     jitter_ms = j ? (unsigned)atoi(j) : 0;
     fsync_ms = f ? (unsigned)atoi(f) : 0;
+    fore_stall_ms = getenv("S2A_BUF_PRE_FORE_STALL_MS") ? (unsigned)atoi(getenv("S2A_BUF_PRE_FORE_STALL_MS")) : 0;
     atomic_store(&jitter_state, seed ? strtoull(seed, NULL, 10) : (uint64_t)getpid());
-    if (jitter_ms || fsync_ms) fprintf(stderr, "buf_pre amplifier: jitter<=%ums fsync=%ums seed=%llu\n", jitter_ms, fsync_ms,
+    if (jitter_ms || fsync_ms || fore_stall_ms) fprintf(stderr, "buf_pre amplifier: jitter<=%ums fsync=%ums fore=%ums seed=%llu\n", jitter_ms, fsync_ms, fore_stall_ms,
                                        (unsigned long long)atomic_load(&jitter_state));
 }
 static void sleep_ms(unsigned ms) {
@@ -121,7 +125,8 @@ static void jitter(void) {
 }
 int __real_fsync(int);
 int __wrap_fsync(int fd) {
-    if (!is_foreground && fsync_ms) sleep_ms(fsync_ms);
+    struct statfs fs;
+    if (!is_foreground && fsync_ms && !(fstatfs(fd, &fs) == 0 && fs.f_type == 0x01021994 /* TMPFS_MAGIC */)) sleep_ms(fsync_ms);
     return __real_fsync(fd);
 }
 void nvn_plat_log(int level, const char *category, const char *line) {
@@ -246,6 +251,7 @@ static void add_pool(const void *mem, uint64_t size, uint32_t flags) {
 static nvn_gpu_buf create_mirror(const void *mem, uint64_t size, int used) {
     nvn_gpu_buf b = NULL;
     uint64_t proof = 0;
+    if (fore_stall_ms) sleep_ms(fore_stall_ms);
     if (nvn_vk_buf_pre_mirror_create) {
         GPU(nvn_vk_buf_pre_mirror_create(mem, size, &proof, &b, &err));
         if (used) nvn_vk_buf_pre_used(mem, proof);
