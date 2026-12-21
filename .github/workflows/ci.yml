@@ -85,6 +85,11 @@ jobs:
         run: bash tools/contrib_check.sh --base "$BASE"
       - name: 自检没过时打印门禁日志，结论写进摘要
         if: steps.selfcheck.outcome == 'failure'
+        # 自检在进门禁前就停（如推送前后两提交树相同：「相对 BASE 没有改动」退 2）时没有 gate.log / summary.md：
+        #   本步只负责转述，缺文件就照实写进摘要、不另报红（自检本身「参考，不挡合入」）
         run: |
-          tail -n 200 build/contrib_check/gate.log
-          cat build/contrib_check/summary.md >> "$GITHUB_STEP_SUMMARY"
+          for f in build/contrib_check/gate.log build/contrib_check/summary.md; do
+            [ -f "$f" ] || echo "自检在生成 $f 之前就停了，原因见上一步输出" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          if [ -f build/contrib_check/gate.log ]; then tail -n 200 build/contrib_check/gate.log; fi
+          if [ -f build/contrib_check/summary.md ]; then cat build/contrib_check/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
