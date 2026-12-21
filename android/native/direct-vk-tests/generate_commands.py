@@ -8,14 +8,14 @@ import re
 
 ALLOCATIONS = """vkAllocateMemory vkCreateBuffer vkCreateBufferView vkCreateCommandPool
 vkCreateDescriptorPool vkCreateDescriptorSetLayout vkCreateDescriptorUpdateTemplate vkCreateDescriptorUpdateTemplateKHR vkCreateFence vkCreateFramebuffer
-vkCreateGraphicsPipelines vkCreateImage vkCreateImageView vkCreatePipelineLayout
-vkCreateRenderPass vkCreateSampler vkCreateSemaphore vkCreateShaderModule vkCreateSwapchainKHR
+vkCreateComputePipelines vkCreateGraphicsPipelines vkCreateImage vkCreateImageView vkCreatePipelineLayout
+vkCreatePipelineCache vkCreateQueryPool vkCreateRenderPass vkCreateSampler vkCreateSemaphore vkCreateShaderModule vkCreateSwapchainKHR
 vkDestroyBuffer vkDestroyBufferView vkDestroyCommandPool vkDestroyDescriptorPool
 vkDestroyDescriptorSetLayout vkDestroyDescriptorUpdateTemplate vkDestroyDescriptorUpdateTemplateKHR vkDestroyFence vkDestroyFramebuffer
-vkDestroyImage vkDestroyImageView vkDestroyPipeline vkDestroyPipelineLayout vkDestroyRenderPass
+vkDestroyImage vkDestroyImageView vkDestroyPipeline vkDestroyPipelineCache vkDestroyPipelineLayout vkDestroyQueryPool vkDestroyRenderPass
 vkDestroySampler vkDestroySemaphore vkDestroyShaderModule vkDestroySwapchainKHR vkFreeMemory""".split()
 BLOCKING = """vkAcquireNextImageKHR vkQueueBindSparse vkQueuePresentKHR vkQueueSubmit
-vkQueueWaitIdle vkWaitForFences""".split()
+vkDeviceWaitIdle vkQueueWaitIdle vkWaitForFences""".split()
 
 
 def main():
@@ -40,11 +40,11 @@ def main():
                 "VkCommandPool":"COMMAND_POOL", "VkDescriptorPool":"DESCRIPTOR_POOL", "VkDescriptorSetLayout":"DESCRIPTOR_SET_LAYOUT",
                 "VkDescriptorUpdateTemplate":"DESCRIPTOR_UPDATE_TEMPLATE", "VkDescriptorUpdateTemplateKHR":"DESCRIPTOR_UPDATE_TEMPLATE",
                 "VkFence":"FENCE", "VkFramebuffer":"FRAMEBUFFER", "VkPipeline":"PIPELINE", "VkImage":"IMAGE",
-                "VkImageView":"IMAGE_VIEW", "VkPipelineLayout":"PIPELINE_LAYOUT", "VkRenderPass":"RENDER_PASS",
+                "VkImageView":"IMAGE_VIEW", "VkPipelineLayout":"PIPELINE_LAYOUT", "VkPipelineCache":"PIPELINE_CACHE", "VkQueryPool":"QUERY_POOL", "VkRenderPass":"RENDER_PASS",
                 "VkSampler":"SAMPLER", "VkSemaphore":"SEMAPHORE", "VkShaderModule":"SHADER_MODULE", "VkSwapchainKHR":"SWAPCHAIN_KHR"}
             metadata = ", VK_OBJECT_TYPE_" + types[handle]
             if result == "void": metadata += ", " + names[1]
-            else: metadata += ", " + ("createInfoCount" if name=="vkCreateGraphicsPipelines" else "1") + ", " + names[-1]
+            else: metadata += ", " + ("createInfoCount" if name in ("vkCreateGraphicsPipelines", "vkCreateComputePipelines") else "1") + ", " + names[-1]
         else:
             assert result == "VkResult"
             macro = "BLOCK_RESULT"
