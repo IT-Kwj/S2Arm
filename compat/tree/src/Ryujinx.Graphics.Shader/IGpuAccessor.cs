@@ -640,6 +640,12 @@ namespace Ryujinx.Graphics.Shader
             return TextureFormat.Unknown;
         }
 
+        /// <summary>S2A: format override for storage image accesses when the host supports formatless reads; Unknown keeps upstream behavior.</summary>
+        TextureFormat QueryS2AStorageImageFormat(int handle, int cbufSlot = -1)
+        {
+            return TextureFormat.Unknown;
+        }
+
         /// <summary>
         /// Queries transform feedback enable state.
         /// </summary>

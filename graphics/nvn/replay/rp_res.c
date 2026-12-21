@@ -2336,13 +2336,24 @@ uint32_t rp_storage_srgb_alias(uint32_t f) {
                : f == NVN_FORMAT_BGRA8_SRGB ? NVN_FORMAT_BGRA8 : f == NVN_FORMAT_BGRX8_SRGB ? NVN_FORMAT_BGRX8 : 0;
     return a && (nvn_gpu_format_caps(a) & NVN_GPU_FMT_STORAGE) ? a : 0;
 }
+// BGRA8 家族（BGRA8 / BGRX8 及 sRGB）的存储图像替代视图：Adreno 的 B8G8R8A8_* 不能当存储，但同 4 字节兼容类的
+//   R8G8B8A8_UNORM 可以。着色器由直连编译器声明 Rgba8 并在 imageLoad / imageStore 互换 R/B（TextureFormat.Bgra8Unorm），
+//   所以这里只负责给建图申请存储用途、并把存储视图选成 NVN_FORMAT_RGBA8；返回 0 = 本设备没有可用的替代格式。
+static uint32_t storage_swap_alias(uint32_t f) {
+    nvn_gpu_caps cp; nvn_gpu_caps_get(&cp);   // 不缓存：同 rp_storage_srgb_alias
+    if (!(cp.caps & NVN_GPU_CAP_STORAGE_SRGB_ALIAS) || (nvn_gpu_format_caps(f) & NVN_GPU_FMT_STORAGE)) return 0;
+    if (f != NVN_FORMAT_BGRA8 && f != NVN_FORMAT_BGRX8 && f != NVN_FORMAT_BGRA8_SRGB && f != NVN_FORMAT_BGRX8_SRGB) return 0;
+    return (nvn_gpu_format_caps(NVN_FORMAT_RGBA8) & NVN_GPU_FMT_STORAGE) ? NVN_FORMAT_RGBA8 : 0;
+}
 
 static uint32_t usage_of(const tex_t *t, int cpu) {
     uint32_t caps = nvn_gpu_format_caps((uint32_t)t->d.format), u = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_VIEW_FMT;
     // Vulkan 的用途事后补不了，Metal 那边是用到时再升级（tex_upgrade）：能当附件的格式一律带上附件用途
     if ((caps & (NVN_GPU_FMT_RENDER | NVN_GPU_FMT_DEPTH)) && !fmt_compressed(t->d.format)) u |= NVN_GPU_TEX_RENDER;
-    // 带图像标志的 sRGB 贴图：本身不能当存储，但后端能按同位宽 UNORM 视图写（rp_storage_srgb_alias），建图时就得带存储用途（事后补不了）
-    if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && ((caps & NVN_GPU_FMT_STORAGE) || rp_storage_srgb_alias((uint32_t)t->d.format))) u |= NVN_GPU_TEX_STORAGE;
+    // 带图像标志的 sRGB 贴图 / BGRA8 家族贴图：本身不能当存储，但后端能按同位宽 UNORM / RGBA8 视图写
+    //   （rp_storage_srgb_alias / storage_swap_alias），建图时就得带存储用途（事后补不了）
+    if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && ((caps & NVN_GPU_FMT_STORAGE) ||
+        rp_storage_srgb_alias((uint32_t)t->d.format) || storage_swap_alias((uint32_t)t->d.format))) u |= NVN_GPU_TEX_STORAGE;
     if (cpu) u |= NVN_GPU_TEX_CPU_UPLOAD;
     return u;
 }

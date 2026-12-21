@@ -5822,41 +5822,45 @@ static void c61s_storage_srgb_alias(const char *dir) {
     nvn_gpu_pipe cp2 = mk_cpipe(dir, "img_rgba8.comp", &cl, &sh);
     CHECK(cp2 != NULL, "C61s cpipe 为空");
     if (!cp2) return;
-    nvn_gpu_tex t = make_tex(4, 4, NVN_FORMAT_RGBA8_SRGB, NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_VIEW_FMT);
-    if (t) {
-        nvn_gpu_view vs = make_view(t);   // sRGB 默认视图（采样用）：带着存储用途就会被校验层拒
-        view_t vd; memset(&vd, 0, sizeof vd); vd.set_format = 1; vd.format = NVN_FORMAT_RGBA8;
-        nvn_gpu_view vu = NULL; nvn_gpu_err e;
-        nvn_gpu_rc r = nvn_gpu_view_create(t, &vd, &vu, &e);
-        CHECK(OK(r) && vu, "C61s RGBA8 视图：%d %s", r.code, e.why);
-        nvn_gpu_buf rb = make_buf(16 * 4, NVN_GPU_MEM_SHARED, NULL);
-        if (vu && rb) {
-            const uint32_t zeros[16] = {0};
-            nvn_gpu_cmd c = begin_cmd();
-            nvn_gpu_tex_upload(c, t, 0, 0, NULL, zeros, 16, 64);
-            nvn_gpu_set_pipe(c, cp2);
-            nvn_gpu_binding b; memset(&b, 0, sizeof b);
-            b.ent = 0; b.cls = NVN_GPU_RES_IMAGE; b.u.view = vu;
-            nvn_gpu_bind(c, NVN_GPU_SH_CS, &b, 1);
-            nvn_gpu_dispatch(c, cp2, 1, 1, 1, NULL, 0);
-            nvn_gpu_copy_tex_buf(c, t, 0, 0, NULL, rb, 0, 16, 64);
-            r = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);   // 自己一个会话（见 main），围栏号从 1 起
-            CHECK(OK(r), "C61s commit：%d %s", r.code, e.why);
-            r = nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e);
-            CHECK(OK(r), "C61s wait：%d %s", r.code, e.why);
-            const uint8_t *rd = (const uint8_t *)buf_cpu(rb);
-            int bad = 0;
-            for (int k = 0; k < 16; k++) {
-                const uint8_t want[4] = {(uint8_t)(k * 16), 128, (uint8_t)(255 - k), 255};
-                if (memcmp(rd + 4 * k, want, 4)) { if (!bad) printf("C61s 像素 %d：期望 %u,%u,%u,%u → %u,%u,%u,%u\n", k, want[0], want[1], want[2], want[3], rd[4*k], rd[4*k+1], rd[4*k+2], rd[4*k+3]); bad++; }
+    // 也可用 RGBA8 视图写 BGRA8_SRGB 贴图（#2662 的 BGRA8 家族同走 EXTENDED_USAGE + RGBA8 视图；着色器侧由直连编译器互换 R/B）。
+    const uint32_t fmts[2] = { NVN_FORMAT_RGBA8_SRGB, NVN_FORMAT_BGRA8_SRGB };
+    for (int fi = 0; fi < 2; fi++) {
+        nvn_gpu_tex t = make_tex(4, 4, fmts[fi], NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_VIEW_FMT);
+        if (t) {
+            nvn_gpu_view vs = make_view(t);   // sRGB 默认视图（采样用）：带着存储用途就会被校验层拒
+            view_t vd; memset(&vd, 0, sizeof vd); vd.set_format = 1; vd.format = NVN_FORMAT_RGBA8;
+            nvn_gpu_view vu = NULL; nvn_gpu_err e;
+            nvn_gpu_rc r = nvn_gpu_view_create(t, &vd, &vu, &e);
+            CHECK(OK(r) && vu, "C61s %s RGBA8 视图：%d %s", fi ? "BGRA8_SRGB" : "RGBA8_SRGB", r.code, e.why);
+            nvn_gpu_buf rb = make_buf(16 * 4, NVN_GPU_MEM_SHARED, NULL);
+            if (vu && rb) {
+                const uint32_t zeros[16] = {0};
+                nvn_gpu_cmd c = begin_cmd();
+                nvn_gpu_tex_upload(c, t, 0, 0, NULL, zeros, 16, 64);
+                nvn_gpu_set_pipe(c, cp2);
+                nvn_gpu_binding b; memset(&b, 0, sizeof b);
+                b.ent = 0; b.cls = NVN_GPU_RES_IMAGE; b.u.view = vu;
+                nvn_gpu_bind(c, NVN_GPU_SH_CS, &b, 1);
+                nvn_gpu_dispatch(c, cp2, 1, 1, 1, NULL, 0);
+                nvn_gpu_copy_tex_buf(c, t, 0, 0, NULL, rb, 0, 16, 64);
+                r = nvn_gpu_cmd_commit(c, (uint64_t)fi + 1, on_done, NULL, &e);   // 自己一个会话（见 main），围栏号从 1 起
+                CHECK(OK(r), "C61s %s commit：%d %s", fi ? "BGRA8_SRGB" : "RGBA8_SRGB", r.code, e.why);
+                r = nvn_gpu_fence_wait((uint64_t)fi + 1, S2A_TEST_FENCE_NS, &e);
+                CHECK(OK(r), "C61s %s wait：%d %s", fi ? "BGRA8_SRGB" : "RGBA8_SRGB", r.code, e.why);
+                const uint8_t *rd = (const uint8_t *)buf_cpu(rb);
+                int bad = 0;
+                for (int k = 0; k < 16; k++) {
+                    const uint8_t want[4] = {(uint8_t)(k * 16), 128, (uint8_t)(255 - k), 255};
+                    if (memcmp(rd + 4 * k, want, 4)) { if (!bad) printf("C61s %s 像素 %d：期望 %u,%u,%u,%u → %u,%u,%u,%u\n", fi ? "BGRA8_SRGB" : "RGBA8_SRGB", k, want[0], want[1], want[2], want[3], rd[4*k], rd[4*k+1], rd[4*k+2], rd[4*k+3]); bad++; }
+                }
+                CHECK(bad == 0, "C61s %s RGBA8 视图写进 sRGB 贴图：16 个像素期望逐字节相同（不做 sRGB 编码）→ %d 个不符", fi ? "BGRA8_SRGB" : "RGBA8_SRGB", bad);
+                if (!bad) printf("C61s %s 贴图按 UNORM 视图存储写：16 像素逐字节相同，已核对\n", fi ? "BGRA8_SRGB" : "RGBA8_SRGB");
             }
-            CHECK(bad == 0, "C61s RGBA8 视图写进 sRGB 贴图：16 个像素期望逐字节相同（不做 sRGB 编码）→ %d 个不符", bad);
-            if (!bad) printf("C61s sRGB 贴图按 UNORM 视图存储写：16 像素逐字节相同，已核对\n");
+            if (rb) nvn_gpu_buf_release(rb, NULL, NULL);
+            if (vu) nvn_gpu_view_release(vu);
+            if (vs) nvn_gpu_view_release(vs);
+            nvn_gpu_tex_release(t);
         }
-        if (rb) nvn_gpu_buf_release(rb, NULL, NULL);
-        if (vu) nvn_gpu_view_release(vu);
-        if (vs) nvn_gpu_view_release(vs);
-        nvn_gpu_tex_release(t);
     }
     nvn_gpu_shader_release(sh);
 }

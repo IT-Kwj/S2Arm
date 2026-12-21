@@ -97,7 +97,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             // Image Format 声明由 ResourceManager 按宿主无格式读写能力再判（VUID-08737）。
             if (gpuAccessor.QueryHostSupportsImageLoadFormatted() && !isTexelBuffer)
             {
-                return TextureFormat.Unknown;
+                // S2A：宿主能无格式读写时默认仍声明 Unknown；BGRA8 家族必须让宿主按 RGBA8 视图＋R/B 互换访问，
+                //   由 QueryS2AStorageImageFormat 点名（其它格式仍答 Unknown，行为不变）。
+                return gpuAccessor.QueryS2AStorageImageFormat(handle, cbufSlot);
             }
 
             TextureFormat format = gpuAccessor.QueryTextureFormat(handle, cbufSlot);

@@ -375,7 +375,9 @@ namespace S2A.DirectCompiler
             return fact;
         }
 
-        private DirectTextureFact NeedTexture(string method, int handle, int cbufSlot)
+        // 贴图事实按 (阶段, 句柄, cbuf) 查：先精确，再按 c2 / 分离表 / 用户 UBO 的已知坐标回落。
+        //   所有 FindTexture 都记 ProbeTexture 依赖；找不到回 null（调用方决定是缺事实报错还是按可选事实处理）。
+        private DirectTextureFact FindTextureWithFallback(int handle, int cbufSlot)
         {
             DirectTextureFact fact = FindTexture(handle, cbufSlot);
             if (fact == null && cbufSlot == HandleTableCbuf)
@@ -393,6 +395,12 @@ namespace S2A.DirectCompiler
                 else if (TrySeparateUbo(handle, cbufSlot, out int sepWord, out int sepCbuf, out _, out _))
                     fact = FindTexture(sepWord, sepCbuf);
             }
+            return fact;
+        }
+
+        private DirectTextureFact NeedTexture(string method, int handle, int cbufSlot)
+        {
+            DirectTextureFact fact = FindTextureWithFallback(handle, cbufSlot);
             if (fact != null) return fact;
             // #1594 片 3：类型 3 句柄、贴图字在游戏 UBO 里，缺的是拆开后的精确事实（字, 贴图所在 cbuf）时，MISSING_FACT 里写拆开的坐标，
             //   不写打包坐标：宿主（nvk_shader.c ubo_need_learn）只学「cbuf 3..18、字 < 0x4000」的坐标，打包过的（字高位带类型、cbuf 带高 16 位）它一个也不认，
@@ -530,6 +538,15 @@ namespace S2A.DirectCompiler
             Record("QueryS2ASampledTextureFormat", $"handle={handle},cbufSlot={cbufSlot}",
                 NeedTexture("QueryS2ASampledTextureFormat", handle, cbufSlot).Format,
                 "texture-fact:" + _stage.Stage + ":" + handle + ":" + cbufSlot);
+        // 存储图像格式覆盖：只对事实里点名 BGRA8 家族（TextureFormat.Bgra8Unorm）返回该格式，让翻译器声明 Rgba8
+        //   并在 imageLoad / imageStore 里互换 R/B；其余格式与缺事实都回 Unknown（旧行为，不把可选查询变成 MISSING_FACT）。
+        public TextureFormat QueryS2AStorageImageFormat(int handle, int cbufSlot = -1)
+        {
+            DirectTextureFact fact = FindTextureWithFallback(handle, cbufSlot);
+            TextureFormat f = fact != null && fact.Format == TextureFormat.Bgra8Unorm ? fact.Format : TextureFormat.Unknown;
+            return Record("QueryS2AStorageImageFormat", $"handle={handle},cbufSlot={cbufSlot}", f,
+                fact != null ? "texture-fact:" + _stage.Stage + ":" + handle + ":" + cbufSlot : "unbound");
+        }
         // 请求里的池长（整池数组的长度据此判定，见 DirectShaderCompiler.ResolvePoolSlots）
         public int TexturePoolLength => _program.TextureArrayLength;
         public int SamplerPoolLength => _program.SamplerArrayLength;

@@ -1,0 +1,148 @@
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/InstGenMemory.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/InstGenMemory.cs
+index 969f556a519c88a656bb0d9e81f1037a76999fd7..bb934d9e661d1d2bf4dff9adfb3f31a353f90ca1 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/InstGenMemory.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/InstGenMemory.cs
+@@ -110,6 +110,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
+                     _ => string.Empty,
+                 };
+ 
++                // S2A：BGRA8 家族按 RGBA8 视图访问，写出前把 R/B 换回（ImageView 的组件映射不作用于存储图像）。
++                if (texOp.Format == TextureFormat.Bgra8Unorm)
++                {
++                    (cElems[0], cElems[2]) = (cElems[2], cElems[0]);
++                }
++
+                 Append($"{prefix}vec4({string.Join(", ", cElems)})");
+             }
+ 
+@@ -146,6 +152,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
+ 
+                 if (texOp.Inst == Instruction.ImageLoad)
+                 {
++                    // S2A：BGRA8 家族按 RGBA8 视图读得的分量是 B,G,R,A，先换回再按掩码取。
++                    if (texOp.Format == TextureFormat.Bgra8Unorm)
++                    {
++                        texCallBuilder.Append(".bgra");
++                    }
+                     texCallBuilder.Append(GetMaskMultiDest(texOp.Index));
+                 }
+             }
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Declarations.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Declarations.cs
+index a88b2e55fb1953163a4426bb9f2d716208df1c36..b563dccd66d3c4b1f160720d785ec09b6ff5785c 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Declarations.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Declarations.cs
+@@ -388,6 +388,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                 TextureFormat.R10G10B10A2Unorm => ImageFormat.Rgb10A2,
+                 TextureFormat.R10G10B10A2Uint => ImageFormat.Rgb10a2ui,
+                 TextureFormat.R11G11B10Float => ImageFormat.R11fG11fB10f,
++                // S2A：BGRA8 家族走 RGBA8 视图＋着色器内 R/B 互换（见 Instructions.GenerateImageLoad / Store）。
++                TextureFormat.Bgra8Unorm => ImageFormat.Rgba8,
+                 _ => throw new ArgumentException($"Invalid texture format \"{format}\"."),
+             };
+         }
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+index 46f6a72e2671702a055570e1ab3775597b5493b5..94ccd55f901c5421630d4996ff87d7e920c2915e 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+@@ -781,6 +781,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             AggregateType swizzledResultType = texOp.GetVectorType(componentType);
+ 
+             SpvInstruction texel = context.ImageRead(context.TypeVector(imageComponentType, 4), image, pCoords, ImageOperandsMask.MaskNone);
++            if (texOp.Format == TextureFormat.Bgra8Unorm)
++            {
++                texel = SwapRedBlue(context, texel, componentType);
++            }
+             SpvInstruction result = GetSwizzledResult(context, texel, swizzledResultType, texOp.Index);
+ 
+             return new OperationResult(componentType, result);
+@@ -864,6 +868,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             }
+ 
+             SpvInstruction texel = context.CompositeConstruct(context.TypeVector(context.GetType(componentType), ComponentsCount), cElems);
++            if (texOp.Format == TextureFormat.Bgra8Unorm)
++            {
++                texel = SwapRedBlue(context, texel, componentType);
++            }
+ 
+             context.ImageWrite(image, pCoords, texel, ImageOperandsMask.MaskNone);
+ 
+@@ -2110,6 +2118,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             return context.Load(context.GetType(varType), context.Inputs[ioDefinition]);
+         }
+ 
++        // S2A：BGRA8 家族存储图像按 RGBA8 视图访问时通道顺序互换（读回后 / 写入前各一次 R/B）。
++        private static SpvInstruction SwapRedBlue(CodeGenContext context, SpvInstruction vector, AggregateType componentType)
++        {
++            SpvLiteralInteger[] components = [2, 1, 0, 3];
++            return context.VectorShuffle(context.TypeVector(context.GetType(componentType), 4), vector, vector, components);
++        }
++
+         private static SpvInstruction GetSwizzledResult(CodeGenContext context, SpvInstruction vector, AggregateType swizzledResultType, int mask)
+         {
+             if ((swizzledResultType & AggregateType.ElementCountMask) != 0)
+diff --git a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+index 67518b11b72e129b4c65e5d6a54e350dbed6f84d..6370c01f5eaac35d9360c3c13c634ffef168fbe4 100644
+--- a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
++++ b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+@@ -640,6 +640,12 @@ namespace Ryujinx.Graphics.Shader
+             return TextureFormat.Unknown;
+         }
+ 
++        /// <summary>S2A: format override for storage image accesses when the host supports formatless reads; Unknown keeps upstream behavior.</summary>
++        TextureFormat QueryS2AStorageImageFormat(int handle, int cbufSlot = -1)
++        {
++            return TextureFormat.Unknown;
++        }
++
+         /// <summary>
+         /// Queries transform feedback enable state.
+         /// </summary>
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs
+index 238b40aeb75a75f9f74ea9a81b5cac8c68055e38..4ad0e057be8be2b14f028a3efd9e7b27d4e764c1 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs
+@@ -97,7 +97,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+             // Image Format 声明由 ResourceManager 按宿主无格式读写能力再判（VUID-08737）。
+             if (gpuAccessor.QueryHostSupportsImageLoadFormatted() && !isTexelBuffer)
+             {
+-                return TextureFormat.Unknown;
++                // S2A：宿主能无格式读写时默认仍声明 Unknown；BGRA8 家族必须让宿主按 RGBA8 视图＋R/B 互换访问，
++                //   由 QueryS2AStorageImageFormat 点名（其它格式仍答 Unknown，行为不变）。
++                return gpuAccessor.QueryS2AStorageImageFormat(handle, cbufSlot);
+             }
+ 
+             TextureFormat format = gpuAccessor.QueryTextureFormat(handle, cbufSlot);
+diff --git a/src/Ryujinx.Graphics.Shader/TextureFormat.cs b/src/Ryujinx.Graphics.Shader/TextureFormat.cs
+index 619598c7fa59a7e537548964c0675f030347a729..fcc7a7c1b5f606275a374b2b67d7b58f4415ee61 100644
+--- a/src/Ryujinx.Graphics.Shader/TextureFormat.cs
++++ b/src/Ryujinx.Graphics.Shader/TextureFormat.cs
+@@ -44,6 +44,9 @@ namespace Ryujinx.Graphics.Shader
+         R10G10B10A2Unorm,
+         R10G10B10A2Uint,
+         R11G11B10Float,
++        // S2A：NVN 的 BGRA8 家族（BGRA8 / BGRX8 及 sRGB）在编译器里以 RGBA8 视图访问：
++        //   着色器声明 Rgba8，imageLoad / imageStore 在两处按 R/B 互换，宿主把同存储建成 RGBA8 视图。
++        Bgra8Unorm,
+     }
+ 
+     static class TextureFormatExtensions
+@@ -92,6 +95,7 @@ namespace Ryujinx.Graphics.Shader
+                 TextureFormat.R10G10B10A2Unorm  => "rgb10_a2",
+                 TextureFormat.R10G10B10A2Uint   => "rgb10_a2ui",
+                 TextureFormat.R11G11B10Float    => "r11f_g11f_b10f",
++                TextureFormat.Bgra8Unorm        => "rgba8",
+                 _                               => string.Empty,
+ #pragma warning restore IDE0055
+             };
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+index ac0d15a00aeb2e16ad107ec4489351220e2ce866..c130faa643d04dafcda623aee59efefb77f9ea3c 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+@@ -539,6 +539,7 @@ namespace Ryujinx.Graphics.Shader.Translation
+                 //   写和原子照旧具体格式（无格式写的能力还没进 profile）。
+                 TextureUsageFlags mergedFlags = dict[info].UsageFlags;
+                 if (!mergedFlags.HasFlag(TextureUsageFlags.ImageAtomic) && !mergedFlags.HasFlag(TextureUsageFlags.ImageStore) &&
++                    info.Format != TextureFormat.Bgra8Unorm &&
+                     _gpuAccessor.QueryHostSupportsImageLoadFormattedRaw())
+                 {
+                     declaredFormat = TextureFormat.Unknown;

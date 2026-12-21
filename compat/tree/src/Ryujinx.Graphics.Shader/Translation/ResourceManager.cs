@@ -539,6 +539,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 //   写和原子照旧具体格式（无格式写的能力还没进 profile）。
                 TextureUsageFlags mergedFlags = dict[info].UsageFlags;
                 if (!mergedFlags.HasFlag(TextureUsageFlags.ImageAtomic) && !mergedFlags.HasFlag(TextureUsageFlags.ImageStore) &&
+                    info.Format != TextureFormat.Bgra8Unorm &&
                     _gpuAccessor.QueryHostSupportsImageLoadFormattedRaw())
                 {
                     declaredFormat = TextureFormat.Unknown;

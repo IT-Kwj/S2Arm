@@ -1361,10 +1361,12 @@ if ! grep -q "C207 诊断读数互不清零：近 300 帧读数与逐笔读数�
     echo "【红】没跑到 C207（诊断读数互不清零：近 300 帧读数与每 5 秒的逐笔读数读同一批累加器，各自读增量）" >&2
     exit 1
 fi
-if ! grep -q "C61s sRGB 贴图按 UNORM 视图存储写：16 像素逐字节相同，已核对" "$out/log"; then
-    echo "【红】没跑到 C61s（sRGB 贴图按同位宽 UNORM 视图当存储写：lavapipe 是 Vulkan 1.1+，后端该宣告 STORAGE_SRGB_ALIAS）" >&2
-    exit 1
-fi
+for c61s_fmt in RGBA8_SRGB BGRA8_SRGB; do
+    if ! grep -q "C61s ${c61s_fmt} 贴图按 UNORM 视图存储写：16 像素逐字节相同，已核对" "$out/log"; then
+        echo "【红】没跑到 C61s ${c61s_fmt}（sRGB 贴图按同位宽 UNORM 视图当存储写：lavapipe 是 Vulkan 1.1+，后端该宣告 STORAGE_SRGB_ALIAS）" >&2
+        exit 1
+    fi
+done
 bad=$(grep -cE "Validation Error|VUID-" "$out/log" || true)
 if [ "$bad" -ne 0 ]; then
     echo "【红】validation 报错 $bad 条：" >&2
