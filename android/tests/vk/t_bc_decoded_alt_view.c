@@ -8,6 +8,60 @@
 #undef main
 #include <math.h>
 
+// 只在创建最终采样图期间观察 VkImageCreateInfo，不把 BC6H/7 的临时写入图算进来。
+static _Thread_local struct {
+    int armed, seen, mutable, list;
+    uint32_t n;
+    VkFormat fmt, pair[2];
+} observed;
+
+extern __typeof__(vkCreateImage) __real_vkCreateImage;
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImage(VkDevice dev, const VkImageCreateInfo *ci,
+                                                     const VkAllocationCallbacks *a, VkImage *out) {
+    if (observed.armed && (ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+        observed.seen++;
+        observed.fmt = ci->format;
+        observed.mutable = !!(ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+        for (const VkBaseInStructure *p = ci->pNext; p; p = p->pNext) {
+            if (p->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) continue;
+            const VkImageFormatListCreateInfo *fl = (const VkImageFormatListCreateInfo *)p;
+            observed.list++;
+            observed.n = fl->viewFormatCount;
+            if (observed.n == 2) memcpy(observed.pair, fl->pViewFormats, sizeof observed.pair);
+        }
+    }
+    return __real_vkCreateImage(dev, ci, a, out);
+}
+
+static void check_image_policy(uint32_t fmt, VkFormat storage, int view, int pair) {
+    memset(&observed, 0, sizeof observed);
+    observed.armed = 1;
+    nvn_gpu_tex t = make_tex(12, 8, fmt, NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD |
+                                      (view ? NVN_GPU_TEX_VIEW_FMT : 0));
+    observed.armed = 0;
+    const int list = pair && g_dev.image_format_list_enabled;
+    CHECK(t && observed.seen == 1 && observed.fmt == storage, "BC final image 0x%x storage=%d", fmt, observed.fmt);
+    CHECK(observed.mutable == pair && observed.list == list && observed.n == (list ? 2u : 0u),
+          "BC flags 0x%x view=%d mutable=%d lists=%d count=%u", fmt, view, observed.mutable, observed.list, observed.n);
+    if (list) CHECK(observed.pair[0] == storage && observed.pair[1] == VK_FORMAT_R8G8B8A8_SRGB,
+                    "BC pair 0x%x must be UNORM/SRGB only", fmt);
+    if (t) nvn_gpu_tex_release(t);
+}
+
+static void check_image_policies(void) {
+    const VkFormat single[] = {VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R8G8_UNORM,
+                               VK_FORMAT_R8G8_SNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
+    for (uint32_t f = NVN_FORMAT_RGB_DXT1; f <= NVN_FORMAT_BPTC_UFLOAT; f++) {
+        const int idx = f >= NVN_FORMAT_BPTC_SFLOAT ? 4 + (int)(f - NVN_FORMAT_BPTC_SFLOAT) :
+                        f >= NVN_FORMAT_RGTC1_UNORM && f <= NVN_FORMAT_RGTC2_SNORM ? (int)(f - NVN_FORMAT_RGTC1_UNORM) : -1;
+        check_image_policy(f, idx < 0 ? VK_FORMAT_R8G8B8A8_UNORM : single[idx], 1, idx < 0);
+    }
+    // 未声明异格式视图时，只有默认采样本就需要 sRGB 的 RGBA8 底图仍需可变格式。
+    check_image_policy(NVN_FORMAT_RGBA_DXT1, VK_FORMAT_R8G8B8A8_UNORM, 0, 0);
+    check_image_policy(NVN_FORMAT_RGBA_DXT1_SRGB, VK_FORMAT_R8G8B8A8_UNORM, 0, 1);
+    printf("BC final images: list=%d routes=16 no-view=2\n", g_dev.image_format_list_enabled);
+}
+
 static int g_wrong_view;
 static uint64_t g_sig = 100;
 
@@ -143,7 +197,7 @@ static void expect_reject(nvn_gpu_tex t, uint32_t view_fmt, const char *why_case
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[2], "--wrong-view")) g_wrong_view = 1;
-    else if (argc != 2) return 64;
+    else if (argc != 2 && !(argc == 3 && !strcmp(argv[2], "--no-list"))) return 64;
 
     char why[256] = {0};
     if (s2a_vk_device_create(&g_dev, why, sizeof why) != 0) {
@@ -154,9 +208,13 @@ int main(int argc, char **argv) {
            g_dev.properties.deviceName, g_dev.driver_name, g_dev.bc_decode_mask);
     CHECK(g_dev.bc_decode_mask == 0xffffu, "S2A_VK_BC_DECODE=force must enable all 16 BC decode bits");
 
+    CHECK(g_dev.image_format_list_enabled, "fixture requires image format list support");
+    if (argc == 3 && !strcmp(argv[2], "--no-list")) g_dev.image_format_list_enabled = 0;
     g_desc.host_device = &g_dev;
     g_desc.app_label = "bc-decoded-alt-view";
     if (!open_backend()) return 2;
+    check_image_policies();
+    const uint64_t fallback0 = nvn_vk_tex_view_fallbacks();
 
     nvn_gpu_shader sh = NULL;
     nvn_gpu_pipe cp = make_sample_pipe(argv[1], &sh);
@@ -273,6 +331,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    CHECK(nvn_vk_tex_view_fallbacks() == fallback0, "BC views must not silently fall back");
     if (samp) nvn_gpu_samp_release(samp);
     if (sh) nvn_gpu_shader_release(sh);
     nvn_gpu_err e = {0};

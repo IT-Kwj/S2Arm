@@ -35,7 +35,8 @@ compile() {
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 . "$repo/android/tests/vk/profile_env.sh"
-export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+unset VK_LAYER_ENABLES
+export VK_LAYER_VALIDATE_SYNC=1
 export S2A_VK_BC_DECODE=force
 run() {
     local dq="$1"

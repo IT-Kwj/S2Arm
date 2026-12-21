@@ -16,6 +16,7 @@
 #undef nvn_plat_flag
 #undef __wrap_vkCreateGraphicsPipelines
 #undef main
+#include <pthread.h>
 #include "rp_shader.h"
 #include "rp_rec.h"
 #include "nvk_session.h"
@@ -507,41 +508,66 @@ static int canon_test_stopping(void *unused) { (void)unused; return 0; }
 
 static int canon_capture, canon_expect_dcc, canon_skipped_old;
 static unsigned canon_dcc, canon_depth, canon_d32f, canon_specialized, canon_remapped;
-static VkRenderPass canon_depth_pass[8];
-static unsigned canon_depth_pass_count;
 static int canon_capture_recipes, canon_fail_rg16;
 static struct {
-    VkRenderPass pass;
-    VkFormat format[8];
-    unsigned active, depth, sparse, zero_rt, rg16_blend, injected_failure;
+    unsigned sparse, zero_rt, rg16_blend, injected_failure;
     unsigned inst_full, inst_pruned;
 } canon_recipes;
+
+// 共享的兼容通道可能在前一轮就建好。按存活句柄查附件，不能用最近一次创建代替。
+typedef struct {
+    VkRenderPass pass;
+    VkFormat color0, depth;
+    unsigned active;
+} CanonPass;
+static CanonPass canon_passes[128];
+static size_t canon_pass_count;
+static pthread_mutex_t canon_pass_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static CanonPass canon_pass_lookup(VkRenderPass pass) {
+    CanonPass found = {0};
+    pthread_mutex_lock(&canon_pass_lock);
+    for (size_t i = 0; i < canon_pass_count; i++)
+        if (canon_passes[i].pass == pass) { found = canon_passes[i]; break; }
+    pthread_mutex_unlock(&canon_pass_lock);
+    CHECK(found.pass != VK_NULL_HANDLE, "graphics Canon pipeline references a live render pass");
+    return found;
+}
+
+VKAPI_ATTR void VKAPI_CALL __real_vkDestroyRenderPass(VkDevice, VkRenderPass, const VkAllocationCallbacks *);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyRenderPass(VkDevice device, VkRenderPass pass,
+                                                       const VkAllocationCallbacks *a) {
+    pthread_mutex_lock(&canon_pass_lock);
+    for (size_t i = 0; i < canon_pass_count; i++)
+        if (canon_passes[i].pass == pass) {
+            canon_passes[i] = canon_passes[--canon_pass_count];
+            break;
+        }
+    pthread_mutex_unlock(&canon_pass_lock);
+    __real_vkDestroyRenderPass(device, pass, a);
+}
 VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateRenderPass(VkDevice, const VkRenderPassCreateInfo *,
                                                           const VkAllocationCallbacks *, VkRenderPass *);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *ci,
                                                           const VkAllocationCallbacks *a, VkRenderPass *out) {
     const VkResult result = __real_vkCreateRenderPass(device, ci, a, out);
-    if (canon_capture && result == VK_SUCCESS && ci->subpassCount) {
-        const VkAttachmentReference *depth = ci->pSubpasses[0].pDepthStencilAttachment;
-        if (depth && depth->attachment < ci->attachmentCount &&
-            ci->pAttachments[depth->attachment].format == VK_FORMAT_D32_SFLOAT) {
-            const size_t capacity = sizeof canon_depth_pass / sizeof canon_depth_pass[0];
-            CHECK(canon_depth_pass_count < capacity, "graphics Canon depth pass capture capacity");
-            if (canon_depth_pass_count < capacity) canon_depth_pass[canon_depth_pass_count++] = *out;
-        }
-    }
-    if (canon_capture_recipes && result == VK_SUCCESS && ci->subpassCount) {
+    if (result == VK_SUCCESS && ci->subpassCount) {
         const VkSubpassDescription *subpass = &ci->pSubpasses[0];
-        canon_recipes.pass = *out;
-        canon_recipes.active = 0;
-        canon_recipes.depth = subpass->pDepthStencilAttachment &&
-            subpass->pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED;
+        CanonPass info = {.pass = *out};
+        const VkAttachmentReference *depth = subpass->pDepthStencilAttachment;
+        if (depth && depth->attachment < ci->attachmentCount)
+            info.depth = ci->pAttachments[depth->attachment].format;
         for (unsigned i = 0; i < subpass->colorAttachmentCount; ++i) {
             const uint32_t attachment = subpass->pColorAttachments[i].attachment;
             if (attachment == VK_ATTACHMENT_UNUSED) continue;
-            canon_recipes.active |= 1u << i;
-            canon_recipes.format[i] = ci->pAttachments[attachment].format;
+            info.active |= 1u << i;
+            if (!i) info.color0 = ci->pAttachments[attachment].format;
         }
+        const size_t capacity = sizeof canon_passes / sizeof canon_passes[0];
+        pthread_mutex_lock(&canon_pass_lock);
+        CHECK(canon_pass_count < capacity, "graphics Canon live pass capture capacity");
+        if (canon_pass_count < capacity) canon_passes[canon_pass_count++] = info;
+        pthread_mutex_unlock(&canon_pass_lock);
     }
     return result;
 }
@@ -572,8 +598,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device,
                 canon_dcc += dcc->negativeOneToOne != VK_FALSE;
             }
         }
-        for (unsigned pass = 0; pass < canon_depth_pass_count; pass++)
-            if (canon_depth_pass[pass] == ci[i].renderPass) { canon_d32f++; break; }
+        canon_d32f += canon_pass_lookup(ci[i].renderPass).depth == VK_FORMAT_D32_SFLOAT;
         const VkPipelineDepthStencilStateCreateInfo *ds = ci[i].pDepthStencilState;
         canon_depth += ds->depthTestEnable && ds->depthWriteEnable && ds->depthCompareOp == VK_COMPARE_OP_LESS_OR_EQUAL;
         for (uint32_t st = 0; st < ci[i].stageCount; ++st) {
@@ -589,13 +614,13 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device,
         }
     }
     if (canon_capture_recipes) for (uint32_t i = 0; i < n; ++i) {
-        if (ci[i].renderPass != canon_recipes.pass) continue;
+        const CanonPass pass = canon_pass_lookup(ci[i].renderPass);
         const VkPipelineColorBlendStateCreateInfo *color = ci[i].pColorBlendState;
-        const unsigned active = canon_recipes.active;
+        const unsigned active = pass.active;
         canon_recipes.sparse += active == 0xa && color && color->attachmentCount == 4 &&
             color->pAttachments[0].colorWriteMask == 0 && color->pAttachments[2].colorWriteMask == 0;
-        canon_recipes.zero_rt += !active && canon_recipes.depth && (!color || !color->attachmentCount);
-        if (active == 1 && canon_recipes.format[0] == VK_FORMAT_R16G16_UNORM &&
+        canon_recipes.zero_rt += !active && pass.depth && (!color || !color->attachmentCount);
+        if (active == 1 && pass.color0 == VK_FORMAT_R16G16_UNORM &&
             color && color->pAttachments[0].blendEnable &&
             color->pAttachments[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA &&
             color->pAttachments[0].dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
@@ -708,7 +733,6 @@ static void test_gfx_canon(void) {
     const unsigned destroys = __atomic_load_n(&canon_destroyed, __ATOMIC_RELAXED);
     const uint64_t hits = s2a_libpack_hits(), misses = s2a_libpack_misses(), rejects = s2a_libpack_rejects();
     canon_dcc = canon_depth = canon_d32f = canon_specialized = canon_remapped = 0;
-    canon_depth_pass_count = 0;
     canon_base_fs = VK_NULL_HANDLE;
     canon_capture = 1;
     for (int i = 0; i < count; i++) nvk_gfx_warm_build(plan, (size_t)i);

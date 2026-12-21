@@ -26,6 +26,20 @@ static struct bind_rec g_binds[SPY_MAX];
 static uint32_t g_nbinds;
 static PFN_vkCmdBindDescriptorSets g_real_bind_ds;
 
+VkRenderPass fixture_pipe_pass(nvn_gpu_pipe p);
+static unsigned rp_created, rp_destroyed;
+VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateRenderPass(VkDevice, const VkRenderPassCreateInfo *, const VkAllocationCallbacks *, VkRenderPass *);
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
+    const VkResult r = __real_vkCreateRenderPass(d, ci, a, out);
+    if (r == VK_SUCCESS) __atomic_fetch_add(&rp_created, 1, __ATOMIC_RELAXED);
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL __real_vkDestroyRenderPass(VkDevice, VkRenderPass, const VkAllocationCallbacks *);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyRenderPass(VkDevice d, VkRenderPass p, const VkAllocationCallbacks *a) {
+    if (p) __atomic_fetch_add(&rp_destroyed, 1, __ATOMIC_RELAXED);
+    __real_vkDestroyRenderPass(d, p, a);
+}
+
 VkPipelineLayout fixture_pipe_layout(nvn_gpu_pipe p);
 int fixture_pipe_texel_binds(nvn_gpu_pipe p);
 int fixture_test_playout_reordered_pr(void);
@@ -242,11 +256,18 @@ static void run_suite(const char *shader_dir) {
         goto done;
 
     // ---------------------------------------------------------------- Case 1: Shared VkPipelineLayout dedup + reordered push ranges + poison OOM
+    const unsigned rp_before = __atomic_load_n(&rp_created, __ATOMIC_RELAXED);
     const uint64_t pl_before = g_pl_creates;
     nvn_gpu_pipe p_a = make_gfx_pipe(sh_vs, sh_u0, 0, 1);
     const uint64_t pl_after_a = g_pl_creates;
     nvn_gpu_pipe p_b = make_gfx_pipe(sh_vs, sh_u0, 1, 1);
     if (!p_a || !p_b) goto done;
+    const unsigned rp_delta = __atomic_load_n(&rp_created, __ATOMIC_RELAXED) - rp_before;
+    const int dyn = g_dev.graphics_pipeline_library_enabled && g_dev.dynamic_rendering_enabled;
+    printf("PLAYOUT render pass dyn=%d created=%u\n", dyn, rp_delta);
+    CHECK(fixture_pipe_pass(p_a) == fixture_pipe_pass(p_b) &&
+          (dyn ? !fixture_pipe_pass(p_a) && !rp_delta : fixture_pipe_pass(p_a) && rp_delta == 1),
+          "one compatible render pass across distinct pipelines");
     const uint64_t pl_delta_a = pl_after_a - pl_before;
     const uint64_t pl_delta_b = g_pl_creates - pl_after_a;
     uint64_t st[7] = {0};
@@ -686,6 +707,8 @@ int main(int argc, char **argv) {
            (unsigned long long)st[2], (unsigned long long)st[3], (unsigned long long)st[4],
            (unsigned long long)g_pl_creates, (unsigned long long)g_pl_destroys,
            (unsigned long long)g_poison_destroys, (unsigned long long)recorded);
+    CHECK(__atomic_load_n(&rp_created, __ATOMIC_RELAXED) == __atomic_load_n(&rp_destroyed, __ATOMIC_RELAXED),
+          "render pass lifecycle balanced after close");
     CHECK(st[2] == st[3] && st[4] == 0, "playout lifecycle invariant made==gone && live==0");
     CHECK(g_pl_creates == g_pl_destroys && g_poison_destroys == 0,
           "all created VkPipelineLayouts destroyed cleanly with zero poison destroys");

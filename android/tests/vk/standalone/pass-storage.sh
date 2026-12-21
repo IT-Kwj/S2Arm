@@ -56,7 +56,7 @@ export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 failed=0
 for dq in 0 1; do
     if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
-    for arm in vs indirect fs copy cs-noatt-po2 cs-noatt-po0 cs-att-po2 cs-att-po0 cs-ind-att-po2 cs-interleave-po2; do
+    for arm in vs indirect fs copy cs-noatt-po2 cs-noatt-po0 cs-att-po2 cs-att-po0 cs-ind-att-po2 cs-interleave-po2 cs-mixed cs-store-last xfer-vs; do
         log="$out/$arm-dq$dq.log"
         status=0
         timeout 60 "$out/test" "$out/shaders" "$arm" > "$log" 2>&1 || status=$?
@@ -92,8 +92,8 @@ PYM
 
 unset S2A_TEST_NVK_DQ
 run_mut skip-gstore-cs-bar \
-    '    } else if (c->gstore_cs_dirty) {' \
-    '    } else if (0 && c->gstore_cs_dirty) {'
+    '    } else if (had_xfer_bar || c->gstore_cs_dirty) {' \
+    '    } else if (had_xfer_bar) {'
 for arm in cs-noatt-po2 cs-att-po2 cs-att-po0 cs-interleave-po2; do
     mlog="$out/mut-skip-gstore-cs-bar/$arm.log"
     mrc=0
@@ -110,8 +110,8 @@ for arm in cs-noatt-po2 cs-att-po2 cs-att-po0 cs-interleave-po2; do
 done
 
 run_mut drop-cs-ind-stage \
-    '                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,' \
-    '                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,'
+    'mem_barrier_raw(c, src_st, src_acc, BAR_DISPATCH,' \
+    'mem_barrier_raw(c, src_st, src_acc, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,'
 mlog="$out/mut-drop-cs-ind-stage/cs-ind-att-po2.log"
 mrc=0
 timeout 60 "$out/mut-drop-cs-ind-stage/test" "$out/shaders" cs-ind-att-po2 > "$mlog" 2>&1 || mrc=$?
@@ -125,4 +125,23 @@ else
     echo "【红】负对照 drop-cs-ind-stage arm=cs-ind-att-po2 未命中 SyncVal INDIRECT RAW（rc=${mrc}）"
     failed=1
 fi
+# 混合臂的间接参数来自传输、SSBO 来自片元，两条边分别撤回。图形臂只误清尚未发布给 VS 的传输写。
+negative_edge() {
+    local mut="$1" arm="$2" target="$3" rc=0
+    local log="$out/mut-$mut/$arm.log"
+    timeout 60 "$out/mut-$mut/test" "$out/shaders" "$arm" >"$log" 2>&1 || rc=$?
+    if [ "$rc" -lt 124 ] && grep -q 'SYNC-HAZARD-READ-AFTER-WRITE' "$log" && grep -q "$target" "$log"; then
+        echo "【绿】负对照 $mut arm=$arm SyncVal RAW $target"
+    else
+        cat "$log"
+        echo "【红】负对照 $mut 未命中指定同步依赖"
+        failed=1
+    fi
+}
+negative_edge drop-cs-ind-stage cs-mixed VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+run_mut miss-mixed-store 'if (c->gstore_cs_dirty) {' 'if (!had_xfer_bar && c->gstore_cs_dirty) {'
+negative_edge miss-mixed-store cs-store-last VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+run_mut clear-xfer-pd 'if (had_xfer_bar) c->xfer_dirty = 0;' \
+    'if (had_xfer_bar) { c->xfer_dirty = 0; pd_clear_bits(c->cb, NVK_PD_W_XFER); }'
+negative_edge clear-xfer-pd xfer-vs VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
 exit "$failed"
