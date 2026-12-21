@@ -2965,7 +2965,8 @@ internal static unsafe class Program
             Check(DirectComputeC0Reads.Analyze(C0ReadSetCollisionFixture(), 1, 1) == null,
                 "dynamic index on that same (set,binding) is still unknown");
         }
-        // 先从槽 0 取一对地址字，再经它取数并写回槽 0。换成通过裸指针写时，仍须报原诊断。
+        // 先从槽 0 取一对地址字，再经它取数或写回槽 0：走池表哨兵槽 0xff（偏移 0 只读池表，偏移 1 写日志位图）。
+        //   写在源码 / 回放层同样降成池表内偏移，写日志随后按位回写；不再整条拒编。
         foreach (bool store in new[] { false, true })
         {
             ulong[] words = { 0, 0xEF9500003107FF00UL, 0xEED5200000070002UL,
@@ -2973,17 +2974,16 @@ internal static unsafe class Program
             byte[] code = new byte[words.Length * 8];
             for (int i = 0; i < words.Length; i++) BinaryPrimitives.WriteUInt64LittleEndian(code.AsSpan(i * 8), words[i]);
             byte[] request = RequestJson(profile, "compute", 2, 1, "pool-indirect", cs: code, csCbUse: 1);
-            if (store)
-            {
-                Throws("TRANSLATION_DIAGNOSTIC", () => DirectShaderCompiler.Compile(request), "拒绝未接入写日志的间接写");
-                continue;
-            }
             using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(request));
-            var map = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
-                .Single(b => b.TryGetProperty("cbSlot", out var slot) && slot.GetInt32() == 255);
-            Check(!map.GetProperty("rw").GetBoolean() && map.GetProperty("cbOffset").GetInt32() == 0 &&
+            var pools = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
+                .Where(b => b.TryGetProperty("cbSlot", out var slot) && slot.GetInt32() == 255).ToArray();
+            var map = pools.Single(b => b.GetProperty("cbOffset").GetInt32() == 0);
+            Check(!map.GetProperty("rw").GetBoolean() &&
                   !map.TryGetProperty("uboSlot", out _) && !map.TryGetProperty("nvnSlot", out _),
-                  "间接读只声明一份只读池表，不冒充用户常量缓冲或存储槽");
+                  "池表绑定不冒充用户常量缓冲或存储槽");
+            Check(pools.Length == (store ? 2 : 1) &&
+                  (store ? pools.Single(b => b.GetProperty("cbOffset").GetInt32() == 4).GetProperty("rw").GetBoolean() : true),
+                  store ? "间接写带可写写日志绑定（偏移 4）" : "间接读只声明池表、不声明写日志");
         }
         using (JsonDocument alignedDoc = ParseResult(DirectShaderCompiler.Compile(
             RequestJson(profile, "compute", 2, 1, "aligned-c0", cs: ComputeStorageGuest(0x310), csCbUse: 1))))

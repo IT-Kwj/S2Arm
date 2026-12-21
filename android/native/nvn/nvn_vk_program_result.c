@@ -495,12 +495,19 @@ static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *s
             dst->storage_cb_slot = has_cb_slot ? (int32_t)cb_slot : -1;
             dst->storage_cb_offset = has_cb_off ? (int32_t)cb_off : -1;
             dst->storage_writable = (uint8_t)rw;
-            if (has_cb_slot && cb_slot == 255) {   // 只读池表哨兵（编译器 SbCbSlot 0xff）：现编在这里降成池表内偏移，同预编库
-                if (!has_cb_off || cb_off || rw || has_nvn || has_ubo_ptr || has_ubo_slot || has_ubo_off ||
-                    has_push_slot || has_push_off || dst->stage_idx < 0 || dst->stage_idx >= FD_MAX_STAGES ||
-                    pool_stage(&stages[dst->stage_idx], dst))
+            if (has_cb_slot && cb_slot == 255) {   // 内存池哨兵（编译器 SbCbSlot 0xff）：偏移 0 = 池表 + 数据（物理指针在这里降成表内偏移），偏移 4 = 写日志位图（可写）
+                if (!has_cb_off || has_nvn || has_ubo_ptr || has_ubo_slot || has_ubo_off || has_push_slot || has_push_off ||
+                    dst->stage_idx < 0 || dst->stage_idx >= FD_MAX_STAGES)
                     return fail(why, why_size, "unsupported graphics pool operation");
-                dst->storage_kind = NVK_STORAGE_GMEM;
+                if (cb_off == 0) {
+                    if (pool_stage(&stages[dst->stage_idx], dst))
+                        return fail(why, why_size, "unsupported graphics pool operation");
+                    dst->storage_kind = NVK_STORAGE_GMEM;
+                } else if (cb_off == 4 && rw) {
+                    dst->storage_kind = NVK_STORAGE_GMEM_LOG;
+                } else {
+                    return fail(why, why_size, "unsupported graphics pool operation");
+                }
             } else if (has_nvn) {
                 dst->storage_kind = 1;
                 dst->storage_slot = (int8_t)nvn;
@@ -819,9 +826,10 @@ static int compute_storage(struct s2a_jv b, struct nvn_vk_compute_storage *s) {
     int hq = !s2a_jv_obj_find(b, "pushSlot", &v); if (hq && compute_u32(v, &q)) return -1;
     int hqo = !s2a_jv_obj_find(b, "pushOffset", &v); if (hqo && compute_u32(v, &qo)) return -1;
     if (s->cb_slot == 255) {
-        if (s->cb_offset || s->writable || hn || hp || hu || ho || hq || hqo) return -1;
-        s->mapping = NVK_STORAGE_GMEM;
-        return 0;
+        if (hn || hp || hu || ho || hq || hqo) return -1;
+        if (s->cb_offset == 0) { s->mapping = NVK_STORAGE_GMEM; return 0; }
+        if (s->cb_offset == 4 && s->writable) { s->mapping = NVK_STORAGE_GMEM_LOG; return 0; }
+        return -1;
     }
     if (hn + hp + hu + hq != 1 || hu != ho || hq != hqo || (s->cb_offset & 3u)) return -1;
     if (hq && q < 8 && s->cb_slot == 24 + q && qo == s->cb_offset && qo + 8 <= 256) {   // NVN2 推常量槽 q 内 {地址, 大小}（c[24 + q]）

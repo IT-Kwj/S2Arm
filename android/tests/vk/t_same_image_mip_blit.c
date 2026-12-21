@@ -21,6 +21,7 @@ static uint8_t storage[4 * POOL_STRIDE];
 static pool_t pool = {.mem = storage, .size = sizeof storage, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED};
 
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_seg_serial(void) { return fence_signal + 1; }
 uint64_t rp_sub_serial(void) { return fence_signal + 1; }
 uint64_t rp_sub_fence(void) { return fence_signal + 1; }

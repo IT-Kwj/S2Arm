@@ -36,6 +36,7 @@ int nvn_plat_flag(const char *name, int dflt) {
 }
 uint64_t rp_frame(void) { return segment; }
 uint64_t rp_seg_serial(void) { return segment; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_sub_serial(void) { return segment; }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *sub) { *sub = segment; return active; }
 

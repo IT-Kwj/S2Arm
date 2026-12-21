@@ -297,16 +297,25 @@ namespace S2A.DirectCompiler
                 throw new DirectCompileException("TRANSLATION", error.GetType().Name + ": " + error.Message);
             }
 
-            // 只有本阶段确实产出唯一的只读池表、没有写日志时，Load 备注才有可执行的后续路径。
-            // 不靠日志推断地址来源。原始指针还须由安卓消费端逐条验证并降为表内偏移。
-            const string rawLoad = "Global memory operation \"Load\" traced to no storage buffer: it goes through the memory pool table.";
+            // 池表哨兵槽 0xff：偏移 0 = 内存池表（只读绑定，数据区由物理指针降级后写入），偏移 1 = 写日志位图（可写）。
+            //   纯读程序只有池表；有写（Store / 原子）的程序两表齐全。表个数、标志不对仍按诊断拒收，不靠日志猜来源。
+            //   原始指针还须由安卓消费端逐条验证并降为表内偏移。
+            const string rawPrefix = "Global memory operation \"";
+            const string rawSuffix = "\" traced to no storage buffer: it goes through the memory pool table.";
             foreach (var (stage, shader, accessor) in translated)
             {
                 if (accessor.Diagnostics.Count == 0) continue;
                 var tables = shader.Info.SBuffers.Where(b => b.SbCbSlot == 0xff).ToArray();
-                bool poolRead = tables.Length == 1 && tables[0].SbCbOffset == 0 &&
-                    (tables[0].Flags & BufferUsageFlags.Write) == 0;
-                string diagnostic = accessor.Diagnostics.FirstOrDefault(m => !poolRead || m != rawLoad);
+                int maps = tables.Count(b => b.SbCbOffset == 0 && (b.Flags & BufferUsageFlags.Write) == 0);
+                int logs = tables.Count(b => b.SbCbOffset == 1 && (b.Flags & BufferUsageFlags.Write) != 0);
+                bool poolReady = maps == 1 && tables.Length == 1 + logs && logs <= 1;
+                string diagnostic = accessor.Diagnostics.FirstOrDefault(m =>
+                {
+                    if (!poolReady || !m.StartsWith(rawPrefix, StringComparison.Ordinal) ||
+                        !m.EndsWith(rawSuffix, StringComparison.Ordinal)) return true;
+                    string op = m.Substring(rawPrefix.Length, m.Length - rawPrefix.Length - rawSuffix.Length);
+                    return op != "Load" && logs != 1;   // 写 / 原子必须带写日志绑定
+                });
                 if (diagnostic != null)
                     throw new DirectCompileException("TRANSLATION_DIAGNOSTIC", diagnostic + " (stage " + stage.Stage + ")");
             }

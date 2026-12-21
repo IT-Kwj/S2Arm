@@ -28,7 +28,7 @@ BARRIER = 'if (P.open && P.sw_pend && ' + MASK + ') P.sw_split = 1;'
 CUT = 'if (P.open && P.sw_split) { rp_perf_add(RP_PERF_P_CUT_BAR, 1); rp_pass_end(c); }'
 RESET = 'P.ndraw = 0; P.sw_pend = P.sw_split = 0;'
 NOTE = 'if (note & RP_NOTE_SHADER_WRITE) P.sw_pend = 1;'
-KINDS = '(e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_SBUFQ)'
+KINDS = '(e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_GMEML || e->src_kind == NVN_RB_SBUFQ)'
 WACC = '(e->access & NVN_GPU_ACC_W) && ' + KINDS
 CALL = '(prog_shader_writes(g_prog) ? RP_NOTE_SHADER_WRITE : 0)'
 

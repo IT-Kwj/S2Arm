@@ -457,6 +457,7 @@ py_items() {
   HOOK_REST=1 job list_arg timeout 120 "$PYV" graphics/tools/direct/tests/t_list_arg.py
   HOOK_REST=1 job gm_dirty_runs_test timeout 120 python3 graphics/nvn/tests/gm_dirty_runs_test.py
   HOOK_REST=1 job gm_inherit_test timeout 120 python3 graphics/nvn/tests/gm_inherit_test.py
+  HOOK_REST=1 job gm_writeback_test timeout 120 python3 graphics/nvn/tests/gm_writeback_test.py
   HOOK_REST=1 job cpu_peek_zero_on_fail_test timeout 120 python3 graphics/nvn/tests/cpu_peek_zero_on_fail_test.py
   HOOK_REST=1 job gm_scratch_test timeout 120 python3 graphics/nvn/tests/gm_scratch_test.py
   HOOK_REST=1 job direct_unity timeout 300 python3 graphics/tools/direct/tests/t_unity.py   # 原先日志也叫 unity.log，把 shbake t_unity 的证据盖掉了

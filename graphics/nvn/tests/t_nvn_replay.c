@@ -8384,7 +8384,8 @@ static void t_tbuf_replay(void) {
 // 使用真实提交和回放，只有着色器设置访问位这一步由替身完成。首次冷读不把整个池搬进来，
 // 栅栏完成后同一地址才可读，注销后旧表的热度不能使这个地址继续生效。
 static void t_gmem_lookup(void) {
-    enum { map_bytes = 8192 * 32, header = map_bytes + 1024 };
+    // 池表后依次是访问位图与写日志位图（各 1024 字节），数据片从 header 起。
+    enum { map_bytes = 8192 * 32, log_off = map_bytes + 1024, header = map_bytes + 2048 };
     // 使用独立地址，避免注销同一块共享测试内存上更早登记的另一份池。
     static _Alignas(4096) uint8_t pool[8 * PG];
     pass_fresh();
@@ -8396,16 +8397,19 @@ static void t_gmem_lookup(void) {
     pool[33] = 0x9d;
     g_cresolves = g_cresolve_rc = g_cpipe_gets = g_ndisp = g_cbinds = 0;
     memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0];
-    g_cprog.nent[0] = 1;
+    g_cprog.nent[0] = 2;
     g_cprog.ent[0][0] = (nvn_gpu_layout_ent){ .cls = NVN_GPU_RES_SSBO,
         .src_kind = NVN_RB_GMEM, .access = NVN_GPU_ACC_RW, .count = 1 };
+    g_cprog.ent[0][1] = (nvn_gpu_layout_ent){ .cls = NVN_GPU_RES_SSBO,
+        .src_kind = NVN_RB_GMEML, .access = NVN_GPU_ACC_RW, .count = 1 };
     for (int turn = 0; turn < 3; turn++) {
         g_ncb = 0;
         p_dispatch dp = {.x=1, .y=1, .z=1};
         nvn_be_sub_begin();
         rp_dispatch(&g_fake_cmd, &dp, NULL);
-        CHECK(g_ndisp == (turn == 2 ? 4 : turn+1) && g_ncb == 1 && g_cb[0].u.b.buf);
-        if (g_ncb == 1 && g_cb[0].u.b.buf) {
+        CHECK(g_ndisp == (turn == 2 ? 4 : turn+1) && g_ncb == 2 && g_cb[0].u.b.buf &&
+              g_cb[1].u.b.buf == g_cb[0].u.b.buf && g_cb[1].u.b.off == log_off && g_cb[1].u.b.len == 1024);
+        if (g_ncb >= 1 && g_cb[0].u.b.buf) {
             uint8_t *bytes = nvn_gpu_buf_cpu(g_cb[0].u.b.buf);
             // 同一会话还会登记其它池，索引由实际地址的排序决定。
             uint64_t row[3]; unsigned i = 1;
@@ -8428,9 +8432,15 @@ static void t_gmem_lookup(void) {
                       g_bw[0].len == sizeof pool && g_bw[0].head[2] == 0xc7);
                 if (g_cb[0].u.b.len > header+2) CHECK(bytes[header+2] == 0);
                 g_nbw = 0; pool[2] = 0;
+                // GPU 写进池片并置写日志位：完成后回调只把该片镜像写回游戏内存。
+                if (g_cb[0].u.b.len > header + 8 && i < 8192) {
+                    bytes[log_off + (i >> 3)] |= (uint8_t)(1u << (i & 7));
+                    bytes[header + 5] = 0x5a; pool[5] = 0;
+                }
             } else CHECK(row[0] != (uintptr_t)pool);
         }
         nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        if (turn == 1) CHECK(pool[5] == 0x5a);
         if (turn == 1) nvn_be_pool_del(pool);
     }
     g_caps_max_ssbo = g_caps_writable_stages = 0; g_buf_cpu_auto = old_auto;
@@ -10150,13 +10160,13 @@ static void t_pass_store_facts(void) {
         store_check(rec->sbo_n == RP_SBO_MAX && rec->sbo_wany && rec->sbo_lo[47] == base + 47 * 64, "overflow");
 
         memset(pg.nent, 0, sizeof pg.nent);
-        const unsigned kinds[] = {NVN_RB_GMEM, NVN_RB_IMG, NVN_RB_IMGU, NVN_RB_IMGA, NVN_RB_SBUFQ, NVN_RB_UBOP};
+        const unsigned kinds[] = {NVN_RB_GMEM, NVN_RB_GMEML, NVN_RB_IMG, NVN_RB_IMGU, NVN_RB_IMGA, NVN_RB_SBUFQ, NVN_RB_UBOP};
         for (unsigned i = 0; i < sizeof kinds / sizeof *kinds; i++) {
             for (int st = 0; st < 2; st++) for (int w = 0; w < 2; w++) {
                 pg.ent[st][0] = store_binding(kinds[i], 0, w ? NVN_GPU_ACC_W : NVN_GPU_ACC_R);
                 pg.nent[st] = 1;
                 if (ready) rp_prog_read_mask_update(&pg);
-                const int writes = i < 5 && w;
+                const int writes = i < 6 && w;
                 store_check(rp_test_pass_store_order(&pg, 0, NULL, NULL) == writes, "shader-writes");
                 store_check(rec->sbo_n == 0 && rec->sbo_wany == (writes && st == 0), "unknown-write");
                 pg.nent[st] = 0;

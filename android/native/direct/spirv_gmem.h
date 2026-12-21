@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// GlobalToStorage 的只读池表。查表、进位、越界分支仍是原来的双字运算，
+// GlobalToStorage 的内存池表。查表、进位、越界分支仍是原来的双字运算，
 // 只有最后的宿主地址换成池表 SSBO 内的字节偏移（rp_gmem.h）。预编和现编共用。
-// 不向设备提交物理指针，也不要求 shaderInt64。写日志、真正的 64 位运算不在此合同内。
+// 不向设备提交物理指针，也不要求 shaderInt64。查表、迁移后的读写 / 原子都落在池表 SSBO 内；
+// 写日志（另一条绑定）由回放层按位回写游戏内存。真正的 64 位运算不在此合同内。
 #pragma once
+#include <stdlib.h>
 #include "spirv_storage.h"
 #include "../../../graphics/third_party/spirv_cross/spirv.h"
 
@@ -15,6 +17,20 @@ static inline const uint32_t *s2a_gmem_def(const uint32_t *w, size_t n, uint32_t
     return NULL;
 }
 
+// 允许的原子操作（有结果值，指针在 word 3）。OpAtomicStore 没有结果类型 / 结果号，不在此列。
+static inline int s2a_gmem_atomic_op(uint32_t op) {
+    switch (op) {
+    case SpvOpAtomicLoad: case SpvOpAtomicExchange: case SpvOpAtomicCompareExchange:
+    case SpvOpAtomicCompareExchangeWeak: case SpvOpAtomicIIncrement: case SpvOpAtomicIDecrement:
+    case SpvOpAtomicIAdd: case SpvOpAtomicISub: case SpvOpAtomicSMin: case SpvOpAtomicUMin:
+    case SpvOpAtomicSMax: case SpvOpAtomicUMax: case SpvOpAtomicAnd: case SpvOpAtomicOr:
+    case SpvOpAtomicXor: case SpvOpAtomicFAddEXT: case SpvOpAtomicFMinEXT: case SpvOpAtomicFMaxEXT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 // 库中原始模块先转换再过能力检查；结果解析时也要确认已转换模块的表形状和反馈点。
 static inline int s2a_spv_gmem(uint8_t *bytes, size_t *size, uint32_t set, uint32_t binding, int logical) {
     if (!bytes || ((uintptr_t)bytes & 3u) || !size || *size < 20 || (*size & 3u)) return -1;
@@ -23,8 +39,8 @@ static inline int s2a_spv_gmem(uint8_t *bytes, size_t *size, uint32_t set, uint3
     if (w[0] != SpvMagicNumber || !w[3] || w[3] > 4194303u) return -1;
     uint32_t map = 0, u32 = 0, u64 = 0, vec = 0, phys = 0, ptr = 0, zero = 0;
     int physical = 0, int64 = 0, model = 0, ro = 0;
-    // 装饰顺序不限，绑定号在不同 set 上可以重复。只给实际的那个变量去掉 NonWritable，
-    // 因为访问位图的原子或也落在这块 SSBO 内；游戏内存仍是只读的。
+    // 装饰顺序不限，绑定号在不同 set 上可以重复。只给实际的那个变量去掉 NonWritable：
+    // 池表、数据镜像、访问位图的原子或都在同一块 SSBO 内，降级后的写也要落进去。
     for (size_t i = 5; i < n; i += w[i] >> 16) {
         const uint32_t *p = w + i;
         uint32_t c = p[0] >> 16, op = p[0] & 65535u;
@@ -60,49 +76,78 @@ static inline int s2a_spv_gmem(uint8_t *bytes, size_t *size, uint32_t set, uint3
     if (model != 1 || !map || !u32) return -1;
     if (logical ? (physical || int64 || u64 || phys) : (physical != 1 || int64 != 1 || !vec || !u64 || !phys)) return -1;
 
-    // 只接翻译器那一组连续指令。uint64 和物理指针类型均不得有别的消费者。
-    unsigned loads = 0, notes = 0;
+    // 地址由翻译器那组三连给出：CompositeConstruct(u32[2]) + Bitcast(u64) + ConvertUToPtr；
+    // 已降级模块对应「右移 2 + 池表 AccessChain」。值表达式可能夹在地址与访问之间（先算地址再算值），
+    // 所以这里分两遍：先标出每个数据指针和访问位图记位（与它们形同的 AtomicOr 当记位），再核对每个指针只被
+    // 32 位 Load / Store / 原子的指针对操作数使用。
+    uint8_t *state = calloc((size_t)w[3] + 1, 1);   // 0 不是数据指针；1 数据指针待用；2 已核的池表记位；3 数据访问已用
+    if (!state) return -1;
+    unsigned loads = 0, stores = 0, atomics = 0, notes = 0;
     uint32_t map_type = 0, map_class = 0, shift = 0;
-    for (size_t i = 5; i < n; i += w[i] >> 16) {
+    int bad = 0;
+    for (size_t i = 5; i < n && !bad; i += w[i] >> 16) {
         const uint32_t *p = w + i;
         uint32_t c = p[0] >> 16, op = p[0] & 65535u;
         if (op == SpvOpDecorate && c == 3 && p[1] == map && p[2] == SpvDecorationNonWritable) ro++;
         if (op == SpvOpVariable && c == 4 && p[2] == map) { map_type = p[1]; map_class = p[3]; }
         if (op == SpvOpAccessChain && c == 6 && p[3] == map) {
-            if (ptr && (ptr != p[1] || zero != p[4])) return -1;
+            if (ptr && (ptr != p[1] || zero != p[4])) { bad = 1; break; }
             ptr = p[1]; zero = p[4];
         }
         if (logical) {
-            // 普通的表内访问是查表本身，只有紧接着右移两位的访问才可能是降级生成的数据访问。
-            if (op == SpvOpConvertUToPtr) return -1;
+            if (op == SpvOpConvertUToPtr) { bad = 1; break; }
             if (op != SpvOpAccessChain || c != 6 || p[3] != map || i < 10 ||
                 p[-5] != ((5u << 16) | SpvOpShiftRightLogical) || p[-4] != u32 || p[-3] != p[5]) continue;
-            if (shift && shift != p[-1]) return -1;
+            if (shift && shift != p[-1]) { bad = 1; break; }
             shift = p[-1];
-            if (n-i >= 12 && p[6] == ((6u << 16) | SpvOpLoad) && p[7] == u32 && p[9] == p[2] &&
-                p[10] == SpvMemoryAccessAlignedMask && p[11] == 4) loads++;
-            else if (n-i >= 21 && p[14] == ((7u << 16) | SpvOpAtomicOr) && p[15] == u32 && p[17] == p[2]) notes++;
-            else return -1;
+            if (p[2] >= w[3]) { bad = 1; break; }
+            // 访问位图记位：AtomicOr 紧接着（前面是 Load 局部值 + Bitcast），指针就是这次地址
+            if (n - i >= 21 && p[14] == ((7u << 16) | SpvOpAtomicOr) && p[15] == u32 && p[17] == p[2]) {
+                state[p[2]] = 2; notes++;
+            } else state[p[2]] = 1;
             continue;
         }
         if (op == SpvOpConvertUToPtr) {
             if (i < 14 || c != 4 || p[1] != phys ||
                 p[-4] != ((4u << 16) | SpvOpBitcast) || p[-3] != u64 || p[-2] != p[3] ||
-                p[-9] != ((5u << 16) | SpvOpCompositeConstruct) || p[-8] != vec || p[-7] != p[-1]) return -1;
-            // 读数据 / 读访问位。唯一允许的物理原子操作是查询函数冷热分支的两个记位点。
-            if (n - i >= 10 && p[4] == ((6u << 16) | SpvOpLoad) && p[5] == u32 && p[7] == p[2] &&
-                p[8] == SpvMemoryAccessAlignedMask && p[9] == 4) loads++;
-            else if (n - i >= 19 && p[4] == ((4u << 16) | SpvOpLoad) &&
-                     p[8] == ((4u << 16) | SpvOpBitcast) && p[9] == u32 && p[11] == p[6] &&
-                     p[12] == ((7u << 16) | SpvOpAtomicOr) && p[13] == u32 && p[15] == p[2] && p[18] == p[10]) notes++;
-            else return -1;
+                p[-9] != ((5u << 16) | SpvOpCompositeConstruct) || p[-8] != vec || p[-7] != p[-1]) { bad = 1; break; }
+            if (p[2] >= w[3]) { bad = 1; break; }
+            if (n - i >= 19 && p[4] == ((4u << 16) | SpvOpLoad) &&
+                p[8] == ((4u << 16) | SpvOpBitcast) && p[9] == u32 && p[11] == p[6] &&
+                p[12] == ((7u << 16) | SpvOpAtomicOr) && p[13] == u32 && p[15] == p[2] && p[18] == p[10]) {
+                state[p[2]] = 2; notes++;
+            } else state[p[2]] = 1;
         } else if (op == SpvOpBitcast && c == 4 && p[1] == u64) {
-            if (n - i < 8 || p[4] != ((4u << 16) | SpvOpConvertUToPtr)) return -1;
-        } else if (c >= 2 && (p[1] == u64 || p[1] == phys) && op != SpvOpTypeInt && op != SpvOpTypePointer) return -1;
+            if (n - i < 8 || p[4] != ((4u << 16) | SpvOpConvertUToPtr)) { bad = 1; break; }
+        } else if (c >= 2 && (p[1] == u64 || p[1] == phys) && op != SpvOpTypeInt && op != SpvOpTypePointer) { bad = 1; break; }
         if (op >= SpvOpTypeVector && op <= SpvOpTypeFunction)
-            for (uint32_t j = 2; j < c; j++) if (p[j] == u64 || p[j] == phys) return -1;
+            for (uint32_t j = 2; j < c; j++) if (p[j] == u64 || p[j] == phys) { bad = 1; break; }
     }
-    if (!ptr || !zero || ro != !logical || loads < 3 || notes != 2 ||
+    for (size_t i = 5; i < n && !bad; i += w[i] >> 16) {
+        const uint32_t *p = w + i;
+        uint32_t c = p[0] >> 16, op = p[0] & 65535u;
+        if (op == SpvOpConvertUToPtr || (logical && op == SpvOpAccessChain && c == 6 && p[2] < w[3] && state[p[2]])) continue;
+        if (op == SpvOpLoad) {
+            if (c < 4 || p[3] >= w[3] || !state[p[3]]) continue;
+            if (state[p[3]] == 2) continue;   // 位图记位的 OpAtomicOr 已在第一遍核过
+            if (state[p[3]] != 1 || c != 6 || p[1] != u32 || p[4] != SpvMemoryAccessAlignedMask || p[5] != 4) { bad = 1; break; }
+            loads++; state[p[3]] = 3;
+        } else if (op == SpvOpStore) {
+            if (c < 2 || p[1] >= w[3] || !state[p[1]]) continue;
+            if (state[p[1]] != 1 || c != 5 || p[3] != SpvMemoryAccessAlignedMask || p[4] != 4) { bad = 1; break; }
+            stores++; state[p[1]] = 3;
+        } else if (s2a_gmem_atomic_op(op)) {
+            if (c < 4 || p[3] >= w[3] || !state[p[3]]) continue;
+            if (state[p[3]] == 2) continue;
+            if (state[p[3]] != 1 || c < 7 || p[1] != u32) { bad = 1; break; }
+            atomics++; state[p[3]] = 3;
+        }
+    }
+    for (uint32_t id = 1; id < w[3] && !bad; id++) if (state[id] == 1) bad = 1;   // 标出的指针没有合法访问 / 被挪作他用
+    free(state);
+    if (bad || !ptr || !zero || ro != !logical || notes < 2 ||
+        loads + stores + atomics + (notes > 2 ? notes - 2 : 0) < 1 ||
+        (stores == 0 && atomics == 0 && notes == 2 && loads < 3) ||
         (map_class != SpvStorageClassUniform && map_class != SpvStorageClassStorageBuffer)) return -1;
     // 起点必须是块内第 0 个成员，元素必须为步长 4 的 uint，不能把普通常量块当成表。
     const uint32_t *member = s2a_gmem_def(w, n, ptr, SpvOpTypePointer, 4);
