@@ -21,6 +21,7 @@
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
 #include "nvn_fmt_info.h"
+#include "rp_rt_convert_spv.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -298,9 +299,25 @@ uint64_t rp_pass_superset_count(void) { return g_sup_n; }
 // 三维的块压缩基底（#773，iOS bcrt_attach 的 z = depthPlane；一款程序的 32x32x32 三维压缩贴图一个深度切片一个通道）同一套影子：视图的
 // 层号在三维贴图上是深度切片，原样当基底拷贝的 layer——后端 nvn_gpu_copy_tex_buf / copy_buf_tex 在三维贴图上把它转成 zoffset、depth 1
 // （越界回 E_ARG）；影子仍是二维的块宽 x 块高，不建三维视图（附件视图见下面的 att_view，不经这条路）。
+// 不能直接渲染的颜色格式（12-20：Maleoon 916 的 R8G8B8A8_SNORM 没有 COLOR_ATTACHMENT，回放层照常挂上去，校验层报 02648 / 00877，实机是未定义行为）
+//   也走影子，但影子换成同分量数的半精度格式（8 位有符号归一的每个值在半精度里往返不丢：k/127 的相对误差 ≤ 2^-11，乘 127 后 < 0.5），
+//   通道前后经两个紧排缓冲加一段计算换算（rt_convert/convert.comp）：基底 → 缓冲 A（字节原样）→ 换算 → 缓冲 B → 影子；通道后反过来。
+//   基底的存储字节始终是游戏的字节（别名、回读、拷贝都不受影响），不要基底带 MUTABLE 或可渲染用途。
+//   与真的有符号归一附件的差别：混合在半精度里做、写回时才夹到 [-1, 1]（真附件每次混合前夹源值）；不带混合的写入完全一致。
+//   只收 8 位有符号归一的 1 / 2 / 4 分量；别的不能渲染的颜色格式照旧当空槽具名记账（color_target_unrenderable），不再把它挂上去。
 typedef struct { nvn_gpu_tex g; nvn_gpu_view v; uint32_t fmt, w, h; } shadow_t;
 static shadow_t g_sh[8];
-static struct { nvn_gpu_tex base; uint32_t level, layer, w, h, bytes, bw, bh; } g_shu[8];   // 当前通道里各槽用着的影子（base 为空 = 没用）；w、h 是影子的尺寸，bw、bh 是基底那一级的像素尺寸
+static struct { nvn_gpu_tex base; uint32_t level, layer, w, h, bytes, bw, bh, cvt; } g_shu[8];   // cvt：转换影子的分量数（0 = 逐字节影子）
+static struct { nvn_gpu_pipe pipe; int bad; } g_cvt;   // 换算管线归后端缓存（同 rp_indirect_quads.inc）
+// 不能直接渲染的视图格式 → 它的半精度影子格式与分量数；不收的回 0
+static uint32_t cvt_shadow_fmt(uint32_t f, uint32_t *ch) {
+    switch (f) {
+    case NVN_FORMAT_R8SN: *ch = 1; return NVN_FORMAT_R16F;
+    case NVN_FORMAT_RG8SN: *ch = 2; return NVN_FORMAT_RG16F;
+    case NVN_FORMAT_RGBA8SN: *ch = 4; return NVN_FORMAT_RGBA16F;
+    default: return 0;
+    }
+}   // 当前通道里各槽用着的影子（base 为空 = 没用）；w、h 是影子的尺寸，bw、bh 是基底那一级的像素尺寸
 
 // 块压缩基底配「一块当一个像素」的非压缩视图：回 1 并给块的宽高。只看格式，不看能不能挂（slot_kind 判）
 static int bc_view(const tex_t *t, const view_t *v, int has_v, uint32_t *bw, uint32_t *bh) {
@@ -323,7 +340,17 @@ static int slot_kind_rt(const p_set_rt *rt, int i, uint32_t *bytes, const char *
         if (bytes) *bytes = b.bytes;
         return 1;
     }
-    if (!b.depth && !b.stencil) return 0;
+    if (!b.depth && !b.stencil) {
+        const uint32_t vf = rt->has_cview[i] && rt->cview[i].set_format ? rt->cview[i].format : (uint32_t)t->d.format;
+        if (nvn_gpu_format_caps(vf) & NVN_GPU_FMT_RENDER) return 0;
+        // 视图格式在本设备上不能当颜色附件：走转换影子（见 g_shu 上的说明），走不了当空槽
+        if (why) *why = "color_target_unrenderable";
+        uint32_t ch = 0; const uint32_t sf = cvt_shadow_fmt(vf, &ch);
+        if (!sf || !nvn_fmt_info_of(vf, &v) || v.bytes != b.bytes || t->d.samples > 1) return -1;
+        if (!(nvn_gpu_format_caps(sf) & NVN_GPU_FMT_RENDER)) return -1;
+        if (bytes) *bytes = b.bytes;
+        return 2;
+    }
     if (why) *why = "color_target_depth";
     if (b.stencil || (b.bytes != 2 && !(b.bytes == 4 && b.kind == NVN_FMT_FLOAT)) || !rt->has_cview[i] || !rt->cview[i].set_format) return -1;
     if (!nvn_fmt_info_of(rt->cview[i].format, &v) || v.bw != 1 || v.bh != 1 || v.depth || v.stencil || v.expand || v.bytes != b.bytes) return -1;
@@ -332,7 +359,9 @@ static int slot_kind_rt(const p_set_rt *rt, int i, uint32_t *bytes, const char *
     return 1;
 }
 // 返回值只反映可见的 staging 分配结果；void 拷贝编码器的 sticky 错误仍由提交报告。
+static int shadow_cvt(nvn_gpu_cmd c, int i, int back);
 static int shadow_copy(nvn_gpu_cmd c, int i, int back) {
+    if (g_shu[i].cvt) return shadow_cvt(c, i, back);
     uint64_t row = (uint64_t)g_shu[i].w * g_shu[i].bytes, img = row * g_shu[i].h;   // 缓冲里一行 = 影子一行 = 基底一行块
     nvn_gpu_slice sl; nvn_gpu_err e = {0};
     if (!nvn_gpu_ok(nvn_gpu_arena_alloc(c, img, 16, &sl, &e))) { nvn_unimpl("pass", back ? "shadow_copyback_staging" : "shadow_load_staging", P.rt.color[i]); return 0; }
@@ -342,9 +371,69 @@ static int shadow_copy(nvn_gpu_cmd c, int i, int back) {
     else { nvn_gpu_copy_tex_buf(c, g_sh[i].g, 0, 0, &r, sl.buf, sl.off, row, img); nvn_gpu_copy_buf_tex(c, sl.buf, sl.off, row, img, g_shu[i].base, g_shu[i].level, g_shu[i].layer, &rb); }
     return 1;
 }
-// 回影子的视图（当附件用）；开不了回 NULL（已记账）。cleared：这个槽开通道时整屏清除，不用先拷基底的内容
-static nvn_gpu_view shadow_attach(nvn_gpu_cmd c, int i, const tex_t *t, uint32_t bytes, int cleared) {
-    uint32_t w, h, fmt = P.rt.cview[i].format; level_size(t, &P.rt.cview[i], 1, &w, &h);
+// 转换影子的一次换算：back = 0 基底 → 影子，1 影子 → 基底。一段计算，前后各一道全屏障（传输写 → 计算读、计算写 → 传输读）。
+static int cvt_open(void) {
+    if (g_cvt.pipe) return 1;
+    if (g_cvt.bad) return 0;
+    nvn_gpu_layout_ent ent[2]; memset(ent, 0, sizeof ent);
+    for (int k = 0; k < 2; k++) {
+        ent[k].binding = (uint16_t)k; ent[k].cls = NVN_GPU_RES_SSBO; ent[k].count = 1; ent[k].stages = 1u << NVN_GPU_SH_CS;
+        ent[k].access = k ? NVN_GPU_ACC_W : NVN_GPU_ACC_R;
+    }
+    nvn_gpu_layout lay; memset(&lay, 0, sizeof lay); lay.ent = ent; lay.nent = 2; lay.push_bytes = 12;
+    nvn_gpu_shader_src ss; memset(&ss, 0, sizeof ss);
+    ss.stage = NVN_GPU_SH_CS; ss.kind = NVN_GPU_BLOB_SPIRV; ss.entry = "main"; ss.layout = &lay;
+    ss.blob = rp_rt_convert_spv; ss.bytes = sizeof rp_rt_convert_spv;
+    nvn_gpu_err err = {0}; nvn_gpu_stage_desc sd; memset(&sd, 0, sizeof sd);
+    if (nvn_gpu_ok(nvn_gpu_shader_load(&ss, &sd.sh, &err))) {
+        if (!nvn_gpu_ok(nvn_gpu_cpipe_get(&sd, NVN_GPU_PIPE_SYNC, &g_cvt.pipe, &err))) g_cvt.pipe = NULL;
+        nvn_gpu_shader_release(sd.sh);
+    }
+    if (!g_cvt.pipe) { if (nvn_unimpl("pass", "color_target_convert_unavailable", NULL) == 1 && err.why[0]) nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", err.why); g_cvt.bad = 1; return 0; }
+    return 1;
+}
+static int shadow_cvt(nvn_gpu_cmd c, int i, int back) {
+    const uint32_t w = g_shu[i].w, h = g_shu[i].h, ch = g_shu[i].cvt;
+    const uint64_t n = (uint64_t)w * h * ch;                      // 分量总数
+    const uint64_t brow = (uint64_t)w * ch, srow = brow * 2;      // 基底一行（1 字节一分量）/ 影子一行（半精度）
+    const uint64_t bimg = brow * h, simg = srow * h;
+    const uint64_t words = back ? (n + 3) / 4 : (n + 1) / 2;      // 这次写的字数（写基底：一字四分量；写影子：一字两分量）
+    const uint64_t groups = (words + 255) / 256;
+    nvn_gpu_caps cp; nvn_gpu_caps_get(&cp);
+    const uint32_t al = cp.min_ssbo_align > 16 ? cp.min_ssbo_align : 16;
+    if (!cvt_open()) return 0;
+    if (groups > 65535ull * 65535ull || n > 0xffffffffull) { nvn_unimpl("pass", "color_target_convert_too_big", P.rt.color[i]); return 0; }
+    nvn_gpu_slice A, B; nvn_gpu_err e = {0};
+    if (!nvn_gpu_ok(nvn_gpu_arena_alloc(c, (bimg + 3) & ~3ull, al, &A, &e)) || !nvn_gpu_ok(nvn_gpu_arena_alloc(c, (simg + 3) & ~3ull, al, &B, &e))) {
+        nvn_unimpl("pass", back ? "shadow_copyback_staging" : "shadow_load_staging", P.rt.color[i]); return 0;
+    }
+    NVNcopyRegion r = {0, 0, 0, (int)w, (int)h, 1};
+    if (!back) nvn_gpu_copy_tex_buf(c, g_shu[i].base, g_shu[i].level, g_shu[i].layer, &r, A.buf, A.off, brow, bimg);
+    else nvn_gpu_copy_tex_buf(c, g_sh[i].g, 0, 0, &r, B.buf, B.off, srow, simg);
+    nvn_gpu_barrier(c, 0);
+    nvn_gpu_binding bd[2]; memset(bd, 0, sizeof bd);
+    bd[0].cls = bd[1].cls = NVN_GPU_RES_SSBO; bd[1].ent = 1;
+    const nvn_gpu_slice *src = back ? &B : &A, *dst = back ? &A : &B;
+    bd[0].u.b.buf = src->buf; bd[0].u.b.off = src->off; bd[0].u.b.len = ((back ? simg : bimg) + 3) & ~3ull;
+    bd[1].u.b.buf = dst->buf; bd[1].u.b.off = dst->off; bd[1].u.b.len = words * 4;
+    const uint32_t job[3] = {(uint32_t)n, back ? 1u : 0u, (uint32_t)words};
+    const uint32_t gx = groups > 65535 ? 65535u : (uint32_t)groups, gy = (uint32_t)((groups + gx - 1) / gx);
+    nvn_gpu_set_pipe(c, g_cvt.pipe);
+    nvn_gpu_bind(c, NVN_GPU_SH_CS, bd, 2);
+    nvn_gpu_push(c, NVN_GPU_SH_CS, 0, job, sizeof job);
+    nvn_gpu_dispatch(c, g_cvt.pipe, gx, gy, 1, NULL, 0);
+    rp_dirty_all();   // 后端的当前管线换成了计算管线：rp_pso_dirty 让下一笔绘制重取并重设管线、绑定全部重发（同 rp_draw_tex.c 内置管线）
+    nvn_gpu_barrier(c, 0);
+    if (!back) nvn_gpu_copy_buf_tex(c, B.buf, B.off, srow, simg, g_sh[i].g, 0, 0, &r);
+    else nvn_gpu_copy_buf_tex(c, A.buf, A.off, brow, bimg, g_shu[i].base, g_shu[i].level, g_shu[i].layer, &r);
+    { static int said; if (!said) { said = 1; char m[200]; snprintf(m, sizeof m, "转换影子：颜色目标的视图格式在本设备上不能渲染，经半精度影子画（%u 分量 %ux%u，本局首次）", ch, w, h); nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m); } }
+    return 1;
+}
+// 回影子的视图（当附件用）；开不了回 NULL（已记账）。cleared：这个槽开通道时整屏清除，不用先拷基底的内容。
+// kind 2 = 转换影子：影子是视图格式的半精度版本，基底与影子之间走 shadow_cvt
+static nvn_gpu_view shadow_attach(nvn_gpu_cmd c, int i, const tex_t *t, uint32_t bytes, int cleared, int kind) {
+    uint32_t w, h, fmt = P.rt.cview[i].format, ch = 0; level_size(t, &P.rt.cview[i], P.rt.has_cview[i], &w, &h);
+    if (kind == 2) fmt = cvt_shadow_fmt(P.rt.has_cview[i] && P.rt.cview[i].set_format ? P.rt.cview[i].format : (uint32_t)t->d.format, &ch);
     shadow_t *s = &g_sh[i];
     if (!s->g || s->fmt != fmt || s->w != w || s->h != h) {
         rp_perf_add(RP_PERF_P_SHADOW_NEW, 1); if (s->g) rp_perf_add(RP_PERF_P_SHADOW_SWAP, 1);   // 常驻读数：同一槽交替格式 / 尺寸会在这里反复重建
@@ -364,8 +453,8 @@ static nvn_gpu_view shadow_attach(nvn_gpu_cmd c, int i, const tex_t *t, uint32_t
     } else rp_perf_add(RP_PERF_P_SHADOW_REUSE, 1);
     nvn_gpu_tex base = rp_tex_resolve(t, c);
     if (!base) return NULL;
-    g_shu[i].base = base; g_shu[i].level = P.rt.cview[i].set_levels ? P.rt.cview[i].base_level : 0; g_shu[i].layer = P.rt.cview[i].set_layers ? P.rt.cview[i].min_layer : 0;
-    g_shu[i].w = w; g_shu[i].h = h; g_shu[i].bytes = bytes;
+    g_shu[i].base = base; g_shu[i].level = P.rt.has_cview[i] && P.rt.cview[i].set_levels ? P.rt.cview[i].base_level : 0; g_shu[i].layer = P.rt.has_cview[i] && P.rt.cview[i].set_layers ? P.rt.cview[i].min_layer : 0;
+    g_shu[i].w = w; g_shu[i].h = h; g_shu[i].bytes = bytes; g_shu[i].cvt = ch;
     { uint32_t l = g_shu[i].level; g_shu[i].bw = t->d.width >> l; g_shu[i].bh = rp_tex_height(t) >> l;   // 基底那一级的像素尺寸（不按块取整：拷贝区域到级的边上）
       if (!g_shu[i].bw) g_shu[i].bw = 1;
       if (!g_shu[i].bh) g_shu[i].bh = 1; }
@@ -484,7 +573,7 @@ static int noatt_ok(void) { nvn_gpu_caps cp; nvn_gpu_caps_get(&cp); return (cp.c
 //   内容按原尺寸逐字节拷进拷出）不可缩，原因由这里给。返回个数
 static int rs_targets(const tex_t *ts[9], const char *why[9]) {
     int n = 0;
-    for (int i = 0; i < P.rt.n && i < 8; i++) if (P.rt.color[i]) { ts[n] = P.rt.color[i]; why[n] = slot_kind(i, NULL, NULL) ? "颜色槽走影子附件（深度 / 块压缩图当颜色目标）" : NULL; n++; }
+    for (int i = 0; i < P.rt.n && i < 8; i++) if (P.rt.color[i]) { ts[n] = P.rt.color[i]; why[n] = slot_kind(i, NULL, NULL) ? "颜色槽走影子附件（深度 / 块压缩图当颜色目标，或视图格式不能渲染）" : NULL; n++; }
     if (P.rt.depth) { ts[n] = P.rt.depth; why[n] = NULL; n++; }
     return n;
 }
@@ -1441,7 +1530,7 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         int pk = park_color(i);   // 这个槽挂着待折清除：载入时清成挂起值
         view_t av;
         uint64_t sh0_ = kind ? pb_now() : 0;
-        nvn_gpu_view v = kind ? shadow_attach(c, i, t, sbytes, pk >= 0) :
+        nvn_gpu_view v = kind ? shadow_attach(c, i, t, sbytes, pk >= 0, kind) :
             rp_view_for_attach(t, slice1 ? att_view_slice(t, P.rt.has_cview[i], &P.rt.cview[i], &av, slice1 - 1u) : att_view_n(t, P.rt.has_cview[i], &P.rt.cview[i], &av, lay_n), c);
         if (kind) { rp_perf_add(RP_PERF_PB_SHADOW, pb_now() - sh0_); rp_perf_add(RP_PERF_P_SHADOW, 1); }   // 影子附件（深度/块压缩图经颜色视图当目标）：拷贝通道是我们加的，单独计数
         if (!v) { pass_fail_note("颜色", i, kind, t); memset(g_shu, 0, sizeof g_shu); rp_view_pin_end(); return 0; }
@@ -2032,7 +2121,7 @@ void rp_pass_reset(void) {
     memset(&P, 0, sizeof P); memset(g_shu, 0, sizeof g_shu); park_drop_all(); sel_drop(); g_fl_park = g_fl_area = g_fl_misc = g_fl_byres = -1;
     P.want_colors = 0xff; P.rs = 1.0f; P.ds_next_use = 1; g_rs_bound = 1.0f;   // 同 P 的初值：清零会把「下一笔用深度模板」变成「不用」
     for (int i = 0; i < 8; i++) { if (g_sh[i].v) nvn_gpu_view_release(g_sh[i].v); if (g_sh[i].g) nvn_gpu_tex_release(g_sh[i].g); }
-    memset(g_sh, 0, sizeof g_sh);
+    memset(g_sh, 0, sizeof g_sh); memset(&g_cvt, 0, sizeof g_cvt);
 }
 int rp_pass_is_open(void) { return P.open; }
 int rp_pass_draws(void) { return P.open ? P.ndraw : 0; }

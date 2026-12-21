@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+#version 450
+// 颜色目标不能直接渲染的格式经半精度影子画（rp_pass.c 的转换影子）：基底的字节与影子的字节在两个紧排缓冲之间换算。
+//   缓冲里都是「一个分量接一个分量」的紧排：基底一个分量 1 字节（8 位有符号归一），影子一个分量 2 字节（半精度）。
+//   mode 0：基底 → 影子。一个调用写影子的一个字（两个分量）：字节按 Vulkan 有符号归一的解码 max(k / 127, -1)。
+//   mode 1：影子 → 基底。一个调用写基底的一个字（四个分量）：夹到 [-1, 1]、乘 127、就近取整；NaN 写 0（同 Vulkan 往有符号归一格式的写入）。
+//   n 是分量总数；最后一个字里超出 n 的那几个分量照样算，落在缓冲尾部的补齐里，拷贝只取前 n 个。
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint w[]; } src;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { uint w[]; } dst;
+layout(push_constant) uniform Job { uint n, mode, words; } job;
+float dec(uint e) { int k = int(bitfieldExtract(src.w[e >> 2], int((e & 3u) * 8u), 8)) << 24 >> 24; return max(float(k) / 127.0, -1.0); }
+uint enc(uint e) {
+    float f = unpackHalf2x16(src.w[e >> 1] >> ((e & 1u) * 16u)).x;
+    if (isnan(f)) return 0u;
+    return uint(int(round(clamp(f, -1.0, 1.0) * 127.0))) & 0xffu;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (i >= job.words) return;
+    if (job.mode == 0u) {
+        uint e = i * 2u;
+        dst.w[i] = packHalf2x16(vec2(dec(e), e + 1u < job.n ? dec(e + 1u) : 0.0));
+    } else {
+        uint e = i * 4u, v = 0u;
+        for (uint k = 0u; k < 4u; k++) if (e + k < job.n) v |= enc(e + k) << (k * 8u);
+        dst.w[i] = v;
+    }
+}
