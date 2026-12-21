@@ -580,7 +580,7 @@ extension GameState {
             switch stage.phase {
             case .transferring: ShellStrings.text("This game is being copied from your computer. Keep the cable connected.")
             case .installing: ShellStrings.text("Getting this game ready. Keep this app open.")
-            case .interrupted: ShellStrings.text("Connect this iPhone to the computer, then click “Push to iPhone” for this game in S2Arm. It picks up from what was already copied, so it won’t start over.")
+            case .interrupted: ShellStrings.text("Connect this device to the computer (with a cable, or on the same Wi-Fi and unlocked), then in S2Arm click “Push to iPhone” for this game. With a cable it picks up from what was already copied, so it won’t start over.")
             case .failed:
                 (stage.reason.map { $0 + "\n" } ?? "") + ShellStrings.text("Tap Try again. If it still does not finish, install it again from the computer.")
             }
