@@ -1712,6 +1712,17 @@ def pid_start(pid):
     return result.stdout.strip()
 
 
+def same_process(pid, recorded):
+    """进程号 pid 现在还是记录里那个进程（recorded = 当时的 pid_start）吗：对不上才返回 False。
+    没记录，或这会儿判不出（pid_start 退化成空串：ps 5 秒没回 / 不许 exec）都返回 True——辨陌生人检查跳过，与 pid_start 的约定一致。
+    原先各处直接拿 pid_start(pid) == / != 记录值比，判不出的空串被当成「换了人」：门禁满载时取消报「进程号已不是这个任务」退 2、
+    抢占等退出把还活着的任务当成已退出（12-21 Linux 门禁机偶发红）"""
+    if not recorded:
+        return True
+    now = pid_start(pid)
+    return not now or now == recorded
+
+
 WIN_RUNTIME_PATH = ["python", r"python\Scripts", r"git\usr\bin", "zstd"]   # 同 bundle_runtime_win.env_cmd 的 PATH（tests 核两处一致）
 
 
@@ -2080,7 +2091,7 @@ def preempt_jobs(c, operations, wait=PREEMPT_WAIT_S, say=None):
     left = list(done)
     while left and time.monotonic() < end:
         c.check()
-        left = [r for r in left if pid_alive(r.get("pid")) and (not r.get("pidStart") or pid_start(r["pid"]) == r["pidStart"])]
+        left = [r for r in left if pid_alive(r.get("pid")) and same_process(r["pid"], r.get("pidStart"))]
         if left:
             time.sleep(0.2)
     if left:
@@ -2106,7 +2117,7 @@ def cancel(private, task, sig="TERM"):
         return dict(cancelled=False, reason="任务进程已不在，记录停在未收尾状态。", state=record.get("state"), interrupted=True)
     started = record.get("pidStart")
     if started:
-        if pid_start(pid) != started:
+        if not same_process(pid, started):
             raise Failure("记录的进程号已不是这个任务，未发送信号。", code="job_pid_reused")
     else:
         command = subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False)

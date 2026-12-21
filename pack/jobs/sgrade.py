@@ -284,10 +284,10 @@ def _queue_lock(c):
 
 
 def _queue_live(q):
-    from core import pid_alive, pid_start
+    from core import pid_alive, same_process
     if not isinstance(q, dict) or not q.get("pid") or q.get("finished"):
         return False
-    return pid_alive(q["pid"]) and (not q.get("pidStart") or pid_start(q["pid"]) == q["pidStart"])
+    return pid_alive(q["pid"]) and same_process(q["pid"], q.get("pidStart"))
 
 
 def _queue_write(c, q):
