@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using Path = System.IO.Path;
 
 namespace S2A.Services
@@ -75,18 +76,58 @@ namespace S2A.Services
             Ryujinx.HLE.S2AHooks.OpenAocDataStorage = null;
         }
 
-        // 读 aoc.tsv 并登记；返回登记个数（没有清单回 0）
-        public static int Register(string gameDir)
+        // 没有清单、只有 aoc/<序号>/（或 aoc/<序号>.std）时按目录补出清单各行（#3390：鸿蒙 App 内出包解包没传 --aoc-index，
+        //   DLC 数据解进 aoc/ 却没写 aoc.tsv，游戏里一个 DLC 都没有；已出的包不用重出）。
+        //   程序号 = 本体应用号 + 0x1000 + 序号（同 pack/nx_unpack 写清单时的序号定义），文件数按目录数；镜像形态记 0（有数据，个数不读）
+        internal static string[] LinesFromDirs(string gameDir, ulong programId)
+        {
+            string aoc = Path.Combine(gameDir, "aoc");
+
+            if (programId == 0 || !Directory.Exists(aoc))
+            {
+                return null;
+            }
+
+            SortedDictionary<int, string> rows = new();
+
+            foreach (string e in Directory.EnumerateFileSystemEntries(aoc))
+            {
+                string name = Path.GetFileName(e);
+                bool std = name.EndsWith(".std", StringComparison.Ordinal);
+                string stem = std ? name[..^4] : name;
+
+                if (!int.TryParse(stem, NumberStyles.None, CultureInfo.InvariantCulture, out int idx) || idx < 1 || (!std && !Directory.Exists(e)) || rows.ContainsKey(idx))
+                {
+                    continue;
+                }
+
+                int files = std ? 0 : Directory.EnumerateFiles(e, "*", SearchOption.AllDirectories).Count();
+                rows[idx] = $"{idx}\t{(programId & ~0xFUL) + 0x1000UL + (ulong)idx:x16}\t0\t{files}\t0";
+            }
+
+            return rows.Count == 0 ? null : new[] { "idx\ttitle_id\tversion\tfiles\tbytes" }.Concat(rows.Values).ToArray();
+        }
+
+        // 读 aoc.tsv 并登记；返回登记个数（没有清单、也没有 aoc/<序号>/ 回 0）
+        public static int Register(string gameDir, ulong programId = 0)
         {
             string list = Path.Combine(gameDir, ListFile);
+            string[] lines;
 
-            if (!File.Exists(list))
+            if (File.Exists(list))
+            {
+                lines = File.ReadAllLines(list);
+            }
+            else if ((lines = LinesFromDirs(gameDir, programId)) != null)
+            {
+                Console.Error.WriteLine($"[S2A DLC] 没有清单 {ListFile}，按 aoc/ 目录补登记 {lines.Length - 1} 个（出包时没写清单的旧包）");
+            }
+            else
             {
                 return 0;
             }
 
             Ryujinx.HLE.S2AHooks.OpenAocDataStorage = Open;
-            string[] lines = File.ReadAllLines(list);
             string[] head = lines.Length > 0 ? lines[0].Split('\t') : Array.Empty<string>();
             int ci = Array.IndexOf(head, "idx"), ct = Array.IndexOf(head, "title_id"), cf = Array.IndexOf(head, "files");
 

@@ -61,6 +61,8 @@ ALLOW = {
         "运行期（起局）：没有预建索引时现建 RomFS 镜像，要在设备上枚举游戏目录；出包期不经这里",
     ("services/S2A.Services/Host.cs", "*"):
         "运行期（宿主服务）：设备上读游戏数据目录，不是出包步骤",
+    ("services/S2A.Services/Aoc.cs", "*"):
+        "运行期（起局）：没有 DLC 清单 aoc.tsv 的旧包才按 aoc/<序号>/ 补登记、数一次文件个数（#3390）；有清单不遍历，出包期不经这里",
     ("pack/jobs/mods.py", "_find:rglob"):
         "误判：导入 / 列出的是玩家给的 mod 压缩包或文件夹（只有 mod 自己的几个文件），不是游戏 RomFS；不进出包流程",
     ("services/S2A.Services/RomFsMods.cs", "*"):
