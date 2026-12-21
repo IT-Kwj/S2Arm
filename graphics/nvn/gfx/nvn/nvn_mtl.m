@@ -18173,7 +18173,9 @@ static int ubo_wait_submitted(uint64_t lo, uint64_t hi) {
             atomic_fetch_add_explicit(&g_handle_wait[5], 1, memory_order_relaxed);
             return 0;
         }
-        if (nvn_be_wait(fence, 100000000ull) && !atomic_load(&g_last_commit_error)) {
+        // 收局时 nvn_be_request_stop 先放掉队列上等宿主事件的命令缓冲（mtl_gpu_waits_release），写者可能因此跑完：醒来时栅栏已到也按取消，
+        //   不交读回、不跑后面的着色器。原先只在下一轮开头查收局，醒得晚就看到栅栏已到、照常放行（门禁 nvn_texu_pending 取消场景时红时绿）
+        if (nvn_be_wait(fence, 100000000ull) && !atomic_load(&g_last_commit_error) && !dm_gfx_session_stopping()) {
             atomic_fetch_add_explicit(&g_handle_wait[1], clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start, memory_order_relaxed);
             return 1;
         }
