@@ -4163,8 +4163,10 @@ static int samp_linear(const samp_par *p) {
     return p->magf == NVN_MAG_FILTER_LINEAR || p->minf == NVN_MIN_FILTER_LINEAR || p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST ||
            p->minf == NVN_MIN_FILTER_NEAREST_MIPMAP_LINEAR || p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR || p->aniso > 1.0f;
 }
-// 采样器配上这张贴图：贴图的有效格式不能线性过滤（G710 的 RGBA16 UNORM、Adreno 830 的 D32S8 等）而采样器要线性过滤 / 级间插值 / 各向异性时，
+// 采样器配上这张贴图：贴图的有效格式不能线性过滤（G710 的 RGBA16 UNORM、Adreno 的 D32F / D16 等）而采样器要线性过滤 / 级间插值 / 各向异性时，
 // 照常绑是未定义行为。改用同参数的最近点采样器（级间也取最近、关各向异性），按格式具名记 tex / filter_unsupported_fmt_0x..。整数格式本来就走最近点，不管。
+// 例外：深度格式 + 比较采样（cmp_mode 开）：Vulkan 规范写明这种格式没有 FILTER_LINEAR 位时，depth compare 关着的线性过滤不支持，
+//   depth compare 开着的线性过滤仍受支持（实现相关，结果在 [0,1]），照原采样器绑（保留硬件 PCF 的线性过滤）。
 // 采样器备忘（同取视图备忘一个开关）：窄作废时只认采样器槽、贴图号的有效格式和全表代号。
 //   只在钉住窗口里用：别的线程这时重登记采样器，旧的会挂到窗口结束才放（nvn_be_reg_samp），交出去的一定活着。
 //   只记「照原样交出」的结果；建不出来、要换最近点采样器的不记（后者每次要具名计数）。
@@ -4196,7 +4198,11 @@ static nvn_gpu_samp samp_for_tex_raw(int sid, int tid, int *plain) {
     if (!s) return s;
     *plain = 1;
     if (!fmt || !have || !samp_linear(&p)) return s;
-    nvn_fmt_info fi; if (nvn_fmt_info_of(fmt, &fi) && (fi.kind == NVN_FMT_UINT || fi.kind == NVN_FMT_SINT)) return s;
+    nvn_fmt_info fi;
+    if (nvn_fmt_info_of(fmt, &fi)) {
+        if (fi.kind == NVN_FMT_UINT || fi.kind == NVN_FMT_SINT) return s;
+        if (fi.depth && p.cmp_mode != NVN_COMPARE_MODE_NONE) return s;   // 深度比较采样：Vulkan 允许无 FILTER_LINEAR 位时仍然线性过滤（实现相关）
+    }
     if (rp_fmt_caps(fmt) & NVN_GPU_FMT_FILTER) return s;
     *plain = 0;
     { char nm[40]; snprintf(nm, sizeof nm, "filter_unsupported_fmt_0x%x", (unsigned)fmt); nvn_unimpl("tex", nm, NULL); }

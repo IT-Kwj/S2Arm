@@ -5,7 +5,7 @@
 #undef main
 
 // 记录实际创建和写到描述符的句柄；所有调用照常交给校验层和驱动。
-static struct { VkSampler handle; VkBool32 compare; } observed[16];
+static struct { VkSampler handle; VkBool32 compare; VkFilter mag, min; } observed[16];
 static unsigned created;
 static int recording;
 static VkSampler bound;
@@ -16,7 +16,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSampler(VkDevice d, const VkSamplerCreate
     VkResult rc = real(d, ci, alloc, s);
     if (rc == VK_SUCCESS && recording && created < 16) {
         observed[created].handle = *s;
-        observed[created++].compare = ci->compareEnable;
+        observed[created].compare = ci->compareEnable;
+        observed[created].mag = ci->magFilter;
+        observed[created].min = ci->minFilter;
+        created++;
     }
     return rc;
 }
@@ -42,6 +45,16 @@ static int compare_bit(void) {
         if (bound && observed[i].handle == bound) return (int)observed[i].compare;
     return -1;
 }
+static VkFilter bound_mag(void) {
+    for (unsigned i = 0; i < created; i++)
+        if (bound && observed[i].handle == bound) return observed[i].mag;
+    return VK_FILTER_MAX_ENUM;
+}
+static VkFilter bound_min(void) {
+    for (unsigned i = 0; i < created; i++)
+        if (bound && observed[i].handle == bound) return observed[i].min;
+    return VK_FILTER_MAX_ENUM;
+}
 int main(int argc, char **argv) {
     if (argc != 2) return 64;
     char why[256] = {0};
@@ -61,6 +74,8 @@ int main(int argc, char **argv) {
     sp.ws = sp.wt = sp.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE;
     sp.cmp_mode = NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE;
     sp.cmp_func = NVN_COMPARE_FUNC_ALWAYS;
+    sp.magf = NVN_MAG_FILTER_LINEAR; sp.minf = NVN_MIN_FILTER_LINEAR;
+    const int lin_ok = (nvn_gpu_format_caps(NVN_FORMAT_DEPTH32F) & NVN_GPU_FMT_FILTER) != 0;
     nvn_gpu_samp s = NULL;
     CHECK(OK(nvn_gpu_samp_create(&sp, &s, &e)), "sampler: %s", e.why);
     const unsigned initial = created;
@@ -72,6 +87,10 @@ int main(int argc, char **argv) {
         bound = VK_NULL_HANDLE;
         if (!samp_at_sh(argv[1], shadow[i] ? "samp_shadow.comp" : "samp_at.comp", t, s, uv, 1, got, 2 + i)) continue;
         CHECK(compare_bit() == shadow[i], "bind[%u] expected compare=%d got=%d", i, shadow[i], compare_bit());
+        // 比较采样器在深度图上按比较采样（Dref）走原线性比较采样器；深度比较关着的普通采样在没有 FILTER_LINEAR 的设备上必须换最近点。
+        CHECK(bound_mag() == (shadow[i] || lin_ok ? VK_FILTER_LINEAR : VK_FILTER_NEAREST) &&
+              bound_min() == (shadow[i] || lin_ok ? VK_FILTER_LINEAR : VK_FILTER_NEAREST),
+              "bind[%u] filter mag=%d min=%d expect linear=%d", i, (int)bound_mag(), (int)bound_min(), shadow[i] || lin_ok);
         CHECK(got[0] == (shadow[i] ? 1.f : depth), "sample[%u] got=%f", i, got[0]);
         CHECK(created == initial + (i != 0), "lazy sampler count[%u] initial=%u now=%u", i, initial, created);
         if (i == 1) first_plain = bound;

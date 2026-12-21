@@ -376,6 +376,7 @@ struct nvn_gpu_view_s {
     VkFormatFeatureFlags buffer_features;
     uint32_t buffer_caps;
     uint32_t nvn_format;   // 视图的有效 NVN 格式（可从贴图覆盖）；clear 的 is_int 按它判
+    uint8_t fmt_filter_linear; // 有效格式在设备上有 SAMPLED_IMAGE_FILTER_LINEAR（绑定比较采样器走普通采样时判要不要换最近点）
     VkFormat format;       // 视图自己的原生格式：当附件时渲染通道按它声明（视图换了格式，硬件就按视图的格式写，比如经 sRGB 视图写线性存储）
     uint32_t base_level, levels, base_layer, layers;
     int released, refs;
@@ -535,6 +536,7 @@ struct nvn_gpu_pipe_s {
 struct nvn_gpu_samp_s {
     VkSampler sampler;
     VkSampler plain_sampler; // 普通读比较采样器，或分离绑定归约采样器时按需建立。
+    VkSampler plain_nearest; // 深度图（无 FILTER_LINEAR 位）上普通采样比较采样器时的最近点、非比较变体（按需建立）
     VkBool32 compare_enabled;
     VkSamplerCreateInfo plain_info;
     VkSamplerCustomBorderColorCreateInfoEXT plain_border;
@@ -2919,6 +2921,7 @@ static void destroy_samp_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_samp_s *s)
     if (*pp) *pp = s->all_next;
     vk->border_live -= s->border_slots;
     if (s->plain_sampler) vkDestroySampler(vk->d, s->plain_sampler, NULL);
+    if (s->plain_nearest) vkDestroySampler(vk->d, s->plain_nearest, NULL);
     if (s->int_sampler && s->int_sampler != s->sampler) vkDestroySampler(vk->d, s->int_sampler, NULL);
     if (s->sampler) vkDestroySampler(vk->d, s->sampler, NULL);
     free(s);
@@ -5802,6 +5805,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     while (sp) {
         struct nvn_gpu_samp_s *sn = sp->all_next;
         if (sp->plain_sampler) vkDestroySampler(g.d, sp->plain_sampler, NULL);
+        if (sp->plain_nearest) vkDestroySampler(g.d, sp->plain_nearest, NULL);
         if (sp->int_sampler && sp->int_sampler != sp->sampler) vkDestroySampler(g.d, sp->int_sampler, NULL);
         if (sp->sampler) vkDestroySampler(g.d, sp->sampler, NULL);
         free(sp);
@@ -13281,6 +13285,30 @@ void nvn_gpu_vk_test_plain_sampler_stats(uint64_t *fast, uint64_t *created) {
 void *nvn_gpu_vk_test_plain_sampler(void *samp) { return samp_plain_variant(samp); }
 #endif
 
+// 深度图有效格式没有 SAMPLED_IMAGE_FILTER_LINEAR（Adreno 730 的 D32F / D16 等）而比较采样器要按普通方式读时：
+//   非比较的线性深度过滤在 Vulkan 里不支持，改用同样边框 / 寻址参数的最近点、非比较变体。比较（Dref）指令仍用原线性采样器。
+static int samp_plain_wants_linear(const struct nvn_gpu_samp_s *s) {
+    return s->magf == VK_FILTER_LINEAR || s->minf == VK_FILTER_LINEAR || s->mipm == VK_SAMPLER_MIPMAP_MODE_LINEAR || s->aniso > 1.0f;
+}
+static __attribute__((noinline)) VkSampler samp_plain_nearest_variant(struct nvn_gpu_samp_s *s) {
+    VkSampler fast = __atomic_load_n(&s->plain_nearest, __ATOMIC_ACQUIRE);
+    if (fast) return fast;
+    pthread_mutex_lock(&g_mu);
+    if (!s->plain_nearest && (!s->plain_custom || g.border_live < g.dev->custom_border_max)) {
+        VkSamplerCreateInfo ci = s->plain_info;
+        ci.magFilter = VK_FILTER_NEAREST; ci.minFilter = VK_FILTER_NEAREST; ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ci.anisotropyEnable = VK_FALSE; ci.maxAnisotropy = 1.0f;
+        VkSampler made = VK_NULL_HANDLE;
+        if (vkCreateSampler(g.d, &ci, NULL, &made) == VK_SUCCESS) {
+            __atomic_store_n(&s->plain_nearest, made, __ATOMIC_RELEASE);
+            if (s->plain_custom) { g.border_live++; s->border_slots++; }
+        }
+    }
+    VkSampler sampler = __atomic_load_n(&s->plain_nearest, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_mu);
+    return sampler;
+}
+
 // 把某阶段本笔绑定写进 wr/ii/bi；返回写入条数，出错置粘滞返回 -1。
 // 缺成员的新类别（IMAGE / TBUF / IMAGE_TBUF）报 E_LAYOUT；老类别保持 NULL 句柄空资源写法不变。
 // 只写 dirty 里的组（没变的组沿用上一笔的描述符集对象，不重写）。纹素缓冲的格式核对取决于管线，
@@ -13356,14 +13384,19 @@ static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, 
             memset(im, 0, sizeof *im);
             if (p->stage_reflection[st] && p->stage_reflection[st][b->ent].dref_arr) dref_arr_note(st, b->u.ts.samp, b->u.ts.view);
             im->imageView = feedback_view(c, b->u.ts.view);
-            { nvn_fmt_info vfi; int vint = nvn_fmt_info_of(b->u.ts.view->nvn_format, &vfi) && (vfi.kind == NVN_FMT_UINT || vfi.kind == NVN_FMT_SINT);
+            { nvn_fmt_info vfi = {0}; int vint = nvn_fmt_info_of(b->u.ts.view->nvn_format, &vfi) && (vfi.kind == NVN_FMT_UINT || vfi.kind == NVN_FMT_SINT);
               im->sampler = vint ? b->u.ts.samp->int_sampler : b->u.ts.samp->sampler;
               if (!vint && b->u.ts.samp->compare_enabled && p->stage_reflection[st] &&
                   p->stage_reflection[st][b->ent].sampling == SAMPLER_PLAIN) {
-                  im->sampler = samp_plain_variant(b->u.ts.samp);
+                  const int nearest = vfi.depth && !b->u.ts.view->fmt_filter_linear && samp_plain_wants_linear(b->u.ts.samp);
+                  im->sampler = nearest ? samp_plain_nearest_variant(b->u.ts.samp) : samp_plain_variant(b->u.ts.samp);
                   if (!im->sampler) {
                       set_sticky(c, NVN_GPU_E_UNSUPPORTED, "plain_sampler_create：无法建立非比较采样器");
                       return -1;
+                  }
+                  if (nearest) {
+                      char nm[48]; snprintf(nm, sizeof nm, "filter_unsupported_fmt_0x%x", b->u.ts.view->nvn_format);
+                      nvn_unimpl("tex", nm, NULL);
                   }
               }
               if (!vint && b->u.ts.samp->reduction) {   // #976：做 min / max 归约的视图：格式要有 FILTER_MINMAX
@@ -15483,6 +15516,7 @@ static nvn_gpu_rc view_create(nvn_gpu_tex th, const view_t *v, int color_attachm
     struct nvn_gpu_view_s *o = calloc(1, sizeof *o);
     if (!o) return fail(err, NVN_GPU_E_OOM, "视图结构分配失败");
     o->nvn_format = v && v->set_format && !fmt_fell_back ? (uint32_t)v->format : t->nvn_format;
+    o->fmt_filter_linear = (uint8_t)((nvn_gpu_format_caps(o->nvn_format) & NVN_GPU_FMT_FILTER) != 0);
     o->format = fmt;
     VkImageViewCreateInfo ci;
     memset(&ci, 0, sizeof ci);
