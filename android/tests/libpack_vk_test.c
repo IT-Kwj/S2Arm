@@ -488,6 +488,138 @@ static const uint32_t pool_fs[] = {
     0x10038u,
 };
 
+// libpack-pool-cube.frag（glslangValidator -V --target-env vulkan1.1）：立方体贴图整池 + 采样器整池，
+// 与翻译器的取样链同形（UMin → Bitcast → AccessChain）；FE 真机库件的 fp_tcube_cb0_40000000。
+static const uint32_t libpack_pool_cube_frag_spv[] = {
+    0x07230203u, 0x00010300u, 0x0008000bu, 0x0000002fu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00000011u, 0x00030010u,
+    0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du,
+    0x00000000u, 0x00030005u, 0x00000009u, 0x0000006fu, 0x00080005u, 0x0000000fu, 0x745f7066u, 0x65627563u,
+    0x3062635fu, 0x3030345fu, 0x30303030u, 0x00000030u, 0x00030005u, 0x00000011u, 0x00000068u, 0x00070005u,
+    0x0000001fu, 0x735f7066u, 0x3062635fu, 0x3030345fu, 0x30303030u, 0x00000030u, 0x00040047u, 0x00000009u,
+    0x0000001eu, 0x00000000u, 0x00040047u, 0x0000000fu, 0x00000021u, 0x00000010u, 0x00040047u, 0x0000000fu,
+    0x00000022u, 0x00000000u, 0x00030047u, 0x00000011u, 0x0000000eu, 0x00040047u, 0x00000011u, 0x0000001eu,
+    0x00000000u, 0x00040047u, 0x0000001fu, 0x00000021u, 0x00000016u, 0x00040047u, 0x0000001fu, 0x00000022u,
+    0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+    0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u,
+    0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x00090019u, 0x0000000au, 0x00000006u,
+    0x00000003u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00040015u, 0x0000000bu,
+    0x00000020u, 0x00000000u, 0x0004002bu, 0x0000000bu, 0x0000000cu, 0x00100000u, 0x0004001cu, 0x0000000du,
+    0x0000000au, 0x0000000cu, 0x00040020u, 0x0000000eu, 0x00000000u, 0x0000000du, 0x0004003bu, 0x0000000eu,
+    0x0000000fu, 0x00000000u, 0x00040020u, 0x00000010u, 0x00000001u, 0x0000000bu, 0x0004003bu, 0x00000010u,
+    0x00000011u, 0x00000001u, 0x0004002bu, 0x0000000bu, 0x00000013u, 0x000fffffu, 0x00040015u, 0x00000016u,
+    0x00000020u, 0x00000001u, 0x00040020u, 0x00000018u, 0x00000000u, 0x0000000au, 0x0002001au, 0x0000001bu,
+    0x0004002bu, 0x0000000bu, 0x0000001cu, 0x00001000u, 0x0004001cu, 0x0000001du, 0x0000001bu, 0x0000001cu,
+    0x00040020u, 0x0000001eu, 0x00000000u, 0x0000001du, 0x0004003bu, 0x0000001eu, 0x0000001fu, 0x00000000u,
+    0x0004002bu, 0x00000016u, 0x00000021u, 0x00000014u, 0x0004002bu, 0x0000000bu, 0x00000023u, 0x00000fffu,
+    0x00040020u, 0x00000026u, 0x00000000u, 0x0000001bu, 0x0003001bu, 0x00000029u, 0x0000000au, 0x00040017u,
+    0x0000002bu, 0x00000006u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000002cu, 0x3f000000u, 0x0006002cu,
+    0x0000002bu, 0x0000002du, 0x0000002cu, 0x0000002cu, 0x0000002cu, 0x00050036u, 0x00000002u, 0x00000004u,
+    0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x0000000bu, 0x00000012u, 0x00000011u,
+    0x000500c7u, 0x0000000bu, 0x00000014u, 0x00000012u, 0x00000013u, 0x0007000cu, 0x0000000bu, 0x00000015u,
+    0x00000001u, 0x00000026u, 0x00000014u, 0x00000013u, 0x0004007cu, 0x00000016u, 0x00000017u, 0x00000015u,
+    0x00050041u, 0x00000018u, 0x00000019u, 0x0000000fu, 0x00000017u, 0x0004003du, 0x0000000au, 0x0000001au,
+    0x00000019u, 0x0004003du, 0x0000000bu, 0x00000020u, 0x00000011u, 0x000500c2u, 0x0000000bu, 0x00000022u,
+    0x00000020u, 0x00000021u, 0x0007000cu, 0x0000000bu, 0x00000024u, 0x00000001u, 0x00000026u, 0x00000022u,
+    0x00000023u, 0x0004007cu, 0x00000016u, 0x00000025u, 0x00000024u, 0x00050041u, 0x00000026u, 0x00000027u,
+    0x0000001fu, 0x00000025u, 0x0004003du, 0x0000001bu, 0x00000028u, 0x00000027u, 0x00050056u, 0x00000029u,
+    0x0000002au, 0x0000001au, 0x00000028u, 0x00050057u, 0x00000007u, 0x0000002eu, 0x0000002au, 0x0000002du,
+    0x0003003eu, 0x00000009u, 0x0000002eu, 0x000100fdu, 0x00010038u,
+};
+
+// 整池类型泛化：非 2D 整池（立方体 FE 真机库件 fp_tcube_cb0_40000000）也要特化成固定池长；
+//   名字与 SPIR-V 的 Dim / 阴影 / 数组 / 多采样 / 数值类互相对不上时具名拒。
+static void test_cube_pool_arrays(void) {
+    const char *json =
+        "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+        "{\"msl_name\":\"fp_tcube_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
+        "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3}]}";
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile),
+                                   .texture_array_length = 37, .sampler_array_length = 9 };
+    {
+        uint32_t fs[sizeof libpack_pool_cube_frag_spv / 4];
+        memcpy(fs, libpack_pool_cube_frag_spv, sizeof fs);
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        if (rc) printf("cube pool array: %s\n", why);
+        CHECK(rc == S2A_LIBPACK_HIT && j && has(j, "\"binding\":16,\"count\":37,\"pool\":\"texture\"") &&
+              has(j, "\"binding\":22,\"count\":9,\"pool\":\"sampler\""),
+              "立方体贴图整池 + 采样器整池按实际池长出库");
+        if (j) {
+            struct fd_program out = {0}; memset(&out, 0, sizeof out);
+            if (!nvn_vk_program_parse_graphics(j, n, &out, why, sizeof why)) {
+                int tex = 0, samp = 0;
+                for (int k = 0; k < out.binding_count; k++) {
+                    struct fd_binding *b = &out.bindings[k];
+                    tex += b->pool == 1 && b->binding == 16 && b->count == 37;
+                    samp += b->pool == 2 && b->binding == 22 && b->count == 9;
+                }
+                CHECK(tex == 1 && samp == 1, "立方体池与采样器池进入共用解析器（池长 37 / 9）");
+                const struct fd_image_declaration *d = nvn_vk_image_declaration(&out.stage[1], 0, 16);
+                CHECK(d && d->known && d->dim == 3 /* SpvDimCube */ && d->arrayed == 0 && d->ms == 0 && !d->cls,
+                      "解析器读出立方体浮点贴图声明（dtt → CUBEMAP）");
+            } else CHECK(0, "立方体整池程序解析成功");
+            nvn_vk_program_free(&out);
+        }
+        free(j);
+    }
+    {   // 常量下标池访问（翻译器常量折叠后的 fp_t2d[0] / fp_tcube[0]）：只特化数组长，不走 UMin 链。
+        //   同一份立方体夹具里把两条 OpAccessChain 的下标都改成常量 0（原 UMin 指令留着不用）。
+        uint32_t fs[sizeof libpack_pool_cube_frag_spv / 4];
+        memcpy(fs, libpack_pool_cube_frag_spv, sizeof fs);
+        uint32_t const_id = 0; int chains = 0;
+        for (size_t i = 5; i < sizeof fs / 4; i += fs[i] >> 16) {
+            uint32_t op = fs[i] & 65535, c = fs[i] >> 16;
+            if (op == SpvOpConstant && c == 4 && fs[i + 1] == 22 && fs[i + 3] == 20) {
+                fs[i + 3] = 0; const_id = fs[i + 2];
+            }
+        }
+        CHECK(const_id != 0, "fixture carries the int constant used for constant-index rewriting");
+        for (size_t i = 5; i < sizeof fs / 4; i += fs[i] >> 16) {
+            if ((fs[i] & 65535) == SpvOpAccessChain && (fs[i] >> 16) == 5 &&
+                (fs[i + 3] == 15 || fs[i + 3] == 31)) { fs[i + 4] = const_id; chains++; }
+        }
+        CHECK(chains == 2, "both pool access chains were rewritten to constant 0");
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        if (rc) printf("constant-index pool array: %s\n", why);
+        CHECK(rc == S2A_LIBPACK_HIT && j && has(j, "\"binding\":16,\"count\":37,\"pool\":\"texture\"") &&
+              has(j, "\"binding\":22,\"count\":9,\"pool\":\"sampler\""),
+              "常量下标池访问也按池长特化（立方体整池 + 采样器整池）");
+        free(j);
+    }
+    {   // 负控：常量下标超出本次特化池长（37）→ 拒，不生成越界访问
+        uint32_t fs[sizeof libpack_pool_cube_frag_spv / 4];
+        memcpy(fs, libpack_pool_cube_frag_spv, sizeof fs);
+        uint32_t const_id = 0;
+        for (size_t i = 5; i < sizeof fs / 4; i += fs[i] >> 16)
+            if ((fs[i] & 65535) == SpvOpConstant && (fs[i] >> 16) == 4 && fs[i + 1] == 22 && fs[i + 3] == 20) {
+                fs[i + 3] = 50; const_id = fs[i + 2];
+            }
+        for (size_t i = 5; const_id && i < sizeof fs / 4; i += fs[i] >> 16)
+            if ((fs[i] & 65535) == SpvOpAccessChain && (fs[i] >> 16) == 5 && (fs[i + 3] == 15 || fs[i + 3] == 31))
+                fs[i + 4] = const_id;
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        CHECK(rc == S2A_LIBPACK_REJECT && !j, "常量下标超出池长 → 拒");
+        free(j);
+    }
+    {   // 负控：名字说 3D、SPIR-V 是 Cube → 拒（防名字与声明错配后按错目标建池）
+        const char *bad =
+            "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+            "{\"msl_name\":\"fp_t3d_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
+            "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3}]}";
+        uint32_t fs[sizeof libpack_pool_cube_frag_spv / 4];
+        memcpy(fs, libpack_pool_cube_frag_spv, sizeof fs);
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, bad, fs, sizeof fs, &j, &n, why, sizeof why);
+        CHECK(rc == S2A_LIBPACK_REJECT && !j, "名字与 SPIR-V 的贴图维度不符 → 拒");
+        free(j);
+    }
+}
+
 static void test_pool_arrays(void) {
     const char *json =
         "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
@@ -605,6 +737,7 @@ static void test_multi_pool_arrays(void) {
         free(j);
     }
 }
+
 
 int main(void) {
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
@@ -1729,6 +1862,7 @@ int main(void) {
         snprintf(g_dir, sizeof g_dir, "%s/c0", tmpl);
         CHECK(mkdir(g_dir, 0700) == 0, "create graphics c0 pack directory");
         test_pool_arrays();
+    test_cube_pool_arrays();
     test_multi_pool_arrays();
         static const char *PS_C0_FMT =
             "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
@@ -1859,7 +1993,23 @@ int main(void) {
         if (!(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"))) printf("  fs drvcb bank 2 wrong binding: rc=%d why=%s\n", rc, w);
         CHECK(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"), "graphics c2 at a binding the .spv does not declare → REJECT");
         free(j); j = NULL;
-        // 负控：异 bank
+        // 图形推常量槽（fp_c24，bank 24）：同一 .spv 绑定 22 → slot 24；解析后 slot 24（layout_ent → NVN_RB_PUSH reg 0）
+        snprintf(ps, sizeof ps, PS_C0_FMT, 24u, 24u, 3u);
+        w[0] = 0;
+        rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
+        if (rc != 0) printf("  fs push bank 24: rc=%d why=%s\n", rc, w);
+        CHECK(rc == 0 && has(j, "\"kind\":\"uniform\",\"stage\":\"fs\",\"set\":0,\"binding\":22,\"slot\":24}"), "graphics fs drvcb bank 24 → uniform binding 22 slot 24");
+        if (j) {
+            struct fd_program prog; char pw[192] = ""; memset(&prog, 0, sizeof prog);
+            int okp = 0;
+            if (nvn_vk_program_parse_graphics(j, jl, &prog, pw, sizeof pw) == 0)
+                for (int i = 0; i < prog.binding_count; i++)
+                    if (prog.bindings[i].binding == 22 && prog.bindings[i].kind == 0 && prog.bindings[i].slot == 24 && !prog.bindings[i].is_support) okp = 1;
+            CHECK(okp, "parsed push binding: uniform, slot 24 (→ NVN_RB_PUSH), not support");
+            nvn_vk_program_free(&prog);
+        }
+        free(j); j = NULL;
+        // 负控：异 bank（3 与 32 都不在图形常量槽范围）
         {
             unsigned bank = 3;
             snprintf(ps, sizeof ps, PS_C0_FMT, bank, bank, 3u);
