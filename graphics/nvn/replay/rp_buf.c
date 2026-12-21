@@ -2097,11 +2097,12 @@ void rp_op_copy_t2t(nvn_gpu_cmd c, const p_copy_t2t *o, const void *rec) {
         if ((o->flags & NVN_COPY_FLAGS_MIRROR_Z_BIT) || (mirror && s->serial == d->serial)) { nvn_unimpl("tex", "t2t_mirror", rec); return; }
         if (mirror || sr.width != dr.width || sr.height != dr.height || sfmt != dfmt) {
             // 缩放 / 换格式：二维、单层。单采样颜色走原生 blit，多采样颜色源走辅助绘制。
-            // 同格式 D24S8/D32FS8 最近点缩放由后端能力位声明。
+            // 同格式 D24S8 / D32FS8 / D32F / D16 最近点缩放由后端深度绘制拷贝（能力位 BLIT_DEPTH_STENCIL 声明）。
             nvn_fmt_info fa = {0}, fb = {0}; int ia = !nvn_fmt_info_of((uint32_t)sfmt, &fa) || fa.kind == NVN_FMT_UINT || fa.kind == NVN_FMT_SINT || fa.depth || fa.stencil;
             int ib = !nvn_fmt_info_of((uint32_t)dfmt, &fb) || fb.kind == NVN_FMT_UINT || fb.kind == NVN_FMT_SINT || fb.depth || fb.stencil;
             int depth_pair = sfmt == dfmt && sfmt == s->d.format && dfmt == d->d.format &&
-                (sfmt == NVN_FORMAT_DEPTH24_STENCIL8 || sfmt == NVN_FORMAT_DEPTH32F_STENCIL8) && !mirror && !(o->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT);
+                (sfmt == NVN_FORMAT_DEPTH24_STENCIL8 || sfmt == NVN_FORMAT_DEPTH32F_STENCIL8 ||
+                 sfmt == NVN_FORMAT_DEPTH32F || sfmt == NVN_FORMAT_DEPTH16) && !mirror && !(o->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT);
             const int msaa_color = s->d.samples > 1 && d->d.samples <= 1 && !ia && !ib &&
                 fa.bw == 1 && fa.bh == 1 && fb.bw == 1 && fb.bh == 1 &&
                 sfmt == s->d.format && dfmt == d->d.format;

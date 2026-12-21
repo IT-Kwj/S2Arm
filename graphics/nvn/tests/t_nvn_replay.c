@@ -12641,19 +12641,31 @@ static void t_dispatch_indirect_gpu(void) {
 }
 
 static void t_depth_copy_scaled(void) {
+    // 同格式单采样深度缩放拷贝：带模板的 D24S8 / D32FS8 与只有深度的 D32F / D16 都走后端深度绘制拷贝（最近点）；
+    // 线性过滤不接、设备无深度缩放能力也不接。
+    static const NVNformat fmts[] = {NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_DEPTH32F_STENCIL8, NVN_FORMAT_DEPTH32F, NVN_FORMAT_DEPTH16};
+    for (size_t f = 0; f < sizeof fmts / sizeof fmts[0]; f++) {
+        pass_fresh(); g_nbl = 0; g_caps_extra = NVN_GPU_CAP_BLIT_DEPTH_STENCIL;
+        tex_t a = mk_tex(176, 0, fmts[f], 16, 16, 1, 0), b = mk_tex(177, 0x4000, fmts[f], 8, 8, 1, 0);
+        stream s = {0}; p_copy_t2t *o = put_t2t(&s, &a, &b);
+        o->sr = (NVNcopyRegion){2, 2, 0, 12, 12, 1}; o->dr = (NVNcopyRegion){1, 1, 0, 6, 6, 1}; end(&s);
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nbl == 1 && nvn_unimpl_kinds() == 0);
+        CHECK(g_bl[0].s && g_bl[0].d && g_bl[0].sr.xoffset == 2 && g_bl[0].dr.xoffset == 1 && g_bl[0].dr.width == 6 && !g_bl[0].linear);
+        o->flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nbl == 1 && nvn_unimpl_count("tex", "t2t_scaled") == 1);
+        o->flags = 0; g_caps_extra = 0;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nbl == 1 && nvn_unimpl_count("tex", "t2t_scaled") == 2);
+    }
+    // 负对照：D24（无模板）后端没有深度缩放管线，回放层仍按未接跳过，不能误交后端成功。
     pass_fresh(); g_nbl = 0; g_caps_extra = NVN_GPU_CAP_BLIT_DEPTH_STENCIL;
-    tex_t a = mk_tex(176, 0, NVN_FORMAT_DEPTH24_STENCIL8, 16, 16, 1, 0), b = mk_tex(177, 0x4000, NVN_FORMAT_DEPTH24_STENCIL8, 8, 8, 1, 0);
-    stream s = {0}; p_copy_t2t *o = put_t2t(&s, &a, &b);
-    o->sr = (NVNcopyRegion){2, 2, 0, 12, 12, 1}; o->dr = (NVNcopyRegion){1, 1, 0, 6, 6, 1}; end(&s);
-    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_nbl == 1 && nvn_unimpl_kinds() == 0);
-    CHECK(g_bl[0].s && g_bl[0].d && g_bl[0].sr.xoffset == 2 && g_bl[0].dr.xoffset == 1 && g_bl[0].dr.width == 6 && !g_bl[0].linear);
-    o->flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
-    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_nbl == 1 && nvn_unimpl_count("tex", "t2t_scaled") == 1);
-    o->flags = 0; g_caps_extra = 0;
-    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_nbl == 1 && nvn_unimpl_count("tex", "t2t_scaled") == 2);
+    { tex_t a = mk_tex(178, 0, NVN_FORMAT_DEPTH24, 16, 16, 1, 0), b = mk_tex(179, 0x4000, NVN_FORMAT_DEPTH24, 8, 8, 1, 0);
+      stream s = {0}; p_copy_t2t *o = put_t2t(&s, &a, &b);
+      o->sr = (NVNcopyRegion){2, 2, 0, 12, 12, 1}; o->dr = (NVNcopyRegion){1, 1, 0, 6, 6, 1}; end(&s);
+      submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+      CHECK(g_nbl == 0 && nvn_unimpl_count("tex", "t2t_scaled") == 1); }
     pass_fresh();
 }
 // Ryujinx StateUpdater 与 EnumConversion 合成的 VkFrontFace 仅由 API 值和队列 flip 决定；
