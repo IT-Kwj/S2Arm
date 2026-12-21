@@ -61,6 +61,83 @@ import XCTest
         XCTAssertEqual(hints[.primary], "a.circle", "重新分配主玩家时提示改用其配置")
     }
 
+    /// 系统合成的一对一代 Joy-Con 拆成两位单只（横握）：确认 / 返回照横着拿的右 / 下那颗，不照键面印的字
+    func testSplitGen1JoyConNavigatesSideways() throws {
+        let merged = FaceMappingController("Joy-Con (L/R)")
+        let pad = try XCTUnwrap(merged.extendedGamepad)
+        let key = PlayerAssignment.SystemKey(name: merged.vendorName!, index: 0)
+        let halves = [PlayerAssignment.Gen1Device(id: "l", side: 0), .init(id: "r", side: 1)]
+        var assignment = PlayerAssignment()
+        assignment.reconcile(devices: [], mergedPair: false, system: [key], gen1: halves)
+        XCTAssertEqual(assignment.gen1Sideways(key, system: [key], gen1: halves), [], "没拆开：竖着拿的一对")
+        assignment.gen1(id: "l", side: 0, gesture: 2, at: 0, present: halves, system: [key])
+        assignment.gen1(id: "r", side: 1, gesture: 2, at: 1, present: halves, system: [key])
+        XCTAssertEqual(assignment.gen1Sideways(key, system: [key], gen1: halves), [0, 1])
+
+        let source = LauncherPadSource()
+        source.controllers = { [merged] }; source.assignment = { assignment }; source.isActive = { true }
+        source.gen1Sideways = { assignment.gen1Sideways($0, system: [key], gen1: halves) }
+        var actions: [LauncherPadAction] = [], now = 0.0
+        source.receive = { actions.append($0) }
+        source.tick(now: now)
+        func press(_ button: GCControllerButtonInput) -> [LauncherPadAction] {
+            actions.removeAll()
+            button.setValue(1); now += 0.01; source.tick(now: now)
+            button.setValue(0); now += 0.01; source.tick(now: now)
+            return actions
+        }
+        // 右只：印着 X 的在右（A 确认）、印着 A 的在下（B 返回）、印着 B 的在左（Y）、印着 Y 的在上（X）
+        XCTAssertEqual(press(pad.buttonX), [.confirm])
+        XCTAssertEqual(press(pad.buttonA), [.back])
+        XCTAssertEqual(press(pad.buttonB), [.details], "最左边那颗是 Y，不能返回 / 关面板")
+        XCTAssertEqual(press(pad.buttonY), [.filter])
+        // 左只：下 左 上 右 = A B Y X
+        for (x, y, action) in [(0, -1, LauncherPadAction.confirm), (-1, 0, .back), (0, 1, .details), (1, 0, .filter)] as [(Float, Float, LauncherPadAction)] {
+            actions.removeAll()
+            pad.dpad.setValueForXAxis(x, yAxis: y); now += 0.01; source.tick(now: now)
+            pad.dpad.setValueForXAxis(0, yAxis: 0); now += 0.01; source.tick(now: now)
+            XCTAssertEqual(actions, [action])
+        }
+        // 摇杆：竖着的上，左只横握是左、右只横握是右
+        pad.leftThumbstick.setValueForXAxis(0, yAxis: 1)
+        XCTAssertEqual(LauncherPadInput.system(pad, sideways: [0, 1]).x, -1)
+        pad.leftThumbstick.setValueForXAxis(0, yAxis: 0); pad.rightThumbstick.setValueForXAxis(0, yAxis: 1)
+        XCTAssertEqual(LauncherPadInput.system(pad, sideways: [0, 1]).x, 1)
+        XCTAssertEqual(LauncherPadInput.system(pad, sideways: [0, 1]).rightY, 0)
+    }
+
+    /// 只连一只一代 Joy-Con：系统不给 extendedGamepad，照通用物理描述读，横握就能操作界面
+    func testLoneGen1JoyConNavigates() throws {
+        let lone = LoneJoyConController("Joy-Con (R)")
+        let profile = lone.physicalInputProfile
+        XCTAssertTrue(LauncherPadInput.isSingleGen1(lone))
+        XCTAssertFalse(LauncherPadInput.isSingleGen1(LoneJoyConController("Remote")), "别的没有扩展档的手柄照旧不读")
+        let source = LauncherPadSource()
+        source.controllers = { [lone] }; source.isActive = { true }
+        var actions: [LauncherPadAction] = [], now = 0.0
+        source.receive = { actions.append($0) }
+        source.tick(now: now)
+        for (name, action) in [(GCInputButtonX, LauncherPadAction.confirm), (GCInputButtonA, .back), (GCInputButtonB, .details), (GCInputButtonY, .filter)] {
+            actions.removeAll()
+            let button = try XCTUnwrap(profile.buttons[name])
+            button.setValue(1); now += 0.01; source.tick(now: now)
+            button.setValue(0); now += 0.01; source.tick(now: now)
+            XCTAssertEqual(actions, [action], name)
+        }
+        let stick = try XCTUnwrap(profile.dpads[GCInputDirectionPad])
+        for (x, y, action) in [(1, 0, LauncherPadAction.right), (-1, 0, .left), (0, 1, .up), (0, -1, .down)] as [(Float, Float, LauncherPadAction)] {
+            actions.removeAll()
+            stick.setValueForXAxis(x, yAxis: y); now += 0.01; source.tick(now: now)
+            stick.setValueForXAxis(0, yAxis: 0); now += 0.01; source.tick(now: now)
+            XCTAssertEqual(actions, [action])
+        }
+        // 两只分开给、登记成一对（竖握）：右只印着 A 的那颗（横握的下）是确认；左只横握的下 = 竖着的左
+        let a = try XCTUnwrap(profile.buttons[GCInputButtonA])
+        a.setValue(1); defer { a.setValue(0) }
+        XCTAssertEqual(LauncherPadInput.single(profile, side: 1, upright: true).buttons, 1 << 0)
+        XCTAssertEqual(LauncherPadInput.single(profile, side: 0, upright: true).buttons, 1 << 12)
+    }
+
     func testNintendoFaceMappingAppliesImmediatelyInLauncherNavigation() throws {
         let pro = FaceMappingController("Switch Pro Controller")
         var assignment = PlayerAssignment()
@@ -272,6 +349,16 @@ import XCTest
             XCTAssertEqual(store.sharedMapping, .identity)
         }
     }
+}
+
+private final class LoneJoyConController: GCController {
+    private let name: String
+    private let gamepadSnapshot = GCController.withExtendedGamepad()
+    init(_ name: String) { self.name = name; super.init() }
+    override var vendorName: String? { name }
+    override var productCategory: String { name }
+    override var extendedGamepad: GCExtendedGamepad? { nil }
+    override var physicalInputProfile: GCPhysicalInputProfile { gamepadSnapshot.physicalInputProfile }
 }
 
 private final class FaceMappingController: GCController {

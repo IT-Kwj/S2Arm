@@ -126,6 +126,12 @@ static void face_buttons(void) {
     ORDER(S2A_PAD_KIND_OTHER, S2A_PAD_LAYOUT_SWITCH, 1, 0, 3, 2);
     ORDER(S2A_PAD_KIND_OTHER, S2A_PAD_LAYOUT_XBOX, 0, 1, 2, 3);
 #undef ORDER
+    // 只连一只一代 Joy-Con（横握）：系统 buttonA/B/X/Y 在 南/西/东/北，所以 东/南/北/西 = X/A/Y/B；Xbox 布局东↔南、北↔西 对换
+    s2a_pad_single_abxy_order(S2A_PAD_LAYOUT_AUTO, o); assert(o[0] == 2 && o[1] == 0 && o[2] == 3 && o[3] == 1);
+    s2a_pad_single_abxy_order(S2A_PAD_LAYOUT_SWITCH, o); assert(o[0] == 2 && o[1] == 0 && o[2] == 3 && o[3] == 1);
+    s2a_pad_single_abxy_order(S2A_PAD_LAYOUT_XBOX, o); assert(o[0] == 0 && o[1] == 2 && o[2] == 1 && o[3] == 3);
+    assert(s2a_pad_is_single_gen1("Nintendo Switch Joy-Con (L)") && s2a_pad_is_single_gen1("Nintendo Switch Joy-Con (R)"));
+    assert(!s2a_pad_is_single_gen1("Nintendo Switch Joy-Con (L/R)") && !s2a_pad_is_single_gen1("Switch Pro Controller") && !s2a_pad_is_single_gen1("DualSense") && !s2a_pad_is_single_gen1("DualShock 4") && !s2a_pad_is_single_gen1("Xbox One") && !s2a_pad_is_single_gen1(NULL));
     assert(s2a_pad_layout_parse(NULL) == S2A_PAD_LAYOUT_AUTO && s2a_pad_layout_parse("auto") == S2A_PAD_LAYOUT_AUTO);
     assert(s2a_pad_layout_parse("letter") == S2A_PAD_LAYOUT_AUTO && s2a_pad_layout_parse("bogus") == S2A_PAD_LAYOUT_AUTO);   // 旧值「按字母」= 自动
     assert(s2a_pad_layout_parse("switch") == S2A_PAD_LAYOUT_SWITCH && s2a_pad_layout_parse("position") == S2A_PAD_LAYOUT_SWITCH);   // 旧值「按位置」= Switch 布局
@@ -357,6 +363,17 @@ int main(void) {
         assert(s2a_joycon1_decode(0x2007, rup, sizeof rup, &b, st, &side) && st[3] > 30000);
         uint8_t ldn[49] = {0x30, 0x00, 0x8e, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x08, 0x80};   // 左摇杆 y = 0
         assert(s2a_joycon1_decode(0x2006, ldn, sizeof ldn, &b, st, &side) && st[1] < -30000);
+        // 摇杆校准：没读到 → 一个字节都不改（负对照）；出厂值读到 → 中心归 2048、推到底满值；用户段全 ff = 没重新校准过，仍用出厂值
+        s2a_jc1_cal cal = {0}; uint8_t raw[S2A_JC1_RAW] = {0, 0x8e, 0, 0, 0, 0x5f, 0x77, 0x8b, 0x00, 0x08, 0x80}, same[S2A_JC1_RAW]; memcpy(same, raw, sizeof raw);   // 左摇杆停在 (0x75f, 0x8b7)
+        s2a_joycon1_cal_apply(0x2006, &cal, raw); assert(!memcmp(raw, same, sizeof raw));
+        uint32_t at; uint8_t size; assert(s2a_joycon1_cal_next(0x2006, &cal, &at, &size) && at == 0x603d && size == 9 && !s2a_joycon1_cal_next(0x2009, &cal, &at, &size));
+        uint8_t fac[30] = {0x21, [13] = 0x90, 0x10, 0x3d, 0x60, 0, 0, 9, 0x18, 0x75, 0x47, 0x5f, 0x77, 0x8b, 0x23, 0x15, 0x4b};
+        s2a_joycon1_cal_reply(0x2006, &cal, fac, 25); assert(!cal.answered);   // 截短的应答不认
+        s2a_joycon1_cal_reply(0x2006, &cal, fac, sizeof fac); assert(cal.factory.cx == 0x75f && cal.factory.cy == 0x8b7 && cal.factory.yn == 0x4b1);
+        uint8_t usr[31] = {0x21, [13] = 0x90, 0x10, 0x10, 0x80, 0, 0, 11}; memset(usr + 20, 0xff, 11);
+        s2a_joycon1_cal_reply(0x2006, &cal, usr, sizeof usr); assert(cal.answered == 3 && s2a_joycon1_cal_next(0x2006, &cal, &at, &size) && at == 0x6086);
+        s2a_joycon1_cal_apply(0x2006, &cal, raw); s2a_joycon1_pair_decode(raw, NULL, &b, st); assert(st[0] == 0 && st[1] == 0);
+        raw[5] = 0; raw[6] = 0; raw[7] = 0; s2a_joycon1_cal_apply(0x2006, &cal, raw); s2a_joycon1_pair_decode(raw, NULL, &b, st); assert(st[0] < -32000 && st[1] < -32000);
         uint8_t l3f[12] = {0x3f, 0x30, 0x00};   // 简单报告：SL + SR
         assert(s2a_joycon1_decode(0x2006, l3f, sizeof l3f, &b, st, &side) && side == (S2A_JC1_SIDE_SL | S2A_JC1_SIDE_SR));
         uint8_t pro[49] = {0x30, 0x00, 0x8e, 0x40, 0x00, 0x40};   // Pro：L + R 同按

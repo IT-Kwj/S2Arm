@@ -1,6 +1,7 @@
 // 只有通用物理描述的系统手柄（ios/pad_profile.h，#2244 单只一代 Joy-Con）：假描述（假键 / 假方向键）跑生产的认单只与采样，期望按语义手写：
 //   ① 认单只：「Nintendo Switch Joy-Con (L)」micro → 8、「(R)」→ 16；配成一对的「(L/R)」、带扩展档的、Siri Remote、没有类别 → 0
-//   ② 面键（任天堂手柄、自动布局 = 照字母）：Button A → bit0（东 A）、Button Y → bit3（西 Y）
+//   ② 面键（单只横握，系统 A/B/X/Y = 下/左/右/上）：Button A → bit1（南 B）、Button Y → bit2（北 X）、Button X → bit0（东 A）、Button B → bit3（西 Y）
+//   ②b 左只最右那颗（系统报 Button X）换回物理键位 = ↓ 15；右只最右那颗 = 键面 X（bit2）
 //   ③ 肩键 / 菜单 / Home：Left Shoulder → bit6、Right Shoulder → bit7、Button Menu → bit10、Home → 扩展位 bit16
 //   ④ micro 档只有方向键：它当左摇杆，推满右 (1, 0) → 左摇杆 X 32767，不出方向键位
 //   ⑤ 有左摇杆又有方向键：方向键下 → bit15，左摇杆照左摇杆读（推满上 (0, 1) → Y 32767）
@@ -65,7 +66,14 @@ int main(void) {
               "①b 每格实体样式：左 %d（应 8）、右 %d（应 16）、合起来的一对 %d（应 4）、一对没扩展档 %d、单只带扩展档 %d、Pro %d、Siri Remote %d、没有类别 %d（都应 0）", pa, pb, pc, pd, pe, pf, pg, ph);
         uint32_t k; int32_t ax[4];
         s2a_pad_profile_sample((GCPhysicalInputProfile *)profile(@[GCInputButtonA, GCInputButtonY], @{GCInputDirectionPad: [TDpad x:0 y:0]}), L, &k, ax);
-        CHECK(k == (1u << 0 | 1u << 3), "② Button A + Button Y：期望 0x9 → 真结果 0x%x", k);
+        CHECK(k == (1u << 1 | 1u << 2), "② Button A + Button Y：期望 0x6 → 真结果 0x%x", k);
+        for (int side = 0; side < 2; side++) {
+            s2a_pad_profile_sample((GCPhysicalInputProfile *)profile(@[GCInputButtonX, GCInputButtonB], @{GCInputDirectionPad: [TDpad x:0 y:0]}), side ? R : L, &k, ax);
+            CHECK(k == (1u << 0 | 1u << 3), "② %s Button X + Button B：期望 0x9 → 真结果 0x%x", side ? "右只" : "左只", k);
+            s2a_pad_profile_sample((GCPhysicalInputProfile *)profile(@[GCInputButtonX], @{GCInputDirectionPad: [TDpad x:0 y:0]}), side ? R : L, &k, ax);
+            s2a_pad_single_physical(side ? 16 : 8, &k, ax);
+            CHECK(k == (side ? 1u << 2 : 1u << 15), "②b %s最右那颗的物理键位：期望 0x%x → 真结果 0x%x", side ? "右只" : "左只", side ? 1u << 2 : 1u << 15, k);
+        }
         s2a_pad_profile_sample((GCPhysicalInputProfile *)profile(@[GCInputLeftShoulder, GCInputRightShoulder, GCInputButtonMenu, GCInputButtonHome], @{GCInputDirectionPad: [TDpad x:0 y:0]}), R, &k, ax);
         CHECK(k == (1u << 6 | 1u << 7 | 1u << 10 | 1u << 16), "③ 两肩 + 菜单 + Home：期望 0x104c0 → 真结果 0x%x", k);
         s2a_pad_profile_sample((GCPhysicalInputProfile *)profile(@[], @{GCInputDirectionPad: [TDpad x:1 y:0]}), L, &k, ax);
@@ -74,6 +82,8 @@ int main(void) {
         CHECK(k == 1u << 15 && ax[0] == 0 && ax[1] == 32767, "⑤ 方向键下 + 左摇杆推满上：期望 键 0x8000、左摇杆 (0, 32767) → 真结果 键 0x%x、左 (%d, %d)", k, ax[0], ax[1]);
         s2a_pad_profile_sample((GCPhysicalInputProfile *)profile(@[], @{GCInputRightThumbstick: [TDpad x:-1 y:0]}), R, &k, ax);
         CHECK(k == 0 && ax[0] == -32767 && ax[1] == 0 && ax[2] == 0, "⑥ 只有右摇杆、推满左：期望 左摇杆 (−32767, 0)、右摇杆 X 0 → 真结果 左 (%d, %d)、右 X %d", ax[0], ax[1], ax[2]);
+        CHECK(s2a_pad_single_wants_physical(8, 8) && s2a_pad_single_wants_physical(16, 16) && s2a_pad_single_wants_physical(8, 4) && s2a_pad_single_wants_physical(16, 4), "单只：本侧样式、只收一对（直握）都给物理键位");
+        CHECK(!s2a_pad_single_wants_physical(8, 1) && !s2a_pad_single_wants_physical(16, 8) && !s2a_pad_single_wants_physical(4, 4) && !s2a_pad_single_wants_physical(0, 4), "扮 Pro / 对侧 / 合起来的一对 / PS、Xbox 手柄：不换");
         k = 1u << 0 | 1u << 6 | 1u << 7 | 1u << 10 | 1u << 16; ax[0] = 32767; ax[1] = 0; ax[2] = 5; ax[3] = 5; s2a_pad_single_physical(8, &k, ax);
         CHECK(k == (1u << 15 | 1u << 24 | 1u << 25 | 1u << 11 | 1u << 16) && ax[0] == 0 && ax[1] == -32767 && ax[2] == 0 && ax[3] == 0,
               "⑦ 左只：期望 键 0x301_8800、左 (0, −32767)、右 0 → 真结果 键 0x%x、左 (%d, %d)、右 (%d, %d)", k, ax[0], ax[1], ax[2], ax[3]);

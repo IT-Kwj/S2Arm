@@ -65,7 +65,10 @@ final class LauncherPadInputTests: XCTestCase {
         var sample = s2a_launcher_pad_sample()
         func decode() -> Int32 { bytes.withUnsafeBytes { s2a_launcher_pad_decode($0.baseAddress, $0.count, &sample) } }
         XCTAssertEqual(decode(), 1); XCTAssertEqual(sample.buttons, 1); XCTAssertEqual(sample.x, 0.5); XCTAssertEqual(sample.epoch, 7)
+        // 玩家 2（两只 Joy-Con 2 拆开的第二只）也收，poll 再跟玩家 1 合起来；别组的玩家（≥ 2）不收
         bytes[103] = 1
+        XCTAssertEqual(decode(), 1); XCTAssertEqual(sample.player, 1); XCTAssertEqual(sample.buttons, 1)
+        bytes[103] = 2
         XCTAssertEqual(decode(), 0); XCTAssertEqual(sample.buttons, 0)
         bytes[103] = 0; bytes[4] = 2
         XCTAssertEqual(decode(), -1); XCTAssertEqual(sample.ready, 0)

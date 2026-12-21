@@ -169,6 +169,15 @@ namespace Ryujinx.HLE.HOS.Services.Hid
             JoyHold = NpadJoyHoldType.Vertical;
         }
 
+        // S2Arm：双 Joy-Con 样式下只接了一侧（两人各拿一只、游戏只收双 Joy-Con）：同真机，属性与设备类型只报接着的那一侧。
+        //   原先一律报左右都在，游戏分不出这位玩家拿的是哪只，提示的确认键和手里那只对不上。None = 两侧都在
+        private readonly ControllerType[] _joyDualSide = new ControllerType[MaxControllers];
+        private readonly ControllerType[] _joyDualSideShown = new ControllerType[MaxControllers];
+        public void SetJoyDualSide(PlayerIndex player, ControllerType side)
+        {
+            if ((uint)player < MaxControllers) _joyDualSide[(int)player] = side is ControllerType.JoyconLeft or ControllerType.JoyconRight ? side : ControllerType.None;
+        }
+
         internal ref KEvent GetStyleSetUpdateEvent(PlayerIndex player)
         {
             // S2Arm: 手柄号越界（Unknown = 9 / Auto = 10 / 乱值）钳到掌机号，不再越界抛 IndexOutOfRangeException 带走整局
@@ -358,10 +367,19 @@ namespace Ryujinx.HLE.HOS.Services.Hid
 
             ControllerType oldType = (ControllerType)Base(controller.StyleSet);
 
-            if (oldType == type && (controller.StyleSet & Joycon2Bits) == Joycon2StyleFor(type))
+            ControllerType side = type == ControllerType.JoyconPair ? _joyDualSide[(int)player] : ControllerType.None;
+
+            if (oldType == type && (controller.StyleSet & Joycon2Bits) == Joycon2StyleFor(type) && _joyDualSideShown[(int)player] == side)
             {
                 return; // Already configured
             }
+
+            if (oldType == type)
+            {
+                _activeCount--;   // S2Arm：同一格重配（换了一侧 / Joy-Con 2 位变了），下面会再加回来
+            }
+
+            _joyDualSideShown[(int)player] = side;
 
             controller = NpadInternalState.Create(); // Reset it
 
@@ -420,6 +438,13 @@ namespace Ryujinx.HLE.HOS.Services.Hid
                                                     NpadSystemProperties.IsPlusAvailable      |
                                                     NpadSystemProperties.IsMinusAvailable;
                     controller.AppletFooterUiType = _device.System.State.DockedMode ? AppletFooterUiType.JoyDual : AppletFooterUiType.HandheldJoyConLeftJoyConRight;
+                    if (side != ControllerType.None)   // S2Arm：只接了一侧（SetJoyDualSide）
+                    {
+                        bool left = side == ControllerType.JoyconLeft;
+                        controller.DeviceType = left ? DeviceType.JoyLeft : DeviceType.JoyRight;
+                        controller.SystemProperties &= ~(left ? NpadSystemProperties.IsPlusAvailable : NpadSystemProperties.IsMinusAvailable);
+                        controller.AppletFooterUiType = left ? AppletFooterUiType.JoyDualLeftOnly : AppletFooterUiType.JoyDualRightOnly;
+                    }
                     break;
                 case ControllerType.JoyconLeft:
                     controller.StyleSet           = NpadStyleTag.JoyLeft;
@@ -558,8 +583,8 @@ namespace Ryujinx.HLE.HOS.Services.Hid
                     newState.Attributes |= NpadAttribute.IsWired;
                     break;
                 case NpadStyleTag.JoyDual:
-                    newState.Attributes |= NpadAttribute.IsLeftConnected |
-                                           NpadAttribute.IsRightConnected;
+                    if (_joyDualSideShown[(int)state.PlayerId] != ControllerType.JoyconRight) newState.Attributes |= NpadAttribute.IsLeftConnected;
+                    if (_joyDualSideShown[(int)state.PlayerId] != ControllerType.JoyconLeft) newState.Attributes |= NpadAttribute.IsRightConnected;
                     break;
                 case NpadStyleTag.JoyLeft:
                     newState.Attributes |= NpadAttribute.IsLeftConnected;

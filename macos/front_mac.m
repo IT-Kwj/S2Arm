@@ -531,6 +531,17 @@ static GCExtendedGamepad *active_pad(NSArray *controllers) {
 //   Switch 2 Pro 输入不靠定时器拉取：报文线程对变化经 s2a_mac_ns2_input_changed 踢主队列采样（见下，#771），到手即采样。
 // 没有扩展手柄描述、但通用物理描述里有按键的手柄（部分第三方手柄的某些模式、只给简易描述的手柄）：原先整只被忽略、游戏里没反应也没有提示。
 //   按标准键名从 physicalInputProfile 读（参照维护者提供的前端实现 Gamepad.swift 的读法）。六轴 / 震动 / Home 退出仍只认扩展手柄
+// 一代 Joy-Con 的「−」与 Home：系统默认先跑自己的手势，等判定不是手势才转给 App，短按会晚半拍；关掉后直接给 App（同 ios/controller.m prepare_pad）。
+//   只动一代 Joy-Con，别的手柄照系统原样；每只设一次
+static void joycon_release_gestures(GCController *c) {
+    static NSHashTable *done;
+    if (!done) done = [NSHashTable weakObjectsHashTable];
+    if ([done containsObject:c]) return;
+    [done addObject:c];
+    NSString *name = c.productCategory.lowercaseString;
+    if (![name containsString:@"joy-con ("]) return;   // 「Joy-Con 2 (L)」不含这一段
+    for (NSString *key in @[GCInputButtonOptions, GCInputButtonHome]) c.physicalInputProfile.buttons[key].preferredSystemGestureState = GCSystemGestureStateDisabled;
+}
 static BOOL pad_has_profile_buttons(GCController *c) { return !c.extendedGamepad && c.physicalInputProfile.buttons.count > 0; }
 static void install_pad_handler(GCController *controller) {
     GCExtendedGamepad *pad = controller.extendedGamepad;
@@ -1136,7 +1147,9 @@ static uint32_t controller_face_bits(GCController *controller) {
     GCPhysicalInputProfile *p = controller.physicalInputProfile;
     NSArray *names = @[GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY];
     uint32_t bits = 0;
-    for (int i = 0; i < 4; i++) if (p.buttons[names[i]].isPressed) bits |= 1u << i;
+    int order[4] = {0, 1, 2, 3};   // 任天堂的 A / B / X / Y 各取系统的哪一颗：单只一代 Joy-Con 照横握位置取，其余照系统名字
+    if (!controller.extendedGamepad && s2a_pad_is_single_gen1(controller.productCategory.UTF8String)) s2a_pad_single_abxy_order(S2A_PAD_LAYOUT_AUTO, order);
+    for (int i = 0; i < 4; i++) if (p.buttons[names[order[i]]].isPressed) bits |= 1u << i;
     return bits;
 }
 static uint32_t mapped_face_buttons(GCController *controller, uint32_t raw, uint32_t sampled) {
@@ -1306,7 +1319,9 @@ static void sample_profile_state(GCController *c, NSDictionary *cfg, uint32_t *o
     GCPhysicalInputProfile *p = c.physicalInputProfile;
     GCControllerButtonInput *(^btn)(NSString *) = ^GCControllerButtonInput *(NSString *name) { return p.buttons[name]; };
     GCControllerButtonInput *face[4] = {btn(GCInputButtonA), btn(GCInputButtonB), btn(GCInputButtonX), btn(GCInputButtonY)};
-    int order[4]; s2a_pad_abxy_order(s2a_pad_kind(c.productCategory.UTF8String, NO, NO), s2a_pad_layout(), order);
+    int order[4];
+    if (s2a_pad_is_single_gen1(c.productCategory.UTF8String)) s2a_pad_single_abxy_order(s2a_pad_layout(), order);
+    else s2a_pad_abxy_order(s2a_pad_kind(c.productCategory.UTF8String, NO, NO), s2a_pad_layout(), order);
     NSMutableDictionary *all = [NSMutableDictionary new];
     NSString *faces[4] = {@"east", @"south", @"north", @"west"};
     for (int i = 0; i < 4; i++) all[faces[i]] = @(face[order[i]].isPressed);
@@ -1315,6 +1330,8 @@ static void sample_profile_state(GCController *c, NSDictionary *cfg, uint32_t *o
                             @"leftStick": GCInputLeftThumbstickButton, @"rightStick": GCInputRightThumbstickButton};
     for (NSString *code in named) all[code] = @(btn(named[code]).isPressed);
     GCControllerDirectionPad *dpad = p.dpads[GCInputDirectionPad], *ls = p.dpads[GCInputLeftThumbstick], *rs = p.dpads[GCInputRightThumbstick];
+    // 单只一代 Joy-Con 唯一的摇杆报成方向键：当左摇杆，不出方向键（同 ios/pad_profile.h）
+    if (!ls && !rs && s2a_pad_is_single_gen1(c.productCategory.UTF8String)) { ls = dpad; dpad = nil; }
     all[@"dpadLeft"] = @(dpad.left.isPressed); all[@"dpadRight"] = @(dpad.right.isPressed); all[@"dpadUp"] = @(dpad.up.isPressed); all[@"dpadDown"] = @(dpad.down.isPressed);
     float lx, ly, rx, ry;
     sample_sticks(c, ls, rs, &lx, &ly, &rx, &ry);
@@ -1429,7 +1446,7 @@ static int s2a_pad_read_motion_burst(int slot, int side, s2a_pad_motion *out, in
     if (owner && gen1_of(owner)) {
         char gl[64], gr[64];
         if (gen1_ids(owner, gl, gr)) {
-            if (side == 1 && !gr[0]) return 0;
+            if (side == 1 && !gr[0]) return -1;   // 单只没有副路：-1，服务层才不把它当一对（ControllerFeedback.TickMotionBurst）
             return s2a_joycon_imu_read_id_burst(side == 0 ? gl : gr, out, max);
         }
     }
@@ -1444,9 +1461,15 @@ static int s2a_pad_read_motion_burst(int slot, int side, s2a_pad_motion *out, in
         }
     }
     // P1 / 槽位 i 的 Switch Pro / Joy-Con HID 回退：有绑定物理 registry_id 时只读该物理设备，绝不串读其他 Pro
+    if (!atomic_load(&g_slot_allows_gen1_hid_imu[slot])) return -1;
+    uint64_t reg = atomic_load(&g_slot_pro_registry[slot]);
+    // 系统合成的一对一代 Joy-Con（「Joy-Con (L/R)」）：左右各一路，同单笔接口 s2a_pad_read_motion_pair。
+    //   改前只取右只当单路，服务层把右只的读数写进左右两支传感器（实机：一款体育游戏的双手项目里左手的动作不算、体感错乱）
+    if (!reg && slot == 0) {
+        s2a_pad_motion l, r;
+        if (jc_imu_read_any_fn(&l, &r) == 3) return jc_imu_read_any_burst_fn(side, out, max);   // side 0 = 左只（JC_L）、1 = 右只（JC_R）
+    }
     if (side == 0) {
-        if (!atomic_load(&g_slot_allows_gen1_hid_imu[slot])) return -1;
-        uint64_t reg = atomic_load(&g_slot_pro_registry[slot]);
         if (reg) return jc_imu_read_reg_burst_fn(reg, out, max);
         if (slot == 0) {
             int n = jc_imu_read_any_burst_fn(1, out, max);
@@ -1676,13 +1699,20 @@ static void sample_input(void) {
             ns2_kind kind = jc[i].pid == 0x2006 ? NS2_KIND_JOYCON_L : NS2_KIND_JOYCON_R;
             u->side_keys = 0;
             uint8_t raw[S2A_JC1_RAW];
-            if (s2a_mac_ns2_raw_wanted(kind, atomic_load(&u->style)) && s2a_joycon_pad_raw_id(jc[i].id, raw)) {
-                s2a_joycon1_pair_decode(kind == NS2_KIND_JOYCON_L ? raw : NULL, kind == NS2_KIND_JOYCON_R ? raw : NULL, &b, st);
+            ns2_state one = {.buttons = b, .lx = st[0], .ly = st[1], .rx = st[2], .ry = st[3]};   // 只有简单报告时照它（全报告一开就有，下面接手）
+            if (s2a_joycon_pad_raw_id(jc[i].id, raw)) {
                 int left = kind == NS2_KIND_JOYCON_L;
-                if (sides & S2A_JC1_SIDE_SL) u->side_keys |= left ? 1u << 24 : 1u << 26;
-                if (sides & S2A_JC1_SIDE_SR) u->side_keys |= left ? 1u << 25 : 1u << 27;
+                s2a_joycon1_pair_decode(left ? raw : NULL, left ? NULL : raw, &b, st);
+                one = (ns2_state){.buttons = b, .lx = st[0], .ly = st[1], .rx = st[2], .ry = st[3]};
+                int sl = (sides & S2A_JC1_SIDE_SL) != 0, sr = (sides & S2A_JC1_SIDE_SR) != 0;
+                if (s2a_mac_ns2_raw_wanted(kind, atomic_load(&u->style))) u->side_keys = (left ? 1u << 24 : 1u << 26) * (unsigned)sl | (left ? 1u << 25 : 1u << 27) * (unsigned)sr;
+                // 扮 Pro：键与摇杆一起转成横握视角，同 Joy-Con 2 同一张表（原先右只四键照键面、两只的摇杆都没转）
+                else {
+                    ns2_joycon_sideways(kind, (sl ? (left ? NS2_SIDE_SL_L : NS2_SIDE_SL_R) : 0) | (sr ? (left ? NS2_SIDE_SR_L : NS2_SIDE_SR_R) : 0), &one);
+                    if (raw[3] & (left ? 0x20 : 0x10)) one.buttons |= 1u << 11;   // 单只只有一颗 + / −（已当 +），截图键 / Home 当 −
+                }
             }
-            gen1_state[u - g_gen1] = (ns2_state){.buttons = b, .lx = st[0], .ly = st[1], .rx = st[2], .ry = st[3]};
+            gen1_state[u - g_gen1] = one;
             live_ids[n] = u; live_pads[n] = nil; live_ctrls[n] = nil; live_ble[n] = S2A_PAD_ORDER_GEN1; live_key[n] = u->key; n++;
         }
     }
@@ -1692,6 +1722,7 @@ static void sample_input(void) {
     for (GCController *c in systemControllers) {
         GCExtendedGamepad *p = c.extendedGamepad;
         if (!p && !pad_has_profile_buttons(c)) continue;   // 只有通用物理描述的手柄也进槽位（sample_profile_state）
+        joycon_release_gestures(c);
         // 同一只 NS2 手柄也出现在系统手柄列表里：通道那一路已经读了，这里不再占一位玩家
         if (bleCount && s2a_pad_is_ns2(c.productCategory.UTF8String)) {
             static __weak GCController *noted;

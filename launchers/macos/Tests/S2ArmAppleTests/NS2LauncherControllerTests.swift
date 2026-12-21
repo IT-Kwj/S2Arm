@@ -9,10 +9,13 @@ import LauncherPadBridge
 // 手柄弹窗标题照连接程序报的型号写（#520）。期望按 ns2_kind 数值手写：1 Pro、2 Joy-Con 左、3 右、4 左右一对；
 //   没连 / 旧连接程序没报 kind 时写「Joy-Con 2 · Pro 2」（中英同）
 final class NS2LauncherControllerTests: XCTestCase {
+    /// 每个用例自己的临时设定与顺序表：用本机真的那份会把正在玩的那局的玩家表清空（12-21）
+    private static func scratchStore() -> UserDefaults { UserDefaults(suiteName: "s2arm-controller-test-" + UUID().uuidString)! }
+    private static func scratchOrderFile() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("s2arm-controller-test-" + UUID().uuidString).appendingPathComponent("pad-order.json") }
     @MainActor
     func testSystemControllerConnectionNotification() async {
         let notifications = NotificationCenter()
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { [] }, notifications: notifications)
         let pad = NamedSystemController("DualSense Wireless Controller (test)")
         notifications.post(name: .GCControllerDidConnect, object: pad)
@@ -35,7 +38,7 @@ final class NS2LauncherControllerTests: XCTestCase {
         let pad = NamedSystemController("DualSense Wireless Controller")
         var inputs = 0
         pad.extendedGamepad?.valueChangedHandler = { _, _ in inputs += 1 }
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { [pad] }, notifications: NotificationCenter())
         controller.startIfEnabled()
         XCTAssertEqual(controller.title(lang: "zh"), "DualSense Wireless Controller")
@@ -54,7 +57,7 @@ final class NS2LauncherControllerTests: XCTestCase {
         let xbox = NamedSystemController("Xbox Wireless Controller")
         var connected: [GCController] = [dualSense, xbox]
         let notifications = NotificationCenter()
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { connected }, notifications: notifications)
         XCTAssertEqual(controller.title(lang: "en"), "DualSense Wireless Controller")
         notifications.post(name: .GCControllerDidDisconnect, object: dualSense)
@@ -79,7 +82,7 @@ final class NS2LauncherControllerTests: XCTestCase {
         // 回归：系统蓝牙手柄连着时，Switch 2 区块标题仍是 Switch 2 自己的（面板另有蓝牙区块），不写系统手柄名（DualSense 出现两次）；
         //   顶栏照两条通道合并：已连接、绿点、提示写蓝牙手柄名
         let pad = NamedSystemController("DualSense Wireless Controller")
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { [pad] }, notifications: NotificationCenter())
         XCTAssertTrue(controller.hasSystemController)
         XCTAssertNotEqual(controller.switch2Title(lang: "en"), "DualSense Wireless Controller")
@@ -95,7 +98,7 @@ final class NS2LauncherControllerTests: XCTestCase {
     func testBluetoothDeniedTurnsReconnectIntoAllow() {
         // 玩家选过「不允许」：系统不会再弹授权框，主按钮改「允许蓝牙」（去隐私设置页），状态写清是权限没开；蓝牙关着时照旧「重新连接」
         var auth = CBManagerAuthorization.denied
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { [] }, notifications: NotificationCenter(), bluetoothAuthorization: { auth })
         controller.apply(status: 6, ["status": 6])
         XCTAssertEqual(controller.status, .bluetoothUnavailable)
@@ -111,7 +114,7 @@ final class NS2LauncherControllerTests: XCTestCase {
     @MainActor
     func testHelperUnauthorizedStateCountsAsDenied() {
         // 本进程读到的授权不一定是 denied（权限记在谁名下由系统定）；连接程序报 state 3（unauthorized）也算没允许
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { [] }, notifications: NotificationCenter(), bluetoothAuthorization: { .allowedAlways })
         controller.apply(status: 6, ["status": 6, "message": "Bluetooth unavailable (state 3). Check Bluetooth power and permission."])
         XCTAssertTrue(controller.bluetoothDenied)
@@ -139,24 +142,24 @@ final class NS2LauncherControllerTests: XCTestCase {
     func testPermissionAnswerUpdatesPanel() {
         // 授权框按「不允许」：面板马上变「蓝牙权限未允许 / 允许蓝牙」；已被拒时打开面板也直接是这样
         var auth = CBManagerAuthorization.denied
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { [] }, notifications: NotificationCenter(), bluetoothAuthorization: { auth })
         controller.bluetoothPermissionAnswered()
         XCTAssertFalse(controller.requestingBluetoothPermission)
         XCTAssertEqual(controller.status, .bluetoothUnavailable)
         XCTAssertEqual(NS2LauncherController.mainButton(controller.status, lang: "en", bluetoothDenied: controller.bluetoothDenied), "Allow Bluetooth")
-        let fresh = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let fresh = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                          systemControllers: { [] }, notifications: NotificationCenter(), bluetoothAuthorization: { auth })
         fresh.panelDidOpen()
         XCTAssertEqual(fresh.status, .bluetoothUnavailable, "已被拒：打开面板直接显示允许蓝牙")
         auth = .notDetermined
-        let asking = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let asking = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                           systemControllers: { [] }, notifications: NotificationCenter(), bluetoothAuthorization: { auth })
         asking.bluetoothPermissionAnswered()   // 授权框没选就关了：本次当不允许，「允许蓝牙」再问一次（不去设置页）
         XCTAssertTrue(asking.permissionDismissedThisSession)
         XCTAssertEqual(asking.status, .bluetoothUnavailable)
         XCTAssertEqual(NS2LauncherController.mainButton(asking.status, lang: "en", bluetoothDenied: asking.bluetoothDenied), "Allow Bluetooth")
-        let relaunch = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let relaunch = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                             systemControllers: { [] }, notifications: NotificationCenter(), bluetoothAuthorization: { auth })
         XCTAssertFalse(relaunch.bluetoothDenied, "下次打开 S2Arm 不当成拒绝")
         relaunch.panelDidOpen()
@@ -166,7 +169,7 @@ final class NS2LauncherControllerTests: XCTestCase {
     @MainActor
     func testScanWindowEndShowsNotConnectedNotError() {
         // 扫 10 秒没找到（状态 9）、或直连记住的手柄过了扫描窗口还没连上：灰点「未连接」+「连接」，红点只给真的出错（状态 5 断开等）
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { [] }, notifications: NotificationCenter())
         controller.apply(status: 1, ["status": 1])
         controller.apply(status: 9, ["status": 9])
@@ -186,7 +189,7 @@ final class NS2LauncherControllerTests: XCTestCase {
     @MainActor
     func testSyncHintWhenJoyConWakesAnotherHost() {
         // #2318：连接程序扫到唤醒别的主机的 Joy-Con 2、没去连，状态行带 syncHint → 搜索中 / 扫完都提示长按导轨侧 SYNC 再连；不带就是原来的文案
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { [] }, notifications: NotificationCenter())
         controller.apply(status: 1, ["status": 1])
         XCTAssertFalse(controller.detail.contains("滑轨"), "反证：没带 syncHint 照旧")
@@ -245,6 +248,11 @@ final class NS2LauncherControllerTests: XCTestCase {
         XCTAssertEqual(controller.flashingKeys[pro], "ZR", "按键位 9 = ZR")
         controller.flashPlayer { $0 == .system(name: "DualSense", index: 0) }
         XCTAssertEqual(controller.flashingPlayers.count, 2)
+        // Joy-Con 2 自己报的颜色：图示用重点色；没写（全 f / 全 0）照缺省色
+        controller.receiveColors(["id": "JL", "kind": 2, "body": 0x323232, "buttons": 0xa0a0a0, "highlight": 0x41b8e8, "grip": 0x323232])
+        controller.receiveColors(["id": "JR", "kind": 3, "highlight": 0xffffff])
+        controller.receiveColors(["id": "J0", "kind": 3, "highlight": 0])
+        XCTAssertEqual(controller.deviceTints, ["JL": ControllerTint(body: 0x41b8e8)])
         controller.receivePress(["link": 0, "id": "NOPE"])
         XCTAssertEqual(controller.flashingPlayers.count, 2, "认不出的不亮")
         let exp = expectation(description: "fade")
@@ -285,6 +293,31 @@ final class NS2LauncherControllerTests: XCTestCase {
         XCTAssertEqual(Gen1HIDWatcher.keyName(Gen1HIDWatcher.buttons(report: [0x3f, 0x01, 0, 8]), side: 1), "A")
         XCTAssertEqual(Gen1HIDWatcher.keyName(Gen1HIDWatcher.buttons(report: [0x3f, 0x01, 0, 8]), side: 0), NS2LauncherController.keyLeft)
         XCTAssertEqual(Gen1HIDWatcher.keyName(Gen1HIDWatcher.buttons(report: [0x3f, 0, 0, 0]), side: 0), NS2LauncherController.keyUp, "摇杆往上推")
+        // 单只横握（拆成一位一只）：右 / 下 / 上 / 左 = A / B / X / Y；左只印的是 ▼ ◀ ▶ ▲，右只印的是 X A Y B
+        let sideways = { (byte: Int, value: UInt8, side: Int) -> String? in
+            var r = [UInt8](repeating: 0, count: 49); r[0] = 0x30; r[byte] = value
+            return Gen1HIDWatcher.keyName(Gen1HIDWatcher.buttons(report: r), side: side, sideways: true)
+        }
+        XCTAssertEqual([0x01, 0x08, 0x04, 0x02].map { sideways(5, $0, 0) }, ["A", "B", "X", "Y"])
+        XCTAssertEqual([0x02, 0x08, 0x01, 0x04].map { sideways(3, $0, 1) }, ["A", "B", "X", "Y"])
+        XCTAssertEqual([0x02, 0x01, 0x08, 0x04].map { Gen1HIDWatcher.keyName(Gen1HIDWatcher.buttons(report: [0x3f, $0, 0, 8]), side: 0, sideways: true) }, ["A", "B", "X", "Y"])
+        XCTAssertEqual(sideways(5, 0x80, 0), "ZL", "其余键不变")
+        // 摇杆：全报告竖着的上（y = 0xfff、x 居中），左只横握是左、右只横握是右；简单报告的方向本来就是横握的
+        var stick = [UInt8](repeating: 0, count: 49); stick[0] = 0x30
+        stick[6] = 0x00; stick[7] = 0xf8; stick[8] = 0xff
+        XCTAssertEqual(Gen1HIDWatcher.keyName(Gen1HIDWatcher.buttons(report: stick), side: 0), NS2LauncherController.keyUp)
+        XCTAssertEqual(Gen1HIDWatcher.keyName(Gen1HIDWatcher.buttons(report: stick), side: 0, sideways: true), NS2LauncherController.keyLeft)
+        XCTAssertEqual(Gen1HIDWatcher.keyName(Gen1HIDWatcher.buttons(report: stick), side: 1, sideways: true), NS2LauncherController.keyRight)
+        XCTAssertEqual(Gen1HIDWatcher.keyName(Gen1HIDWatcher.buttons(report: [0x3f, 0, 0, 0]), side: 0, sideways: true), NS2LauncherController.keyUp)
+        // Joy-Con 2 单只横握：右 / 下 / 上 / 左 = A / B / X / Y；摇杆竖着的上，左只是左、右只是右
+        let ns2 = { (bit: UInt64, kind: Int) in NS2LauncherController.ns2Key(buttons: NS2LauncherController.ns2Sideways(1 << bit, kind: kind), side: 0) }
+        let (kU, kD, kL, kR) = (NS2LauncherController.keyUp, NS2LauncherController.keyDown, NS2LauncherController.keyLeft, NS2LauncherController.keyRight)
+        XCTAssertEqual([15, 12, 14, 13].map { ns2($0, 2) }, ["A", "B", "X", "Y"])
+        XCTAssertEqual([2, 0, 3, 1].map { ns2($0, 3) }, ["A", "B", "X", "Y"])
+        XCTAssertEqual([32, 33, 34, 35].map { ns2($0, 2) }, [kL, kR, kD, kU])
+        XCTAssertEqual([32, 33, 34, 35].map { ns2($0, 3) }, [kR, kL, kU, kD])
+        XCTAssertEqual(ns2(8, 2), "ZL", "其余键不变")
+        XCTAssertEqual(ns2(15, 1), kD, "Pro / 一对不转")
         XCTAssertEqual(NS2LauncherController.ns2Key(buttons: 0, side: 4), "SL")
         XCTAssertEqual(NS2LauncherController.ns2Key(buttons: 1 << 16, side: 0), "Home")
         XCTAssertEqual(NS2LauncherController.ns2Key(buttons: 1 << 17, side: 0), "Capture")
@@ -293,6 +326,23 @@ final class NS2LauncherControllerTests: XCTestCase {
         XCTAssertEqual(SystemControllers.keyLabel(GCInputButtonOptions, family: .xbox), "View")
         XCTAssertEqual(SystemControllers.keyLabel(GCInputXboxPaddleOne, family: .xbox), "P1")
         XCTAssertEqual(SystemControllers.keyLabel(GCInputButtonA, family: .other), "B", "认不出的手柄：下面那颗照 Switch 写 B")
+        // 四颗面键（GameController 的 A / B / X / Y）：一代 Pro 与合成的一对照键面字母；单只横握右边那颗报 X、左边报 B
+        let face = { (family: SystemControllers.Family) in
+            [GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY].map { SystemControllers.keyLabel($0, family: family) }
+        }
+        XCTAssertEqual(face(.gen1Pair), ["A", "B", "X", "Y"])
+        XCTAssertEqual(face(.nintendoPro), ["A", "B", "X", "Y"])
+        XCTAssertEqual(face(.gen1Left), ["B", "Y", "A", "X"])
+        XCTAssertEqual(face(.gen1Right), ["B", "Y", "A", "X"])
+        XCTAssertEqual(face(.other), ["B", "A", "Y", "X"])
+        for family in [SystemControllers.Family.gen1Left, .gen1Right] {
+            XCTAssertEqual(SystemControllers.keyLabel(GCInputLeftShoulder, family: family), "SL")
+            XCTAssertEqual(SystemControllers.keyLabel(GCInputRightShoulder, family: family), "SR")
+        }
+        XCTAssertEqual(SystemControllers.keyLabel(GCInputLeftShoulder, family: .gen1Pair), "L")
+        // PlayStation / Xbox 不受 Joy-Con 的换法影响
+        XCTAssertEqual(face(.playstation), ["sf:xmark", "sf:circle", "sf:square", "sf:triangle"])
+        XCTAssertEqual(face(.xbox), ["A", "B", "X", "Y"])
         XCTAssertEqual(SystemControllers.keyLabel(GCInputRightTrigger, family: .nintendoPro), "ZR")
         XCTAssertEqual(SystemControllers.keyLabel(GCInputButtonMenu, family: .other), "+")
         XCTAssertEqual(SystemControllers.keyLabel(GCInputLeftThumbstickButton, family: .xbox), "LS", "Xbox 自己没列的键：用 Switch 的")
@@ -376,7 +426,7 @@ final class NS2LauncherControllerTests: XCTestCase {
         // #934：蓝牙手柄刚接上那一下输入描述（physicalInputProfile）可能还没就绪——连接通知是本次事件的真值，照常显示「已连接」，
         //   不等描述就绪（系统蓝牙已连上、面板却一直「未连接」）；断开通知照旧清掉
         let notifications = NotificationCenter()
-        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"),
+        let controller = NS2LauncherController(socketURL: URL(fileURLWithPath: "/tmp/s2arm-controller-test.sock"), store: Self.scratchStore(), orderFile: Self.scratchOrderFile(),
                                               systemControllers: { [] }, notifications: notifications)
         let pad = BareSystemController("Bare pad (test)")
         notifications.post(name: .GCControllerDidConnect, object: pad)

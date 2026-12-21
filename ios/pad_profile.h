@@ -33,6 +33,10 @@ static inline int s2a_pad_slot_phys(NSString *category, BOOL extended) {
 //   左只：A → ↓、B → ←、X → →、Y → ↑；摇杆按下照旧；L / R（横握的 SL / SR）→ SL 24 / SR 25（左只那一对）；+（横握的开始键 = 物理 −）→ −；摇杆 (x, y) → 物理左摇杆 (y, −x)
 //   右只：A → X、B → A、X → Y、Y → B；左摇杆按下 → 右摇杆按下；L / R → SL 26 / SR 27（右只那一对）；+ 照旧；摇杆 (x, y) → 物理右摇杆 (−y, x)
 //   Home 扩展位 16 照旧（宿主菜单用）；style 不是 8 / 16 不动（游戏不收单只样式、退回 Pro 时照横握视角给，同改前）
+// 要不要换回物理键位：实体是单只，且这一格报给游戏的是本侧单只、或双 Joy-Con（4：游戏不收 Pro 只收一对，直握，同 Mac s2a_mac_ns2_raw_wanted）
+static inline int s2a_pad_single_wants_physical(int phys, int game) {
+    return (phys == 1 << 3 || phys == 1 << 4) && (game == phys || game == 1 << 2);
+}
 static inline void s2a_pad_single_physical(int style, uint32_t *buttons, int32_t axes[4]) {
     if (style != 1 << 3 && style != 1 << 4) return;
     const uint32_t in = *buttons; uint32_t out = in & 1u << 16;
@@ -51,7 +55,9 @@ static inline void s2a_pad_single_physical(int style, uint32_t *buttons, int32_t
 
 static inline void s2a_pad_profile_sample(GCPhysicalInputProfile *p, NSString *category, uint32_t *out_buttons, int32_t axes[4]) {
     GCControllerButtonInput *face[4] = {p.buttons[GCInputButtonA], p.buttons[GCInputButtonB], p.buttons[GCInputButtonX], p.buttons[GCInputButtonY]};
-    int order[4]; s2a_pad_abxy_order(s2a_pad_kind(category.UTF8String, 0, 0), s2a_pad_layout(), order);
+    int order[4];   // 单只一代 Joy-Con：系统照横握位置报四键，不照键面字母（同 Mac front_mac.m，表在 pad.c）
+    if (s2a_pad_is_single_gen1(category.UTF8String)) s2a_pad_single_abxy_order(s2a_pad_layout(), order);
+    else s2a_pad_abxy_order(s2a_pad_kind(category.UTF8String, 0, 0), s2a_pad_layout(), order);
     GCControllerDirectionPad *ls = p.dpads[GCInputLeftThumbstick], *rs = p.dpads[GCInputRightThumbstick], *dpad = p.dpads[GCInputDirectionPad];
     if (!ls && !rs) { ls = dpad; dpad = nil; }   // micro 档：方向键就是那根摇杆
     else if (!ls) { ls = rs; rs = nil; }

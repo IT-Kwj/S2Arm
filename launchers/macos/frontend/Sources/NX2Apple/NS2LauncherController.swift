@@ -37,7 +37,10 @@ final class NS2LauncherController: ObservableObject {
     /// 分配玩家（#520 E）：开着时状态是「搜索中」（继续搜更多手柄），面板下面换成分配块
     @Published private(set) var assigning = false
     /// 玩家分配（存偏好、跨次保留；接上 / 断开手柄自动整理，PlayerAssignment.reconcile）
-    @Published private(set) var assignment = PlayerAssignment()
+    @Published private(set) var assignment = PlayerAssignment() {
+        // 分配中玩家位一变（拆 / 拼 / 搬 / ×）手柄上的灯马上跟着变，不等按「完成」（平时由 persist 发）
+        didSet { if assigning, oldValue.lightMasks() != assignment.lightMasks() { sendLights() } }
+    }
     private var beforeAssign = PlayerAssignment()
     /// 游戏打开了系统的手柄设置画面（front_mac.m s2a_vpad_assign 写 assign-request.json）：面板要弹出来、直接进分配玩家
     @Published var panelRequested = false
@@ -115,8 +118,8 @@ final class NS2LauncherController: ObservableObject {
     let helperLog: NS2HelperLog
 
     private let orderFileURL: URL
-    /// defaults / orderFile 单测换成临时的（不碰本机真的分配与顺序表）
-    init(socketURL: URL, store: UserDefaults? = nil, orderFile: URL = PlayerAssignment.orderFileURL, watchGame: Bool = false,
+    /// defaults / orderFile 单测换成临时的（不碰本机真的分配与顺序表）；两个都没有缺省值：漏传会把正在玩的那局的玩家表清空
+    init(socketURL: URL, store: UserDefaults?, orderFile: URL, watchGame: Bool = false,
          systemControllers: @escaping () -> [GCController] = { GCController.controllers() }, notifications: NotificationCenter = .default,
          bluetoothAuthorization: @escaping () -> CBManagerAuthorization = { CBManager.authorization }) {
         self.bluetoothAuthorization = bluetoothAuthorization
@@ -432,13 +435,23 @@ final class NS2LauncherController: ObservableObject {
     func setAssignmentForTesting(_ value: PlayerAssignment) { assignment = value; assigning = true }
 #endif
 
+    /// 游戏在跑：多人时给断开的手柄留原位（PlayerAssignment.holdSlots）；分配画面开着时不留
+    private var gameRunning = false { didSet { updateHoldSlots() } }
+    private func updateHoldSlots() {
+        let hold = gameRunning && !assigning
+        guard assignment.holdSlots != hold else { return }
+        assignment.holdSlots = hold
+        if !hold { assignment.releaseHeldSlots() }
+    }
     func gameDidStart() {
+        gameRunning = true
         guard process != nil && phase == .ready else { return }
         phase = .handedOff
         helperDetail = "游戏正在使用 Switch 2 Pro；关闭游戏后连接会保留。"
     }
 
     func gameDidExit() {
+        gameRunning = false
         guard process != nil else {
             phase = .off
             helperDetail = "手柄未连接。需要时可在上方手动连接。"
@@ -573,6 +586,7 @@ final class NS2LauncherController: ObservableObject {
             guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { plain.append(Data(line)); continue }
             if let event = object["assign"] as? [String: Any] { receiveAssign(event); continue }
             if let event = object["press"] as? [String: Any] { receivePress(event); continue }
+            if let event = object["colors"] as? [String: Any] { receiveColors(event); continue }
             guard let code = (object["status"] as? NSNumber)?.intValue else { continue }
             apply(status: code, object)
         }
@@ -592,6 +606,10 @@ final class NS2LauncherController: ObservableObject {
         guard devices != gen1Devices else { return }
         gen1Devices = devices
         if systemSeen { reconcile() }   // 启动时等系统手柄第一次对过再一起对
+    }
+    /// 导航读系统给的一代 Joy-Con 时用：那只里哪几侧已拆成单只玩家（横握）；paired = 哪几侧已登记成一对（竖握）
+    func gen1Sideways(_ key: PlayerAssignment.SystemKey, paired: Bool = false) -> Set<Int> {
+        assignment.gen1Sideways(key, system: systemKeys, gen1: gen1Devices, paired: paired)
     }
     /// 照连着的手柄整理分配（新连上的排后面、断开的拿掉），变了就存、写顺序表给游戏；两只 Joy-Con 拆 / 拼跟分配对齐
     func reconcile() {
@@ -658,6 +676,7 @@ final class NS2LauncherController: ObservableObject {
             extra.onChange = { [weak self] in self?.reconcile() }
             extra.onAssign = { [weak self] event in self?.receiveAssign(event) }
             extra.onPress = { [weak self] event in self?.receivePress(event) }
+            extra.onColors = { [weak self] event in self?.receiveColors(event) }
             extras.append(extra)
             extra.start()
             if assigning { extra.send("assign start\n") }
@@ -686,13 +705,15 @@ final class NS2LauncherController: ObservableObject {
         if !assigning, let styles = (object["styles"] as? NSNumber)?.intValue {
             var fitted = assignment
             let wants = PlayerAssignment.GameWants(styles: styles, min: (object["min"] as? NSNumber)?.intValue ?? 1, max: (object["max"] as? NSNumber)?.intValue ?? 0)
-            if fitted.autoFit(wants, devices: allDevices) {
+            if fitted.autoFit(wants, devices: allDevices, system: systemKeys, gen1: gen1Devices) {
                 let changed = fitted.slots != assignment.slots
                 assignment = fitted
                 if changed {
                     assignment.finish(presentSystem: systemKeys, devices: allDevices, gen1: gen1Devices)
                     sendPlan()
                     persist()
+                } else {
+                    Self.writeOrderFile(assignment.orderFile(playerOf: playerOf), to: orderFileURL)   // 表可能被删 / 改过：回「好了」之前先写成现在的分配，否则游戏照旧表反复重开
                 }
                 gameAssignToken = nil
                 writeRequest(token: token, state: "done", players: min(assignment.units.count, wants.max > 0 ? wants.max : PlayerAssignment.maxPlayers))
@@ -759,6 +780,19 @@ final class NS2LauncherController: ObservableObject {
         if let i = ns2StickNames.indices.first(where: { buttons & (1 << UInt64(32 + $0)) != 0 }) { return ns2StickNames[i] }
         return nil
     }
+    /// 单只 Joy-Con 2 的原始按键 → 横握视角的键位（纯函数）：右 / 下 / 上 / 左 = A / B / X / Y，摇杆同转；转法同 padAction。kind 2 左只、3 右只，其余原样
+    nonisolated static func ns2Sideways(_ buttons: UInt64, kind: Int) -> UInt64 {
+        // 原始位 → 横握位（A B X Y = 0–3，← ↑ → ↓ = 12–15，摇杆上 下 左 右 = 32–35）
+        let moves: [(Int, Int)]
+        switch kind {
+        case 2: moves = [(15, 0), (12, 1), (14, 2), (13, 3), (32, 34), (33, 35), (34, 33), (35, 32)]
+        case 3: moves = [(2, 0), (0, 1), (3, 2), (1, 3), (32, 35), (33, 34), (34, 32), (35, 33)]
+        default: return buttons
+        }
+        var out = moves.reduce(buttons) { $0 & ~(1 << UInt64($1.0)) }
+        for (from, to) in moves where buttons & (1 << UInt64(from)) != 0 { out |= 1 << UInt64(to) }
+        return out
+    }
     /// 分配玩家中，手柄按键转成界面导航（面板设）：分配中 Switch 2 不走中继（relayAllowed = !assigning），
     ///   要靠认手柄的按键回报让 Joy-Con 2 也能按「完成」(A) / 「取消」(B)、移焦点
     var onAssignNavigate: ((LauncherPadAction) -> Void)?
@@ -790,6 +824,13 @@ final class NS2LauncherController: ObservableObject {
         if sideways { return side == 0 ? (key == keyDown ? .confirm : key == keyLeft ? .back : nil) : (key == "X" ? .confirm : key == "A" ? .back : nil) }
         return key == "A" ? .confirm : key == "B" ? .back : nil
     }
+    /// Joy-Con 2 自己报的颜色（设备 id → 边条色）：连接程序连上后读一次；断开不清，再连上马上有颜色
+    @Published private(set) var deviceTints: [String: ControllerTint] = [:]
+    /// {"colors": {"id", "kind", "body", "buttons", "highlight", "grip"}}：图示的边条 / 摇杆圈用重点色（机身都是深灰）。重点色没写（全 0 / 全 f）用缺省色
+    func receiveColors(_ event: [String: Any]) {
+        guard let id = event["id"] as? String, !id.isEmpty, let rgb = (event["highlight"] as? NSNumber)?.uint32Value, rgb != 0, rgb < 0xffffff else { return }
+        deviceTints[id] = ControllerTint(body: rgb)
+    }
     /// 连接程序报的一下按键（{"press": {"link", "id", "buttons", "side"}}）：按 id 找是哪一位
     func receivePress(_ event: [String: Any]) {
         guard let id = event["id"] as? String, !id.isEmpty else { return }
@@ -807,7 +848,10 @@ final class NS2LauncherController: ObservableObject {
             }
             if let action = Self.padAction(ns2Buttons: buttons, kind: kind, sideways: sideways) { onAssignNavigate(action) }
         }
-        let key = Self.ns2Key(buttons: buttons, side: (event["side"] as? NSNumber)?.intValue ?? 0)
+        // 单只当一位 = 横握（图示也横着画），键名照横握写；一对 / Pro 照竖着拿的写
+        var shown = buttons
+        for case let .single(unitID, kind) in assignment.units where unitID == id { shown = Self.ns2Sideways(buttons, kind: kind) }
+        let key = Self.ns2Key(buttons: shown, side: (event["side"] as? NSNumber)?.intValue ?? 0)
         flashPlayer(key: key) { unit in
             switch unit {
             case let .pair(left, right): return left == id || right == id
@@ -834,6 +878,7 @@ final class NS2LauncherController: ObservableObject {
         beforeAssign = assignment
         assignTargetSlot = nil
         assigning = true
+        updateHoldSlots()   // 分配中不给断开的手柄留原位，照空位顺序放
         if process == nil { startProcess() }   // 没连着也能分配：先起连接程序搜手柄
         send("assign start\n")
         extras.forEach { $0.send("assign start\n") }
@@ -849,9 +894,11 @@ final class NS2LauncherController: ObservableObject {
         guard assigning else { return }
         assigning = false
         assignTargetSlot = nil
-        assignment = beforeAssign
+        assignment = beforeAssign   // 分配前那一份（含游戏中替断开的手柄留的位）
+        updateHoldSlots()
         send("assign cancel\n")
         extras.forEach { $0.send("assign cancel\n") }
+        sendLights()   // 分配中灯已跟着拆 / 搬改过：取消时照原分配改回来（连接程序先退出分配模式再改灯）
         answerGame("cancel")
         reconcile()   // 分配中接上的手柄：取消后照常排进来
     }
@@ -861,6 +908,7 @@ final class NS2LauncherController: ObservableObject {
         assigning = false
         assignTargetSlot = nil
         assignment.finish(presentSystem: systemKeys, devices: allDevices, gen1: gen1Devices)
+        updateHoldSlots()
         sendPlan()
         persist()
         answerGame("done")   // 顺序表先写好，游戏再照它排
@@ -1007,6 +1055,7 @@ final class NS2SecondHelper {
     var onChange: (() -> Void)?
     var onAssign: (([String: Any]) -> Void)?
     var onPress: (([String: Any]) -> Void)?
+    var onColors: (([String: Any]) -> Void)?
     private let executable: URL, upstream: URL, rememberDevice: Bool
     let group: Int   // 第几组（1–7）：玩家号 2·group、2·group+1
     private var task: Process?
@@ -1060,6 +1109,7 @@ final class NS2SecondHelper {
             guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { plain.append(Data(line)); continue }
             if let event = object["assign"] as? [String: Any] { onAssign?(event); continue }
             if let event = object["press"] as? [String: Any] { onPress?(event); continue }
+            if let event = object["colors"] as? [String: Any] { onColors?(event); continue }
             guard let code = (object["status"] as? NSNumber)?.intValue else { continue }
             kind = code == 4 ? NS2LauncherController.kind(from: object) : 0
             players = NS2LauncherController.players(from: object)

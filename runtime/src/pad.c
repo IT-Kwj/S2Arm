@@ -252,6 +252,14 @@ void s2a_pad_abxy_order(int kind, int layout, int out[4]) {
     int swap = layout == S2A_PAD_LAYOUT_SWITCH ? !nintendo : layout == S2A_PAD_LAYOUT_XBOX ? nintendo : 0;
     memcpy(out, swap ? swapped : letter, sizeof letter);
 }
+int s2a_pad_is_single_gen1(const char *category) {
+    return category && (contains_nocase(category, "joy-con (l)") || contains_nocase(category, "joy-con (r)"));
+}
+void s2a_pad_single_abxy_order(int layout, int out[4]) {
+    // 横握时 东/南/北/西 = 系统 X/A/Y/B（同 SDL_mfijoystick.m is_switch_joycon）；Xbox 布局 = 东↔南、北↔西 对换
+    static const int normal[4] = {2, 0, 3, 1}, swapped[4] = {0, 2, 1, 3};
+    memcpy(out, layout == S2A_PAD_LAYOUT_XBOX ? swapped : normal, sizeof normal);
+}
 void s2a_pad_stick(float x, float y, int32_t axes[2]) {
     float radius = hypotf(x, y);
     if (!isfinite(radius) || radius <= .08f) { axes[0] = axes[1] = 0; return; }
@@ -444,3 +452,49 @@ void s2a_joycon1_pair_decode(const uint8_t *left, const uint8_t *right, uint32_t
     if (!s2a_joycon1_decode(0x2009, report, sizeof report, buttons, sticks, &side)) { *buttons = 0; for (int i = 0; i < 4; i++) sticks[i] = 0; }
 }
 
+// ---- 一代 Joy-Con 摇杆校准（s2a_pad.h）----
+typedef struct { uint32_t at; uint8_t n; } jc1_span;
+static const jc1_span jc1_spans[2][3] = {{{0x603d, 9}, {0x8010, 11}, {0x6086, 18}}, {{0x6046, 9}, {0x801b, 11}, {0x6098, 18}}};   // 左、右：出厂、用户（含前两字节标记）、行程参数
+static void jc1_pair12(const uint8_t *p, uint16_t *a, uint16_t *b) { *a = (uint16_t)(p[0] | (p[1] & 15) << 8); *b = (uint16_t)(p[1] >> 4 | p[2] << 4); }
+static s2a_jc1_stick_cal jc1_stick_cal(int left, const uint8_t *p) {   // 左：上行程、中心、下行程；右：中心、下行程、上行程
+    s2a_jc1_stick_cal c;
+    jc1_pair12(p + (left ? 0 : 6), &c.xp, &c.yp); jc1_pair12(p + (left ? 3 : 0), &c.cx, &c.cy); jc1_pair12(p + (left ? 6 : 3), &c.xn, &c.yn);
+    return c;
+}
+static int jc1_cal_axis_ok(int c, int p, int n) { return c > 1024 && c < 3072 && p > 256 && n > 256 && c + p < 4096 && c - n >= 0; }
+static int jc1_cal_ok(const s2a_jc1_stick_cal *c) { return jc1_cal_axis_ok(c->cx, c->xp, c->xn) && jc1_cal_axis_ok(c->cy, c->yp, c->yn); }
+int s2a_joycon1_cal_next(int pid, const s2a_jc1_cal *cal, uint32_t *address, uint8_t *size) {
+    if (pid != 0x2006 && pid != 0x2007) return 0;
+    for (int i = 0; i < 3; i++) if (!(cal->answered & 1 << i)) { *address = jc1_spans[pid == 0x2007][i].at; *size = jc1_spans[pid == 0x2007][i].n; return 1; }
+    return 0;
+}
+void s2a_joycon1_cal_reply(int pid, s2a_jc1_cal *cal, const uint8_t *report, size_t length) {
+    if ((pid != 0x2006 && pid != 0x2007) || !length) return;
+    if (report[0] == 0x21) { report++; length--; }
+    if (length < 19 || report[12] != 0x90 || report[13] != 0x10) return;   // 子命令 0x10 的成功应答：地址 4 字节、长度 1 字节、内容
+    uint32_t at = report[14] | (uint32_t)report[15] << 8 | (uint32_t)report[16] << 16 | (uint32_t)report[17] << 24;
+    size_t n = report[18]; int left = pid == 0x2006;
+    if (n > length - 19) return;
+    for (int i = 0; i < 3; i++) {
+        jc1_span s = jc1_spans[!left][i];
+        if (at > s.at || at + n < s.at + s.n) continue;
+        const uint8_t *p = report + 19 + (s.at - at);
+        cal->answered |= (uint8_t)(1 << i);
+        if (i == 0) cal->factory = jc1_stick_cal(left, p);
+        else if (i == 1) { if (p[0] == 0xb2 && p[1] == 0xa1) cal->user = jc1_stick_cal(left, p + 2); }
+        else { uint16_t dead; jc1_pair12(p + 3, &dead, &cal->ratio); }
+    }
+}
+static unsigned jc1_cal_axis(int raw, int c, int p, int n, int ratio) {
+    int d = raw - c, full = (d > 0 ? p : n) * ratio, v = 2048 + d * 2047 * 4 / (full / 1024);
+    return (unsigned)(v < 1 ? 1 : v > 4095 ? 4095 : v);
+}
+void s2a_joycon1_cal_apply(int pid, const s2a_jc1_cal *cal, uint8_t raw[S2A_JC1_RAW]) {
+    if (pid != 0x2006 && pid != 0x2007) return;
+    const s2a_jc1_stick_cal *c = jc1_cal_ok(&cal->user) ? &cal->user : &cal->factory;
+    if (!jc1_cal_ok(c)) return;
+    int ratio = cal->ratio >= 2048 && cal->ratio < 4096 ? cal->ratio : 4096;   // 推到底时占校准行程的比例（真机 3604 = 88%）
+    uint8_t *s = raw + (pid == 0x2006 ? 5 : 8); uint16_t x, y; jc1_pair12(s, &x, &y);
+    unsigned nx = jc1_cal_axis(x, c->cx, c->xp, c->xn, ratio), ny = jc1_cal_axis(y, c->cy, c->yp, c->yn, ratio);
+    s[0] = (uint8_t)nx; s[1] = (uint8_t)(nx >> 8 | (ny & 15) << 4); s[2] = (uint8_t)(ny >> 4);
+}

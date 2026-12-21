@@ -812,6 +812,7 @@ static int fake_any_read(s2a_pad_motion *out_l, s2a_pad_motion *out_r) {
     return 0;
 }
 static int fake_any_burst(int side, s2a_pad_motion *out, int max) {
+    if (g_fake_jc_pair && max > 0) { out[0] = (s2a_pad_motion){.host_timestamp_us = 20003, .acceleration_z = 1.0f, .gyro_x = side == 0 ? 5.0f : 6.0f}; return 1; }
     if (side != 1 || max <= 0) return -1;
     if (g_fake_pro_live[1]) { out[0] = fake_pro_sample(1); return 1; }
     if (g_fake_pro_live[2]) { out[0] = fake_pro_sample(2); return 1; }
@@ -944,6 +945,12 @@ static void test_multi_pro_hid_motion_routing(void) {
     int n = s2a_pad_read_motion_pair(pair);
     expect(gk == 2 && n == 2 && fabsf(pair[0].gyro_x - 5.0f) < 1e-3f && fabsf(pair[1].gyro_x - 6.0f) < 1e-3f,
            "Joy-Con pair with a calibrated system sample: pair reader still gives HID left (5) and right (6) separately");
+    pthread_mutex_lock(&g_motion_mu); g_motion_known = 1; pthread_mutex_unlock(&g_motion_mu);   // 实机：系统给一对的样本没有分离重力 → 走补满采样
+    (void)s2a_pad_read_motion_burst(0, 0, buf, 4); (void)s2a_pad_read_motion_burst(0, 1, buf, 4);   // 换手柄那一拍：两路各先回 -1 清姿态
+    int bl = s2a_pad_read_motion_burst(0, 0, buf, 4); float gl = buf[0].gyro_x;
+    int br = s2a_pad_read_motion_burst(0, 1, buf, 4); float gr = buf[0].gyro_x;
+    expect(bl == 1 && fabsf(gl - 5.0f) < 1e-3f && br == 1 && fabsf(gr - 6.0f) < 1e-3f,
+           "system Joy-Con pair burst: side 0 = left (5), side 1 = right (6), never right on both");
     g_fake_jc_pair = 0;
 
     atomic_store(&g_motion_wanted, 0);

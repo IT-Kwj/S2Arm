@@ -263,9 +263,24 @@ namespace S2A.Services
             return (styles & ControllerType.ProController) != 0 ? ControllerType.ProController
                  : (styles & ControllerType.JoyconPair) != 0 ? ControllerType.JoyconPair : type;
         }
+        // 双 Joy-Con 样式的这一格实际只接了哪一侧（NpadDevices.SetJoyDualSide）：多手柄、实体是单只、游戏不收 Pro 只收双 Joy-Con（宿主照原始方向报）才算；
+        //   收 Pro 时宿主转横握扮整只，照旧报左右都在。单手柄不改。纯函数，单测 --joycon-style
+        internal static ControllerType JoyDualSide(ControllerType physical, int pads, ControllerType styles) =>
+            pads > 1 && physical is (ControllerType.JoyconLeft or ControllerType.JoyconRight) && styles != ControllerType.None
+            && ReportedStyle(styles, ControllerType.JoyconPair) == ControllerType.JoyconPair ? physical : ControllerType.None;
+        private static void ApplyJoyDualSides(Switch device, PlayerIndex first, ControllerType styles)
+        {
+            for (int p = 0; p < (int)PlayerIndex.Handheld; p++)
+            {
+                int slot = (p - (int)first + (int)PlayerIndex.Handheld) % (int)PlayerIndex.Handheld;   // 与 SetPrimary 同一套回绕
+                ControllerType physical = _slotStyle != null && slot < _pads ? (ControllerType)_slotStyle(slot) : ControllerType.None;
+                device.Hid.Npads.SetJoyDualSide((PlayerIndex)p, JoyDualSide(physical, _pads, styles));
+            }
+        }
         private static void ReportStyle(Switch device)
         {
             ControllerType styles = device.Hid.Npads.SupportedStyleSets;
+            ApplyJoyDualSides(device, _player, styles);   // 游戏改了声明 / 这一格换了一侧：下一次 Remap 照新的报
             if (_setStyle != null) _setStyle((int)ReportedStyle(styles, _type));
             if (_setSlotStyle != null)
                 for (int i = 0; i < MaxPads; i++) _setSlotStyle(i, (int)ReportedStyle(styles, i < Math.Max(_pads, 1) ? _slotTypes[i] : ControllerType.None));
@@ -395,6 +410,7 @@ namespace S2A.Services
                         _slotTypes[i] = many[i].Type;
                         next = next == PlayerIndex.Player8 ? PlayerIndex.Player1 : next + 1;
                     }
+                    ApplyJoyDualSides(device, player, styles);   // 先于 Configure：游戏第一眼看到的就是对的那一侧
                     int used = 0;
                     int mask = _physicalMask;
                     for (int i = 0; i < many.Length; i++)

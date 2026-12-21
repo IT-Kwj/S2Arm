@@ -7,6 +7,24 @@ namespace S2A.Services.Tests
     //   Joy-Con 不在了 / 游戏不收了换回改之前的」手写，不跑被测实现推期望。
     public static partial class Program
     {
+        // 一代 Joy-Con 一对的补满采样：一拍里只有一只有新样本时，只写那一只自己的传感器，绝不顶替另一只（实机：双手项目只是闪躲就判定成出手）
+        [SoloTest("--jc-pair-burst")]
+        private static int JoyconPairBurst()
+        {
+            int bad = 0;
+            void Row(string what, int i, int nl, int nr, (int, int) expect)
+            {
+                var got = ControllerFeedback.PairBurstStep(i, nl, nr);
+                bool ok = got == expect; if (!ok) bad++;
+                Console.WriteLine($"{(ok ? "✓" : "✗")} 一对补满采样 {what}：{expect} → {got}");
+            }
+            Row("只有右只有新样本", 0, 0, 3, (-1, 0));
+            Row("只有左只有新样本", 0, 3, 0, (0, -1));
+            Row("左 1 笔右 3 笔、第 2 笔", 1, 1, 3, (-1, 1));
+            Row("左右各 3 笔、第 3 笔", 2, 3, 3, (2, 2));
+            return bad;
+        }
+
         [SoloTest("--joycon-style")]
         private static int JoyconStyle()
         {
@@ -81,7 +99,19 @@ namespace S2A.Services.Tests
             // ⑭ 单只样式、掌机、游戏还没声明：原样
             Rep("单只右", "JoyconRight", InputPump.ReportedStyle(all, R));
             Rep("游戏没声明", "ProController", InputPump.ReportedStyle(None, Pro));
-            Console.WriteLine($"{(bad == 0 ? "🟢" : "🔴")} Joy-Con 样式单测：28 项，不符 {bad}");
+            // 双 Joy-Con 样式只接一侧（两人各拿一只、游戏只收双 Joy-Con）：期望按真机「只有接着的那侧置位」手写
+            void Side(string what, string expect, ControllerType got)
+            {
+                bool ok = expect == got.ToString(); if (!ok) bad++;
+                Console.WriteLine($"{(ok ? "✓" : "✗")} 接着的那一侧 {what}：{expect} → {got}");
+            }
+            Side("两人、右只", "JoyconRight", InputPump.JoyDualSide(R, 2, HH | Pair));
+            Side("两人、左只", "JoyconLeft", InputPump.JoyDualSide(L, 2, HH | Pair));
+            Side("合起来的一对", "None", InputPump.JoyDualSide(Pair, 2, HH | Pair));
+            Side("Pro / PS / Xbox", "None", InputPump.JoyDualSide(None, 2, HH | Pair));
+            Side("游戏也收 Pro（转横握扮整只）", "None", InputPump.JoyDualSide(R, 2, Pro | Pair));
+            Side("只有一位玩家", "None", InputPump.JoyDualSide(R, 1, HH | Pair));
+            Console.WriteLine($"{(bad == 0 ? "🟢" : "🔴")} Joy-Con 样式单测：34 项，不符 {bad}");
             return bad == 0 ? 0 : 1;
         }
     }

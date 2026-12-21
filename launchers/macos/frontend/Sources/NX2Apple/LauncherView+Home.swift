@@ -438,6 +438,8 @@ extension LauncherView {
         navigation.source.relayAllowed = { !model.playSessionActive && !model.controller.assigning }
         navigation.source.relayConnected = { model.controller.deviceCount > 0 }
         navigation.source.assignment = { model.controller.assignment }
+        navigation.source.gen1Sideways = { model.controller.gen1Sideways($0) }
+        navigation.source.gen1Paired = { model.controller.gen1Sideways($0, paired: true) }
         navigation.source.faceMapping = { model.controller.faceMaps.mapping(for: $0) }
         navigation.onAction = { action in
             if action == .back, !showingHome, !model.showsWelcome { model.goToLibrary(); return true }

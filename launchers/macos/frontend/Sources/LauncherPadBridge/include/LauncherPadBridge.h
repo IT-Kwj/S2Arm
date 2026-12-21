@@ -27,6 +27,7 @@ typedef struct {
     uint64_t buttons, epoch;
     float x, y, right_y;
     uint8_t ready;
+    uint8_t player;   // decode：这一包是第几位（0 / 1）；poll 给的是两位合起来的
 } s2a_launcher_pad_sample;
 s2a_launcher_pad_client *s2a_launcher_pad_open(const char *path);
 // Nonblocking. 1 = sample, 0 = no new packet, -1 = connection ended/invalid.

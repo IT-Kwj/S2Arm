@@ -43,6 +43,10 @@ void s2a_pad_layout_set(int layout);
 int s2a_pad_layout_parse(const char *value);   // 定义表 / 环境变量的值 → S2A_PAD_LAYOUT_*；空 / 认不出 = 自动
 // 把系统的 buttonA/B/X/Y（下标 0/1/2/3）排成 Nintendo 位序 A、B、X、Y：out[i] = 第 i 位该读系统的哪个键
 void s2a_pad_abxy_order(int kind, int layout, int out[4]);
+// 只连着一只一代 Joy-Con 时系统给的通用描述（类别「Nintendo Switch Joy-Con (L)」/「(R)」，不含合起来的「(L/R)」）
+int s2a_pad_is_single_gen1(const char *category);
+// 同 s2a_pad_abxy_order，给上面那种单只：系统已照横握报，buttonA/B/X/Y 在 南/西/东/北，不照键面字母
+void s2a_pad_single_abxy_order(int layout, int out[4]);
 
 // 本地多手柄槽位（Mac 与 iOS 共用一份规则）：prev 上一轮各槽的手柄身份（max 项，NULL = 空槽），live 本次在线的手柄（连接顺序）。
 //   slot_of[j] 写第 j 只占的槽（-1 = 超过 max 只，丢弃）；返回占到的最高槽位 + 1（至少 1：槽 0 留给键盘 / 鼠标 / 触屏）。
@@ -157,5 +161,14 @@ int s2a_joycon1_decode(int pid, const uint8_t *report, size_t length, uint32_t *
 //   照 Pro 解析（竖握，同 macOS 合成的那一对）。某一只没有报告传 NULL（那半边当没按、摇杆居中）
 enum { S2A_JC1_RAW = 11 };
 void s2a_joycon1_pair_decode(const uint8_t *left, const uint8_t *right, uint32_t *buttons, int32_t sticks[4]);
+// 一代 Joy-Con 摇杆校准：每支的中心与行程都不同（真机录制 runtime/tests/fixtures/joycon1：中心偏 200、行程约 1100），照 2048 ± 2048 换算推到底只有四成多。
+//   手柄里存着出厂值（0x603D / 0x6046）、用户重新校准过的值（0x8012 / 0x801D，前两字节 B2 A1 才有效）与行程比例（0x6086 / 0x6098）。
+//   next 给下一段还没读到的地址（子命令 0x10），都读到了回 0；reply 吃 0x21 应答；apply 把一笔报告去掉报告号后的摇杆字节改写成中心 2048、满行程 ±2047，
+//   之后照常解析。没读到 / 数值不合理就不改（同原先）
+typedef struct { uint16_t cx, cy, xp, xn, yp, yn; } s2a_jc1_stick_cal;
+typedef struct { s2a_jc1_stick_cal factory, user; uint16_t ratio; uint8_t answered; } s2a_jc1_cal;
+int s2a_joycon1_cal_next(int pid, const s2a_jc1_cal *cal, uint32_t *address, uint8_t *size);
+void s2a_joycon1_cal_reply(int pid, s2a_jc1_cal *cal, const uint8_t *report, size_t length);
+void s2a_joycon1_cal_apply(int pid, const s2a_jc1_cal *cal, uint8_t raw[S2A_JC1_RAW]);
 
 #endif

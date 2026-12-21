@@ -522,7 +522,8 @@ public final class S2ArmLauncherModel: ObservableObject {
         freeSignReminder = !updateDefaults.bool(forKey: Self.freeSignReminderOffKey)
         provider = S2ArmEngineProvider(client: client)
         controller = NS2LauncherController(
-            socketURL: provider.client.environment.privateRoot.appendingPathComponent("ns2-relay.sock"), watchGame: true)   // 游戏的手柄设置画面交给面板分配玩家（#520 E）
+            socketURL: provider.client.environment.privateRoot.appendingPathComponent("ns2-relay.sock"),
+            store: nil, orderFile: PlayerAssignment.orderFileURL, watchGame: true)   // 游戏的手柄设置画面交给面板分配玩家（#520 E）
         let preferredXboxSocket = provider.client.environment.privateRoot.appendingPathComponent("xbox-gip-relay.sock")
         xboxGipSocketURL = preferredXboxSocket.path.utf8.count < 100
             ? preferredXboxSocket
