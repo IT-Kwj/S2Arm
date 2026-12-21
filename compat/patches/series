@@ -771,3 +771,4 @@
 20261220-1158-ampere-warp-host-width.patch
 20261220-2254-bgra-storage-view.patch
 20261220-2202-hwopus-invalid-packet-result.patch
+20261220-2337-spirv-generator-pool-8.patch

@@ -2,6 +2,7 @@
 // 只做跨界参数校验、异常转换和 emit 复制，不在这里另写一套翻译。
 using S2A.DirectCompiler;
 using System;
+using System.Buffers;
 using System.Runtime.InteropServices;
 
 namespace S2A.Android.Aot
@@ -16,16 +17,18 @@ namespace S2A.Android.Aot
             if (session == 0 || generation == 0 || request.Data == 0 || request.Bytes == 0 ||
                 request.Bytes > DirectShaderCompiler.MaxRequestBytes || emit == 0)
                 return DirectAbi.Argument;
-            byte[] input;
+            int length;
             try
             {
-                input = new ReadOnlySpan<byte>((void*)request.Data, checked((int)request.Bytes)).ToArray();
+                length = checked((int)request.Bytes);
             }
             catch (Exception) { return DirectAbi.Argument; }
+            byte[] rented = ArrayPool<byte>.Shared.Rent(length);
             byte[] output;
             try
             {
-                output = DirectShaderCompiler.Compile(input);
+                new ReadOnlySpan<byte>((void*)request.Data, length).CopyTo(rented.AsSpan(0, length));
+                output = DirectShaderCompiler.Compile(new ReadOnlyMemory<byte>(rented, 0, length));
             }
             catch (DirectCompileException error)
             {
@@ -43,6 +46,10 @@ namespace S2A.Android.Aot
                 Console.Error.WriteLine("[s2a] direct compile internal error: " + error);
                 EmitError(emit, sink, "INTERNAL", error.GetType().Name + ": " + error.Message);
                 return DirectAbi.Internal;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
             }
             var callback = (delegate* unmanaged<nint, DirectBytes, int>)emit;
             fixed (byte* data = output)

@@ -12,6 +12,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -121,10 +122,13 @@ namespace S2A.DirectCompiler
             }
         }
 
-        public static byte[] Compile(byte[] requestUtf8)
+        public static byte[] Compile(byte[] requestUtf8) =>
+            Compile(requestUtf8 == null ? ReadOnlyMemory<byte>.Empty : new ReadOnlyMemory<byte>(requestUtf8));
+
+        public static byte[] Compile(ReadOnlyMemory<byte> requestUtf8)
         {
             // 诊断：拒收行带上请求 sha，真机上就能把拒收与同一条请求对上（不用另开请求落盘开关）。
-            _requestSha = Convert.ToHexStringLower(Sha256.HashData(requestUtf8));
+            _requestSha = Convert.ToHexStringLower(Sha256.HashData(requestUtf8.Span));
             using JsonDocument document = JsonStrict.Parse(requestUtf8, MaxRequestBytes);
             JsonElement root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
@@ -394,13 +398,7 @@ namespace S2A.DirectCompiler
                     throw new DirectCompileException("UNSUPPORTED_PROGRAM", stage.Stage + ": viewport arrays are not implemented");
                 if (opcode == 15 && count >= 4)
                 {
-                    int nameStart = i + 3;
-                    int chars = (count - 3) * 4;
-                    byte[] raw = new byte[chars];
-                    Buffer.BlockCopy(words, nameStart * 4, raw, 0, chars);
-                    int end = Array.IndexOf(raw, (byte)0);
-                    string name = System.Text.Encoding.UTF8.GetString(raw, 0, end < 0 ? chars : end);
-                    if (name == "main") entry = true;
+                    if (SpirvReflection.DecodeUtf8WordString(words, i + 3, count - 3) == "main") entry = true;
                 }
                 instructionEnd = i + count;
                 i += count;
@@ -410,27 +408,37 @@ namespace S2A.DirectCompiler
                 throw new DirectCompileException("SPIRV_INVALID", stage.Stage + ": trailing words after the instruction stream");
             if (!entry)
                 throw new DirectCompileException("SPIRV_INVALID", stage.Stage + ": no main entry point");
-            foreach (SharedDescriptor pair in SpirvReflection.Descriptors(words))
+            List<SharedDescriptor> descriptors = SpirvReflection.DescriptorsList(words);
+            var stageBindings = new Dictionary<(int Set, int Binding), DirectBinding>(allocator.Bindings.Count);
+            foreach (DirectBinding b in allocator.Bindings)
             {
+                if (b.Stage == stage.Stage || b.Stage == "program")
+                    stageBindings.TryAdd((b.Set, b.Binding), b);
+            }
+            var descriptorKeys = new HashSet<(int Set, int Binding)>(descriptors.Count);
+            foreach (SharedDescriptor pair in descriptors)
+            {
+                descriptorKeys.Add((pair.Set, pair.Binding));
                 if (pair.Set < 0 || pair.Set > 3)
                     throw new DirectCompileException("SPIRV_INVALID", stage.Stage + ": descriptor set " + pair.Set + " outside 0..3");
                 if (pair.Set == 0 && pair.Binding == 0) continue;   // support buffer
-                DirectBinding src = allocator.Bindings.FirstOrDefault(b => b.Set == pair.Set && b.Binding == pair.Binding &&
-                                                                          (b.Stage == stage.Stage || b.Stage == "program"));
-                if (src == null)
+                if (!stageBindings.TryGetValue((pair.Set, pair.Binding), out DirectBinding src))
                     throw new DirectCompileException("SPIRV_INVALID",
                         stage.Stage + ": SPIR-V descriptor " + pair.Set + ":" + pair.Binding + " has no allocator source");
                 // 只在“两边都明确”时比对描述符种类：UBO 是 Uniform(2)，纹理/图像是 UniformConstant(0)。
                 // 之前只比对 set/binding 是否存在，类型错要到设备上建管线才暴露（驱动只报一个符号名）。
                 SpirvReflection.CheckDescriptorKind(stage.Stage, pair, src.Kind, kindCheck);
             }
-            foreach (DirectBinding binding in allocator.Bindings.Where(b => b.Kind != "support" &&
-                                                                             (b.Stage == stage.Stage || b.Stage == "program")))
+            if (shader.Info != null)
             {
-                bool present = SpirvReflection.Descriptors(words).Any(d => d.Set == binding.Set && d.Binding == binding.Binding);
-                if (!present && shader.Info != null)
-                    throw new DirectCompileException("SPIRV_INVALID",
-                        stage.Stage + ": reflected binding " + binding.Set + ":" + binding.Binding + " is absent from SPIR-V");
+                foreach (DirectBinding binding in allocator.Bindings)
+                {
+                    if (binding.Kind == "support" || (binding.Stage != stage.Stage && binding.Stage != "program"))
+                        continue;
+                    if (!descriptorKeys.Contains((binding.Set, binding.Binding)))
+                        throw new DirectCompileException("SPIRV_INVALID",
+                            stage.Stage + ": reflected binding " + binding.Set + ":" + binding.Binding + " is absent from SPIR-V");
+                }
             }
         }
 
@@ -1238,15 +1246,34 @@ namespace S2A.DirectCompiler
             }
         }
 
-        public static IEnumerable<SharedDescriptor> Descriptors(uint[] words)
+        internal static string DecodeUtf8WordString(uint[] words, int wordStart, int wordCount)
         {
+            if (wordCount <= 0) return string.Empty;
+            if (BitConverter.IsLittleEndian)
+            {
+                ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(words.AsSpan(wordStart, wordCount));
+                int end = bytes.IndexOf((byte)0);
+                return Encoding.UTF8.GetString(end < 0 ? bytes : bytes.Slice(0, end));
+            }
+            int chars = wordCount * 4;
+            var raw = new byte[chars];
+            Buffer.BlockCopy(words, wordStart * 4, raw, 0, chars);
+            int nul = Array.IndexOf(raw, (byte)0);
+            return Encoding.UTF8.GetString(raw, 0, nul < 0 ? chars : nul);
+        }
+
+        public static IEnumerable<SharedDescriptor> Descriptors(uint[] words) => DescriptorsList(words);
+
+        internal static List<SharedDescriptor> DescriptorsList(uint[] words)
+        {
+            var result = new List<SharedDescriptor>();
             var decorations = new Dictionary<uint, (int set, int binding)>();
             var variables = new List<(uint id, int storage)>();
             var names = new Dictionary<uint, string>();
             for (int i = 5; i < words.Length;)
             {
                 int count = (int)(words[i] >> 16), opcode = (int)(words[i] & 0xFFFF);
-                if (count == 0 || i + count > words.Length) yield break;
+                if (count == 0 || i + count > words.Length) return result;
                 if (opcode == 71 && count >= 4)
                 {
                     uint target = words[i + 1];
@@ -1267,20 +1294,16 @@ namespace S2A.DirectCompiler
                 else if (opcode == 5 && count >= 3)
                 {
                     // OpName: target id + 字符串（驱动报错里的符号名就是它，例如 fp_c1）
-                    uint target = words[i + 1];
-                    int chars = (count - 2) * 4;
-                    var raw = new byte[chars];
-                    Buffer.BlockCopy(words, (i + 2) * 4, raw, 0, chars);
-                    int end = Array.IndexOf(raw, (byte)0);
-                    names[target] = System.Text.Encoding.UTF8.GetString(raw, 0, end < 0 ? chars : end);
+                    names[words[i + 1]] = DecodeUtf8WordString(words, i + 2, count - 2);
                 }
                 i += count;
             }
-            var seen = new HashSet<(int, int)>();
+            var seen = new HashSet<(int, int)>(variables.Count);
             foreach (var v in variables)
                 if (decorations.TryGetValue(v.id, out var entry) && seen.Add((entry.set, entry.binding)))
-                    yield return new SharedDescriptor(entry.set, entry.binding, v.storage,
-                                                      names.TryGetValue(v.id, out var nm) ? nm : null);
+                    result.Add(new SharedDescriptor(entry.set, entry.binding, v.storage,
+                                                    names.TryGetValue(v.id, out var nm) ? nm : null));
+            return result;
         }
     }
 
