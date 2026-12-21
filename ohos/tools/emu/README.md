@@ -32,7 +32,7 @@ bash ohos/tools/emu/lavapipe/build.sh    # once, ~40 min
 bash ohos/tools/emu/host-smoke.sh --hap ... --pack ... --key ... --title ...
 ```
 
-Needs an unsigned host build (`ohos/app` + engine, built outside this directory) and a
+Needs an unsigned host HAP (the HarmonyOS app shell + engine, built from the separately maintained shell repository) and a
 resource tar made with `pack/targets/ohos/cli.py package <key>`. The script adds lavapipe
 and OpenSSL, signs, installs, imports and waits for `首帧上屏` without taking screenshots.
 `--timeout` defaults to 900 seconds; `--keep` leaves an emulator it started running.
