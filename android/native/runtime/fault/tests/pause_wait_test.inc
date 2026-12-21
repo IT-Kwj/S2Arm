@@ -85,8 +85,22 @@ static void pw_wait_probe(pthread_cond_t *cv,const struct timespec *deadline) {
 static int pw_pthread_cond_wait(pthread_cond_t *cv,pthread_mutex_t *mu) {
     pw_wait_probe(cv,NULL); return pthread_cond_wait(cv,mu);
 }
+// 有限等待「暂停期间到期」：到期时点交给测试，不和调度器赛跑。pw_hold_expiry 置位时，目标自己 CV 上的 ETIMEDOUT
+//   先压住（不限时等一次）：等到的是暂停通知就当伪唤醒返回 0，让原循环去停驻；等到的是测试放行就照原样交出 ETIMEDOUT。
+//   原先到期全凭墙钟：从目标进等待到发出暂停之间被调度器停顿超过期限（50ms / 1s），目标已超时返回，「finite wait pauses」假红。
+static _Atomic int pw_hold_expiry;
+static int pw_held;   // 持 G 读写：目标正压着一次到期
 static int pw_pthread_cond_timedwait(pthread_cond_t *cv,pthread_mutex_t *mu,const struct timespec *d) {
-    pw_wait_probe(cv,d); return pthread_cond_timedwait(cv,mu,d);
+    pw_wait_probe(cv,d); int e=pthread_cond_timedwait(cv,mu,d);
+    thr_t *t=pthread_getspecific(g_keythr);
+    if (e==ETIMEDOUT && mu==&G && atomic_load(&pw_hold_expiry) && pw_operation && t==pw_operation_thread && cv==&t->cv) {
+        pw_held=1; pthread_cond_wait(cv,mu); pw_held=0;
+        if (atomic_load(&pw_hold_expiry)) e=0;
+    }
+    return e;
+}
+static void pw_release_expiry(pthread_cond_t *cv) {
+    glock(); atomic_store(&pw_hold_expiry,0); if (pw_held) pthread_cond_broadcast(cv); pthread_mutex_unlock(&G);
 }
 struct pw_job { int cv, mask_signal, operations; int64_t ns; thr_t *thread; _Atomic int ready, completed, timed_calls; struct timespec deadlines[2]; };
 static void *pw_worker(void *arg) {
@@ -198,9 +212,11 @@ static int pause_wait_suite(void) {
     }
     for (int cv=0;cv<2;++cv) for (int expires=0;expires<2;++expires) {
         struct pw_job finite; pthread_t pt;
+        atomic_store(&pw_hold_expiry,1);   // 两种期限都压住到期：1 秒那条同样会被超过 1 秒的停顿抢先超时
         uint32_t h=pw_start(&finite,&pt,cv,expires?50000000:1000000000);
         if (!h) return 1;pw_notify_cv=&finite.thread->cv;
         uint32_t result=pw_activity(h,1); pw_check(!result,"finite wait pauses");
+        if (expires) pw_release_expiry(&finite.thread->cv);
         if (!result) {
             if (expires) usleep(80000);
             pw_check(!atomic_load(&pw_done),"finite wait cannot return while paused");
@@ -208,6 +224,7 @@ static int pause_wait_suite(void) {
             if (!expires) pw_produce(cv,0,h);
         } else if (!expires) pw_produce(cv,0,h);
         pw_join(pt,h,expires?R_TIMEOUT:0);
+        if (!expires) pw_release_expiry(&finite.thread->cv);   // 不到期那条由生产者唤醒，压住到期直到它退出
         // 「暂停不重启有限 deadline」按事件判：每次真实 timedwait 的绝对 deadline 都要等于首次（pw_wait_probe），不再量墙钟
     }
     // CloseHandle 不释放仍存活且有 pin 的目标；旧 handle 不可继续控制它。

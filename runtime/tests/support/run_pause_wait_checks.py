@@ -13,9 +13,12 @@ if ROOT==a.out.resolve() or ROOT in a.out.resolve().parents:p.error('output must
 out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
 env=dict(os.environ,TMPDIR=str(out),TMP=str(out),TEMP=str(out),PYTHONDONTWRITEBYTECODE='1',ASAN_OPTIONS='detect_leaks=0',CLANG_MODULE_CACHE_PATH=str(out/'clang'))
 rows=[];lock=threading.Lock()
-def run(name,cmd,env):
- # 不设单条墙钟超时：编译与运行都按完成事件判，负载高时编译能超 40 秒（11-21 门禁负载 70/18 核假红）；挂死交门禁分组超时兜底
- c=subprocess.run(list(map(str,cmd)),env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+def run(name,cmd,env,red_after=None):
+ # 不设单条墙钟超时：编译与运行都按完成事件判，负载高时编译能超 40 秒（11-21 门禁负载 70/18 核假红）；挂死交门禁分组超时兜底。
+ # 例外 red_after：只给「必须红」的故意改坏版本。改坏后目标可能忙等、永不返回，卡住与红同样证明被抓到，到点杀掉按如期红记
+ #   （返回码记 124）；只会让负对照更早判红，不会把真回归判绿
+ try:c=subprocess.run(list(map(str,cmd)),env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=red_after)
+ except subprocess.TimeoutExpired as e:c=subprocess.CompletedProcess(e.cmd,124,(e.stdout or b'')+b'\n[red_after] mutant did not finish; counted as caught\n')
  (out/(name+'.log')).write_bytes(c.stdout)
  with lock:
   rows.append(dict(name=name,command=list(map(str,cmd)),exit=c.returncode));print(name,c.returncode,flush=True)
@@ -51,9 +54,9 @@ assert run('asan-deadline-scope',[exe,'scope'],candidate).returncode==0
 def retry_deadline_changed():
  # 同一真实等待重试改 1ns 必须失败，不能靠仅时长。
  retry=('android/native/runtime/fault/tests/pause_wait_test.inc',
-        '    pw_wait_probe(cv,d); return pthread_cond_timedwait(cv,mu,d);',
+        '    pw_wait_probe(cv,d); int e=pthread_cond_timedwait(cv,mu,d);',
         '    struct timespec changed; if(pw_operation && pw_has_deadline && cv==&pw_operation_thread->cv) { changed=*d;changed.tv_nsec+=1; if(changed.tv_nsec==1000000000){++changed.tv_sec;changed.tv_nsec=0;}d=&changed;}\n'
-        '    pw_wait_probe(cv,d); return pthread_cond_timedwait(cv,mu,d);')
+        '    pw_wait_probe(cv,d); int e=pthread_cond_timedwait(cv,mu,d);')
  exe,_=build('retry-deadline-changed',retry)
  c=run('retry-deadline-changed',[exe,'scope'],candidate)
  assert c.returncode==1 and c.stdout.count(b'FAIL pause-wait original absolute deadline is unchanged')>=4
@@ -88,7 +91,8 @@ mutations={
  'no-barrier':('runtime/src/thread.c','    android_vm_barrier_poll(thread, condition!=&g_pause_cv && android_wait_pause_on()\n                           ? android_wait_pause_poll : NULL);\n    glock();','    /* 故意删除返回 barrier */\n    glock();'),
  'no-wake':('runtime/src/thread.c','if (!already && android_wait_pause_on() && t->vm_wait_safe) pthread_cond_signal(&t->cv);','if (!already && android_wait_pause_on() && t->vm_wait_safe) (void)0;')}
 def mutant(name):
- exe,_=build(name,mutations[name]);c=run(name,[exe],candidate)
+ exe,_=build(name,mutations[name]);c=run(name,[exe],candidate,red_after=300)
+ if c.returncode==124:return
  expected={'no-boundary':'infinite native wait acknowledges','no-barrier':'resumed waiter cannot escape VM epoch','lost-result':'original wait Result preserved','no-wake':'pause sends actual condition notification'}[name]
  assert c.returncode==1 and expected in c.stdout.decode()
 def no_pins():
