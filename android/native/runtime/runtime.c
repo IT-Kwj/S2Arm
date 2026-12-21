@@ -18,9 +18,13 @@
 #include "guest_signal.h"
 #include "s2a_native.h"
 #include "s2a_session.h"
+#include "loader.h"         // s2a_loader_source（图形选择前的只读探针）
 #include "s2a_gfx_mode.h"   // 冻结的图形模式（direct_session.c）：与选择器提交的 NVN 直连表对账
 #include "direct/provider_vk.h"   // 弱符号：没有 provider 的构建里为 NULL
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -98,6 +102,43 @@ static int failed(int error, int services_error, const char *why) {
     g_host->stop->request_stop(g_host->host, S2A_HOST_STOP_ERROR, why);
     return error;
 }
+// 按目录起局（鸿蒙宿主只给 module_dir、不给 module_source）时图形选择前的只读探针：同 bridge.cpp 的 read_at / size 一个口径，
+//   文件 = <module_dir>/<名>（guest_gl.c 读 <模块>.patched.bin），pread 读一段、stat 取长；不用于装载、不读整份。
+//   没有它，OpenGL 款在目录起局的宿主上判不出来，照选直连、跳过 GL 驱动模块，86 个 egl* / gl* 导入无人定义，起局即崩（#3323）。
+static int dir_probe_path(void *context, const char *filename, char *path, size_t n) {
+    const char *dir = context;
+    if (!dir || !filename || !filename[0] || strchr(filename, '/')) return EINVAL;
+    int w = snprintf(path, n, "%s/%s", dir, filename);
+    return w < 0 || (size_t)w >= n ? ENAMETOOLONG : 0;
+}
+static int dir_probe_read_at(void *context, const char *filename, uint64_t offset, void *out, size_t len) {
+    char path[1200];
+    int rc = dir_probe_path(context, filename, path, sizeof path);
+    if (rc) return rc;
+    if (!out || offset > (uint64_t)INT64_MAX) return EINVAL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno ? errno : EIO;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t k = pread(fd, (char *)out + got, len - got, (off_t)(offset + got));
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) { close(fd); return EIO; }
+        got += (size_t)k;
+    }
+    close(fd);
+    return 0;
+}
+static int dir_probe_size(void *context, const char *filename, uint64_t *out) {
+    char path[1200]; struct stat st;
+    int rc = dir_probe_path(context, filename, path, sizeof path);
+    if (rc) return rc;
+    if (!out) return EINVAL;
+    if (stat(path, &st)) return errno ? errno : EIO;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) return EIO;
+    *out = (uint64_t)st.st_size;
+    return 0;
+}
+
 static int valid(const struct s2a_android_runtime_request *r, int allow_v2) {
     if (!r || r->services.size < sizeof r->services ||
         (r->services.version != S2A_ANDROID_SERVICES_ABI &&
@@ -234,8 +275,11 @@ static int run_common(const struct s2a_android_runtime_request *r,
         if (vk_derived)
             fprintf(stderr, "[s2a] graphics selection: 包里没有 direct-vulkan.txt（旧包），按模块符号表认出 Vulkan 款，改走 Vulkan 直连（%s）\n", vk_why);
         int vk_guest = vk_pack || vk_derived;
-        int gl_guest = !vk_guest && r->module_source && s2a_loader_source_guest_gl
-            && s2a_loader_source_guest_gl(r->module_source, r->module_names, (int)r->module_count, gl_why, sizeof gl_why);
+        // 判 OpenGL 的读面：读面起局用宿主给的 module_source；按目录起局（鸿蒙）用模块目录的只读探针，两种宿主同一判法
+        struct s2a_loader_source dir_probe = { .context = (void *)r->module_dir, .read_at = dir_probe_read_at, .size = dir_probe_size };
+        const struct s2a_loader_source *gl_probe = r->module_source ? r->module_source : r->module_dir ? &dir_probe : NULL;
+        int gl_guest = !vk_guest && gl_probe && s2a_loader_source_guest_gl
+            && s2a_loader_source_guest_gl(gl_probe, r->module_names, (int)r->module_count, gl_why, sizeof gl_why);
         if (gl_guest) fprintf(stderr, "[s2a] graphics selection: OpenGL guest auto-switch to generic GPU (%s)\n", gl_why[0] ? gl_why : "detected");
         int32_t selected = vk_guest
             ? s2a_direct_select_generic(r->services.session_id, vk_pack ? "Vulkan guest (direct-vulkan.txt): NVN direct not frozen"

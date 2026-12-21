@@ -29,7 +29,8 @@ cases = ["invalid", "long-path", "window", "selfcheck", "signals", "writers-init
          "v2-invalid", "v2-generic", "v2-direct", "v2-direct-manual", "v2-leftover",
          "v2-frontend-missing", "v2-manual-direct-no-descriptor", "v2-bad-descriptor", "v2-manual-bad-descriptor",
          "v2-title-mismatch", "v2-manual-title-mismatch", "v2-closure-stale", "v2-closure-same", "v2-program",
-         "v2-source-gl", "v2-source-gl-direct", "v2-source-vk-old", "v2-source-vk-old-direct"]
+         "v2-source-gl", "v2-source-gl-direct", "v2-source-vk-old", "v2-source-vk-old-direct",
+         "v2-dir-gl"]
 results = []
 for case in cases:
     r = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=10)
