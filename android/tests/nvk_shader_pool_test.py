@@ -573,7 +573,7 @@ void main() {{
         return rc
 
     live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread', '--peek-live',
-                  '--cs-libpack', '--lp-gate', '--lp-numeric')
+                  '--cs-libpack', '--lp-gate', '--lp-numeric', '--lp-ubo-peek')
     if len(sys.argv) == 2 and sys.argv[1] in live_modes:
         result = run(sys.argv[1][2:], original, args=(sys.argv[1],))
         sys.stdout.write(result.stdout)
@@ -670,12 +670,14 @@ void main() {{
              'replay of B hits the published program without compiling'),
             ('bg-reject-published', '        if (status == LIVE_REJECTED && mode != WR_FG) {', '        if (0) {',
              'background reject raises no compile_failed red'),
+            ('ubo-peek-no-seed', '    ubo_need_seed(st, stage_key_of(S, (unsigned)st));', '    if (S == &rp_S) ubo_need_seed(st, stage_key_of(S, (unsigned)st));',
+             'ubo peek fetch admits the library program with seeded UBO facts', '--lp-ubo-peek'),
         ]
-        for name, old, new, expected in mutants:
+        for name, old, new, expected, *more in mutants:
             assert text.count(old) == 1, (name, 'mutation anchor')
             mutant = out / ('peek-mutant-' + name + '.c')
             mutant.write_text(text.replace(old, new))
-            result = run('peek-mutant-' + name, mutant, args=('--peek-live',))
+            result = run('peek-mutant-' + name, mutant, args=(more[0] if more else '--peek-live',))
             assert result.returncode == 1 and expected in result.stderr, (name, f'returncode={result.returncode}', result.stdout, result.stderr[-2000:])
             print(f'{name}: expected assertion failure: {expected}', flush=True)
         print(f'PASS: {len(mutants)} peek live negative controls')
