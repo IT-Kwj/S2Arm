@@ -87,6 +87,11 @@ s2a_gate_step "$out/capacity-policy-test"
 #   glad 字串 / 冲突 / NvMM 例外 / Vulkan / 截短 / 跨扫描块边界），不读真实游戏文件。
 s2a_gate_step "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I "$repo_dir/runtime/src" "$android_dir/tests/guest_gl_test.c" "$repo_dir/runtime/src/guest_gl.c" -o "$out/guest-gl-test"
 s2a_gate_step "$out/guest-gl-test" "$android_dir/tests/vk_guest_cases.tsv"
+# GLES 直通层装载入口（graphics/nvn/gfx/gles，安卓 / 鸿蒙共用；名字规则与空实现与苹果共用 gl_names.c）：假宿主 20 项，不要 GPU。
+#   EGL 层 / 差异层是弱引用，单测里不链 = 「没链」分支（ELF 弱未定义为 0；macOS 链接器要放行，参数按 gles_entry.c 的「弱链接[glestest]」登记取）
+gles_undef=(); [ "$(uname)" = Darwin ] && read -r -a gles_undef <<< "$(python3 "$repo_dir/tools/weak_link_decl.py" flags glestest)"   # 放行参数只从源码登记取（tools/weak_link_decl.py）
+s2a_gate_step "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror "$repo_dir/graphics/nvn/gfx/gles/tests/t_gles_entry.c" "$repo_dir/graphics/nvn/gfx/gles/gles_entry.c" "$repo_dir/graphics/nvn/gfx/gl/gl_names.c" -lpthread "${gles_undef[@]}" -o "$out/gles-entry-test"
+s2a_gate_step "$out/gles-entry-test"
 s2a_gate_step bash "$android_dir/tests/cf_dictionary_test.sh"
 # 模拟机型档（tests/vk/sim_tiers.sh）每次运行的独立检出：两份并行互不覆盖产物（不要 Vulkan）
 s2a_gate_step bash "$android_dir/tests/vk/sim_tree_test.sh"

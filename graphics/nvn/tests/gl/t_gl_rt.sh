@@ -17,7 +17,7 @@ cp -R "$T/lib/gl" "$T/gd_lib/shaders/direct/gl"; cp "$T/lib/gl/gl_shaders.tsv" "
 make -s -C "$NV" glx-mac > "$T/glx.log" 2>&1 || { echo "✗ t_gl_rt：libglx 编不出"; tail -5 "$T/glx.log"; exit 1; }
 make -s -C "$R/graphics/dsx" "$R/build/dsx/mac/libspvc.a" > "$T/spvc.log" 2>&1 || { echo "✗ t_gl_rt：SPIRV-Cross 库编不出"; tail -5 "$T/spvc.log"; exit 1; }
 CF=(-std=gnu11 -fobjc-arc -O1 -g -Wall -Wno-unused-function -I"$NV/gfx/nvn/include" -I"$NV/host" -I"$R/runtime/include")
-for f in "$NV"/gfx/gl/*.m; do clang "${CF[@]}" -c "$f" -o "$T/o/$(basename "$f" .m).o" || { echo "✗ t_gl_rt：编译失败（${f}）"; exit 1; }; done
+for f in "$NV"/gfx/gl/*.m "$NV"/gfx/gl/gl_names.c; do clang "${CF[@]}" -c "$f" -o "$T/o/$(basename "${f%.*}").o" || { echo "✗ t_gl_rt：编译失败（${f}）"; exit 1; }; done
 ar rcs "$T/libgl.a" "$T"/o/*.o
 clang "${CF[@]}" -o "$T/t_gl_rt" "$H/t_gl_rt.m" "$T/libgl.a" "$R/build/nvn/mac/libglx.a" "$R/build/dsx/mac/libspvc.a" "$NV/gfx/nvn/nvn_fps.c" "$NV/nvn_helper.m" "$NV/gfx/tex/nvn_bcdec.c" \
   $(python3 "$R/tools/weak_link_decl.py" flags nvntest) -lc++ -framework Metal -framework Foundation || { echo "✗ t_gl_rt：链接失败"; exit 1; }
