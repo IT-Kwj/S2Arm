@@ -41,7 +41,7 @@ class Selection(unittest.TestCase):
         for imports in [["nvnBootstrapLoader"], ["vkCreateInstance", "nvnBootstrapLoader"], ["vkCreateInstance", "eglInitialize"]]:
             with self.subTest(imports=imports):
                 fixture = self.fixture(); fixture["main"] = rows(imports)
-                with self.assertRaisesRegex(ValueError, "requires Vulkan"):
+                with self.assertRaisesRegex(ValueError, "requires (a )?Vulkan"):
                     self.run_fixture(fixture)
 
     def test_driver_cpu_dependency_not_silently_dropped(self):
@@ -114,6 +114,54 @@ class Selection(unittest.TestCase):
                 late.unlink()
                 late.mkdir()
                 self.assertEqual(tables(), base)
+
+
+CASES = Path(__file__).with_name("vk_guest_cases.tsv")
+
+
+def shared_cases():
+    """android/tests/vk_guest_cases.tsv：运行时兜底（guest_gl_test.c）跑同一份。→ [(编号, 期望, 有名字串, {模块: (导入, 导出)})]"""
+    out = []
+    for line in CASES.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        case, expect, has_name, spec = line.split("\t")
+        modules = {m: ((), ()) for m in ("main", "subsdk0", "subsdk1", "sdk")}
+        for part in spec.split(";"):
+            name, rest = part.split("=")
+            imports, exports = rest.split("/")
+            modules[name] = (tuple(filter(None, imports.split(","))), tuple(filter(None, exports.split(","))))
+        out.append((case, expect, has_name == "1", modules))
+    return out
+
+
+class SharedCases(unittest.TestCase):
+    def run_case(self, has_name, modules):
+        images = {}
+        for name, (imports, exports) in modules.items():   # 每个模块一份不同的映像字节，main 按用例带不带名字串
+            image = name.encode() + (b"\0vkGetInstanceProcAddr\0" if name == "main" and has_name else b"")
+            images[image] = rows(imports, exports)
+        by_name = {image.split(b"\0")[0].decode(): image for image in images}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in modules:
+                (root / name).touch()
+            with patch.object(nso_syms, "load", side_effect=lambda p: by_name[Path(p).name]), \
+                 patch.object(nso_syms, "dynsyms", side_effect=lambda image: images[image]):
+                return replaced_modules(root)
+
+    def test_cases_file_shared_with_runtime(self):
+        cases = shared_cases()
+        self.assertGreaterEqual(len(cases), 15)
+        for case, expect, has_name, modules in cases:
+            with self.subTest(case=case):
+                if expect == "-":
+                    with self.assertRaises(ValueError):
+                        self.run_case(has_name, modules)
+                else:
+                    mask = int(expect, 16)
+                    self.assertEqual(sorted(self.run_case(has_name, modules)),
+                                     [f"subsdk{i}" for i in range(10) if mask >> i & 1])
 
 
 if __name__ == "__main__":

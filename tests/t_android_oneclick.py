@@ -377,7 +377,7 @@ class AndroidDeliveryTest(unittest.TestCase):
     def test_direct_vulkan_candidate_follows_vulkan_modules(self):
         self.assertEqual(self.vulkan_probe(None), (False, ''))   # 没有 exefs：不判
         self.assertEqual(self.vulkan_probe({'main': (['nvnBootstrapLoader'],)}),
-                         (False, 'ValueError: direct Vulkan requires Vulkan main imports without NVN/EGL'))
+                         (False, 'ValueError: direct Vulkan requires a Vulkan guest (gfx_api: static vk* imports or LookupSymbol by name)'))
         vulkan = {'main': (['vkCreateInstance'],),
                   'subsdk0': (['vk_icdGetInstanceProcAddr'], ['vkGetInstanceProcAddr']),
                   'subsdk1': ((), ['vk_icdGetInstanceProcAddr'])}
@@ -430,7 +430,7 @@ class AndroidDeliveryTest(unittest.TestCase):
         self.assertTrue(any('不挂 NVN 直连描述符' in line for line in printed))
 
     def test_nvn_game_pack_attaches_descriptor_to_the_same_pack(self):
-        calls, _ = self.pack_calls_until_describe((False, 'ValueError: direct Vulkan requires Vulkan main imports without NVN/EGL'))
+        calls, _ = self.pack_calls_until_describe((False, 'ValueError: direct Vulkan requires a Vulkan guest (gfx_api: static vk* imports or LookupSymbol by name)'))
         # 一遍出包（12-05）：第二次调用只往同一份包上挂描述符，不再出包、不带出包参数
         self.assertEqual(len(calls), 2)
         self.assertEqual((calls[1][2], '--attach-graphics' in calls[1], '--direct-vulkan' in calls[1]), (calls[0][2], True, False))
@@ -439,7 +439,7 @@ class AndroidDeliveryTest(unittest.TestCase):
         calls, printed = self.pack_calls_until_describe((False, 'ValueError: driver supplies non-Vulkan imports: drv_helper'))
         self.assertTrue(all('--direct-vulkan' not in cmd for cmd in calls))
         self.assertTrue(any(line.startswith('🟡') and 'drv_helper' in line for line in printed))
-        calls, printed = self.pack_calls_until_describe((False, 'ValueError: direct Vulkan requires Vulkan main imports without NVN/EGL'))
+        calls, printed = self.pack_calls_until_describe((False, 'ValueError: direct Vulkan requires a Vulkan guest (gfx_api: static vk* imports or LookupSymbol by name)'))
         self.assertTrue(all('--direct-vulkan' not in cmd for cmd in calls))
         self.assertFalse(any('direct-vulkan' in line for line in printed))   # 普通 NVN 款不刷屏
 

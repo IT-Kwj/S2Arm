@@ -9,17 +9,32 @@ def replaced_modules(exefs):
     sys.path.insert(0, str(ROOT / "graphics/nvn/tools"))
     try:
         from nso_syms import load, dynsyms
+        import gfx_api
     finally:
         sys.path.pop(0)
     symbols = {}
+    main_image = b""
     for path in sorted(Path(exefs).iterdir()):
         if path.name not in {"main", "sdk", *(f"subsdk{i}" for i in range(10))} or not path.is_file():
             continue
-        rows = dynsyms(load(str(path)))
+        image = load(str(path))
+        if path.name == "main":
+            main_image = image
+        rows = dynsyms(image)
         symbols[path.name] = ({name for name, defined, _ in rows if not defined},
                               {name for name, defined, bind in rows if defined and bind in (1, 2)})
     main = symbols.get("main", (set(), set()))[0]
-    if not any(n.startswith("vk") for n in main) or any(n.startswith(("nvn", "egl")) for n in main):
+    # Whether this is a Vulkan guest is gfx_api's rule (the same one that routes packaging), not a
+    # second copy: static vk* imports, or the by-name form (nn::ro::LookupSymbol("vkGetInstanceProcAddr")
+    # with no vk* imports). runtime/src/guest_gl.c mirrors it for packages without
+    # this descriptor; tests/vk_guest_cases.json drives both sides' tests.
+    lookup = gfx_api.vk_lookup(main, gfx_api.VK_NAME in main_image,
+                               lambda: ((n, e) for n, (_, e) in sorted(symbols.items()) if n != "main"))
+    why = gfx_api.vulkan_why(gfx_api.vk_imports(main), "nvnBootstrapLoader" in main, lookup)
+    if not why:
+        raise ValueError("direct Vulkan requires a Vulkan guest (gfx_api: static vk* imports or LookupSymbol by name)")
+    # Skipping the driver modules only works when main has no other graphics front end.
+    if any(n.startswith(("nvn", "egl")) for n in main):
         raise ValueError("direct Vulkan requires Vulkan main imports without NVN/EGL")
     replaced = [name for name, (imports, exports) in symbols.items() if name.startswith("subsdk") and
                 ("vkGetInstanceProcAddr" in exports or "vk_icdGetInstanceProcAddr" in exports)]
