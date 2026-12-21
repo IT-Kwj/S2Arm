@@ -739,6 +739,115 @@ static void test_multi_pool_arrays(void) {
 }
 
 
+// libpack-pool.comp（glslangValidator -V --target-env vulkan1.1 + spirv-opt -O）：
+// 计算着色器整池贴图 + 采样器数组（cp_t2d / cp_s_cb0_40000000），绑定 5 存储缓冲、11 贴图池、17 采样器池。
+static const uint32_t libpack_pool_comp_spv[] = {
+    0x07230203u, 0x00010300u, 0x00070000u, 0x0000003au, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0005000fu, 0x00000005u, 0x00000002u, 0x6e69616du, 0x00000000u, 0x00060010u, 0x00000002u, 0x00000011u,
+    0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000002u,
+    0x6e69616du, 0x00000000u, 0x00030005u, 0x00000003u, 0x00000050u, 0x00040006u, 0x00000003u, 0x00000000u,
+    0x00000068u, 0x00030005u, 0x00000004u, 0x00006370u, 0x00030005u, 0x00000005u, 0x0074754fu, 0x00040006u,
+    0x00000005u, 0x00000000u, 0x00000076u, 0x00030005u, 0x00000006u, 0x0000006fu, 0x00070005u, 0x00000007u,
+    0x745f7063u, 0x635f6432u, 0x345f3062u, 0x30303030u, 0x00303030u, 0x00070005u, 0x00000008u, 0x735f7063u,
+    0x3062635fu, 0x3030345fu, 0x30303030u, 0x00000030u, 0x00030047u, 0x00000003u, 0x00000002u, 0x00050048u,
+    0x00000003u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x00000009u, 0x00000006u, 0x00000010u,
+    0x00030047u, 0x00000005u, 0x00000002u, 0x00050048u, 0x00000005u, 0x00000000u, 0x00000023u, 0x00000000u,
+    0x00040047u, 0x00000006u, 0x00000021u, 0x00000005u, 0x00040047u, 0x00000006u, 0x00000022u, 0x00000000u,
+    0x00040047u, 0x00000007u, 0x00000021u, 0x0000000bu, 0x00040047u, 0x00000007u, 0x00000022u, 0x00000000u,
+    0x00040047u, 0x00000008u, 0x00000021u, 0x00000011u, 0x00040047u, 0x00000008u, 0x00000022u, 0x00000000u,
+    0x00040047u, 0x0000000au, 0x0000000bu, 0x00000019u, 0x00020013u, 0x0000000bu, 0x00030021u, 0x0000000cu,
+    0x0000000bu, 0x00040015u, 0x0000000du, 0x00000020u, 0x00000000u, 0x0003001eu, 0x00000003u, 0x0000000du,
+    0x00040020u, 0x0000000eu, 0x00000009u, 0x00000003u, 0x0004003bu, 0x0000000eu, 0x00000004u, 0x00000009u,
+    0x00040015u, 0x0000000fu, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000fu, 0x00000010u, 0x00000000u,
+    0x00040020u, 0x00000011u, 0x00000009u, 0x0000000du, 0x0004002bu, 0x0000000du, 0x00000012u, 0x000fffffu,
+    0x0004002bu, 0x0000000fu, 0x00000013u, 0x00000014u, 0x0004002bu, 0x0000000du, 0x00000014u, 0x00000fffu,
+    0x00030016u, 0x00000015u, 0x00000020u, 0x00040017u, 0x00000016u, 0x00000015u, 0x00000004u, 0x0003001du,
+    0x00000009u, 0x00000016u, 0x0003001eu, 0x00000005u, 0x00000009u, 0x00040020u, 0x00000017u, 0x0000000cu,
+    0x00000005u, 0x0004003bu, 0x00000017u, 0x00000006u, 0x0000000cu, 0x00090019u, 0x00000018u, 0x00000015u,
+    0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x0004002bu, 0x0000000du,
+    0x00000019u, 0x00100000u, 0x0004001cu, 0x0000001au, 0x00000018u, 0x00000019u, 0x00040020u, 0x0000001bu,
+    0x00000000u, 0x0000001au, 0x0004003bu, 0x0000001bu, 0x00000007u, 0x00000000u, 0x00040020u, 0x0000001cu,
+    0x00000000u, 0x00000018u, 0x0002001au, 0x0000001du, 0x0004002bu, 0x0000000du, 0x0000001eu, 0x00001000u,
+    0x0004001cu, 0x0000001fu, 0x0000001du, 0x0000001eu, 0x00040020u, 0x00000020u, 0x00000000u, 0x0000001fu,
+    0x0004003bu, 0x00000020u, 0x00000008u, 0x00000000u, 0x00040020u, 0x00000021u, 0x00000000u, 0x0000001du,
+    0x0003001bu, 0x00000022u, 0x00000018u, 0x00040017u, 0x00000023u, 0x00000015u, 0x00000002u, 0x0004002bu,
+    0x00000015u, 0x00000024u, 0x3f000000u, 0x0005002cu, 0x00000023u, 0x00000025u, 0x00000024u, 0x00000024u,
+    0x0004002bu, 0x00000015u, 0x00000026u, 0x00000000u, 0x00040020u, 0x00000027u, 0x0000000cu, 0x00000016u,
+    0x00040017u, 0x00000028u, 0x0000000du, 0x00000003u, 0x0004002bu, 0x0000000du, 0x00000029u, 0x00000001u,
+    0x0006002cu, 0x00000028u, 0x0000000au, 0x00000029u, 0x00000029u, 0x00000029u, 0x00050036u, 0x0000000bu,
+    0x00000002u, 0x00000000u, 0x0000000cu, 0x000200f8u, 0x0000002au, 0x00050041u, 0x00000011u, 0x0000002bu,
+    0x00000004u, 0x00000010u, 0x0004003du, 0x0000000du, 0x0000002cu, 0x0000002bu, 0x000500c7u, 0x0000000du,
+    0x0000002du, 0x0000002cu, 0x00000012u, 0x000500c2u, 0x0000000du, 0x0000002eu, 0x0000002cu, 0x00000013u,
+    0x0007000cu, 0x0000000du, 0x0000002fu, 0x00000001u, 0x00000026u, 0x0000002du, 0x00000012u, 0x0004007cu,
+    0x0000000fu, 0x00000030u, 0x0000002fu, 0x00050041u, 0x0000001cu, 0x00000031u, 0x00000007u, 0x00000030u,
+    0x0004003du, 0x00000018u, 0x00000032u, 0x00000031u, 0x0007000cu, 0x0000000du, 0x00000033u, 0x00000001u,
+    0x00000026u, 0x0000002eu, 0x00000014u, 0x0004007cu, 0x0000000fu, 0x00000034u, 0x00000033u, 0x00050041u,
+    0x00000021u, 0x00000035u, 0x00000008u, 0x00000034u, 0x0004003du, 0x0000001du, 0x00000036u, 0x00000035u,
+    0x00050056u, 0x00000022u, 0x00000037u, 0x00000032u, 0x00000036u, 0x00070058u, 0x00000016u, 0x00000038u,
+    0x00000037u, 0x00000025u, 0x00000002u, 0x00000026u, 0x00060041u, 0x00000027u, 0x00000039u, 0x00000006u,
+    0x00000010u, 0x00000010u, 0x0003003eu, 0x00000039u, 0x00000038u, 0x000100fdu, 0x00010038u,
+};
+
+// 计算阶段整池数组：lp_pool_half 原先只认图形阶段，计算取库也把池长传 0，预编计算程序凡带整池数组整份拒收起。
+static void test_compute_pool_arrays(const char *tmpl) {
+    char saved_dir[sizeof g_dir]; memcpy(saved_dir, g_dir, sizeof g_dir);
+    const char *json =
+        "{\"key\":\"a1a2a3a4a5a6a7a8_b\",\"stage\":\"cs\",\"dm_ctl\":\"a1a2a3a4a5a6a7a8\",\"bindings\":["
+        "{\"msl_name\":\"cp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":0,\"rw\":true,\"arg_id\":0},"
+        "{\"msl_name\":\"cp_t2d_cb0_40000000\",\"kind\":\"tex\",\"arg_id\":1},"
+        "{\"msl_name\":\"cp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":2}]}";
+    const uint8_t key[8] = { 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8 };
+    snprintf(g_dir, sizeof g_dir, "%s/cpool", tmpl);
+    CHECK(mkdir(g_dir, 0700) == 0, "create compute pool pack directory");
+    size_t sizes[2] = { strlen(json), sizeof libpack_pool_comp_spv };
+    const uint8_t *payloads[2] = { (const uint8_t *)json, (const uint8_t *)libpack_pool_comp_spv };
+    struct trec records[2] = {
+        { .key = 0xa1a2a3a4a5a6a7a8, .kind = 1, .len = (uint32_t)sizes[0] },
+        { .key = 0xa1a2a3a4a5a6a7a8, .kind = 52, .len = (uint32_t)sizes[1] },
+    };
+    CHECK(mk_pack(records, 2, payloads, sizes, 1) == 0, "compute pool pack written");
+    struct s2a_libpack *pl = NULL;
+    CHECK(s2a_libpack_open(&pl, g_dir) == 1 && pl, "open compute pool pack");
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile),
+                                   .texture_array_length = 37, .sampler_array_length = 9 };
+    uint8_t *j = NULL; size_t jl = 0; char why[192] = ""; int reason = -1;
+    int rc = pl ? s2a_libpack_compute_v1(pl, key, 1, "h", "c", 32768, &gfx, &j, &jl, why, sizeof why, &reason) : -1;
+    if (rc) printf("compute pool array: rc=%d %s\n", rc, why);
+    CHECK(rc == 0 && j && has(j, "\"binding\":11,\"count\":37,\"pool\":\"texture\"")
+          && has(j, "\"binding\":17,\"count\":9,\"pool\":\"sampler\"") && reason == S2A_LIBPACK_WHY_NONE,
+          "计算整池数组按实际池长合成 v2 程序");
+    if (j && rc == 0) {
+        static struct nvn_vk_compute_program cp; char pw[192] = "";
+        int prc = nvn_vk_program_parse_compute(j, jl, &cp, pw, sizeof pw);
+        if (prc) printf("compute pool parse: %s\n", pw);
+        CHECK(prc == 0, "计算整池数组过 nvn_vk_program_parse_compute");
+        if (!prc) {
+            int spawned = 0, tplay = 0, samp = 0;
+            for (int i = 0; i < cp.binding_count; i++) {
+                const struct fd_binding *b = &cp.bindings[i];
+                spawned += b->binding == 5 && b->kind == 1;
+                tplay += b->binding == 11 && b->kind == 2 && b->pool == 1 && b->count == 37 && b->stage_idx == 5;
+                samp += b->binding == 17 && b->kind == 2 && b->pool == 2 && b->count == 9 && b->stage_idx == 5;
+            }
+            CHECK(spawned == 1 && tplay == 1 && samp == 1, "存储缓冲 + 贴图池 37 + 采样器池 9（阶段 cs）");
+        }
+        nvn_vk_program_free_compute(&cp);
+    }
+    free(j); j = NULL;
+    // 负控：计算池长为 0（取库调用方没接到池容量）→ 拒，不按空池假装命中
+    struct s2a_libpack_gfx nopool = gfx;
+    nopool.texture_array_length = 0;
+    rc = pl ? s2a_libpack_compute_v1(pl, key, 1, "h", "c", 32768, &nopool, &j, &jl, why, sizeof why, &reason) : -1;
+    CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(why, "invalid pool length"),
+          "计算池长未知（0）→ REJECT");
+    free(j); s2a_libpack_close(pl);
+    char path[400]; snprintf(path, sizeof path, "%s/lib.idx", g_dir); unlink(path);
+    snprintf(path, sizeof path, "%s/lib.000.pak", g_dir); unlink(path); rmdir(g_dir);
+    memcpy(g_dir, saved_dir, sizeof g_dir);
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
     char tmpl[TMPL_CAP];
@@ -1864,6 +1973,7 @@ int main(void) {
         test_pool_arrays();
     test_cube_pool_arrays();
     test_multi_pool_arrays();
+    test_compute_pool_arrays(tmpl);
         static const char *PS_C0_FMT =
             "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
             "{\"msl_name\":\"fp_c%u\",\"kind\":\"drvcb\",\"bank\":%u,\"arg_id\":%u}]}";

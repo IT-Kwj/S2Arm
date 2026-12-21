@@ -15,11 +15,12 @@ struct lp_tex_pool {
     uint8_t dim, ms, arrayed, depth;
 };
 
-// Dsh 的整池句柄是 c0 + Direct(0,0)。只接受可逐条证明的独立采样器和图形贴图池（名字 = t + ShortTypeName：
+// Dsh 的整池句柄是 c0 + Direct(0,0)。只接受可逐条证明的独立采样器和图形 / 计算贴图池（名字 = t + ShortTypeName：
 //   1d/2d/3d/cube，可带 ms（多采样）/ a（数组）/ s（深度比较）。Buffer 池（tb）不在这一合同里）。
 //   返回 1 = 采样器池，0 = 贴图池（*dim / *ms / *arrayed / *depth 由名字定），-1 = 不是整池数组
 static int lp_pool_half(const char *name, int stage, uint8_t *dim, uint8_t *ms, uint8_t *arrayed, uint8_t *depth) {
-    if ((stage != 0 && stage != 4) || strncmp(name, stage ? "fp_" : "vp_", 3)) return -1;
+    const char *prefix = stage == 0 ? "vp_" : stage == 4 ? "fp_" : stage == 5 ? "cp_" : NULL;
+    if (!prefix || strncmp(name, prefix, 3)) return -1;
     if (!strcmp(name+3, "s_cb0_40000000")) return 1;
     const char *p = name + 3;
     if (*p != 't') return -1;
