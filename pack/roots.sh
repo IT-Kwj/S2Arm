@@ -204,6 +204,18 @@ _root_std_link() {
   fi
   readlink "$1/romfs.std"
 }
+# _root_std_unknown <版本目录>：播种用（ROOT_RESEED=1）。它的 romfs.std 是认不出的软链（身份对不上 / 目标不在 / 没有身份记录且目标不在
+#   ——解包重做、被删或挪了之后的旧根）→ 打印原因、返回 0；不是软链 / 认得出 → 返回 1
+_root_std_unknown() {
+  local w
+  [ -L "$1/romfs.std" ] || return 1
+  if [ "${S2A_CONSUME:-0}" = 1 ] || [ ! -f "$1/.romfs.std.src" ]; then
+    [ -e "$1/romfs.std" ] && return 1
+    echo "软链指向的 $(readlink "$1/romfs.std") 不在"; return 0
+  fi
+  w=$(python3 "$(dirname "${BASH_SOURCE[0]}")/share_std.py" check "$1" 2>&1) && return 1
+  printf '%s\n' "$w" | sed 's/【红】//g'; return 0   # 原因进黄行：去掉 share_std 自带的【红】标记，免得按【红】摘红因的读者把这行当成失败
+}
 _root_dir() { echo "$S2A_ROOTS/$1@$2"; }
 _ROOT_STORE=.romfs_store
 # _root_romfs_link <版本目录>：romfs 是合规的存储软链 → 打印链接原文（../.romfs_store/<本款>/<身份>）；是真目录 / 没有 → 不打印、返回 0；
@@ -318,8 +330,16 @@ root_begin() {
     # RomFS 是存储软链：克隆跳过它、照抄软链（ROOT_OWN_ROMFS=1 的阶段要改 RomFS：clonedir 跟随软链克隆出一份真目录，提交时收成新身份）
     rl=$(_root_romfs_link "$cur") || return 1
     [ -n "$rl" ] && [ -z "${ROOT_OWN_ROMFS:-}" ] && sk=romfs
-    sl=$(_root_std_link "$cur") || return 1
-    python3 "$(dirname "${BASH_SOURCE[0]}")/../tools/clonedir.py" "$cur" "$w.tmp" $sk ${sl:+romfs.std} || { _root_rm "$w.tmp"; echo "【红】从现行 $cur 克隆失败" >&2; return 1; }
+    # 播种（ROOT_RESEED=1，pack/seed_root.sh）：现行的 romfs.std 认不出就不克隆它（连同身份记录），由播种重建，不阻断玩家；别的阶段照旧报红
+    local ss= why
+    if [ "${ROOT_RESEED:-}" = 1 ] && why=$(_root_std_unknown "$cur"); then
+      echo "【黄】$g 现行 $(basename "$cur") 的 RomFS 镜像认不出（$(printf '%s' "$why" | tr '\n' ' ')）：这次播种重建" >&2
+      ss="romfs.std .romfs.std.src"; sl=
+    else
+      sl=$(_root_std_link "$cur") || return 1
+    fi
+    # shellcheck disable=SC2086
+    python3 "$(dirname "${BASH_SOURCE[0]}")/../tools/clonedir.py" "$cur" "$w.tmp" $sk ${sl:+romfs.std} $ss || { _root_rm "$w.tmp"; echo "【红】从现行 $cur 克隆失败" >&2; return 1; }
     [ -z "$sk" ] || ln -s "$rl" "$w.tmp/romfs" || { _root_rm "$w.tmp"; echo "【红】$w.tmp 建 RomFS 存储软链失败" >&2; return 1; }
     [ -z "$sl" ] || ln -s "$sl" "$w.tmp/romfs.std" || { _root_rm "$w.tmp"; echo "【红】$w.tmp 照抄 romfs.std 软链失败" >&2; return 1; }
     _root_romfs_seal "$w.tmp" || { _root_rm "$w.tmp"; echo "【红】$w.tmp 的 RomFS 设只读失败" >&2; return 1; }

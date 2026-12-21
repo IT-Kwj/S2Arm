@@ -14,7 +14,7 @@ SEED_DIRS=(exefs romfs systemdata upd rt_shaders html)   # html：离线网页�
 for d in "${SEED_DIRS[@]}"; do   # 子目录本身是软链没关系（先解析成实际目录再克隆），里面不许有软链
   [ -d "$SRC/$d" ] && find "$(cd -P "$SRC/$d" && pwd)" -mindepth 1 -type l -print -quit | grep -q . && { echo "【红】$SRC/$d 里有软链，不播（克隆后写入会顺链改到源）"; exit 1; }
 done
-TAG=$(root_tag "$G" "$TAG"); W=$(root_begin "$G" "$TAG") || exit 1
+TAG=$(root_tag "$G" "$TAG"); W=$(ROOT_RESEED=1 root_begin "$G" "$TAG") || exit 1   # 现行 RomFS 镜像认不出（解包重做 / 删了 / 挪了）：不克隆它，下面重播
 # 开了 S2A_SEED_AOC 且源目录带追加内容：先清掉从现行克隆来的追加内容阶段产物与键（aoc/ 下面循环会清），播源目录那份；
 #   不清的话 .stage_aoc 键照旧对得上、stage_aoc 跳过，aoc/ 是源的而 aoc.log / 旧 aoc.tsv 是阶段的，来源混搭
 if [ "${S2A_SEED_AOC:-0}" = 1 ] && { [ -d "$SRC/aoc" ] || [ -f "$SRC/aoc.tsv" ]; }; then rm -f "$W/aoc.tsv" "$W/aoc.log" "$W/.stage_aoc"; fi
