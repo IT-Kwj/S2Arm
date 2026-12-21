@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "graphics/tools/shbake"))
 # 仓库里唯一的 RomFS 遍历（graphics/nvn/tools/romfs_list.py：walk 同 os.walk，listdir 同 os.listdir）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "graphics/nvn/tools")); import romfs_list
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools")); from progress import Ticker   # 内嵌布局逐条解（12-21 #3323：一款 Unreal 合作冒险游戏 23 万条目、游戏解码器逐条解，13 分钟进度一行不动，玩家当卡死杀了 App）
 import unreal_pak as UP   # 唯一的 pak 读取实现（graphics/tools/shbake/unreal_pak.py：尾部 / 索引 / 条目布局 / 密钥 / 解块都在那里，这里只管着色器存档）
 
 Unsupported = UP.Unsupported
@@ -190,9 +191,10 @@ def iostore_archives(romfs, out, oodle=None, key=None, scan_inline=True):
             # 不开共享着色器代码库：着色器内嵌在资源导出数据（ExportBundleData）里，与 pak 的内嵌布局同一种条目
             #   （七龙珠 电光炸裂 ZERO UE5：18 个容器 31 万个导出、Oodle 块；鬼灭之刃 火之神血风谭 UE 4.26：TOC 2、Zlib 块，约 1 万个导出带着色器）。
             #   pak 里已经写出了着色器存档（轩辕剑柒：UE 4.26、存档在 pak）就不扫：scan_inline=False，不为别处已有的着色器把全部导出解一遍
-            seen = {}; nf = 0; exp = IO_EXPORT_BUNDLE[t.version >= 4]
+            seen = {}; nf = 0; exp = IO_EXPORT_BUNDLE[t.version >= 4]; tk = Ticker(f'Unreal 着色器存档·{os.path.basename(p)}', sum(1 for c in t.ids if c[11] == exp))
             for i, c in enumerate(t.ids):
                 if c[11] != exp: continue
+                tk.step()
                 try: d = t.read(i, oodle or no_oodle)
                 except (ValueError, Unsupported) as e: red(f'iostore:{os.path.basename(p)}@{c.hex()}：{e}')
                 if b'LSLGS' not in d: continue
@@ -270,9 +272,9 @@ def main():
                     print(f'  {k}：{n} 支着色器（原压缩 {nc} 支，已解{f"，其中 {oodle.n - n0} 支由游戏解码器解出" if oodle.n > n0 else ""}）→ {dst}')
                 if not arcs and not pk.legacy:   # 没有共享着色器代码库：着色器内嵌在资源里，逐个读出来收（按内容去重），合成一个存档。这种 LZ4 内嵌布局 UE 4.26 起才有，那时 pak 已是版本 ≥10；
                                                  # 旧版 pak（UE 4.18–4.2x：勇者斗恶龙 XI S、无主之地3）的内嵌着色器是 zlib 流，归 shader_split.py ue_legacy_jobs 用游戏解码器读，这里不重复解一遍
-                    seen = {}; nf = 0
-                    for k in sorted(e for e in ents if e.lower().endswith(INLINE_EXT)):
-                        got_k = inline_entries(rd(ents[k]), oodle)
+                    seen = {}; nf = 0; ks = sorted(e for e in ents if e.lower().endswith(INLINE_EXT)); tk = Ticker('Unreal 着色器存档', len(ks))
+                    for k in ks:
+                        got_k = inline_entries(rd(ents[k]), oodle); tk.step()
                         if got_k: nf += 1
                         for fr, b in got_k: seen.setdefault(b, fr)
                     if seen:

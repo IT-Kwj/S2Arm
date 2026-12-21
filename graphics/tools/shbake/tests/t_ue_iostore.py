@@ -238,7 +238,8 @@ if old_src is not None:
     # ue_pak / uepak 的 RomFS 遍历经它（仓库里唯一的 RomFS 遍历）
     os.makedirs(os.path.join(T, 'oldtree', 'graphics', 'nvn', 'tools'), exist_ok=True)
     shutil.copy(os.path.join(H, 'graphics', 'nvn', 'tools', 'romfs_list.py'), os.path.join(T, 'oldtree', 'graphics', 'nvn', 'tools', 'romfs_list.py'))
-    os.makedirs(os.path.join(T, 'oldtree', 'tools'), exist_ok=True); shutil.copy(os.path.join(H, 'tools', 'pool_workers.py'), os.path.join(T, 'oldtree', 'tools', 'pool_workers.py'))   # romfs_list / pak_crypto 经它取核数（#1332）
+    os.makedirs(os.path.join(T, 'oldtree', 'tools'), exist_ok=True); shutil.copy(os.path.join(H, 'tools', 'pool_workers.py'), os.path.join(T, 'oldtree', 'tools', 'pool_workers.py')); shutil.copy(os.path.join(H, 'tools', 'progress.py'), os.path.join(T, 'oldtree', 'tools', 'progress.py'))   # romfs_list / pak_crypto 经它取核数（#1332）
+    #   tools/progress.py：ue_pak.py 内嵌布局逐条写进度（12-21 #3323）的导入，反证里由当前 ue_pak.py 改出的那几份要它
     open(old_py, 'w').write(old_src)
     rc5, log5 = run_ue_pak(os.path.join(r2, 'romfs'), os.path.join(r2, 'out_old'), old_py)
     old_list = listing(os.path.join(r2, 'out_old'))

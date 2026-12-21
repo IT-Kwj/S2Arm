@@ -126,7 +126,8 @@ def main(argv):
         prog('Unreal 着色器存档')
         sys.stdout.flush()
         if subprocess.run([PY, NX + '/tools/romfs_list.py', 'has-ext', ROOT + '/romfs', '.pak', '.utoc'], stderr=subprocess.DEVNULL).returncode == 0:
-            if run([PY, R + '/pack/ue_pak.py', ROOT + '/romfs', X + '/ue_shaders'], X + '/ue_pak.log') != 0:
+            # 也经无进展看门狗起（12-21 #3323：内嵌布局逐条过游戏解码器要十几分钟，原先没套、真卡死就一直等）；ue_pak.py 逐条写进度，看门狗按它判前进
+            if run([PY, R + '/tools/nostall.py', '--watch', X, NS, '--', PY, R + '/pack/ue_pak.py', ROOT + '/romfs', X + '/ue_shaders'], X + '/ue_pak.log') != 0:
                 say(f'🔴 直连库失败：Unreal 着色器存档抽不出（{why(X + "/ue_pak.log")}；{X}/ue_pak.log）'); raise Exit(4)
             say(last_line(X + '/ue_pak.log'))
         tu = secs() - s; s = secs()
