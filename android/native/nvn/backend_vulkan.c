@@ -354,6 +354,7 @@ struct nvn_gpu_tex_s {
     uint32_t ma_bkt; uint8_t ma_on, ma_dangled;   // 显存账的贴图分桶（backend_vulkan_memacct.inc）：桶号、登记过、release 时还被引用
     uint8_t ma_grp;   // 悬着持有者普查（ma_holders_report）的临时分组号：0xff = 不在本次普查里；只在 g_mu 下、普查期间用
     uint8_t tip_key_valid, tip_tracked;
+    uint8_t ext_native;   // B′ 导入的平台原生缓冲（backend_vulkan_native_import.inc）：0 = 不是；1 = 还没取得过；2 = 取得过
     struct teximg_key tip_key;
     struct nvn_gpu_tex_s *all_next;
 };
@@ -18916,6 +18917,7 @@ static uint8_t hud_capture_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surfac
                                   struct nvn_gpu_tex_s *st, const nvn_gpu_present_desc *d,
                                   const VkFormatProperties *fp, int keep_src_transfer_src);
 static void hud_capture_abort(uint8_t slot_1based);
+#include "backend_vulkan_native_import.inc"   // B′ GL 直通：原生缓冲导入成贴图 + 上屏合成段的外部同步（wsi 要用）
 #include "backend_vulkan_wsi.inc"
 #include "backend_vulkan_hud_capture.inc"
 

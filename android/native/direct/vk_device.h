@@ -172,6 +172,13 @@ struct s2a_vk_device {
     int has_ahb_import;
     int has_queue_family_foreign;   // 导入外部内存时当前队列族要能用，按规范与 AHB 成对启用
     int ahb_import_enabled;
+    // B′ GL 直通（GL 款把每帧画到平台原生缓冲，上屏器导入成贴图合成上屏）：安卓 = AHB 导入（同上 ahb_import_enabled），
+    //   鸿蒙 = VK_OHOS_external_memory 导入 OH_NativeBuffer；两边都要 VK_EXT_queue_family_foreign。native_image_import_enabled = 本平台那条齐了。
+    int has_ohos_native_import;
+    int native_image_import_enabled;
+    // VK_KHR_external_semaphore_fd：GL 侧交来的同步 fd（EGL_ANDROID_native_fence_sync）导入成上屏合成要等的信号量，
+    //   合成完再导出一个给 GL 侧等（不交同步不许交图：没有这条扩展时 GL 侧交图前 glFinish 兜底）。
+    int external_semaphore_fd_enabled;
     // B2：VK_GOOGLE_display_timing——present 带 presentID、回读每帧实际上屏时刻。
     int has_display_timing;
 };
