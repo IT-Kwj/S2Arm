@@ -313,6 +313,9 @@ static void pk_dispatch(struct pk_walk *k) {
     static int cw = -1;   // 计算管线后端缓存只在 nvk_compute_warm 开着时有（关着每次现建、不去重）：关着不推
     if (cw < 0) cw = nvn_plat_flag("nvk_compute_warm", 1) != 0;
     if (!cw || !rp_shader_peek_compute || !(k->S.skey_ok >> 5 & 1)) return;
+    // 张量核网络的一层（rp_tensor.inc）：真派发不执行它、只取绑定表顶替。推演去取库要的是执行版（存储窗口不对就没有），
+    //   取不到就后台现编，HMMA 必被拒，白编、还留下失败项（#3130：vivo 上「没有 9 / 失败 13」全是这批）。不推它。
+    if (tensor_net(k->S.skey[5])) return;
     if (k->fetches >= PK_FETCH_MAX) return;
     struct pk_cs_job *job = calloc(1, sizeof *job);
     if (!job) return;

@@ -881,6 +881,42 @@ static void c_peek_cs_retry(void) {
     session_end(); g_peek = g_cs_case = hold_cs = 0;
     CASE_END("计算推演：同短键不同输入、取库和建管线失败都能重试");
 }
+// 张量核网络识别替身（nvk_shader.c rp_shader_cs_tensor）：计算短键 c0 <g_tensor_net> 那份当带 HMMA 的网络层，别的都认得、不是网络。
+static int g_tensor_net = -1;
+int rp_shader_cs_tensor(const uint8_t key[8], unsigned cls[3]) {
+    cls[0] = key[0] == 0xc0 && key[1] == g_tensor_net ? 16u : 0u; cls[1] = cls[2] = 0;
+    return 1;
+}
+// #3130：一次提交 CSK 次派发里有一份是张量核网络层（真派发由 rp_tensor.inc 接走、永不执行）。首遇推演不该交它去取库 / 现编
+//   （取不到执行版就后台现编，HMMA 必被拒、白编还留失败项）。期望（不跑被测实现手算）：推演交后台 CSK-1 次、建 CSK-1 条、网络那份 0 条；
+//   派发 CSK-1 次（网络层不派发）；提交线程一条都不建。负对照：去掉 rp_peek.inc 那一行 tensor_net → 交后台 CSK 次，红在第一条。
+static void c_peek_tensor(void) {
+    CASE_BEGIN(); g_peek = 1; g_cs_case = 1; session_begin(); peek_open_window();
+    g_tensor_net = 3;
+    for (int i = 0; i < CSK; i++) {
+        memset(&g_csp[i], 0, sizeof g_csp[i]); g_csp[i].is_compute = 1; g_csp[i].sh[0] = &g_cssh[i]; g_csp[i].identity[0] = 0xc6; g_csp[i].identity[1] = (uint8_t)i;
+        g_cs_built[i] = g_cs_busy[i] = 0; atomic_store(&g_cs_dirty[i], 0);
+    }
+    g_cs_fg = g_cs_bg = 0; g_csf_calls = 0; atomic_store(&g_csf_done, 0);
+    stream st = {0};
+    for (int i = 0; i < CSK; i++) {
+        p_bind_program_id *id = put(&st, OP_BIND_PROGRAM, sizeof *id); id->prog = &g_csprog[i]; id->serial = 1000 + (uint64_t)i; id->stages = 0x20;
+        p_dispatch *dp = put(&st, OP_DISPATCH, sizeof *dp); dp->x = dp->y = dp->z = 1;
+    }
+    end(&st);
+    nvn_be_set_frame(2);
+    const int n0 = g_ndisp;
+    submit1(&st); fake_complete(NVN_GPU_DONE_OK);
+    while (atomic_load(&g_csf_done) < g_csf_calls) sleep_ms(1);
+    int built = 0; for (int i = 0; i < CSK; i++) built += g_cs_built[i];
+    printf("计算推演·张量网络层：%d 次派发，推演交后台 %d、建 %d（网络那份 %d）、提交线程建 %d（读数）\n", g_ndisp - n0, g_csf_calls, built, g_cs_built[3], g_cs_fg);
+    CHECK(g_csf_calls == CSK - 1);                       // 网络层不交推演取库 / 现编
+    CHECK(g_cs_built[3] == 0 && built == CSK - 1);       // 网络层一条管线都不建
+    CHECK(g_ndisp - n0 == CSK - 1 && g_cs_fg == 0);      // 网络层不派发；其余全在后台建好
+    g_tensor_net = -1;
+    session_end(); g_peek = 0; g_cs_case = 0;
+    CASE_END("首遇推演·计算：张量核网络层不交后台取库 / 现编（#3130）");
+}
 // 一次提交 CSK 次派发、各用一份新计算着色器（推演开：提交线程一条都不建，全在后台建；关：全在提交线程建）。每条只建一次、每次派发都派了。
 //   mode 0 关、1 开（先由一帧图形接手开窗口：提交开头那次推演就推到派发）、2 开但没有窗口（只有计算管线首遇能触发推演）
 static void c_peek_compute(int mode) {
@@ -935,7 +971,7 @@ int main(int argc, char **argv) {
         c_claim(-1); c_claim(1); c_claim(0);
         c_peek_three(); c_peek_identical(); c_peek_superset(); c_peek_queued(); c_peek_dss(); c_peek_fetch(0); c_peek_fetch(1); c_peek_shader_miss();
         c_peek_big_submit(0); c_peek_big_submit(1);
-        c_peek_compute(0); c_peek_compute(1); c_peek_compute(2); c_peek_cs_retry();
+        c_peek_compute(0); c_peek_compute(1); c_peek_compute(2); c_peek_cs_retry(); c_peek_tensor();
     }
     CHECK(g_borrows == g_returns);
     printf("nvk_pipe_async_draw（%s）：%d 项检查，%d 项红，%d 个用例红\n", mode, g_checks, g_fail, g_case_fail);
