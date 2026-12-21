@@ -54,6 +54,14 @@ static void warm_thread_name(const char *name) {
 #endif
 }
 
+// 后台预热线程放进 capacity_affinity 的中小核组：预热只是提前做关键路径上本来就要做的编译，不能占顶核
+//   （真机 #3270：温控降频后 submit_cpu 翻倍，预热线程还在大核上抢核）。弱链接：宿主单测 / 不链亲和表的构建跳过；
+//   之后建出来的 GPL 预热工作线程继承这里的掩码，名字也归 capacity_affinity 的 background 分类。
+static void warm_pin_little(void) {
+    extern void s2a_capacity_pin_little(void) __attribute__((weak));
+    if (s2a_capacity_pin_little) s2a_capacity_pin_little();
+}
+
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_exit = PTHREAD_COND_INITIALIZER;   // 预热线程退出时广播（收尾用有界等待，不依赖 pthread_timedjoin_np：bionic 要 _GNU_SOURCE）
 static pthread_t g_th;
@@ -422,6 +430,7 @@ static void warm_leave(void) {
 static void *warm_saver_main(void *unused) {
     (void)unused;
     warm_thread_name("nvk-warm-save");
+    warm_pin_little();
     warm_persist_stop();
     return NULL;
 }
@@ -446,6 +455,7 @@ static void *warm_main(void *unused) {
     {   // 让出游戏线程：预热只是把关键路径上本来就要做的活提前，不跟游戏抢核（iOS 后台预热同样降 QoS）
         setpriority(PRIO_PROCESS, 0, 5);
         warm_thread_name("nvk-warm");
+        warm_pin_little();
     }
     g_t0 = warm_now_ms();
     atomic_store(&g_wp_t0, warm_now_ns());
