@@ -21,6 +21,7 @@
 #include "nvn_refl.h"
 #include "nvn_fmt_info.h"
 #include "nvn_hmap.h"
+#include "lp_miss_tally.h"   // 没取到的程序逐键记全，分时窗口成批打出（逐条即时打印仍限量）
 #include "direct/compile_request.h"
 #include "direct/input_identity.h"
 #include "direct/source_store.h"
@@ -2926,6 +2927,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
     if (ckey) cs_note_set(ckey, cs_note_of_lib(lrc, lwhy));
     if (lrc != S2A_LIBPACK_HIT) {   // 没找到 / 容器里这一键坏：前几条把原因打出来（键 = 每阶段 8 字节控制键）
         if (lp_state_zremap(state_ok)) libpack_mark_bad(identity, NULL);
+        lpm_note(ckey ? ckey : gkeys[0], lrc != S2A_LIBPACK_MISS, lw);   // 全部记进汇总（lp_miss_tally.h）；下面逐条打印照旧限量
         static _Atomic int nm; if ((ckey && t_cs_refl) || atomic_fetch_add(&nm, 1) < 6) {   // 只要反射的每个程序键一局只取一次（rp_tensor.inc refl_tried）：原因逐键都打，不占前 6 条的额度
             const uint8_t *k = ckey ? ckey : gkeys[0];
             char b[400]; snprintf(b, sizeof b, "出包预编库没取到%s（%s，键 %02x%02x%02x%02x…）：%s", ckey ? "计算程序" : "",
@@ -3210,6 +3212,7 @@ static void prog_tally_log(void) {
 }
 // 分时窗口（rp_present.c 每 5 秒）顺带打一次「程序累计」：原来只在发布第 1 / 每 50 份新程序时打，程序全由预热带建好的局一行都没有、读不出现编数。
 //   四项合计与上一窗口相同就不打（不刷屏）
+static void lpm_emit_log(const char *line) { nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line); }
 void rp_shader_tally_window(void);
 void rp_shader_tally_window(void) {
     static uint64_t last = UINT64_MAX;
@@ -3218,6 +3221,7 @@ void rp_shader_tally_window(void) {
     uint64_t pn = 0; for (unsigned i = 0; i < NVK_PIPE_CREATION_BUCKETS; i++) pn += ps[i].created;
     static uint64_t last_p = UINT64_MAX;
     if (n != last) { last = n; char b[NVK_TALLY_LINE]; prog_tally_text(b, sizeof b); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
+    (void)lpm_flush(lpm_emit_log);   // 没取到的程序：有新增才打（汇总 + 新增键明细）
     static uint64_t next_host = 20;   // 宿主日志那行的下一个节拍（见 lp_count_text）
     if (n >= next_host) {
         next_host = n + (n / 4 > 20 ? n / 4 : 20);
