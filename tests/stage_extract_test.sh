@@ -14,7 +14,7 @@ export S2A_NX_UNPACK=$T/nx_unpack-unused
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkdir -p $T/repo/pack $T/repo/tools $T/repo/graphics/tools/direct $T/repo/graphics/tools/shbake $T/repo/translator $T/repo/graphics/nvn/games $T/repo/graphics/nvn/tools $T/roots
 cp "$H/pack/resource_input_key.py" $T/repo/pack/; cp "$H/pack/stage_keyfiles.sh" $T/repo/pack/; cp "$H/tools/stage_deps.py" $T/repo/tools/; cp -R "$H/tools/stage_deps_hook" $T/repo/tools/   # 各阶段实际读入进键（pack/stage_keyfiles.sh，10-30）
-cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/stage_extract.sh" "$H/pack/ue_pak.py" "$H/pack/decoder_need.sh" $T/repo/pack/; mkdir -p $T/repo/pack/orch && cp "$H/pack/orch/current.py" $T/repo/pack/orch/; cp "$H/tools/clonedir.py" "$H/tools/host_build.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/machine.sh" "$H/tools/nostall.py" "$H/tools/progress.sh" "$H/tools/progress.py" "$H/tools/nospace.sh" $T/repo/tools/
+cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/stage_extract.sh" "$H/pack/ue_pak.py" "$H/pack/decoder_need.sh" $T/repo/pack/; for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$T/repo/${f%/*}" && cp "$H/$f" "$T/repo/$f"; done; cp "$H/tools/clonedir.py" "$H/tools/host_build.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/machine.sh" "$H/tools/nostall.py" "$H/tools/progress.sh" "$H/tools/progress.py" "$H/tools/nospace.sh" $T/repo/tools/
 cp "$H/graphics/tools/direct/extract.py" $T/repo/graphics/tools/direct/; cp "$H/graphics/tools/shbake/pak_crypto.py" "$H/graphics/tools/shbake/unreal_pak.py" "$H/graphics/tools/shbake/zstd_lib.py" $T/repo/graphics/tools/shbake/
 # romfs_list.py：仓库里唯一的 RomFS 遍历（11-03），被测脚本经它列 RomFS
 cp "$H/graphics/nvn/tools/romfs_list.py" $T/repo/graphics/nvn/tools/
@@ -112,8 +112,9 @@ rin 'echo r6 > romfs/k'; h1=$(grep -c ^host $T/calls); touch $T/fake_host; o=$(F
 ck "有内置宿主（S2A_BUNDLED_HOST）→ 不编宿主、跳过 host_build（编宿主 $h1 → $(grep -c ^host $T/calls) 次，$(echo "$o" | grep -a '使用发版' | cut -c1-60)）" '[ $r = 0 ] && [ "$(grep -c ^host $T/calls)" = "$h1" ] && [[ "$o" == *"使用发版 App 内置 Mac 宿主"* ]]'
 # P2-53 合成输入基线提交：回到原来的测试位置
 # #1233 P2-53：同路径同长度变内容，两个真实阶段必须各自失效并调用后端；不改原断言。
-mkdir -p "$(cur)/aoc/1"
-rin "printf 'a\\n' > romfs/p253-small.bin"; printf 'd\n' > "$(cur)/aoc/1/p253-small.bin"
+# 追加内容 aoc/ 是共用数据树（pack/orch/roots.py SHARED_TREES）：开发 / 门禁机（S2A_ROMFS_SEAL=1）开工克隆时就封成只读、只许整份换不许原地写（硬链接下会改坏别的版本），
+#   夹具也经 rin 在新版本里删了重建（新文件，不碰旧版本那份），不往现行里原地写
+rin "printf 'a\\n' > romfs/p253-small.bin; mkdir -p aoc/1; printf 'd\\n' > aoc/1/p253-small.bin"
 rin "python3 -c 'import pathlib; pathlib.Path(\"romfs/p253-large.bin\").write_bytes(b\"A\" * (3 * 65536))'"
 o=$(S 2>&1); r=$?; p253k=$(cat "$(cur)/.stage_extract" 2>/dev/null)
 ck "P2-53 合成输入基线提交（rc=${r}）" '[ $r = 0 ] && [ -n "$p253k" ]'
@@ -123,7 +124,7 @@ p253_changed() {
   ck "P2-53 $1：同长度变字节应重做（rc=${r}）" '[ $r = 0 ] && [ "$p253k" != "$previous" ] && [ "$(n split)" = "$((count_before + 1))" ]'
 }
 rin "chmod u+w romfs/p253-small.bin; printf 'b\\n' > romfs/p253-small.bin"; p253_changed 'romfs'
-printf 'e\n' > "$(cur)/aoc/1/p253-small.bin"; p253_changed 'aoc'
+rin "rm -f aoc/1/p253-small.bin; printf 'e\\n' > aoc/1/p253-small.bin"; p253_changed 'aoc'
 rin "chmod u+w romfs/p253-large.bin; python3 -c 'f = open(\"romfs/p253-large.bin\", \"r+b\"); f.write(b\"B\"); f.close()'"
 p253_changed '大文件首块'
 rin "chmod u+w romfs/p253-large.bin; python3 -c 'f = open(\"romfs/p253-large.bin\", \"r+b\"); f.seek(-1, 2); f.write(b\"C\"); f.close()'"
@@ -322,14 +323,15 @@ class ResourceMemo(unittest.TestCase):
  def replay_result(self,relative,data):
   self.measured();source=self.root;work=self.clone();dest=work/relative;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(data)
   env=dict(os.environ,S2A_ROOTS=str(source.parent),S2A_ROOTS_SHARED=str(self.base/'unrelated-shared'),S2A_ROOTS_NO_BOOT='1')
-  command='source "$1"; W=$(root_begin fixture newer) || exit; echo marker > "$W/other_stage"; root_commit fixture newer || exit; _root_replay "$2" "$(root_cur fixture)" "$3"'
-  subprocess.check_call(['bash','-c',command,'test',str(REPO/'pack/roots.sh'),str(work),relative],env=env);self.root=work;return self.measured()
+  command='source "$1"; W=$(root_begin fixture newer) || exit; echo marker > "$W/other_stage"; root_commit fixture newer || exit; python3 -B -I -c "$4" "$5" "$2" "$3"'
+  replay='import sys;from pathlib import Path;sys.path[0]=sys.argv[1];from pack.orch import roots as R;rs=R.Roots();R.Transaction(rs,"fixture","x",Path(sys.argv[2]))._replay(rs.cur("fixture",pin=False),(sys.argv[3],))'
+  subprocess.check_call(['bash','-c',command,'test',str(REPO/'pack/roots.sh'),str(work),relative,replay,str(REPO)],env=env);self.root=work;return self.measured()
  def test_real_replay_clone_retains_unchanged_input_digests(self):
   key,c=self.replay_result('shaders/direct/guest_key.tsv',b'newguest');self.assertEqual(c['bytes'],0);self.assertEqual(c['key_assemblies'],0)
  def test_real_replay_changed_input_only_rehashes_changed_file(self):
   key,c=self.replay_result('romfs/a',b'BB');self.assertEqual(c['bytes'],2);self.assertEqual(c['key_assemblies'],1)
  def test_optional_clone_cache_failure_does_not_abort_root(self):
-  repo=self.base/'cache-fails-repo';(repo/'pack').mkdir(parents=True);(repo/'tools').mkdir();shutil.copy(REPO/'pack/roots.sh',repo/'pack/roots.sh');(repo/'pack/orch').mkdir();shutil.copy(REPO/'pack/orch/current.py',repo/'pack/orch/current.py');shutil.copy(REPO/'tools/clonedir.py',repo/'tools/clonedir.py');shutil.copy(REPO/'tools/plock.sh',repo/'tools');shutil.copy(REPO/'tools/flock_hold.py',repo/'tools');(repo/'pack/resource_input_key.py').write_text('raise SystemExit(7)\n')
+  repo=self.base/'cache-fails-repo';(repo/'pack').mkdir(parents=True);(repo/'tools').mkdir();[(repo/f).parent.mkdir(parents=True,exist_ok=True) or shutil.copy(REPO/f,repo/f) for f in subprocess.check_output([sys.executable,str(REPO/'pack/roots_cli.py'),'deps'],text=True).split()];(repo/'pack/resource_input_key.py').write_text('raise SystemExit(7)\n');subprocess.check_call(['git','init','-q',str(repo)]);subprocess.check_call(['git','-C',str(repo),'-c','user.email=t@t','-c','user.name=t','commit','-q','--allow-empty','-m','t'])
   (self.root.parent/'fixture@现行').write_text(self.root.name + '\n');env=dict(os.environ,S2A_ROOTS=str(self.root.parent),S2A_ROOTS_SHARED=str(self.base/'unrelated-shared'),S2A_ROOTS_NO_BOOT='1');out=subprocess.check_output(['bash','-c','source "$1"; W=$(root_begin fixture fallback) || exit; test -f "$W/.root_pid" || exit; root_commit fixture fallback || exit; root_cur fixture','test',str(repo/'pack/roots.sh')],env=env,text=True);self.assertTrue((Path(out.strip())/'romfs/a').is_file())
 if __name__=='__main__':unittest.main(argv=['resource-memo'],verbosity=2)
 

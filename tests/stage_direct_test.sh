@@ -14,7 +14,7 @@ cp "$H/pack/resource_input_key.py" $T/repo/pack/; cp "$H/pack/stage_keyfiles.sh"
 # romfs_list.py：仓库里唯一的 RomFS 遍历（11-03），被测脚本经它列 RomFS
 mkdir -p $T/repo/graphics/nvn/tools; cp "$H/graphics/nvn/tools/romfs_list.py" $T/repo/graphics/nvn/tools/; cp "$H/graphics/nvn/tools/gfx_api.py" $T/repo/graphics/nvn/tools/   # 出包分流判法（假 main 不是 NSO → unknown，走 NVN 路径）
 mkdir -p "$T/repo/tools"; cp "$H/tools/pool_workers.py" "$H/tools/progress.py" "$T/repo/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
-cp "$H/pack/roots.sh" "$H/pack/stage_direct.sh" "$H/pack/ipa_key.sh" "$H/pack/pkg_srcs.py" "$H/pack/pkg_inputs_key.py" "$H/pack/ue_pak.py" $T/repo/pack/; mkdir -p $T/repo/pack/orch && cp "$H/pack/orch/current.py" $T/repo/pack/orch/; cp "$H/tools/toolchain.sh" "$H/tools/toolchain.env" "$H/tools/machine.sh" "$H/tools/clonedir.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" $T/repo/tools/
+cp "$H/pack/roots.sh" "$H/pack/stage_direct.sh" "$H/pack/ipa_key.sh" "$H/pack/pkg_srcs.py" "$H/pack/pkg_inputs_key.py" "$H/pack/ue_pak.py" $T/repo/pack/; for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$T/repo/${f%/*}" && cp "$H/$f" "$T/repo/$f"; done; cp "$H/tools/toolchain.sh" "$H/tools/toolchain.env" "$H/tools/machine.sh" "$H/tools/clonedir.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" $T/repo/tools/
 cp "$H/graphics/tools/shbake/pak_crypto.py" $T/repo/graphics/tools/shbake/
 for f in run_knowledge.py fout_want.py se_want.py run_pairs.py pso_layout.py pso_layout.json runtime_only_lib.sh runtime_only_lib.py; do cp "$H/graphics/tools/direct/$f" $T/repo/graphics/tools/direct/; done   # 跑局知识快照进键（审计 #1534 P1-54；来源 S2A_PSO_SOURCES 指空目录，键规则在 tests/stage_direct_knowledge_test.sh 核）
 echo n > $T/repo/graphics/nvn/x; echo s > $T/repo/graphics/tools/shbake/x
@@ -148,8 +148,9 @@ ck "反证 iOS：同样换 Metal 编译器版本 1.0 → 2.0（rc=${r} / ${r2}�
 jn() { rin "chmod u+w romfs/f; echo $1 >> romfs/f"; env -u J -u S2A_CPU_BAKE S2A_JOBS=18 bash $T/repo/pack/stage_direct.sh acnh >/dev/null 2>&1; tail -1 $T/calls.j; }
 ck "S2A_JOBS=18：J=18（实 $(jn a)）" '[ "$(tail -1 $T/calls.j)" = 18 ]'
 # #1233 P2-53：同路径同长度变内容，两个真实阶段必须各自失效并调用后端；不改原断言。
-mkdir -p "$(cur)/aoc/1"
-rin "printf 'a\\n' > romfs/p253-small.bin"; printf 'd\n' > "$(cur)/aoc/1/p253-small.bin"
+# 追加内容 aoc/ 是共用数据树（pack/orch/roots.py SHARED_TREES）：开发 / 门禁机（S2A_ROMFS_SEAL=1）上开工克隆时就封成只读、只许整份换不许原地写（硬链接下会改坏别的版本），
+#   夹具也经 rin 在新版本里删了重建（新文件，不碰旧版本那份），不往现行里原地写
+rin "printf 'a\\n' > romfs/p253-small.bin; mkdir -p aoc/1; printf 'd\\n' > aoc/1/p253-small.bin"
 rin "python3 -c 'import pathlib; pathlib.Path(\"romfs/p253-large.bin\").write_bytes(b\"A\" * (3 * 65536))'"
 o=$(S 2>&1); r=$?; p253k=$(cat "$(cur)/.stage_direct" 2>/dev/null)
 ck "P2-53 合成输入基线提交（rc=${r}）" '[ $r = 0 ] && [ -n "$p253k" ]'
@@ -159,7 +160,7 @@ p253_changed() {
   ck "P2-53 $1：同长度变字节应重做（rc=${r}）" '[ $r = 0 ] && [ "$p253k" != "$previous" ] && [ "$(calls)" = "$((count_before + 1))" ]'
 }
 rin "chmod u+w romfs/p253-small.bin; printf 'b\\n' > romfs/p253-small.bin"; p253_changed 'romfs'
-printf 'e\n' > "$(cur)/aoc/1/p253-small.bin"; p253_changed 'aoc'
+rin "rm -f aoc/1/p253-small.bin; printf 'e\\n' > aoc/1/p253-small.bin"; p253_changed 'aoc'
 rin "chmod u+w romfs/p253-large.bin; python3 -c 'f = open(\"romfs/p253-large.bin\", \"r+b\"); f.write(b\"B\"); f.close()'"
 p253_changed '大文件首块'
 rin "chmod u+w romfs/p253-large.bin; python3 -c 'f = open(\"romfs/p253-large.bin\", \"r+b\"); f.seek(-1, 2); f.write(b\"C\"); f.close()'"

@@ -5,7 +5,7 @@
 #   解包换了位置。原先 Mac（pack/seed_root.sh → roots.sh root_begin）与 Windows / Linux（pack/orch/refresh.py seed → roots.py begin）
 #   播种开工都先核现行的这条软链，核不过整单报红，玩家自己解不开。
 # 期望（手写，不跑被测实现推导）：每种形态 × 两条播种路径——
-#   正常拷回：rc 0、不打黄；解包删了重解 / 解包挪了位置 / 没有身份记录且目标不在：rc 0、恰好 1 行「RomFS 镜像认不出」黄字；
+#   正常拷回：rc 0、不打黄；解包删了重解 / 解包挪了位置 / 没有身份记录且目标不在：rc 0、恰好 1 行「RomFS 认不出」黄字；
 #   都是：现行换成新版本、romfs.std 与这次解包同字节、是软链时身份核得过、根下不留 .tmp；黄行里不夹【红】。
 #   另：不是播种的开工（阶段，bash root_begin）遇到认不出的镜像照旧拒绝（rc 1），没有可信的 RomFS 不往下做
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); bad=0
@@ -41,8 +41,8 @@ refresh.seed(Roots(Path(sys.argv[1]), shared=False), "g", Path(sys.argv[2]))' "$
     nc=$(cd "$S2A_ROOTS" && cd -P "$(cat g@现行)" && pwd)
     same=否; cmp -s "$nc/romfs.std" "$X/romfs.std" && same=是
     ok=否; (cd "$H" && python3 -c 'import os, sys; sys.path.insert(0, "pack"); import share_std; v = sys.argv[1]; p = os.path.join(v, "romfs.std"); sys.exit(0 if not os.path.islink(p) or not share_std.check(v) else 1)' "$nc") && ok=是
-    y=$(grep -ac 'RomFS 镜像认不出' "$T/s2.log"); want=1; [ "$form" = 正常拷回 ] && want=0
-    yr=$(grep -a 'RomFS 镜像认不出' "$T/s2.log" | grep -c '【红】')   # 黄行里不许夹【红】（按【红】摘红因的读者会当成失败）
+    y=$(grep -ac 'RomFS 认不出' "$T/s2.log"); want=1; [ "$form" = 正常拷回 ] && want=0
+    yr=$(grep -a 'RomFS 认不出' "$T/s2.log" | grep -c '【红】')   # 黄行里不许夹【红】（按【红】摘红因的读者会当成失败）
     tmp=$(find "$S2A_ROOTS" -maxdepth 1 -name '*.tmp' | wc -l | tr -d ' ')
     ck "${form} ${path}：rc=${rc}、现行 ${nc##*/}（≠ 首播 ${cur##*/}）、同字节=${same}、认得出=${ok}、黄字 ${y} 行（期望 ${want}）、其中夹【红】${yr} 行（期望 0）、.tmp ${tmp} 个" \
       '[ $rc = 0 ] && [ "$nc" != "$cur" ] && [ $same = 是 ] && [ $ok = 是 ] && [ "$y" = "$want" ] && [ "$yr" = 0 ] && [ "$tmp" = 0 ]'

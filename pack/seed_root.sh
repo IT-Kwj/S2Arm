@@ -14,7 +14,7 @@ SEED_DIRS=(exefs romfs systemdata upd rt_shaders html)   # html：离线网页�
 for d in "${SEED_DIRS[@]}"; do   # 子目录本身是软链没关系（先解析成实际目录再克隆），里面不许有软链
   [ -d "$SRC/$d" ] && find "$(cd -P "$SRC/$d" && pwd)" -mindepth 1 -type l -print -quit | grep -q . && { echo "【红】$SRC/$d 里有软链，不播（克隆后写入会顺链改到源）"; exit 1; }
 done
-TAG=$(root_tag "$G" "$TAG"); W=$(ROOT_RESEED=1 root_begin "$G" "$TAG") || exit 1   # 现行 RomFS 镜像认不出（解包重做 / 删了 / 挪了）：不克隆它，下面重播
+TAG=$(root_tag "$G" "$TAG"); W=$(ROOT_RESEED=1 root_begin "$G" "$TAG") || exit 1   # 现行 RomFS 认不出（旧根 / 解包重做过）：不克隆它，下面重播
 # 开了 S2A_SEED_AOC 且源目录带追加内容：先清掉从现行克隆来的追加内容阶段产物与键（aoc/ 下面循环会清），播源目录那份；
 #   不清的话 .stage_aoc 键照旧对得上、stage_aoc 跳过，aoc/ 是源的而 aoc.log / 旧 aoc.tsv 是阶段的，来源混搭
 if [ "${S2A_SEED_AOC:-0}" = 1 ] && { [ -d "$SRC/aoc" ] || [ -f "$SRC/aoc.tsv" ]; }; then rm -f "$W/aoc.tsv" "$W/aoc.log" "$W/.stage_aoc"; fi
@@ -51,5 +51,6 @@ rm -f "${W:?}/.stage_rewrite" "$W/.stage_rewrite.deps" "$W"/*.patched.bin "$W"/*
 printf 'src=%s\ntag=%s\nat=%s\n' "$SRC" "$TAG" "$(date '+%F %T')" > "$W/seed.txt"
 root_commit "$G" "$TAG" || exit 1
 # 提交后现行必须解析得出（11-04 c1104_r2 010015100B514000：停批漏掉的旧 one_game 收尾 rm -rf 工作目录，把刚提交的版本删了，这里取到空串照打 🟢 退 0）
-CUR=$(root_cur "$G"); [ -n "$CUR" ] && [ -d "$CUR" ] || { echo "【红】$G 播种已提交，但现行 $S2A_ROOTS/$G@现行 解析不出产物根（版本目录在提交后被删）：查是不是有另一个出包在同一产物根目录上跑"; exit 1; }
+#   现行必须正是刚提交的这一版：版本目录没了时取现行会按剩下的旧版本自愈（pack/orch/roots.py _heal），不能把旧版当成播种结果
+CUR=$(root_cur "$G"); [ -d "$CUR" ] && [ "${CUR##*/}" = "$G@$TAG" ] || { echo "【红】$G 播种已提交，但现行（${CUR:-解析不出}）不是刚提交的 ${G}@${TAG}（版本目录在提交后被删）：查是不是有另一个出包在同一产物根目录上跑"; exit 1; }
 echo "🟢 $G 产物根 → ${CUR}：$(ls "$CUR" | tr '\n' ' ')"

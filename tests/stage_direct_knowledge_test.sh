@@ -24,7 +24,7 @@ ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkdir -p $T/repo/pack/stage_inputs $T/repo/tools $T/repo/graphics/nvn/tools $T/repo/translator $T/repo/graphics/tools/direct $T/repo/graphics/tools/shbake $T/repo/graphics/metal $T/roots $T/bin
 cp "$H/pack/roots.sh" "$H/pack/stage_direct.sh" "$H/pack/stage_direct_seed.sh" "$H/pack/stage_keyfiles.sh" "$H/pack/resource_input_key.py" "$H/pack/ue_pak.py" \
    "$H/pack/ipa_key.sh" "$H/pack/pkg_srcs.py" "$H/pack/pkg_inputs_key.py" $T/repo/pack/
-mkdir -p $T/repo/pack/orch && cp "$H/pack/orch/current.py" $T/repo/pack/orch/   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
+for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$T/repo/${f%/*}" && cp "$H/$f" "$T/repo/$f"; done   # 产物根实现（pack/roots.sh 转调 pack/roots_cli.py，判定在 pack/orch/roots.py）要的文件
 cp "$H/tools/toolchain.sh" "$H/tools/toolchain.env" "$H/tools/machine.sh" "$H/tools/clonedir.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/stage_deps.py" $T/repo/tools/; cp -R "$H/tools/stage_deps_hook" $T/repo/tools/
 cp "$H/graphics/nvn/tools/romfs_list.py" "$H/graphics/nvn/tools/gfx_api.py" $T/repo/graphics/nvn/tools/; cp "$H/graphics/tools/shbake/pak_crypto.py" $T/repo/graphics/tools/shbake/
 mkdir -p "$T/repo/tools"; cp "$H/tools/pool_workers.py" "$H/tools/progress.py" "$T/repo/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）

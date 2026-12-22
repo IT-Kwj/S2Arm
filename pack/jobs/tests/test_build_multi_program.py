@@ -51,16 +51,12 @@ class SyntheticBuildTests(unittest.TestCase):
             "extract/romfs",
         ):
             (self.repo / directory).mkdir(parents=True, exist_ok=True)
-        for name in (
-            "pack/multi_program.py",
-            "pack/roots.sh",
-            "pack/seed_root.sh",
-            "pack/orch/current.py",
-            "tools/clonedir.py",
-            "tools/plock.sh",
-            "tools/flock_hold.py",
-        ):
+        deps = subprocess.check_output([sys.executable, str(ROOT / "pack/roots_cli.py"), "deps"], text=True).split()   # 产物根实现要的文件（唯一清单）
+        for name in ("pack/multi_program.py", "pack/seed_root.sh", "tools/clonedir.py", "tools/plock.sh", "tools/flock_hold.py", *deps):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, self.repo / name)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)   # 产物根记来源提交号（.root_src）：假仓库也要有 HEAD
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "t"], check=True)
         (self.repo / "pack/direct_profile_input.py").write_text(
             "import json, pathlib, sys\np=pathlib.Path(sys.argv[1])\n"
             "rows=dict(line.rstrip('\\n').split('\\t',1) for line in (p/'unpack.tsv').read_text().splitlines() if '\\t' in line)\n"

@@ -18,8 +18,9 @@ current=$(root_cur fixture)
 S2A_SEED_AOC=1 bash "$R/pack/seed_root.sh" fixture opted-in "$T/source" > /dev/null
 current=$(root_cur fixture)
 cmp "$T/source/aoc.tsv" "$current/aoc.tsv"
-printf 'changed clone' > "$current/aoc/1/data"
-[ "$(cat "$T/source/aoc/1/data")" = 'fixture DLC' ]
+# 现行里的追加内容是独立的一份、不是源那份的硬链接：开发 / 门禁机（S2A_ROMFS_SEAL=1）上共用数据树封成只读，不能往里写来验，改核不是同一个文件
+[ "$(cat "$current/aoc/1/data")" = 'fixture DLC' ]
+python3 -c 'import os, sys; sys.exit(os.path.samefile(sys.argv[1], sys.argv[2]))' "$current/aoc/1/data" "$T/source/aoc/1/data"
 # The dedicated aoc stage's existing replacement/replay contract still wins.
 W=$(root_begin fixture dedicated)
 rm -rf "$W/aoc"; mkdir -p "$W/aoc/2"; printf replacement > "$W/aoc/2/data"
@@ -99,18 +100,18 @@ fi
 [ -f "$T/cleanup-trace" ]
 [ "$(root_cur fixture)" = "$before_failure" ]
 [ -f "$before_failure/main.patched.bin" ]
-failed_transaction=$(_root_dir fixture cleanup-fails)
+failed_transaction=$S2A_ROOTS/fixture@cleanup-fails
 [ ! -e "${failed_transaction}.tmp" ]
 echo 'seed_cleanup_failure: rm7 -> seed1, previous current root retained and new transaction aborted'
 
 # 11-04 c1104_r2 超级马力欧兄弟 惊奇：提交后版本目录被并发的另一个出包（停批没停干净的旧 one_game 收尾 rm -rf 工作目录）删掉，
 #   现行软链悬空、root_cur 取到空串，seed_root 照样打「🟢 … 产物根 → ：」退 0，一键出包往下刷新才报「没有现行产物根」。
-#   用 S2A_PYTHON 桩在 root_commit 发布资源键那一步（版本已改名、现行还没切）删掉刚提交的版本目录，模拟并发删根。
+#   用 S2A_PYTHON 桩在 root_commit 发布资源键那一步（版本已改名、现行指针已写）删掉刚提交的版本目录，模拟并发删根。
 #   期望（手写，不跑被测实现）：退出非 0、有【红】行、没有 🟢 行
 mkdir -p "$T/del-root"
 cat > "$T/del-root/py" <<'PY'
 #!/bin/bash
-[ "${2:-}" = --root-publish ] && { chmod -R u+w "$3"; rm -rf "$3"; }
+while [ $# -gt 0 ]; do [ "$1" = --root-publish ] && { chmod -R u+w "$2"; rm -rf "$2"; }; shift; done   # 解释器前面可能带 -X utf8 等选项：按选项名找
 exit 0
 PY
 chmod +x "$T/del-root/py"
@@ -139,7 +140,7 @@ echo 'seed_romfs_image: 镜像播种逐字节、不建 romfs/、清覆盖层；�
 
 # 一键出包 --consume（S2A_CONSUME=1，手机：没有块克隆、App 建不了硬链接）：播镜像不拷，现行 romfs.std 是指向解包那一份真实路径的绝对软链；
 #   带开关开工 / 提交照抄软链（clonedir 跟随顶层软链，roots.sh 要像 romfs 存储软链一样跳过再照抄）、过「根里不许有软链」安全阀，仍指向解包那一份；
-#   不带开关开工照旧克隆成同字节的真文件（桌面出包不变）。期望按夹具手写
+#   不带开关开工报红拒绝、不留 .tmp：没有身份记录（.romfs.std.src）的软链不跟随——核不了解包那一份换没换，同 Windows / Linux 编排（#2896）。期望按夹具手写
 S2A_CONSUME=1 bash "$R/pack/seed_root.sh" fixture consume "$T/imgsrc" > /dev/null
 current=$(root_cur fixture); want=$(cd -P "$T/imgsrc" && pwd)/romfs.std
 { [ -L "$current/romfs.std" ] && [ "$(readlink "$current/romfs.std")" = "$want" ]; } || { echo "不通 --consume 播镜像该是指向 $want 的软链（实际 $(ls -l "$current/romfs.std")）" >&2; exit 1; }
@@ -147,16 +148,20 @@ W=$(S2A_CONSUME=1 root_begin fixture consume-clone) || { echo "不通 --consume 
 S2A_CONSUME=1 root_commit fixture consume-clone
 current=$(root_cur fixture)
 { [ "$(readlink "$current/romfs.std")" = "$want" ] && cmp -s "$T/imgsrc/romfs.std" "$current/romfs.std"; } || { echo "不通 --consume 开工 / 提交没照抄 romfs.std 软链（实际 $(ls -l "$current/romfs.std")）" >&2; exit 1; }
-# 重放：开工后另一阶段先提交（现行动了），本阶段按 ROOT_REPLAY 从新现行克隆再换（_root_replay），新现行的 romfs.std 软链照样照抄
+# 重放：开工后另一阶段先提交（现行动了），本阶段按 ROOT_REPLAY 从新现行克隆再换（pack/orch/roots.py Transaction._replay），新现行的 romfs.std 软链照样照抄
 W=$(S2A_CONSUME=1 root_begin fixture consume-replay); printf x > "$W/marker"
 W2=$(S2A_CONSUME=1 root_begin fixture consume-other); printf y > "$W2/other"; S2A_CONSUME=1 ROOT_REPLAY='other' root_commit fixture consume-other
 S2A_CONSUME=1 ROOT_REPLAY='marker' root_commit fixture consume-replay
 current=$(root_cur fixture)
 { [ "$(readlink "$current/romfs.std")" = "$want" ] && [ -f "$current/marker" ] && [ -f "$current/other" ]; } || { echo "不通 --consume 重放提交没照抄 romfs.std 软链或丢了产物（$(ls -l "$current" | tr '\n' ' ')）" >&2; exit 1; }
-W=$(root_begin fixture plain-clone); root_commit fixture plain-clone
+if root_begin fixture plain-clone > "$T/plain.out" 2> "$T/plain.err"; then echo "不通 不带开关开工该拒绝没有身份记录的 romfs.std 软链" >&2; exit 1; fi
+{ grep -q '【红】.*romfs.std' "$T/plain.err" && [ ! -e "$S2A_ROOTS/fixture@plain-clone.tmp" ]; } || { echo "不通 不带开关开工拒绝时该报【红】点名 romfs.std、不留 .tmp（$(cat "$T/plain.err")）" >&2; exit 1; }
+# 不阻断玩家：同一产物根不带开关重新播种 → 认不出的旧镜像不克隆、由播种重建（打一行【黄】）、成功、不留 .tmp，现行 romfs.std 与源同字节、认得出
+bash "$R/pack/seed_root.sh" fixture reseed-plain "$T/imgsrc" > "$T/reseed.log" 2>&1 || { echo "不通 认不出的旧镜像重新播种该成功（$(tail -2 "$T/reseed.log")）" >&2; exit 1; }
 current=$(root_cur fixture)
-{ [ ! -L "$current/romfs.std" ] && cmp -s "$T/imgsrc/romfs.std" "$current/romfs.std"; } || { echo "不通 不带开关开工该克隆成同字节真文件" >&2; exit 1; }
-echo "seed_romfs_consume: 播镜像建绝对软链；带开关开工 / 提交 / 重放照抄软链过安全阀；不带开关克隆成同字节真文件（$(uname -s)）"
+{ grep -q '【黄】.*RomFS 认不出' "$T/reseed.log" && cmp -s "$T/imgsrc/romfs.std" "$current/romfs.std" && root_cur_ok fixture > /dev/null && ! ls -d "$S2A_ROOTS"/*.tmp > /dev/null 2>&1; } \
+  || { echo "不通 重新播种：该打【黄】、现行镜像同字节且认得出、不留 .tmp（$(cat "$T/reseed.log" | tr '\n' ' ')；cur-ok：$(root_cur_ok fixture)）" >&2; exit 1; }
+echo "seed_romfs_consume: 播镜像建绝对软链；带开关开工 / 提交 / 重放照抄软链过安全阀；不带开关开工报红、重新播种自动重建（$(uname -s)）"
 # --consume 带追加内容：播种的 aoc/<序号>/ 里是指向解包那一份的绝对软链（clonedir --link，Linux 克隆路径——手机走的；macOS clonefile 出同字节真文件），
 #   带开关开工 / 提交照抄（clonedir 不跟随深层软链）、过安全阀，字节不变。期望按夹具手写
 S2A_CONSUME=1 S2A_SEED_AOC=1 bash "$R/pack/seed_root.sh" fixture consume-aoc "$T/source" > /dev/null

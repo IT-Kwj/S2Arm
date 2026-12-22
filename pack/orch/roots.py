@@ -592,13 +592,65 @@ def process_start(pid):
                 return winproc._creation_time(handle) if code.value == 259 else ''
         except OSError:
             return ''
-    r = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True)
+    try:   # 绝对路径：调用方可能给了收窄的 PATH；ps 起不来 = 判不出（空），同原先 shell 的 ps … 2> /dev/null
+        r = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True)
+    except OSError:
+        return ''
     return ' '.join(r.stdout.split())
+
+
+def owner_pid():
+    """钉 / .root_pid 记的持有者：bash 侧经 pack/roots_cli.py 调时是调用脚本（pack/roots.sh 传 S2A_ROOT_OWNER_PID=$$，排道 + 烘焙全程活着），
+    不是一闪而过的本进程——记成本进程，命令一退出钉就失效、在途 .tmp 就被当成死持有者的删掉"""
+    v = os.environ.get('S2A_ROOT_OWNER_PID', '')
+    return int(v) if v.isdecimal() else os.getpid()
+
+
+def owner_record():
+    pid = owner_pid()
+    return f'{pid} {process_start(pid)}\n'
+
+
+def tmp_live(path):
+    """在途事务目录（.tmp / .tmp.rb）的持有者还活着（同一 pid、同一起始时间）。没有记录（克隆到写记录之间 / 旧格式）/ 持有者已死 = False"""
+    pid, _, stamp = read(Path(path) / '.root_pid').partition(' ')
+    return pid.isdecimal() and bool(stamp) and process_start(int(pid)) == ' '.join(stamp.split())
+
+
+def apple_double(name):
+    """macOS 在 exFAT 等卷上给每个文件旁边自动建的 AppleDouble 伴随文件（._<名>）：不是内容，克隆时跳过（同 tools/clonedir.py）——
+    拷正文时系统已在目标旁边自动建了一份，再拷它撞「已存在」（12-21 exFAT 存放位置的产物根开工 EEXIST）"""
+    return sys.platform == 'darwin' and name.startswith('._')
+
+
+def consume():
+    """一键出包 --consume（S2A_CONSUME=1：输出目录用完即弃，源都在里面）：romfs.std 与 aoc/ 里是指向解包那一份的软链（pack/roots.sh root_share、
+    tools/clonedir.py --link），版本之间照抄链接，不当非法链接"""
+    return os.environ.get('S2A_CONSUME') == '1'
+
+
+def lean():
+    """精简模式（S2A_ROOTS_LEAN=1，设备端出包设：没有块克隆，每份根都是整份实拷）：只留现行、陈旧钉不算、删旧版本当场做（后台删的进程会被系统回收杀掉）"""
+    return os.environ.get('S2A_ROOTS_LEAN') == '1'
 
 
 # 各版本共用、没有阶段原地改的数据目录（追加内容：只由 aoc 阶段整目录换掉）：阶段事务克隆现行时 Windows 上建硬链接，不逐个克隆
 #   （11-16 出包轻阶段定因：带 DLC 的款每个阶段事务都把几千个 DLC 文件逐个块克隆 + 设权限一遍，一款 7095 个文件每个阶段 6–30 秒）
 SHARED_TREES = ('aoc',)
+
+
+def seal_shared(version):
+    """开发 / 门禁机（sealing()）上把版本里的共用数据树（SHARED_TREES）封成只读：之后任何阶段原地写它，在写的第一下就失败，不等提交守护（Transaction._check_shared）。
+    Windows 上它们是各版本共用的硬链接，原地写会连带改坏别的版本；玩家机不封（玩家看得见的游戏库不用权限做保护，同 sealing），靠提交守护兜底。
+    Windows 的封存是拒写的访问控制项：不挡建硬链接、不挡删（remove_owned 删它不用先解封）。已封的不再改（seal 只动权限真要变的），不动文件 ctime"""
+    if not sealing():
+        return
+    for name in SHARED_TREES:
+        tree = Path(version) / name
+        if tree.is_dir() and not is_link(tree):
+            for p in plain_entries(tree):
+                if not p.is_dir():
+                    seal(p)
 
 
 def shared_print(root):
@@ -648,13 +700,19 @@ class Roots:
     def _guard(self, game):
         if not self.shared:
             return
+        why = []
         if not git('merge-base', '--is-ancestor', 'HEAD', 'origin/main', repo=self.repo, check=False):
-            raise Conflict('共享根只代表 main；分支使用 roots_priv')
+            why.append('不在 origin/main 上（分支提交）')
         if git('status', '--porcelain', '--', 'runtime', 'ios', 'graphics', 'translator', 'services', 'compat', 'pack', repo=self.repo):
-            raise Conflict('共享根拒绝未提交的阶段源码')
-        cur = self.cur(game, pin=False)
-        if cur and read(cur / '.root_src') and not git('merge-base', '--is-ancestor', read(cur / '.root_src'), 'HEAD', repo=self.repo, check=False):
-            raise Conflict('共享现行来源更晚，只许往前')
+            why.append('阶段相关目录有未提交改动')
+        cur = None if why else self._cur_raw(game)
+        src = read(cur / '.root_src') if cur else ''
+        if src and not git('merge-base', '--is-ancestor', src, 'HEAD', repo=self.repo, check=False):
+            why.append(f'比现行的来源提交 {src[:9]} 旧（会把现行刷回去）')
+        if why:
+            # 10-20 维护者拍板：共享根只代表 origin/main；分支树按各自代码算阶段键，会和别的树轮流刷共享现行
+            raise Conflict(f'本树（{git("rev-parse", "--short", "HEAD", repo=self.repo)}）{"；".join(why)}：共享产物根只代表 main，不许改共享现行。'
+                           f'分支树用私有根：S2A_ROOTS={self.private_path}/<名> 再跑（从共享现行克隆起步，只重做变了的阶段）；旧 main 树先 git checkout origin/main')
 
     def _romfs(self, version, game):
         p = version / 'romfs'
@@ -681,12 +739,24 @@ class Roots:
         p = Path(version) / ROMFS_IMAGE
         if not is_link(p):
             return None
+        if consume() and os.path.islink(p) and not (Path(version) / share_std.REC).is_file():
+            return Path(os.path.realpath(p))   # --consume：root_share 建的不带身份记录的软链，整次出包只有解包那一份、交付完整个删
         if not os.path.islink(p) or not (Path(version) / share_std.REC).is_file():
             raise UnsafeRoot(f'版本中有非法链接：{p}（不是带身份记录 {share_std.REC} 的 RomFS 镜像软链）')
         bad = share_std.check(str(version))
         if bad:
             raise UnsafeRoot(f'版本里的 RomFS 镜像软链失效：{bad}')
         return Path(os.path.realpath(p))
+
+    def romfs_why(self, version, game):
+        """版本里的 RomFS（romfs 存储软链 / romfs.std 镜像软链）认不认得出：认得出 → ''，认不出 → 原因。认不出的形态：
+        镜像软链没有身份记录（--consume 外；share_std share 建链后、写记录前断掉）、身份对不上（重新解包过）、目标不在（解包目录删了）、存储身份没了"""
+        try:
+            self._romfs(version, game)
+            real = self.shared_image(version)
+        except UnsafeRoot as error:
+            return str(error)
+        return f'{ROMFS_IMAGE} 指向的 {real} 不在' if real and not real.is_file() else ''   # --consume 的软链不核身份，目标没了同样认不出
 
     def _image_copy(self, source, dest, own_romfs):
         """版本 source 的 romfs.std 是共用软链（shared_image）时放进 dest：不拥有 RomFS 的阶段照样共用（同目标的软链 + 身份记录，不另占）；
@@ -695,7 +765,8 @@ class Roots:
         if not own_romfs:
             try:
                 os.symlink(os.readlink(source / ROMFS_IMAGE), dest / ROMFS_IMAGE)   # 原样抄链接内容：身份记录核的是这串（share_std check 比 readlink），不能换成解析后的路径
-                shutil.copyfile(source / share_std.REC, dest / share_std.REC)
+                if (source / share_std.REC).is_file():   # --consume 的软链没有身份记录（shared_image）
+                    shutil.copyfile(source / share_std.REC, dest / share_std.REC)
                 return
             except OSError as error:
                 for q in (dest / ROMFS_IMAGE, dest / share_std.REC):
@@ -706,7 +777,7 @@ class Roots:
     def _validate(self, version, game, skip=()):
         if is_link(version) or version.parent != self.path:
             raise UnsafeRoot('版本必须是根下真实目录')
-        target = self._romfs(version, game)
+        target = None if 'romfs' in skip else self._romfs(version, game)
         for name in romfs_list.listdir(version):
             p = version / name
             if name in skip:
@@ -735,7 +806,8 @@ class Roots:
                     # Store links are local to a roots directory. A private
                     # bootstrap therefore clones the resolved RomFS once.
                     shared._validate(source, game)
-                    tx = self.begin(game, self.tag(game, 'bootstrap'), _no_boot=True)
+                    # 同名版本：版本名带着阶段键（如 sd-<键>），私有根起步后「现行能不能复用」照旧对得上
+                    tx = self.begin(game, self.tag(game, source.name.split('@', 1)[1]), _no_boot=True)
                     try:
                         for name in romfs_list.listdir(source):
                             p = source / name
@@ -756,8 +828,18 @@ class Roots:
                     return self.cur(game, pin=pin)
             return None
         if pin:
-            text(self.path / f'.pin.{current.name}.{os.getpid()}', f'{os.getpid()} {process_start(os.getpid())}\n')
+            self.pin(current)
         return current
+
+    def pin(self, version):
+        """取现行时「钉」住它：修剪（commit / gc）见到有活着的钉就不删这个版本（11-02：并行阶段刚取到、正在读的播种根被别的提交剪掉）。
+        钉在版本目录之外（<产物根>/.pin.<版本名>.<pid>），持有者死了自己失效、下次修剪顺手清"""
+        text(self.path / f'.pin.{Path(version).name}.{owner_pid()}', owner_record())
+
+    def _cur_raw(self, game):
+        """只解析现行（老形式 / 中途残留持锁迁移），不自愈、不从共享根起步、不钉：提交 / 修剪 / 守卫在持提交锁时用。
+        cur 的起步会开事务再提交、要同一把锁：持锁时调它会重入（12-21 私有根还没有现行时，提交里取现行报「本对象已持着」）"""
+        return curptr.resolve(self.path, game, lock=lambda: self._lock_once(game))
 
     def _lock_once(self, game):
         """该款提交锁；本对象已持着（提交里取现行）就不再拿"""
@@ -838,12 +920,13 @@ class Roots:
             return False
 
     def _clone(self, source, dest, game, *, own_romfs=False, env=None, tx=None, skip=()):
+        """skip：顶层这些名字不克隆（重放时本阶段整个换掉的产物，随后从事务目录整个挪过来，不先克隆一份再删）"""
         self._validate(source, game, skip)
-        target = self._romfs(source, game)
+        target = None if 'romfs' in skip else self._romfs(source, game)
         dest.mkdir()
         for name in romfs_list.listdir(source):
             p = source / name
-            if name in skip:
+            if name in skip or apple_double(name):
                 continue
             if p.name == 'romfs' and target:
                 if own_romfs:
@@ -857,7 +940,7 @@ class Roots:
             elif p.name == ROMFS_IMAGE and tx and not own_romfs and tx.borrow(p, dest):
                 pass
             elif p.is_dir():
-                self._copy_tree(p, dest / p.name, hardlink=p.name in SHARED_TREES)
+                self._copy_tree(p, dest / p.name, hardlink=p.name in SHARED_TREES, keep_links=p.name in SHARED_TREES and consume())
             else:
                 # 拥有 RomFS 的阶段（own_romfs：ROOT_OWN_ROMFS=1 开工、重放声明了 romfs 路径）会改权限 / 原地写它拿到的 RomFS：在这一处断链，
                 #   镜像 romfs.std 不给 link_ok——克隆（写时复制）或实拷成私有副本，再交给阶段；同 romfs/ 目录走 _copy_tree 不给 link_ok。
@@ -865,19 +948,41 @@ class Roots:
                 copy_file(p, dest / p.name, link_ok=p.name == ROMFS_IMAGE and not own_romfs)
         if not own_romfs and (dest / 'romfs').is_dir() and not target and sealing():
             seal(dest / 'romfs')
+        # 共用数据树同样在资源键交接之前封（同上面 RomFS）：交接记下的 ctime 就是封过之后的。原先只在提交时封，封的那一下改了刚交接过的文件的 ctime，
+        #   这一版自己的资源键摘要当场作废，重放 / 下一阶段交接被拒、整份重读（门禁上 stage_extract_test 的 replay 两例）
+        seal_shared(dest)
         self._resource('--root-clone', source, dest, env=env)
         self._shards(dest, '克隆现行(root_begin)', env=env)
 
-    def _copy_tree(self, source, dest, tick=None, link_ok=False, hardlink=False):
+    def _copy_tree(self, source, dest, tick=None, link_ok=False, hardlink=False, keep_links=False):
         """hardlink（只给 SHARED_TREES 里各版本共用、不原地改的数据）：Windows 上逐个文件先建硬链接（同一份数据，不克隆、不改属性），建不了（跨卷、FAT 类卷）
-        这一棵余下的照常 copy_file。Mac / Linux 照旧克隆"""
+        这一棵余下的照常 copy_file。Mac / Linux 照旧克隆。
+        keep_links（--consume 下的 aoc/：tools/clonedir.py --link 建的指向解包那一份的绝对软链）：软链照抄链接内容，不跟随、不当非法链接"""
         if is_link(source):
             raise UnsafeRoot('克隆拒绝未批准的链接')
+        if keep_links:
+            for top, dirs, files in os.walk(source):
+                out = dest / os.path.relpath(top, source)
+                out.mkdir(parents=True, exist_ok=out != dest)
+                for name in list(dirs):
+                    if os.path.islink(os.path.join(top, name)):
+                        dirs.remove(name); files.append(name)
+                for name in files:
+                    if apple_double(name):
+                        continue
+                    q = os.path.join(top, name)
+                    if os.path.islink(q):
+                        os.symlink(os.readlink(q), out / name)
+                    else:
+                        copy_file(Path(q), out / name)
+            return
         dest.mkdir(parents=True)
         # 卷只判一次（11-16 出包轻阶段定因：每个阶段事务克隆现行，追加内容 7095 个文件逐个判卷，每个文件两次 realpath + 两次查卷）：
         #   plain_entries 已拒绝树里的一切重解析点（链接 / 联接 / 挂载点），整棵源树与源根同卷；目标树是这里新建的子目录，与目标根同卷
         refs = None
         for p in plain_entries(source):
+            if apple_double(p.name):
+                continue
             output = dest / p.relative_to(source)
             if p.is_dir():
                 output.mkdir(parents=True, exist_ok=True)
@@ -900,43 +1005,46 @@ class Roots:
     def _resource(self, mode, *paths, env=None):
         helper = self.repo / 'pack/resource_input_key.py'
         if helper.is_file():
-            py = (env or {}).get('S2A_PYTHON') or (env or {}).get('S2A_PY') or sys.executable
+            e = os.environ if env is None else env   # 解释器同 bash 侧选法：S2A_PYTHON → S2A_PY → 本解释器
+            py = e.get('S2A_PYTHON') or e.get('S2A_PY') or sys.executable
             subprocess.run([py, '-X', 'utf8', str(helper), mode, *map(str, paths)], env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
     def _shards(self, path, label, *, env=None):
         helper = self.repo / 'tools/direct_shards.py'
         if helper.is_file():
-            py = (env or {}).get('S2A_PYTHON') or (env or {}).get('S2A_PY') or sys.executable
+            e = os.environ if env is None else env   # 解释器同 bash 侧选法：S2A_PYTHON → S2A_PY → 本解释器
+            py = e.get('S2A_PYTHON') or e.get('S2A_PY') or sys.executable
             log = (env or os.environ).get('S2A_SHARD_LOG', str(self.path / '.shard_inventory.log'))
             subprocess.run([py, '-X', 'utf8', str(helper), 'inventory', str(path), '--label', label, '--log', log],
                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
     def begin(self, game, tag, *, own_romfs=False, reseed=False, _no_boot=False, env=None):
-        """reseed（播种，随后整个换掉 RomFS 镜像）：现行的 romfs.std 软链认不出（身份对不上 / 目标不在 / 没有身份记录——解包重做、
-        被删或挪了之后的旧根）时不克隆它、只说一句黄，由播种重建；不阻断玩家。别的阶段开工照旧拒绝"""
+        """reseed（播种：随后整个换掉 RomFS）：现行的 RomFS 认不出（romfs_why）时不克隆它、不报红，只说一句黄——
+        不阻断玩家：旧根（中途断掉的、解包重做 / 删掉过的）由这次播种重建，别的阶段产物照旧从现行带过来"""
         component(game); component(tag)
         self._guard(game)
         dest = self.path / f'{game}@{tag}.tmp'
-        if os.path.lexists(dest) or os.path.lexists(self.path / f'{game}@{tag}'):
-            raise Conflict('版本名已存在，不覆写其它事务')
+        if os.path.lexists(self.path / f'{game}@{tag}'):
+            raise Conflict(f'产物根 {game}@{tag} 已存在：已提交的版本不许原地重写')
+        if os.path.lexists(dest):
+            if tmp_live(dest):
+                raise Conflict(f'{dest.name} 是活着的进程 {read(dest / ".root_pid").split(" ")[0]} 的在途事务，不覆写')
+            remove_owned(dest)   # 上次中途被杀 / 没 abort 留下的：持有者已死或没记录，同名重开前清掉
         current = None if _no_boot else self.cur(game)
         tx = Transaction(self, game, tag, dest, env=env)
         try:
-            skip = ()
-            if current and reseed:
-                try:
-                    self.shared_image(current)
-                except UnsafeRoot as why:
-                    print(f'【黄】{game} 现行 {current.name} 的 RomFS 镜像认不出（{why}）：这次播种重建', file=sys.stderr)
-                    skip = (ROMFS_IMAGE, share_std.REC)
+            why = self.romfs_why(current, game) if current and reseed else ''
+            if why:
+                print(f'【黄】{game} 现行 {current.name} 的 RomFS 认不出（{why}）：这次播种重建', file=sys.stderr)
             if current:
-                self._clone(current, dest, game, own_romfs=own_romfs, env=env, tx=tx, skip=skip)
+                self._clone(current, dest, game, own_romfs=own_romfs, env=env, tx=tx,
+                            skip=('romfs', ROMFS_IMAGE, share_std.REC) if why else ())
             else:
                 dest.mkdir()
             text(dest / '.root_base', (current.name if current else '无') + '\n')
             text(dest / '.root_src', head(self.repo) + '\n')
-            text(dest / '.root_pid', f'{os.getpid()} {process_start(os.getpid())}\n')
+            text(dest / '.root_pid', owner_record())
             stages = sorted(current.glob('.stage_*')) if current else ()
             text(dest / '.root_base_stages', ''.join(f'{p.name}\t{read(p)}\n' for p in stages if p.is_file()))
             tx.shared = shared_print(dest)
@@ -956,6 +1064,8 @@ class Roots:
             directory.mkdir(exist_ok=True)
         identity = f'{version.name.split("@", 1)[1].split(".tmp", 1)[0]}-{time.time_ns()}'
         temp = version / '.romfs.intern'
+        if os.path.lexists(temp):
+            remove_owned(temp)   # 上次中途失败留下的（可能整棵只读）：先删干净，不让改名撞「已存在」把本次 RomFS 留在版本里
         # 收进共享存储只是省时间 / 空间的优化（不用每个阶段整棵克隆）：做不成就撤回原样、RomFS 留在本版本里照常出包，记一行黄（#754：
         #   玩家 Windows 11 上任何游戏出包都停在这一步，三版启动器 3/3 必现，我方机器复现不出；原先这里一失败整次出包失败，
         #   回滚又只认「链接」不认 junction 退路留下的空目录，改名回去撞「文件已存在」把原错误盖住）。撤不回来才报原错误
@@ -983,7 +1093,12 @@ class Roots:
                 raise e
             print(f'【黄】RomFS 没收进共享存储（{e!r}；{_err_code(e)}；{volume_note(store)}），已撤回、留在本版本里照常出包', file=sys.stderr)
             return
-        if not sealing():   # 玩家机：存储在玩家看得见的游戏库里，不设只读（同 pack/roots.sh _root_romfs_lock）
+        if not sealing():   # 玩家机：存储在玩家看得见的游戏库里，不设只读；旧版本留下的只读项加回写位（只动没写位的，已可写的不碰、ctime 不变）
+            if os.name != 'nt':
+                for q in [store / identity, *plain_entries(store / identity)]:
+                    mode = stat.S_IMODE(q.lstat().st_mode)
+                    if not mode & stat.S_IWUSR:
+                        q.chmod(mode | stat.S_IWUSR)
             return
         try:
             seal(store / identity)
@@ -991,26 +1106,66 @@ class Roots:
             print(f'【黄】RomFS 共享存储没能设成只读（{e!r}），照用', file=sys.stderr)
 
     def _pinned(self, version):
+        me = owner_pid()
         for pin in self.path.glob(f'.pin.{version.name}.*'):
             pid, _, stamp = read(pin).partition(' ')
-            if pid.isdecimal() and int(pid) == os.getpid():
-                continue
-            if pid.isdecimal() and stamp and process_start(int(pid)) == stamp:
+            if pid.isdecimal() and int(pid) == me:
+                continue   # 自己的钉不算：自己 commit 之后不会再读自己取过的旧版本（并行的别的阶段才会）
+            # 精简模式：长命父进程（一键出包 / 刷新）给每个历史现行留的钉从不清，没有块克隆时被钉的旧根是整份实拷——钉只在 2 分钟内写过才算
+            fresh = not lean() or time.time() - pin.stat().st_mtime < 120
+            if pid.isdecimal() and stamp and fresh and process_start(int(pid)) == ' '.join(stamp.split()):
                 return True
-            pin.unlink()
+            pin.unlink(missing_ok=True)
         return False
 
     def prune(self, game):
         """只留现行 + 上一版，清没人指向的 RomFS 身份与现行指针的残留（崩溃留下的临时指针、迁移旁边的旧链接）。调用方持该款提交锁"""
-        current = self.cur(game, pin=False)
-        if curptr.leftover(self.path, game):
+        current = self._cur_raw(game)
+        if curptr.leftover(self.path, game):   # 指针已合规时 resolve 不看残留：迁移旁边的旧链接 / 临时指针在这里（持锁）清掉
             curptr.normalize(self.path, game)
         others = sorted((p for p in self.path.glob(f'{game}@*') if p.is_dir()
                          and not is_link(p) and not p.name.endswith(('.tmp', '.tmp.rb'))
                          and p != current), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-        for p in others[1:]:
-            if not self._pinned(p):
+        for p in others[0 if lean() else 1:]:   # 只留现行 + 上一版；精简模式只留现行
+            if self._pinned(p):
+                if lean():
+                    print(f'prune: 跳过（钉住）{p}', file=sys.stderr)
+            else:
+                if lean():
+                    print(f'prune: 删 {p}', file=sys.stderr)
                 self._trash(p)
+        self.sweep(game)
+
+    def gc(self, game, force=False):
+        """取现行时顺手回收（#338：修剪原先只在提交时做，进程死后钉过期、不再提交就没有第二个触发点，过期版本一直攒着）：
+        修剪旧版 + 清无主 RomFS 身份 + 持有者已死的 .tmp / .tmp.rb。同一款 10 分钟内最多一次（<产物根>/.gc.<款>.stamp，一次刷新取现行几十次）；
+        force（出包收尾 S2A_ROOT_GC_FORCE=1：最后一笔提交时并行段还钉着各自的根，收尾各段已退出才收得全）越过节流。
+        提交锁被占 = 有提交在跑，它收尾自己修剪：跳过，同样记一次节流。.tmp 只删「有 .root_pid 记录且持有者已死」的：没有记录的可能在途，
+        目录 mtime 只看顶层增删、长重放深层一直在写，按时间判会删掉在途的（10-23）。回收是打扫：出错只说一句黄，不挡调用方"""
+        component(game)
+        if game in self._held:
+            return   # 自己持着提交锁（提交里取现行）：提交收尾自己修剪
+        stamp = self.path / f'.gc.{game}.stamp'
+        try:
+            if not force and time.time() - stamp.stat().st_mtime < 600:
+                return
+        except FileNotFoundError:
+            pass
+        try:
+            with self.locked(game, timeout=0):
+                stamp.touch()
+                self.prune(game)
+                for p in [*self.path.glob(f'{game}@*.tmp'), *self.path.glob(f'{game}@*.tmp.rb')]:
+                    if p.is_dir() and not is_link(p) and (p / '.root_pid').is_file() and not tmp_live(p):
+                        self._trash(p)
+        except TimeoutError:
+            stamp.touch()
+        except (OSError, ValueError, RuntimeError) as e:
+            print(f'【黄】{game} 产物根回收没做完（下次取现行再收）：{e}', file=sys.stderr)
+
+    def sweep(self, game):
+        """删 RomFS 存储里没有任何版本（现行、旧版、.tmp、重放中的 .tmp.rb）再指向的身份。调用方持该款提交锁
+        （审计 #1508 P1-108：与收纳同一把锁串行，名单拍下之后并行阶段新收纳的身份才不会被当无主删掉）"""
         store = self.path / '.romfs_store' / game
         if store.is_dir() and not is_link(store):
             used = {self._romfs(p, game) for p in self.path.glob(f'{game}@*')
@@ -1027,6 +1182,8 @@ class Roots:
         dest = self.path / TRASH / f'{p.name}.{os.getpid()}.{time.time_ns()}'
         try:
             dest.parent.mkdir(exist_ok=True)
+            if os.name != 'nt' and p.is_dir() and not is_link(p):   # 跨目录改名一个目录要它自己可写（改 ..）：封成只读的 RomFS 身份先只给顶层加回写位
+                p.chmod(stat.S_IMODE(p.stat().st_mode) | stat.S_IWUSR)
             rename_dir(p, dest)
         except FileNotFoundError:
             return
@@ -1036,11 +1193,13 @@ class Roots:
     def drain_trash(self, budget=60.0):
         """锁外删 .s2a-trash/ 里的东西（prune 挪进来的、上次没删完的），每份打一行进度；超过 budget 秒就停，剩下的下次提交接着删。
         回收站里的只是没人指向的旧数据，不再当版本列出，删到一半被杀也不会被当成版本拿回来"""
-        trash = self.path / TRASH
-        try:
-            items = sorted(trash.iterdir()) if trash.is_dir() else []
-        except OSError:
-            return
+        items = []
+        for name in (TRASH, '.trash'):   # .trash：12-21 前 pack/roots.sh 挪旧版本用的回收目录，残余一并删
+            trash = self.path / name
+            try:
+                items += sorted(trash.iterdir()) if trash.is_dir() and not is_link(trash) else []
+            except OSError:
+                pass
         start = time.monotonic()
         for i, p in enumerate(items):
             if time.monotonic() - start >= budget:
@@ -1070,6 +1229,7 @@ class Transaction:
         self.borrowed = None
         self.env = env
         self.shared = {}   # begin 记的 SHARED_TREES 指纹（shared_print）；提交时核
+        self.drain = True   # 提交后当场在本进程删旧数据；pack/roots_cli.py 改成另起脱离的进程删（bash 调用方不等它）
 
     def borrow(self, image, dest):
         """现行版本的镜像改名挪进本事务（Roots.handoff）→ 挪了没有。先记原位再挪：两步之间被打断，abort 也知道要放回去"""
@@ -1097,8 +1257,11 @@ class Transaction:
     def _replay(self, current, patterns):
         r = self.path.with_name(self.path.name + '.rb')
         own_romfs = any(p.lstrip('!') == 'romfs' or p.lstrip('!').startswith('romfs/') for p in patterns)
-        self.roots._clone(current, r, self.game, own_romfs=own_romfs, env=self.env)
-        text(r / '.root_pid', f'{os.getpid()} {process_start(os.getpid())}\n')   # 重放也记持有者：外部清扫只按记录判死，没有记录的一律不碰
+        # 顶层的字面声明路径（不带 / 与通配，如 pkg）：克隆新现行时直接跳过，后面从本事务整个挪过去（本事务随后就删）——
+        #   原先先克隆新现行的那份、再逐文件删掉、再从本事务逐文件拷一份（11-05 一款 pkg/pack 18.7 万文件，各走一遍）
+        moved = {p for p in patterns if not p.startswith('!') and p != 'romfs' and not any(c in p for c in '/\\*?[')}
+        self.roots._clone(current, r, self.game, own_romfs=own_romfs, env=self.env, skip=moved)
+        text(r / '.root_pid', owner_record())   # 重放也记持有者：外部清扫只按记录判死，没有记录的一律不碰
         try:
             for exclude in (False, True):
                 source = current if exclude else self.path
@@ -1108,6 +1271,10 @@ class Transaction:
                     pattern = raw.lstrip('!')
                     if Path(pattern).is_absolute() or '..' in Path(pattern).parts:
                         raise UnsafeRoot('重放路径离开版本目录')
+                    if raw in moved:
+                        if os.path.lexists(self.path / raw):   # 没有 = 本阶段删了它
+                            rename_dir(self.path / raw, r / raw)
+                        continue
                     for p in r.glob(pattern):
                         remove_owned(p)
                     for p in source.glob(pattern):
@@ -1132,17 +1299,8 @@ class Transaction:
         self.shared.pop(name, None)
 
     def _seal_shared(self):
-        """开发 / 门禁机（sealing()）上把共用数据树封成只读：之后任何阶段原地写它，在写的第一下就失败，不等提交守护（_check_shared）。
-        Windows 上它们是各版本共用的硬链接，原地写会连带改坏别的版本；玩家机不封（玩家看得见的游戏库不用权限做保护，同 sealing），靠提交守护兜底。
-        Windows 的封存是拒写的访问控制项：不挡建硬链接、不挡删（remove_owned 删它不用先解封）"""
-        if not sealing():
-            return
-        for name in SHARED_TREES:
-            tree = self.path / name
-            if tree.is_dir() and not is_link(tree):
-                for p in plain_entries(tree):
-                    if not p.is_dir():
-                        seal(p)
+        """提交时再封一遍：本阶段新写进共用数据树的文件（aoc 阶段整目录换上的）。克隆来的那些开工时已封（Roots._clone），这里不再改它们"""
+        seal_shared(self.path)
 
     def _check_shared(self):
         """守护「共用数据树只许整目录替换、不许原地改」（硬链接的前提，11-16）：begin 记的指纹（shared_print）与现在比，没声明换掉（replaced）却变了 = 原地改了，报冲突不提交。
@@ -1163,7 +1321,7 @@ class Transaction:
         try:
             self._check_shared()   # 先核本阶段有没有原地改共用数据（重放之前）
             with roots.locked(self.game):
-                current = roots.cur(self.game, pin=False)
+                current = roots._cur_raw(self.game)
                 base = read(self.path / '.root_base')
                 now = current.name if current else '无'
                 if base != now:
@@ -1174,19 +1332,24 @@ class Transaction:
                     old = dict(line.split('\t', 1) for line in stages if '\t' in line)
                     touched = any(p.startswith('.stage_') and read(current / p) != old.get(p, '') for p in replay)
                     if roots.shared and touched and ns and ms and not git('merge-base', '--is-ancestor', ns, ms, repo=roots.repo, check=False):
-                        raise Conflict('更新 main 已改过本阶段；共享现行不回退')
+                        raise Conflict(f'现行在本阶段期间已由更新的 main {ns[:9]} 刷过（本树 {ms[:9]}）：共享现行只许往前，'
+                                       f'丢弃 {self.path.name}、不重放；要用本树产物走私有根 S2A_ROOTS={roots.private_path}/<名>')
                     self._replay(current, tuple(replay))
                 roots._validate(self.path, self.game)
                 roots._intern(self.path, self.game)
                 self._seal_shared()
+                roots._shards(self.path, '提交前(root_commit)', env=self.env)
+                (self.path / '.root_pid').unlink(missing_ok=True)
                 rename_dir(self.path, final)
                 curptr.write(roots.path, self.game, final.name)   # 临时指针 fsync 后原子改名：读方只看到旧值或新值
                 self.closed = True
                 if os.environ.get('S2A_RESOURCE_KEY_ONCE_FILE'):
                     roots._resource('--root-publish', final, env=self.env)
+                roots._shards(final, '提交后(root_commit)', env=self.env)
                 roots.prune(self.game)
         except BaseException as e:
             cleanup_after(e, self.abort)
             raise
-        roots.drain_trash()   # 锁外：新版本已提交、指针已写，删旧数据不再挡别的作业拿锁
+        if self.drain:
+            roots.drain_trash()   # 锁外：新版本已提交、指针已写，删旧数据不再挡别的作业拿锁
         return final

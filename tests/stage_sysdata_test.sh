@@ -13,7 +13,8 @@
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkdir -p $T/repo/pack $T/repo/tools $T/roots $T/fonts $T/sd/0100000000000801 $T/sd/0100000000000802 $T/sd_empty/0100000000000802
-cp "$H/pack/roots.sh" "$H/pack/sysdata_synth.py" "$H/pack/sysdata_mii.py" $T/repo/pack/; mkdir -p $T/repo/pack/orch && cp "$H/pack/orch/current.py" $T/repo/pack/orch/; cp "${NEED:-$H/pack/sysdata_need.py}" $T/repo/pack/sysdata_need.py
+cp "$H/pack/roots.sh" "$H/pack/sysdata_synth.py" "$H/pack/sysdata_mii.py" $T/repo/pack/; for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$T/repo/${f%/*}" && cp "$H/$f" "$T/repo/$f"; done; cp "${NEED:-$H/pack/sysdata_need.py}" $T/repo/pack/sysdata_need.py
+git -C "$T/repo" init -q && git -C "$T/repo" -c user.email=t@t -c user.name=t commit -q --allow-empty -m t   # 产物根记来源提交号（.root_src）：假仓库也要有 HEAD
 cp -R "$H/pack/stages" $T/repo/pack/; mkdir -p $T/repo/pack/fonts && cp "$H/pack/fonts/open_fonts.sh" $T/repo/pack/fonts/   # 系统数据阶段 source 它（s2a_open_fonts）
 cp "${STAGE:-$H/pack/stage_sysdata.sh}" $T/repo/pack/stage_sysdata.sh; cp "$H/tools/clonedir.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" $T/repo/tools/
 printf 'font' > $T/fonts/a.bfttf; printf 'errmsg-v1' > $T/sd/0100000000000801/version.dat; printf 'real' > $T/sd/0100000000000802/ShapeHigh.dat

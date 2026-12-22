@@ -59,7 +59,7 @@ printf original > "$S2A_ROOTS_SHARED/fixture@seed/shaders/common"
 printf old > "$S2A_ROOTS_SHARED/fixture@seed/shaders/direct/keys"
 printf '%s\n' fixture@seed > "$S2A_ROOTS_SHARED/fixture@现行"
 cur=$(root_cur fixture)
-[ "$cur" = "$S2A_ROOTS/fixture@seed" ]
+[ "${cur%/*}" = "$S2A_ROOTS" ] && [ "$(cat "$cur/shaders/common")" = original ]   # 私有根起步：从共享现行克隆成私有根自己的版本
 a=$(root_begin fixture direct)
 b=$(root_begin fixture common)
 printf new-direct > "$a/shaders/direct/keys"
@@ -98,14 +98,12 @@ cur=$(root_cur fixture)
 if as_owner sh -c 'printf changed > "$1"' _ "$cur/romfs/sub/data" 2> /dev/null; then exit 1; fi
 [ "$(cat "$S2A_ROOTS/fixture@first/romfs/sub/data")" = original ]
 [ ! -e "$cur/fixture@second" ]
-# Top-level links follow clonefile semantics and become independent entities.
+# Top-level links（romfs 存储软链与带身份记录的 romfs.std 之外）are rejected like nested ones: no stage makes them.
 ln -s "$S2A_ROOTS/fixture@first/first" "$cur/link"
-c=$(root_begin fixture top)
-[ ! -L "$c/link" ]
-[ "$(cat "$c/link")" = first ]
-printf isolated > "$c/link"
+if root_begin fixture top 2> /dev/null; then exit 1; fi
+[ ! -e "$S2A_ROOTS/fixture@top.tmp" ]
 [ "$(cat "$S2A_ROOTS/fixture@first/first")" = first ]
-root_abort fixture top
+rm "$cur/link"
 # Nested links remain links during cloning and must be rejected by roots（romfs 只读，放在别的子目录里）.
 mkdir -p "$cur/nested"; ln -s "$S2A_ROOTS/fixture@first/first" "$cur/nested/link"
 if root_begin fixture unsafe; then exit 1; fi

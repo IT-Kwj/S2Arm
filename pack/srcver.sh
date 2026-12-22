@@ -11,7 +11,8 @@
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/clip.sh"   # s2a_clip：截原因串不截半个汉字（#3282）
 set -u
 G=${1:?款}; H=$(cd "$(dirname "$0")" && pwd); source "$H/roots.sh"; source "$H/srcs.sh"
-CUR=$(root_cur "$G"); [ -n "$CUR" ] && [ -f "$CUR/exefs/main" ] || { echo "【红】$G 现行产物根没有 exefs/main"; exit 1; }
+CUR=$(root_cur "$G") || { echo "🟡 $G 现行产物根查不了（产物根工具出错或缺 python3，见上一行），main 构建号没读，原件版本没核"; exit 2; }
+[ -n "$CUR" ] && [ -f "$CUR/exefs/main" ] || { echo "【红】$G 现行产物根没有 exefs/main"; exit 1; }
 TID=$(prog_id "$CUR"); [ -n "$TID" ] || { echo "🟡 $G 现行产物根取不到程序号，原件版本没核"; exit 2; }
 L=$(src_ids) || { echo "🟡 $G 原件探测出错（见上一行【红】，机器原因），原件版本没核"; exit 2; }
 L=$(printf '%s\n' "$L" | awk -F'\t' -v t="$TID" 'toupper($4) == t || $4 == "-"')

@@ -136,6 +136,38 @@ class RootsTest(unittest.TestCase):
         self.assertNotEqual(cur, first)
         self.assertEqual(((cur / 'aoc/1/dlc.nmeta').read_bytes(), (first / 'aoc/1/dlc.nmeta').read_bytes()), (b'v2 longer', b'v1'))   # 旧版本那份不受影响
 
+    def test_reseed_rebuilds_unrecognized_romfs_image(self):   # 12-21 不阻断玩家：玩家机上的旧根，现行 romfs.std 软链认不出（三种形态），播种照常重建。期望手写：
+        # 播种成功、现行 romfs.std 是这次解包的字节且认得出、别的阶段产物（shaders/keep）照旧带过来、根下不留 .tmp、打一行【黄】；非播种开工仍拒绝
+        from pack.orch import refresh
+        new_img = b'IMG2' * 1024
+        for form in ('没有身份记录', '身份对不上', '目标不在'):
+            with self.subTest(form=form):
+                home = self.home / form; store = roots.Roots(home / 'roots', shared=False)
+                old = home / 'old_extract' / 'romfs.std'; old.parent.mkdir(parents=True); old.write_bytes(b'IMG1' * 1024)
+                tx = store.begin('原创', 'old')
+                (tx.path / 'exefs').mkdir(); (tx.path / 'exefs/main').write_bytes(b'm'); (tx.path / 'romfs.std').write_bytes(b'IMG1' * 1024)
+                (tx.path / 'shaders').mkdir(); (tx.path / 'shaders/keep').write_bytes(b'K')
+                first = tx.commit()
+                self.share_image(first, old)
+                if form == '没有身份记录':
+                    (first / '.romfs.std.src').unlink()
+                elif form == '身份对不上':
+                    st = old.stat(); os.utime(old, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+                else:
+                    old.unlink()
+                self.assertNotEqual(store.romfs_why(first, '原创'), '')
+                with self.assertRaises(roots.UnsafeRoot):   # 不是播种的开工照旧拒绝：没有可信的 RomFS 不往下做
+                    store.begin('原创', 'stage')
+                src = home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm'); (src / 'romfs.std').write_bytes(new_img)
+                err = io.StringIO()
+                with patch.dict(os.environ, {'S2A_DUAL': '0'}), contextlib.redirect_stderr(err):
+                    cur = refresh.seed(store, '原创', src)
+                self.assertEqual((cur / 'romfs.std').read_bytes(), new_img)
+                self.assertEqual(store.romfs_why(cur, '原创'), '')
+                self.assertEqual((cur / 'shaders/keep').read_bytes(), b'K')
+                self.assertEqual(sorted(p.name for p in store.path.iterdir() if p.name.endswith('.tmp')), [])
+                self.assertIn('RomFS 认不出', err.getvalue())
+
     def share_image(self, version, real):   # 同 pack/jobs/build.py park_root_std：版本的 romfs.std 换成指向 real 的软链 + 身份记录（pack/share_std.py 格式）
         st = real.stat()
         (version / '.romfs.std.src').write_text(json.dumps({'path': str(real), 'size': st.st_size, 'mtime_ns': st.st_mtime_ns}), encoding='utf-8')
@@ -460,7 +492,7 @@ class RootsTest(unittest.TestCase):
         base = tx.commit()
         tx = self.store.begin('原创', 'aoc1')
         linked = os.path.samefile(tx.path / 'aoc/d1/a.bin', base / 'aoc/d1/a.bin')   # Windows 上是硬链接（_copy_tree hardlink），别处是克隆 / 实拷
-        if linked and roots.sealing():   # 开发 / 门禁机上它已封存（Transaction._seal_shared）：原地写在第一下就失败，另见 test_shared_tree_sealed_on_dev_machines_only
+        if roots.sealing():   # 开发 / 门禁机上开工克隆时就已封存（Roots._clone → seal_shared，在资源键交接之前）：原地写在第一下就失败，另见 test_shared_tree_sealed_on_dev_machines_only
             with self.assertRaises(PermissionError):
                 (tx.path / 'aoc/d1/a.bin').write_bytes(b'dlc a changed in place')
             tx.abort()
@@ -489,7 +521,8 @@ class RootsTest(unittest.TestCase):
 
     def test_shared_tree_sealed_on_dev_machines_only(self):
         # 11-16 维护者定：共用数据树（aoc/）只在开发 / 门禁机（S2A_ROMFS_SEAL=1）封成只读，玩家机不封。期望手写：
-        #   ① 门禁机提交后 aoc 下的文件不可写，别处（exefs）照旧可写；② Windows 上下一版的 aoc 是同一个文件的硬链接：原地写在第一下就失败、现行内容不变；
+        #   ① 门禁机提交后 aoc 下的文件不可写，别处（exefs）照旧可写；② 下一版开工时它的 aoc 就已封着（Roots._clone 在资源键交接之前封，交接记下的 ctime
+        #   提交时不再变）：不可写、现行内容不变；Windows 上它还是同一个文件的硬链接，原地写在第一下就失败；
         #   ③ 下一版整目录换掉 aoc（remove_owned + replaced）照常提交，删掉的只是这一版的链接，上一版那份仍封着；④ 玩家机提交后 aoc 照旧可写
         self.seed()
         with patch.dict(os.environ, {'S2A_ROMFS_SEAL': '1'}):
@@ -498,6 +531,7 @@ class RootsTest(unittest.TestCase):
             base = tx.commit()
             self.assertEqual((writable(base / 'aoc/a.bin'), writable(base / 'exefs/main')), (False, True))
             tx = self.store.begin('原创', 'seal1')
+            self.assertFalse(writable(tx.path / 'aoc/a.bin'))
             if os.name == 'nt':
                 self.assertTrue(os.path.samefile(tx.path / 'aoc/a.bin', base / 'aoc/a.bin'))
                 with self.assertRaises(PermissionError):

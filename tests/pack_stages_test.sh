@@ -47,7 +47,7 @@ cp "$H/pack/stage_keyfiles.sh" $R/pack/; cp "$H/tools/stage_deps.py" $R/tools/; 
 cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/stage_sysdata.sh" "$H/pack/stage_romfsidx.sh" \
    "$H/pack/stage_nacp.sh" "$H/pack/stage_aoc.sh" "$H/pack/direct_profile_input.py" \
    "$H/pack/sysdata_need.py" "$H/pack/sysdata_synth.py" "$H/pack/sysdata_mii.py" $R/pack/
-mkdir -p "$R/pack/orch" && cp "$H/pack/orch/current.py" "$R/pack/orch/"   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
+for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$R/${f%/*}" && cp "$H/$f" "$R/$f"; done   # 产物根实现（pack/roots.sh 转调 pack/roots_cli.py，判定在 pack/orch/roots.py）要的文件
 cp -R "$H/pack/stages" $R/pack/
 cp "$H/tools/clonedir.py" "$H/tools/safe_killpg.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/clip.sh" $R/tools/   # roots.sh 提交锁用 tools/plock.sh（审计 P1-27）
 # romfs_list.py：仓库里唯一的 RomFS 遍历（11-03），被测脚本经它列 RomFS

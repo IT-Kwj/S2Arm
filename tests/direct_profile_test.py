@@ -943,7 +943,9 @@ class Profiles(unittest.TestCase):
         for filename in ("roots.sh", "direct_profile_stage.py", "stage_keyfiles.sh", "decoder_need.sh"):   # stage_keyfiles：各阶段实际读入进键（10-30）；decoder_need：只剩直连快路后刷新必 source 它（11-08）
             (pack / filename).symlink_to(REPO / "pack" / filename)
         (sandbox / "tools").symlink_to(REPO / "tools")
-        (pack / "orch").symlink_to(REPO / "pack/orch")   # roots.sh 写现行指针（pack/orch/current.py）
+        (pack / "orch").symlink_to(REPO / "pack/orch"); (pack / "jobs").symlink_to(REPO / "pack/jobs")   # 产物根实现（pack/roots.sh 转调 pack/roots_cli.py → pack/orch/roots.py）
+        for filename in ("roots_cli.py", "share_std.py"):
+            (pack / filename).symlink_to(REPO / "pack" / filename)
         (sandbox / "graphics/nvn/tools").mkdir(parents=True); shutil.copyfile(REPO / "graphics/nvn/tools/gfx_api.py", sandbox / "graphics/nvn/tools/gfx_api.py")   # 出包分流判法
         # romfs_list.py：判法扫 RomFS 经它（仓库里唯一的 RomFS 遍历）
         for _f in ("nso_syms.py", "nso_image.py", "lz4blk.py", "romfs_list.py"): shutil.copyfile(REPO / "graphics/nvn/tools" / _f, sandbox / "graphics/nvn/tools" / _f)   # 判法读 NSO 导入表要它们

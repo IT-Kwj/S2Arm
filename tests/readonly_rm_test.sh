@@ -4,9 +4,9 @@
 #   跟随软链克隆（cp -cRH）出来的副本照样只读，裸 rm -rf 删不掉、逐文件报 Permission denied、留几 GB 在临时目录。
 #   ① pack/ipa.sh 只出程序：克隆出的只读 romfs 临时工作根，失败收尾（fail）后删干净；共享存储不动（仍只读、内容在）
 #   ② 同上删不掉（macOS chflags uchg 锁住一个文件，chmod 解不开）：恰好 1 行【红】带临时根路径与首条原因、0 行 rm 原始报错
-#   ③ pack/roots.sh _root_romfs_intern：上次残留的只读 .romfs.intern 先删干净，收进存储的身份内容 = 本次 romfs
+#   ③ 提交收 RomFS 进存储（pack/orch/roots.py _intern）：上次残留的只读 .romfs.intern 先删干净，收进存储的身份内容 = 本次 romfs
 #   ④ _root_rm_red 直测：只读树删净、返回 0、不出声；删不掉返回 1、恰好 1 行【红】（tools/quicktest/one_game.sh 的 qt_rm 即此函数，调用点由 tests/quicktest_test.sh ⑲ 覆盖）
-# 负对照：ipa.sh 的 EXIT 陷阱换回原先的裸 rm -rf "$AOT" → ① 红；roots.sh 换回 rm -rf "$w/.romfs.intern" → ③ 红
+# 负对照：ipa.sh 的 EXIT 陷阱换回原先的裸 rm -rf "$AOT" → ① 红；roots.py _intern 去掉先删残留那两行 → ③ 红（改名撞已存在，RomFS 留在版本里）
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0
 trap 'chflags -R nouchg "$T" 2> /dev/null; chmod -R u+w "$T" 2> /dev/null; rm -rf "$T"' EXIT
 chk() { if [ "$2" = "$3" ]; then echo "🟢 $1：$3"; else echo "🔴 $1：期望 $2 → 真结果 $3"; bad=1; fi; }
@@ -48,12 +48,13 @@ if [ $MAC = 1 ]; then
   chk "② 删不掉：红行带首条原因（锁住的克隆文件 top.bin）" 1 "$(grep '删不掉' "$B/ipa.out" | grep -c 'top\.bin.*Operation not permitted')"
 else echo "⚪ ①② pack/ipa.sh 只出程序要 Xcode（非 macOS），跳过"; fi
 
-# ③ 收存储前残留的 .romfs.intern（上次收存储中途失败留下：顶层可写、里面整棵只读）
-C=$T/c/roots; v=x; w=$C/zz@$v.tmp; mkdir -p "$w/romfs/d" "$w/.romfs.intern/old/deep"; echo new > "$w/romfs/d/n.bin"; echo old > "$w/.romfs.intern/old/deep/o.bin"
-chmod -R a-w "$w/romfs" "$w/.romfs.intern/old"
-rc=$(S2A_ROOTS=$C bash -c 'source "$1/pack/roots.sh"; _root_romfs_intern "$2" zz > /dev/null 2>&1; echo $?' _ "$H" "$w")
-id=$(readlink "$w/romfs" 2> /dev/null); id=${id##*/}
-chk "③ 残留只读 .romfs.intern：收存储退 0、残留删掉、身份内容 = 本次 romfs" "0 gone d/n.bin" \
+# ③ 收存储前残留的 .romfs.intern（上次收存储中途失败留下：顶层可写、里面整棵只读）：走公开入口 root_begin / root_commit（收存储在 pack/orch/roots.py _intern）
+C=$T/c/roots; mkdir -p "$C"
+rc=$(S2A_ROOTS=$C S2A_ROOTS_SHARED=$T/c/shared bash -c 'source "$1/pack/roots.sh"; w=$(root_begin zz x) || exit 9
+  mkdir -p "$w/romfs/d" "$w/.romfs.intern/old/deep"; echo new > "$w/romfs/d/n.bin"; echo old > "$w/.romfs.intern/old/deep/o.bin"
+  chmod -R a-w "$w/romfs" "$w/.romfs.intern/old"; root_commit zz x > /dev/null 2>&1; echo $?' _ "$H")
+w=$C/zz@x; id=$(readlink "$w/romfs" 2> /dev/null); id=${id##*/}
+chk "③ 残留只读 .romfs.intern：提交退 0、残留删掉、身份内容 = 本次 romfs" "0 gone d/n.bin" \
   "$rc $([ -e "$w/.romfs.intern" ] && echo left || echo gone) $( [ -n "$id" ] && cd "$C/.romfs_store/zz/$id" 2> /dev/null && find . -type f | sed 's#^\./##' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
 
 # ④ _root_rm_red 直测
