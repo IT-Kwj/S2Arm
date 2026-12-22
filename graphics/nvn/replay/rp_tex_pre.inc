@@ -74,7 +74,7 @@ typedef struct {
     int hit, judged;
 } tp_up;
 
-// 弱链接声明（登记注释在 rp_res.c 中，供 weak_link_decl.py 扫描）
+// 弱引用声明
 int rp_tex_pre_live_and_pool(uint64_t serial, uint64_t addr, uint64_t len) __attribute__((weak));
 nvn_gpu_cmd rp_post_sub_begin(const char *label, uint64_t *sub_serial_out) __attribute__((weak));
 int rp_post_sub_commit(nvn_gpu_cmd c) __attribute__((weak));

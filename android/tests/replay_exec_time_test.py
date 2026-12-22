@@ -156,7 +156,7 @@ def build(td, name, source_c):
     cmd = [CC, '-std=c11', '-D_DEFAULT_SOURCE', '-Wall', '-Wextra', '-Werror']
     for directory in INCLUDES:
         cmd += ['-I', str(directory)]
-    # 同 native-test-nvn_replay：Darwin 的 ld64 不接受未定义弱引用，按源码登记（弱链接[replay]）逐个放行，强符号漏了照样红
+    # 同 native-test-nvn_replay：Darwin 的 ld64 不接受未定义弱引用，按源码弱声明推出的放行集逐个放行，强符号漏了照样红
     weak = subprocess.check_output([sys.executable, str(REPO / 'tools/weak_link_decl.py'), 'flags', 'replay'],
                                    text=True, cwd=REPO).split() if sys.platform == 'darwin' else []
     cmd += [str(wrapper), str(REPO / 'graphics/nvn/replay/rp_split.c'), *weak, '-lm', '-o', str(binary)]   # rp_exec.c 引用的 rp_split 不是弱链接，必须单独编进来

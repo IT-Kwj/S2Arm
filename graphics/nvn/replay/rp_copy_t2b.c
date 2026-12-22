@@ -5,20 +5,16 @@
 #include "rp_res.h"
 #include "rp_rscale.h"
 // 内部分辨率（rp_rscale.h）：这些入口在 rp_res.c / rp_pass.c 里；只编回放核一部分的宿主单测不链它们（地址为空），开关关着时也走不到调用
-// 弱链接[replay]：rp_rs_native
 #pragma weak rp_rs_native
-// 弱链接[replay]：rp_rec_t2b（逐帧记录 rec=，rp_draw.c；只编回放核一部分的单测不链它）
+// 弱引用 rp_rec_t2b（逐帧记录 rec=，rp_draw.c；只编回放核一部分的单测不链它）
 void rp_rec_t2b(const tex_t *t, uint32_t lv, const NVNcopyRegion *r, uint64_t dst, uint64_t bytes);
 #pragma weak rp_rec_t2b
 #include "nvn_unimpl.h"
 #include "nvn_fmt_info.h"
 #include <stdint.h>
 
-// 弱链接[replay]：rp_pass_tex_clear_xfer
 #pragma weak rp_pass_tex_clear_xfer
-// 弱链接[replay]：rp_tex_clear_active
 #pragma weak rp_tex_clear_active
-// 弱链接[replay]：rp_tex_backend_by_serial
 #pragma weak rp_tex_backend_by_serial
 
 static int mul64(uint64_t a, uint64_t b, uint64_t *out) {

@@ -346,8 +346,8 @@ else()
         set_tests_properties(android_savecommit_host android_savecommit_openread PROPERTIES TIMEOUT 30)
     endif()
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    # macOS ld64 不接受未定义弱引用（ELF 语义是「缺定义即空指针」）：androiddraw 场合
-    # 登记的弱符号由 tools/weak_link_decl.py（唯一来源）生成 Darwin 未定义弱符号放行参数
+    # macOS ld64 不接受未定义弱引用（ELF 语义是「缺定义即空指针」）：Darwin 未定义弱符号放行参数
+    # 由 tools/weak_link_decl.py 按源码里的弱声明推出（不用登记）
     # （与 android/tests/host_link.py 给 Python 侧宿主单测补链的是同一机制）。
     set(s2a_weak_u "")
     if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -361,7 +361,7 @@ else()
         separate_arguments(s2a_weak_u UNIX_COMMAND "${s2a_weak_u_out}")
     endif()
     # 放行参数给这之后的每个宿主单测：逐个目标写时漏一个，Linux 照样绿、只有 macOS 链接红（12-14 nvk_longframe_test）。
-    # 漏登记由末尾的 android_weak_refs 在 Linux 上查出来。
+    # 推导漏认的写法由末尾的 android_weak_refs 在 Linux 上查出来。
     add_link_options(${s2a_weak_u})
     add_test(NAME android_codec_archives
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/core-link/test_codec_archives.py"
@@ -845,7 +845,7 @@ else()
     # 金样可重现：rfx_gen 重出样例与提交的 samples/ 逐字节一致。
     add_test(NAME android_replay_fixture_repro
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay_fixture/run_test.sh")
-    # 弱引用只查链接（Linux）：ELF 允许弱引用缺定义，macOS 要有登记才链得过。扫本文件全部宿主单测产物，没登记的弱引用即红。
+    # 弱引用只查链接（Linux）：ELF 允许弱引用缺定义，macOS 要在放行集里才链得过。扫本文件全部宿主单测产物，源码推不出的弱引用即红。
     # 放在最后，前面建的目标都在内；macOS 上由链接器自己报。
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         get_property(s2a_host_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

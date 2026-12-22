@@ -200,7 +200,7 @@ void s2a_host_shutdown(const char *why) {
 #if defined(__ANDROID__) || defined(__OHOS__)
     // 安卓：钩子在同一个单库里（android/native/runtime/platform/lifecycle_android.c），dlsym(RTLD_DEFAULT) 取不到库内符号
     //   （docs/坑记录.md「安卓单库里 dlsym(RTLD_DEFAULT) 找不到服务层导出」），改链接期弱引用；不带它的宿主单测链接里为空，照旧跳过。
-    // 弱链接[android]：s2a_sesmark_clear_home（只有安卓 NDK 单库与 Linux 宿主单测链这一支，都不走 ld64，不需要放行参数）
+    // 弱引用 s2a_sesmark_clear_home（只有安卓 NDK 单库与 Linux 宿主单测链这一支，都不走 ld64，不需要放行参数）
     { extern void s2a_sesmark_clear_home(void) __attribute__((weak)); if (s2a_sesmark_clear_home) s2a_sesmark_clear_home(); }   // 会话标记：只删 Java 干净收尾写的 end（#528 第 15 项）
 #else
     // 会话标记（sesdiag.c）：正常收尾删掉，下次启动不问「上次没正常退出」。游戏自己中止（Break）的改写成「游戏中止」：下次启动问发诊断

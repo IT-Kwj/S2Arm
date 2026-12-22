@@ -8,11 +8,11 @@ src=${S2A_SAVE_POLL_SRC:-$repo/runtime/src/direct_prompt.c}
 out=${1:-$(mktemp -d "${TMPDIR:-/tmp}/s2a-save-poll.XXXXXX")}; mkdir -p "$out"
 CC=${CC:-cc}
 flags=(-std=gnu11 -D_GNU_SOURCE -D__ANDROID__ -Wall -Wextra -Werror -I "$repo/runtime/include" -I "$repo/runtime/src")
-# 缺出口那次：ELF 的未定义弱引用天然为空；Mach-O ld64 对未定义弱引用要放行，参数从源码登记生成（tools/weak_link_decl.py）
+# 缺出口那次：ELF 的未定义弱引用天然为空；Mach-O ld64 对未定义弱引用要放行，参数按源码弱声明推出（tools/weak_link_decl.py）
 weak=()
 if [ "$(uname -s)" = Darwin ]; then
     read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags androidpoll)"
-    [ "${#weak[@]}" -gt 0 ] || { echo "✗ save_atomic_poll：弱链接登记 androidpoll 为空"; exit 1; }
+    [ "${#weak[@]}" -gt 0 ] || { echo "✗ save_atomic_poll：弱引用放行集 androidpoll 为空"; exit 1; }
 fi
 build() {   # build <输出名> <direct_prompt 源> [额外 -D…]
     local exe=$1 source=$2; shift 2

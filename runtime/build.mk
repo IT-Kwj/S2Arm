@@ -3,7 +3,7 @@
 # envfile 必须排在其他宿主源码前面；Mac 与 IOS_SRCS 共用这份顺序。
 # 自动发现（10-30 列车线：每加一张随包表 / 一个弱符号就改这里的单行，近 5 天是列车冲突头号文件）：由使用方在自己的源文件里声明，这里只收集
 #   随包表：读表的源文件写一行「// 随包表：<表名或通配>」→ make ios 从产物根拷进 App（存在才拷）
-#   弱链接：引用方写一行「// 弱链接[<场合,…>]：<符号>」，场合 = host（Mac 宿主）/ ios（iOS 主程序）/ nvntest（NVN 单测）/ autoplay（自动玩家库与单测）/ lab（iOS 输入工作台）/ touchtest（触屏快照对拍）→ 对应链接行放行未定义
+#   弱链接：引用方写一行「// 弱链接[<场合,…>]：<符号>」，场合 = host（Mac 宿主）/ ios（iOS 主程序）/ nvntest（NVN 单测）/ autoplay（自动玩家库与单测）/ lab（iOS 输入工作台）/ touchtest（触屏快照对拍）→ 对应链接行放行未定义；安卓 / 回放场合（replay 等，Linux 也链）不登记，放行集由 tools/weak_link_decl.py 按源码弱声明推出
 S2A_DECL_SRCS := $(sort $(wildcard runtime/src/*.c ios/*.m graphics/nvn/gfx/*/*.m graphics/nvn/gfx/*/*.c tests/autoplay/*.c))   # 不含安卓目录（11-05 架构方案 2-1 / H6：iOS 出壳读安卓源码，安卓每加一个 .c 出壳就红）   # 直连层（libnvn）弱引用的宿主符号也在这里声明
 # make 解析期的扫描（随包表 / 弱链接登记）不是哪组的读：S2A_GATE_STEP=0，gate2 实读采集不记；弱链接登记行一改 gate2 整钩子全跑（12-06）
 S2A_APP_TABLES := $(shell S2A_GATE_STEP=0 python3 pack/pkg_srcs.py app-tables)   # 随包表清单唯一实现在 pack/pkg_srcs.py（扫 S2A_DECL_SRCS 同一组源码的「随包表：」声明；出包包键与 Windows 编排共用）

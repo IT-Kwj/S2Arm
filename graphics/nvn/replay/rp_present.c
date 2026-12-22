@@ -12,7 +12,6 @@
 #include "rp_shader.h"
 #include "rp_fps_seg.h"
 #include "rp_res.h"
-// 弱链接[replay]：rp_tex_afbc_take
 #pragma weak rp_tex_afbc_take
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
@@ -29,22 +28,15 @@
 void s2a_present_fps_note(int path);
 #define S2A_PRESENT_NVN 1
 #endif
-// 弱链接[replay]：rp_shader_live_compile_take
 #pragma weak rp_shader_live_compile_take
-// 弱链接[replay]：nvn_dirty_mp_breakdown_stats
 #pragma weak nvn_dirty_mp_breakdown_stats
-// 弱链接[replay]：nvn_gpu_seg_cost_take
 void nvn_gpu_seg_cost_take(uint64_t out[8]) __attribute__((weak));   // 后端命令段成本读数（安卓 Vulkan 后端提供；没有就全 0）
-// 弱链接[replay]：nvn_vk_diag_report_window
 void nvn_vk_diag_report_window(void) __attribute__((weak));
 
-// 弱链接登记（tools/weak_link_decl.py，场合 replay = 回放核心宿主单测）：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用
-// 弱链接[replay]：s2a_direct_diag_frame
+// 弱引用：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用（macOS 宿主单测的放行参数由 tools/weak_link_decl.py 按这些声明推出）
 __attribute__((weak)) void s2a_direct_diag_frame(void);
-// 弱链接[replay]：rp_shader_tally_window
 __attribute__((weak)) void rp_shader_tally_window(void);
-// 弱链接[replay]：nvn_gpu_stats
-// 弱链接[replay]：s2a_cpatch_present_aspect（runtime/src/cpatch.c：社区满屏补丁开着时游戏按这个画幅画世界、出 16:9 尺寸的图，上屏拉满到它；没开 0。回放核心宿主单测不链运行时）
+// 弱引用 s2a_cpatch_present_aspect（runtime/src/cpatch.c：社区满屏补丁开着时游戏按这个画幅画世界、出 16:9 尺寸的图，上屏拉满到它；没开 0。回放核心宿主单测不链运行时）
 __attribute__((weak)) double s2a_cpatch_present_aspect(void);
 
 enum { PT_RING = 256 };
@@ -55,9 +47,9 @@ static pthread_mutex_t g_tc_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_tc_tid; static int g_tc_have;
 static uint64_t g_tc_wall0, g_tc_cpu0;                           // 上一次上屏时的墙钟 / 线程 CPU（纳秒）
 static uint64_t g_tc_wall, g_tc_cpu, g_tc_n, g_tc_cross;          // 窗口累计：同线程样本的墙钟、CPU、样本数；跨线程样本数
-// 弱链接[replay]：nvn_gpu_gputime_win_take（后端调试读数 nvk_diag 的 GPUTIME 位 的窗口累计：GPU 段内纳秒 / 段间空着纳秒 / 段数，取走清零）
+// 弱引用 nvn_gpu_gputime_win_take（后端调试读数 nvk_diag 的 GPUTIME 位 的窗口累计：GPU 段内纳秒 / 段间空着纳秒 / 段数，取走清零）
 void nvn_gpu_gputime_win_take(uint64_t out[3]) __attribute__((weak));
-// 弱链接[replay]：nvn_gpu_hitch_dq_take（长帧绑定/DQ 伴随行：仅 nvk_hitch_log=1 时每帧取走后端 DQ/staging 增量并清零，format=1 格式化输出）
+// 弱引用 nvn_gpu_hitch_dq_take（长帧绑定/DQ 伴随行：仅 nvk_hitch_log=1 时每帧取走后端 DQ/staging 增量并清零，format=1 格式化输出）
 int nvn_gpu_hitch_dq_take(char *out, size_t cap, uint64_t ubf_steal_n, uint64_t ubf_steal_b, int format) __attribute__((weak));
 static uint64_t tc_thread_cpu_ns(void) { struct timespec t; return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) ? 0 : (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
@@ -77,7 +69,6 @@ static uint64_t g_gap_over33;   // 超过 33 毫秒的帧数（精确按纳秒�
 // 这里按弱引用处理（同 rp_entry.c 的 nvn_ft_written）：没有实现时这一项显示 0，不改变既有日志与回放语义。
 // 只在上屏线程、只在长帧日志打开时查（nvn_gpu_stats 要锁后端、走一遍统计表）。
 extern void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) __attribute__((weak));
-// 弱链接[replay]：nvn_dirty_mp_stats
 extern void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns) __attribute__((weak));
 struct plc_ns_rd { uint64_t ns; int got; };
 static uint64_t g_plc_ns_last;   // 上次取到的累计值（只在 [上屏] 动）
@@ -115,15 +106,12 @@ static int g_hitch_hms = -1;
 #ifdef S2A_TEST_BIND_DQ_HEADROOM
 void rp_present_test_hitch_reset(void) { g_gap_last = 0; g_hitch_hms = -1; }
 #endif
-// 弱链接[replay]：nvk_prog_epoch_hitch_take
 void nvk_prog_epoch_hitch_take(char *line, size_t n) __attribute__((weak));
 // 慢帧行（缺省开、玩家包里也有，12-18）：相邻两次交上屏隔了 100 毫秒以上就打一行这一帧的账，判卡在哪一类：
 //   上屏线程在 CPU 上 / 不在 CPU 上各多久（不在 = 等围栏、等锁、被抢占、睡眠）、其中等围栏多久；回放本身多久；
 //   取窗口图 / 交上屏各多久；建管线（游戏线程按需建 / 后台预热，各几条多久，其中驱动缓存也没命中、真编了的几条多久）；
 //   驱动管线缓存取数据多久、起了几次写盘、此刻有没有写盘在进行。每局最多 SF_MAX_LINES 行（到顶打一行说明后不再打），
 //   读数都是常开的原子累计，每帧取一次差：正常帧只多一次读线程 CPU 时钟与十来个原子读。
-// 弱链接[replay]：nvn_vk_slowframe_counters
-// 弱链接[replay]：s2a_log_text
 void s2a_log_text(const char *line) __attribute__((weak));
 #pragma weak nvn_vk_slowframe_counters
 enum { SF_MAX_LINES = 120 };
@@ -366,31 +354,22 @@ void rp_pool_stats_end(void) {
     ps_line("end");
     g_ps.on = 0;
 }
-// 弱链接[replay]：nvn_gpu_pass_store_take
 void nvn_gpu_pass_store_take(uint64_t out[12]) __attribute__((weak));   // 后端推迟定存储（backend_vulkan.c）的读数，取走即清零；各项含义见该函数
-// 弱链接[replay]：nvn_gpu_thin_take
 void nvn_gpu_thin_take(uint64_t out[12]) __attribute__((weak));   // 后端薄通道（backend_vulkan.c「薄通道」）的读数，取走即清零；各项含义见该函数
 // 后端回写暂存自动选择（android/native/nvn/backend_vulkan_land_auto.inc）：每次上屏交一次取图 / 上屏耗时与累计绘制笔数；没有这个后端的平台地址为空就不调。
-// 弱链接[replay]：nvn_gpu_land_auto_present
 void nvn_gpu_land_auto_present(uint64_t now, uint64_t acquire, uint64_t present, uint64_t draws, int target, double period_s) __attribute__((weak));
 // 逐帧帧日志（android/native/nvn/nvn_vk_frame_log.c，debug.s2a.frame_log，缺省关；#1501 D①）：成功上屏记一条，带取图 / 交上屏的 CPU 耗时。
 //   原先只有旧层（mtl_vk_shim.c）在上屏点调，新回放层这里不调，nvk 直连下帧日志整份是空的。
 //   弱引用：回放核心宿主单测与鸿蒙不链帧日志，地址为空就不调；开关关着时函数里只判一次缓存标志。
-// 弱链接[replay]：s2a_frame_log_present_timed
 void s2a_frame_log_present_timed(uint64_t acquire_ns, uint64_t present_ns) __attribute__((weak));
 // ADPF 帧负载上报（android/native/adpf_hint.c；原先只接在旧层 mtl_vk_shim.c，缺省的新回放层构建不编它，CPU 调度器一直拿不到帧负载）：
 //   上一次出图返回标记生产起点。这次出图前更新目标，接受呈现后按同一帧号登记 CPU 工作。
 //   图形会话等对应呈现段 GPU 完成才上报端到端工作。没有显示面时关会话。
 //   序号独立计（不借票号：票号在出图锁里发，ADPF 不该在出图锁里调）。弱引用：回放核心宿主单测与鸿蒙不链 ADPF，地址为空就不调。
-// 弱链接[replay]：s2a_gpu_turbo_present
 void s2a_gpu_turbo_present(uint64_t period_ns) __attribute__((weak));
-// 弱链接[replay]：s2a_adpf_work_begin
 void s2a_adpf_work_begin(uint64_t seq) __attribute__((weak));
-// 弱链接[replay]：s2a_adpf_frame_end
 void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) __attribute__((weak));
-// 弱链接[replay]：s2a_adpf_present_result
 void s2a_adpf_present_result(uint64_t seq, int accepted) __attribute__((weak));
-// 弱链接[replay]：s2a_adpf_invisible
 void s2a_adpf_invisible(void) __attribute__((weak));
 static _Atomic uint64_t g_adpf_seq;
 static void tex_fold_log_window(void) {
@@ -439,9 +418,8 @@ int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
 // B′ GL 直通的外部图（rp_present_external）：源不是回放核心的贴图，而是后端导入的平台原生缓冲视图；同步 fd 交给后端合成段
 struct rp_ext_src { nvn_gpu_view view; uint32_t w, h; int wait_fd; int *done_fd; };
 static uint64_t present_impl(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4], int *accepted);
-// 弱链接[replay]：nvn_gpu_present_ext_sync（安卓 / 鸿蒙 Vulkan 后端有；没有的后端外部图入口在主机上等 fd）
+// 弱引用 nvn_gpu_present_ext_sync（安卓 / 鸿蒙 Vulkan 后端有；没有的后端外部图入口在主机上等 fd）
 void nvn_gpu_present_ext_sync(nvn_gpu_surface s, int wait_fd, int want_done) __attribute__((weak));
-// 弱链接[replay]：nvn_gpu_present_ext_done_fd
 int nvn_gpu_present_ext_done_fd(nvn_gpu_surface s) __attribute__((weak));
 // 唯一提交者：GL 会话里回放与首用推断线程都不起，外部图入口是唯一往上屏交帧的；两条入口在同一进程里都交过帧 = 接线错了
 static _Atomic uint64_t g_src_tex_n, g_src_ext_n;
@@ -458,7 +436,7 @@ static void fd_wait_close(int fd) {   // 后端不收同步 fd 时：主机上�
     close(fd);
 }
 static uint64_t present_front(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4]);
-// 弱链接[replay]：nvk_warm_gate_wait（android/native/nvn/nvn_warm.c，首次预热：贵的计算管线建完再出第一帧；放行后只读一个标志）
+// 弱引用 nvk_warm_gate_wait（android/native/nvn/nvn_warm.c，首次预热：贵的计算管线建完再出第一帧；放行后只读一个标志）
 void nvk_warm_gate_wait(void) __attribute__((weak));
 uint64_t nvn_be_present(const tex_t *t, double period_s, const int crop[4]) {
     atomic_fetch_add_explicit(&g_src_tex_n, 1, memory_order_relaxed); sole_submitter_check(0);
@@ -486,7 +464,7 @@ static uint64_t present_front(const tex_t *t, struct rp_ext_src *x, double perio
     const uint64_t seq = atomic_load_explicit(&g_adpf_seq, memory_order_relaxed);
     if (!surf) { if (s2a_adpf_invisible) s2a_adpf_invisible(); }
     else if (seq && s2a_adpf_frame_end) {
-        // 弱链接[replay]：s2a_idle_is_active（android/native/idle_pace.c；单测与其它平台不链它）
+        // 弱引用 s2a_idle_is_active（android/native/idle_pace.c；单测与其它平台不链它）
         extern int s2a_idle_is_active(void) __attribute__((weak));
         const double eff_period = (s2a_idle_is_active && s2a_idle_is_active() && period_s < 0.030) ? (1.0 / 30.0) : period_s;
         const double ns = eff_period * 1e9;
@@ -495,7 +473,7 @@ static uint64_t present_front(const tex_t *t, struct rp_ext_src *x, double perio
     int accepted = 0;
     const uint64_t ticket = present_impl(t, x, period_s, crop, &accepted);
     if (surf && seq && s2a_adpf_present_result) s2a_adpf_present_result(seq, accepted);
-    // 弱链接[replay]：s2a_idle_pace_after_present（同上）
+    // 弱引用 s2a_idle_pace_after_present（同上）
     { extern void s2a_idle_pace_after_present(double) __attribute__((weak)); if (surf && s2a_idle_pace_after_present) s2a_idle_pace_after_present(period_s); }
     const uint64_t next = atomic_fetch_add_explicit(&g_adpf_seq, 1, memory_order_relaxed) + 1;
     if (surf && s2a_adpf_work_begin) s2a_adpf_work_begin(next);
@@ -505,7 +483,6 @@ static uint64_t present_impl_(const tex_t *t, struct rp_ext_src *x, double perio
 static uint64_t present_impl(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4], int *accepted) {
     static long n; RP_TC("s2a.frame", ++n); RP_TB("s2a:present"); uint64_t r = present_impl_(t, x, period_s, crop, accepted); RP_TE(); return r;
 }
-// 弱链接[replay]：rp_tex_pre_frame_end
 void rp_tex_pre_frame_end(void) __attribute__((weak));
 static uint64_t present_impl_(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4], int *accepted) {   // period_s：交给回写暂存自动选择（nvn_gpu_land_auto_present）
     const int perf_diag = rp_perf_refresh();
@@ -576,7 +553,6 @@ static uint64_t present_impl_(const tex_t *t, struct rp_ext_src *x, double perio
     if (d.dst[1] + d.dst[3] > (int32_t)dr.h) d.dst[3] = (int32_t)dr.h - d.dst[1];
     {   // 宿主触屏（可选，弱符号；没有的宿主为空）：画面最终摆在交换链图的哪个矩形、显示的是游戏画面的哪一块。
         //   宿主拿它把窗口里的点换算成游戏触点，与上屏同一套算式，不另算一遍（铺满方式 1 / 2、加黑边都随它）
-        // 弱链接[replay]：s2a_present_placed
         extern void s2a_present_placed(const int32_t dst[4], uint32_t target_w, uint32_t target_h,
                                        const int32_t game_rect[4], const int32_t shown_rect[4]) __attribute__((weak));
         if (s2a_present_placed) {
@@ -723,8 +699,6 @@ static uint64_t present_impl_(const tex_t *t, struct rp_ext_src *x, double perio
                   nvn_plat_log(NVN_PLAT_LOG_INFO, "present", lb); }
                 nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
                 {   // 游戏发的丢弃（前端计数，弱符号：单测不链前端时不打）
-                    // 弱链接[replay]：g_nvn_discard_col
-                    // 弱链接[replay]：g_nvn_discard_ds
                     extern uint64_t g_nvn_discard_col __attribute__((weak)), g_nvn_discard_ds __attribute__((weak));
                     static uint64_t dc0, dd0;
                     if (&g_nvn_discard_col && &g_nvn_discard_ds) {

@@ -12,7 +12,7 @@ int s2a_save_atomic_poll(void) {
     //   出包的单库里由归档解析（core-link 审计守：归档定义的导出在库里仍未解析就失败）；不带服务层的门禁链接里为空，照旧不提示
     { extern int S2A_SaveAtomicState(void) __attribute__((weak)); if (!looked) { looked = 1; state = S2A_SaveAtomicState; } }
     // 缺席不等于「已确认能原子提交」（#961）：返回未知、红行只打一次；不提示、不挡游戏
-    // 弱链接[androidpoll]：S2A_SaveAtomicState（android/tests/save_atomic_poll_test.sh 在 Mac 上链「缺出口」那次）
+    // 弱引用 S2A_SaveAtomicState（android/tests/save_atomic_poll_test.sh 在 Mac 上链「缺出口」那次）
     if (!state) {
         if (!unknown) { unknown = 1; LOG("【红】存档：服务层没有 S2A_SaveAtomicState（未链服务层或缺这条导出），存档能否原子提交未知，不提示"); }
         return S2A_SAVE_ATOMIC_UNKNOWN;
@@ -37,8 +37,6 @@ static void pad_wait_exports(s2a_pad_wait_state_fn *state, s2a_pad_wait_cancel_f
 #if defined(__ANDROID__) || defined(__OHOS__)
         // 同 S2A_SaveAtomicState：服务层静态并入同一个 DSO，dlsym 找不到隐藏导出，用链接期弱引用
         // 不带服务层的门禁链接里两条都为空，照旧不提示
-        // 弱链接[androidpoll]：S2A_PadWaitState
-        // 弱链接[androidpoll]：S2A_PadWaitCancel
         extern int S2A_PadWaitState(int *, int *) __attribute__((weak));
         extern void S2A_PadWaitCancel(int) __attribute__((weak));
         st = S2A_PadWaitState; ca = S2A_PadWaitCancel;

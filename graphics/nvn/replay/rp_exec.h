@@ -433,7 +433,6 @@ double rp_gpu_frame_ms(uint64_t f);   // 第 f 帧的 GPU 时间（毫秒）；�
 
 // 时间线打点（平台可选件，弱引用）：鸿蒙宿主在 DEBUG_S2A_HITRACE=1 时用 HiTrace 实现，其余平台 / 开关关着时地址为空或内部直接返回。
 // 只在宿主栈上调用（回放入口、等待、上屏都经切栈桩进来；后端完成线程、录制线程是宿主线程）。
-//   弱链接登记在 rp_exec.c（tools/weak_link_decl.py 只扫 replay/*.c，写在这里 Mac 上链不过）
 void s2a_trace_begin(const char *name) __attribute__((weak));
 void s2a_trace_end(void) __attribute__((weak));
 void s2a_trace_count(const char *name, long long v) __attribute__((weak));

@@ -2,8 +2,6 @@
 #define _GNU_SOURCE 1   // process_vm_readv (rp_cpu_peek.h)
 #endif
 #include "rp_res.h"
-// 弱链接[replay]：nvn_gpu_pool_update
-// 弱链接[replay]：nvn_gpu_pool_texture_at
 #include <stddef.h>
 #include "rp_exec.h"
 #include "nvn_tex_reclaim.h"   // 贴图副本回收判据（与 iOS nvn_mtl.m tex_idle_reclaim 共用一份）
@@ -269,13 +267,10 @@ static struct { alias_key key; uint32_t usage; } g_afbc_keys[AFBC_RT_KEYS];
 static unsigned g_afbc_key_count;
 static _Atomic uint64_t g_afbc_created, g_afbc_storage, g_afbc_format, g_afbc_premarked;
 static _Atomic uint64_t g_afbc_generation;
-// 弱链接[replay]：nvn_gpu_cmd_record_ok（backend_vulkan.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链后端的单测：runtime/tests/mk/nvn_sparse_tex.mk、tests/res_tls_test.sh 等）
+// 弱引用 nvn_gpu_cmd_record_ok（backend_vulkan.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链后端的单测：runtime/tests/mk/nvn_sparse_tex.mk、tests/res_tls_test.sh 等）
 #pragma weak nvn_gpu_cmd_record_ok
-// 弱链接[replay]：nvn_gpu_tex_copy_storage
 #pragma weak nvn_gpu_tex_copy_storage
-// 弱链接[replay]：nvn_gpu_tex_view_format_upgrade
 #pragma weak nvn_gpu_tex_view_format_upgrade
-// 弱链接[replay]：rp_pass_flush
 #pragma weak rp_pass_flush
 
 static int afbc_rt_supported(void) {
@@ -410,11 +405,8 @@ static void gland_wait_landing_locked(void) {   // 持 g_rmu：等所有在途 G
 static uint64_t g_gland_defer_hist[4];   // 落回时读的那张推迟了几帧：0 / 1 / 2 / ≥3（没推迟过的不计）
 static uint64_t g_gland_takeover, g_gland_staged, g_gland_reuse, g_gland_done, g_gland_pg_land, g_gland_pg_kept, g_gland_wait, g_gland_skip_same;   // 读数：暂存次数、复用缓冲、落回次数、落 / 没落（CPU 改过）的块、推迟的上传、未变免交织次数
 static uint64_t g_gland_pg_inv;   // 落回时因显式写作废跳过的块（和「CPU 改过留下」分开记）
-// 弱链接[replay]：dm_guest_write_prepare
 void dm_guest_write_prepare(void *addr, size_t len);
 #pragma weak dm_guest_write_prepare
-// 弱链接[replay]：nvn_gpu_buf_create_readback
-// 弱链接[replay]：nvn_gpu_buf_invalidate_cpu
 nvn_gpu_rc nvn_gpu_buf_create_readback(uint64_t bytes, nvn_gpu_buf *out, nvn_gpu_err *err) __attribute__((weak));
 int nvn_gpu_buf_invalidate_cpu(nvn_gpu_buf b, uint64_t offset, uint64_t bytes) __attribute__((weak));
 static nvn_gpu_rc gland_buf_create(uint64_t bytes, nvn_gpu_buf *out, nvn_gpu_err *err) {
@@ -1266,7 +1258,7 @@ static void lwb_say(const struct linear_wb *q, int why) {   // 持 g_rmu 调：�
         (unsigned long long)q->addr, q->w, q->h, (unsigned long long)q->row, q->tries + 1);
     nvn_plat_log(red ? NVN_PLAT_LOG_RED : NVN_PLAT_LOG_INFO, "tex", b);
 }
-// 弱链接[replay]：rp_lrw_note（rp_exec.c；只链 rp_res.c 的宿主夹具不链它）
+// 弱引用 rp_lrw_note（rp_exec.c；只链 rp_res.c 的宿主夹具不链它）
 #pragma weak rp_lrw_note
 void rp_tex_flush_linear_writes(nvn_gpu_cmd c) {   // 提交末尾（rp_exec.c sub_commit_body，g_sub 还在）：表里的项拷进池镜像、登记 GPU 写
     struct linear_wb *const pending = g_lwb_fl; unsigned n, nretry = 0; uint8_t retry[LINEAR_WB_N];
@@ -1568,15 +1560,6 @@ static int linear_class(const tex_t *t, const char **why, int initial) {
 //   （tex linear_render_target_unsupported，真机一局 154131 次、约每帧 15 张），一次都没传过。所以 cpu_content 里本节的判断要先于随包布局。
 // 只收压缩格式：压缩格式不能当渲染目标，不会和每帧重建、走共用表（g_alias）的渲染目标混；未压缩的虚拟池贴图照旧（里面有渲染目标，改分类要另看读数）。
 // 前端的页表读取是弱链接：宿主单测不链前端时地址为空，一律当「不是虚拟池」走原路（没有就是没有，不返回成功兜底）。
-// 弱链接登记（tools/weak_link_decl.py，场合 replay）：
-// 弱链接[replay]：nvn_sparse_pool
-// 弱链接[replay]：nvn_sparse_gen
-// 弱链接[replay]：nvn_sparse_copy
-// 弱链接[replay]：nvn_sparse_since
-// 弱链接[replay]：nvn_sparse_protect
-// 弱链接[replay]：nvn_sparse_log_seq
-// 弱链接[replay]：nvn_sparse_log_hit
-// 弱链接[replay]：nvn_sparse_runs
 int nvn_sparse_pool(const void *pool) __attribute__((weak));          // 这个池是不是虚拟池
 uint64_t nvn_sparse_gen(void) __attribute__((weak));                  // 全局映射代号（每个映射请求加一）
 uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) __attribute__((weak));   // 按页表读 [a, a+n)，没映射的页按 0；返回没映射的字节数
@@ -1709,7 +1692,6 @@ static void tex_log_event(void *u, uintptr_t a, uintptr_t b) {
 }
 // 内容自上次上传后是否被写过：有日志游标先读日志（按事件数付钱）；日志不可用 / 环绕 / 换底 / 句柄变了 → 计一次退回，
 //   重起游标后照旧整张逐页比代号（逐页比的结论对新游标同样成立：取游标之后的写都会进日志）。返回 1 = 脏。
-// 弱链接[replay]：nvn_dirty_log_serial
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));
 static uint64_t vt_lser(int *settled);   // 定义在取视图跟踪那一节
 static _Atomic uint64_t g_lser_env_moved;   // rp_lser_env_moved（rp_res.h）的 CPU 贴图计数
@@ -1765,11 +1747,8 @@ static inline __attribute__((always_inline)) int tex_content_dirty(struct rp_tex
 }
 
 static void vf_drop_of(const struct rp_tex *x);   // 按目标取视图的表里指着这份存储的项（定义在那张表后面）
-// 弱链接[replay]：nvn_gpu_tex_bc1_snapshot
-// 弱链接[replay]：nvn_gpu_tex_bc1_unwrap
 int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd, nvn_gpu_tex, const void *, uint64_t, uint64_t, nvn_gpu_tex *, uint64_t *) __attribute__((weak));
 int nvn_gpu_tex_bc1_unwrap(nvn_gpu_cmd, nvn_gpu_tex, nvn_gpu_tex *) __attribute__((weak));
-// 弱链接[replay]：nvn_gpu_tex_create_bc1_snapshot
 int nvn_gpu_tex_create_bc1_snapshot(nvn_gpu_cmd, const nvn_gpu_tex_desc *, const void *, uint64_t, uint64_t,
                                     nvn_gpu_tex *, uint64_t *, nvn_gpu_err *) __attribute__((weak));
 
@@ -2292,7 +2271,7 @@ static int init_from_storage(const tex_t *t) {
 static uint64_t g_new_sizes[64]; static int g_new_nsizes;   // 诊断读数：这一窗口里新建贴图的宽高（只在提交线程记，呈现线程取时可能少看一条，不要紧）
 static void new_size_note(uint32_t w, uint32_t h) { uint64_t k = (uint64_t)w << 32 | h; for (int i = 0; i < g_new_nsizes; i++) if (g_new_sizes[i] == k) return; if (g_new_nsizes < 64) g_new_sizes[g_new_nsizes++] = k; }
 int rp_res_new_sizes_take(void) { int n = g_new_nsizes; g_new_nsizes = 0; return n; }
-// 弱链接[replay]：nvn_gpu_tex_zero（后端单条 vkCmdClearColorImage 清全 mip/全层，零 CPU calloc/上传）
+// 弱引用 nvn_gpu_tex_zero（后端单条 vkCmdClearColorImage 清全 mip/全层，零 CPU calloc/上传）
 int nvn_gpu_tex_zero(nvn_gpu_cmd c, nvn_gpu_tex t) __attribute__((weak));
 static int clear_skip_zero_on(void) { return nvn_plat_flag("nvk_clear_skip_zero", 1) != 0; }
 // 填零能不能交给第一个通道的清零载入：zero_fill 会填的格式里，单级单层二维图，或开关开启且附件视图覆盖全部层的单级数组/立方体图
@@ -2531,11 +2510,8 @@ static void alias_take_over(const alias_key *nk, uint64_t nsize) {
     if (v != stack_v) free(v);
 }
 
-// 弱链接[replay]：rp_tex_clear_active
-// 弱链接[replay]：rp_pass_tex_clear_before_tex
 #pragma weak rp_tex_clear_active
 #pragma weak rp_pass_tex_clear_before_tex
-// 弱链接[replay]：rp_pass_tex_clear_xfer
 #pragma weak rp_pass_tex_clear_xfer
 // 待折的整图清除（rp_pass，安卓 0f590ee1a / f5aca0651）：解析存储前按实际取用兑现。会进通道代码，只能在不持 g_rmu 时调——
 //   鸿蒙把解析改成调用方持锁（tex_resolve_locked），这一步挪到各持锁解析入口拿锁之前（tex_resolve / view_for / rp_view_by_id）
@@ -4568,7 +4544,6 @@ static nvn_gpu_pool_table pool_update_delta(struct rp_pool_cache *p, uint64_t tg
 //     最近一个闲置窗口里有不带已读标记的程序读过整池（离线库的程序，rp_pool_unmarked_note）时组表里的一律钉住（看不见它读谁）。
 //   缺页：替身被读到，下一次提交换回整张（proxy_back_locked），取用照常按游戏内存整张重传；直接取用替身（绑定 / 拷贝 / 附件）当场换回。
 // 日志：[贴图回收] 常驻计数行每 NVN_RECLAIM_LOG_EVERY 次提交一行（预算 / 在账 / 余量 / 本窗放 / 缺页次数与格号 / 替身在用 / 不换的原因计数）。
-// 弱链接[replay]：nvn_gpu_mem_info
 int nvn_gpu_mem_info(uint64_t *avail, uint64_t *total) __attribute__((weak));
 uint64_t rp_tex_reclaim_idle_ms = NVN_RECLAIM_IDLE_MS, rp_tex_reclaim_every = NVN_RECLAIM_EVERY;   // 用例改小了测
 uint64_t rp_tex_reclaim_clock;   // 用例钉住的时刻（纳秒）；0 = 单调钟
@@ -5236,13 +5211,7 @@ int rp_tex_storage_aliases(const tex_t *a, const tex_t *b) {
 
 #define g_attach_intent (g_rtls.attach_intent)
 #include "rp_rscale.inc"
-// 弱链接[replay]：rp_tex_pre_live_and_pool
-// 弱链接[replay]：rp_post_sub_begin
-// 弱链接[replay]：rp_post_sub_commit
-// 弱链接[replay]：rp_post_sub_abort
-// 弱链接[replay]：rp_tex_pre_mem_avail
-// 弱链接[replay]：rp_tex_pre_now_ns
-// 弱链接[replay]：nvn_plat_dir（清单目录由平台件给；只链回放核心的宿主夹具没有它 = 不读写清单、预上传不开）
+// 弱引用 nvn_plat_dir（清单目录由平台件给；只链回放核心的宿主夹具没有它 = 不读写清单、预上传不开）
 #include "rp_tex_pre.inc"
 #undef g_attach_intent
 

@@ -38,7 +38,7 @@ fresh_src() {   # 被测源的临时副本（负对照只改副本）
 fresh_src
 # vk_device.c 的两个弱引用（平台表面扩展表 / 自定义驱动）本测试不提供，保持「没有」：macOS 链接器要显式放行弱的未定义符号
 weak=()
-[ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags capshape)"   # 放行清单唯一来源：vk_device.c 里的「弱链接[capshape]」登记
+[ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags capshape)"   # 放行集由 tools/weak_link_decl.py 按源码弱声明推出
 build() {   # $1 输出名 [$2 假驱动头所在目录] [$3 用例源]：用 $out/src 里可能被改坏的副本
   "${CC:-cc}" ${weak[@]+"${weak[@]}"} -std=gnu11 -O1 -Wall -Wextra -Werror -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_DEV_FACTS_TEST=1 \
     -I "${2:-$out}" -I "$out/src" -I "$here" -I "$repo/android/native/direct" -I "$repo/android/native/nvn" -I "$repo/graphics/nvn/gfx/nvn" \
