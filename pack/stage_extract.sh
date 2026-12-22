@@ -134,8 +134,11 @@ if [ $xrc != 0 ]; then mkdir -p "$S2A_ROOTS/.failed" && cp "$W/extract.log" "$S2
 # 降级汇总（v0.3.1）：离线 0 支（direct_gap.txt）、S2Arm 抽取没跑成 / 跳过读不了的部分（extract/s2x/degrade.tsv）→ 产物根 degrade.extract.tsv
 #   （格式同 degrade.rewrite.tsv：阶段 / 类别 / 处数 / 玩家提示 / 说明；出包作业收尾读它上屏、诊断包收它）；没有降级就删掉旧表
 { rows=$(cat "$W/extract/s2x/degrade.tsv" "$W/extract/split/degrade.tsv" 2> /dev/null)
-  [ -s "$W/extract/direct_gap.txt" ] && rows="${rows:+$rows
-}extract	offline_zero	1	这款的着色器没能提前编好，第一次进新场景会卡一下，遇到请反馈	$(head -1 "$W/extract/direct_gap.txt")"
+  # 直连用的工具出错（direct_gap.tool，extract.py 退 4）记 tool_error：包照出（玩家只见普通提示），出包入口（oneclick.sh / oneclick_win.py）见它整单退 5、内部按失败计（12-21）
+  if [ -s "$W/extract/direct_gap.txt" ] && [ -e "$W/extract/direct_gap.tool" ]; then rows="${rows:+$rows
+}extract	tool_error	1	包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断	直连库工具出错：$(head -1 "$W/extract/direct_gap.txt" | sed 's/^直连库失败：//')"
+  elif [ -s "$W/extract/direct_gap.txt" ]; then rows="${rows:+$rows
+}extract	offline_zero	1	这款的着色器没能提前编好，第一次进新场景会卡一下，遇到请反馈	$(head -1 "$W/extract/direct_gap.txt")"; fi
   if [ -n "$rows" ]; then n=$(printf '%s\n' "$rows" | grep -c .)
     [ -s "$W/extract/direct_gap.txt" ] || rows="extract	partial	${n}	这款有部分着色器没能提前编好，第一次进新场景可能会卡一下，遇到请反馈	逐类见下
 $rows"

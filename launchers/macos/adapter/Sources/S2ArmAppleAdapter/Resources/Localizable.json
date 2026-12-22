@@ -11256,6 +11256,10 @@
   "en": "{0} places in this game's code can't be converted yet and were left as they are; the game may go wrong where it uses them. Please report it if you run into problems."
  },
  {
+  "source": "包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断",
+  "en": "Your package is ready and you can play. Some scenes may stutter briefly the first time they appear; this has already been recorded in diagnostics automatically."
+ },
+ {
   "source": "这款的着色器没能提前编好，第一次进新场景会卡一下，遇到请反馈",
   "en": "This game's shaders were not prebuilt, so it will stutter briefly the first time you enter a new scene. Please report it if you notice this."
  },

@@ -543,7 +543,7 @@ class JobsTests(unittest.TestCase):
         import unittest.mock as um
         keys = self.root / "prod.keys"; keys.write_text("header_key = " + "0" * 64 + "\n")
         def fake(msg):
-            def run(args, log=None, env=None, cwd=None, on_line=None):
+            def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
                 on_line(msg); raise Failure("S2Arm 工具退出，当前阶段未完成。")
             return run
         with um.patch.object(library.toolchain, "reader", return_value="nx_unpack.dll"):
@@ -553,7 +553,7 @@ class JobsTests(unittest.TestCase):
             # #1008：读取器给了确定原因（哈希校验不过）→ 照原话报，不落三选一猜测。期望手写：原话前加「无法读取游戏内容：」、码 content_unreadable
             hash_line = "【原因 hash_mismatch】源文件数据哈希校验不过（ResultFsNonRealDataVerificationFailed (2002-4604): Hash error!）：文件被改过（如合进改版资源的整合版）或损坏，换一份原版完整的文件"
             def fake2(*msgs):
-                def run(args, log=None, env=None, cwd=None, on_line=None):
+                def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
                     for m in msgs: on_line(m)
                     raise Failure("S2Arm 工具退出，当前阶段未完成。")
                 return run
@@ -571,7 +571,7 @@ class JobsTests(unittest.TestCase):
         keys = self.root / "prod.keys"; keys.write_text("header_key = " + "0" * 64 + "\n")
         pkg = '{"schema": 1, "packages": [{"titleId": "0100000000010000", "baseId": "0100000000010000", "type": "base", "version": 0}]}'
         def fake(*msgs):
-            def run(args, log=None, env=None, cwd=None, on_line=None):
+            def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
                 for m in msgs: on_line(m)
             return run
         for skipped in (True, False):
@@ -777,7 +777,7 @@ class JobsTests(unittest.TestCase):
             with self.assertRaises(Failure) as e: ipa.build(self.c)
             self.assertIn("一键安装", str(e.exception))
         seen = {}
-        def run(args, log=None, env=None, cwd=None, on_line=None):
+        def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if img_step(args, cwd, env): return
             seen.update(args=[str(a) for a in args], env=env)
             out = Path(args[args.index("--out") + 1]); (out / "x.ipa").write_bytes(b"ipa")
@@ -874,7 +874,7 @@ class JobsTests(unittest.TestCase):
             path.write_bytes(b'synthetic direct')
         import cache_retention
         lines = {}
-        def run(args, log=None, env=None, cwd=None, on_line=None):
+        def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if img_step(args, cwd, env): return
             o = Path(args[args.index("--out") + 1]); (o / "current-title.ipa").write_bytes(b"new")
             if lines.get("done", True):
@@ -1011,7 +1011,7 @@ class JobsTests(unittest.TestCase):
         self.c.r.update(gameId="0100000000000000", target={"gpuArch": "applegpu_g18p", "os": 27})
         res = self.root / "res"; (res / "Fonts").mkdir(parents=True); (res / "Fonts/a.bfttf").write_bytes(b"f")
         miss = {"v": ["DLC 套装 A.nsp", "dlc_b.nsp"]}
-        def run(args, log=None, env=None, cwd=None, on_line=None):
+        def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if img_step(args, cwd, env): return
             o = Path(args[args.index("--out") + 1]); (o / "g.ipa").write_bytes(b"new")
             oneclick_done(args, o / "g.ipa", graphics_mode="direct", aoc_missing=miss["v"])
@@ -1060,7 +1060,7 @@ class JobsTests(unittest.TestCase):
                 return sp.CompletedProcess(args, 0, "HTTP/2 200\r\ncontent-length: 3000\r\n", "")
             raise AssertionError(args)
         seen = []
-        def fake_run(args, log=None, env=None, cwd=None, on_line=None):
+        def fake_run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if args[0] == "curl":
                 return
             zp = Path(env["zip_path"])
@@ -1129,7 +1129,7 @@ class JobsTests(unittest.TestCase):
         self.c.r.update(gameId="0100000000000000", target={"gpuArch": "applegpu_g18p", "os": 27})
         fonts = self.root / "fonts"; fonts.mkdir()
         seen = {}
-        def run(args, log=None, env=None, cwd=None, on_line=None):
+        def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if img_step(args, cwd, env): return
             seen.update(env=env)
             out = Path(args[args.index("--out") + 1]); (out / "synthetic.ipa").write_bytes(b"synthetic IPA fixture")
