@@ -287,7 +287,7 @@ def _queue_live(q):
     from core import pid_alive, same_process
     if not isinstance(q, dict) or not q.get("pid") or q.get("finished"):
         return False
-    return pid_alive(q["pid"]) and same_process(q["pid"], q.get("pidStart"))
+    return pid_alive(q["pid"]) and same_process(q["pid"], q.get("pidStart"), q.get("pidBirth", ""))
 
 
 def _queue_write(c, q):
@@ -320,7 +320,7 @@ def upgrade_batch(c):
     """作业 sgradeUpgradeBatch {gameIds}（也收单个 gameId）：见上方队列说明。跑队列时每款发 type=batch 事件 phase start / end（index / count，
     end 带 status），每款内部的事件带 gameId 与整款进度 sgradeProgress（界面只认它；done / total 是段内计数，不当整款进度）"""
     import os, time
-    from core import Cancelled, pid_start, read, trace
+    from core import Cancelled, pid_birth, pid_start, read, trace
     ids = []
     for g in list(c.r.get("gameIds") or []) + ([c.r["gameId"]] if c.r.get("gameId") else []):
         g = str(g or "").upper()
@@ -337,7 +337,7 @@ def upgrade_batch(c):
             _queue_write(c, q)
             trace(c, f"S 级升级队列在跑（{q['task']}）：追加 {len(add)} 款 {' '.join(add)}")  # 非玩家句
             return dict(joined=q["task"], added=add, status=queue_status(c))
-        q = dict(task=c.task, pid=os.getpid(), pidStart=pid_start(os.getpid()), started=time.time(), items=[dict(gameId=g, state="queued") for g in ids])
+        q = dict(task=c.task, pid=os.getpid(), pidStart=pid_start(os.getpid()), pidBirth=pid_birth(os.getpid()), started=time.time(), items=[dict(gameId=g, state="queued") for g in ids])
         _queue_write(c, q)
     keep, cur = c.r, None
 
