@@ -473,11 +473,12 @@ public class MainActivity extends Activity
                 if (error != 0) throw new IllegalStateException("Threaded renderer configuration failed: " + error);
                 Log.i("S2Arm", "Threaded renderer (GPU emulation / Vulkan split): " + threadedMode
                     + (threadedExtra ? " (extra)" : " (default)"));
-                // 玩家画质选项（游戏库页「高画质 / 更省电」，缺省更省电）
-                boolean highQuality = getSharedPreferences("display", MODE_PRIVATE).getBoolean("quality_high", false);
-                error = NativeBridge.configureHighQuality(highQuality);
-                if (error != 0) throw new IllegalStateException("Quality configuration failed: " + error);
-                Log.i("S2Arm", "Quality: " + (highQuality ? "high" : "saver"));
+                // 玩家「画质提升」（游戏库设置页，四档同 iOS，缺省标准）：每次都显式设 S2A_SCALING_FILTER，旧「高画质」偏好按 ScalingFilter 迁移
+                android.content.SharedPreferences display = getSharedPreferences("display", MODE_PRIVATE);
+                String scalingFilter = ScalingFilter.env(display.getString(ScalingFilter.PREF, null), display.getBoolean(ScalingFilter.LEGACY_PREF, false));
+                error = NativeBridge.configureScalingFilter(scalingFilter);
+                if (error != 0) throw new IllegalStateException("Scaling filter configuration failed: " + error);
+                Log.i("S2Arm", "Scaling filter: " + scalingFilter);
                 // 玩家在游戏库「社区补丁…」里的选择（库页起局时放进 intent）：选过才设 S2A_CPATCH_ON，没选过交运行时按表缺省
                 CommunityPatchSettings.apply(getIntent());
                 // 游戏库给这款选的游戏语言（库页起局时放进 intent）：选了才设 S2A_SYSTEM_LANGUAGE、记下语言标签，一个进程只设一次。

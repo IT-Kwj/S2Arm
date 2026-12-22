@@ -140,7 +140,7 @@ s2a_gate_step bash "$android_dir/tests/nvk_shown_timing_test.sh"
 # WSI preTransform (4 corners x 4 orientations, scissor, selection, and shader parity).
 s2a_gate_step bash "$android_dir/tests/nvk_wsi_prerot_test.sh"
 # 上屏放大选择（android/tools/nvk_wsi_easu_select_test.sh：生产选择 / 合成函数原样抽出来编、Vulkan 命令用替身）：
-#   画质提升 → 模式（Bilinear / Nearest / Fsr / XEngine / 旧 S2A_HIGH_QUALITY）、FSR / XEngine 的回落与预旋转改走 EASU，带 8 个变异体负对照
+#   画质提升 → 模式（Bilinear / Nearest / Easu / Fsr / XEngine / 无效值）、FSR / XEngine 的回落与预旋转改走 EASU，带 8 个变异体负对照
 s2a_gate_step sh "$android_dir/tools/nvk_wsi_easu_select_test.sh"
 # 设备 / 实例扩展查询：枚举失败（能力未知、报红）与确实不支持分开；VK_INCOMPLETE 重取。
 s2a_gate_step bash "$android_dir/tests/vk_dev_ext_test.sh"
@@ -240,6 +240,11 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/ThreadedRendererConfig.java" \
     "$android_dir/tests/ThreadedRendererConfigTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.ThreadedRendererConfigTest
+# 「画质提升」外壳逐档：选项 → S2A_SCALING_FILTER、旧高画质偏好迁移、六种语言文案与 iOS 同名项一致（#3413）
+s2a_gate_step javac -encoding UTF-8 -Xlint:all -Werror -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/ScalingFilter.java" \
+    "$android_dir/tests/ScalingFilterTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.ScalingFilterTest "$android_dir/app/src/main/res" "$android_dir/../ios/l10n"
 # Exercise the production keyboard lifecycle against a controllable host UI.
 s2a_gate_step mkdir -p "$out/host-keyboard"
 s2a_gate_step javac -encoding UTF-8 -d "$out/host-keyboard" \

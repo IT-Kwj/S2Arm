@@ -422,7 +422,7 @@ final class FirstRunGuide {
         private void report(Canvas k) {
             fill(k, 0xFF1A1A1C);
             label(k, activity.getString(R.string.settings_app_section), 12, 20, 150, 9, 0xFFFFFFFF, true);
-            int[] rows = {R.string.import_games, R.string.quality_high, R.string.ldn_settings};
+            int[] rows = {R.string.import_games, R.string.scaling_filter, R.string.ldn_settings};
             for (int i = 0; i < rows.length; i++) row(k, 12, 28 + i * 23, activity.getString(rows[i]), false);
             row(k, 12, 99, activity.getString(R.string.report_problem), true);
             p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(2); p.setColor(GOLD);

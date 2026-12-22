@@ -706,18 +706,18 @@ static int wsi_compose_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s
     return ok;
 }
 
-// 上屏放大模式：0 = 缩放拷贝（双线性；S2A_SCALING_FILTER=Nearest 时最近邻，见 wsi_compose_blit）；1 = 只 EASU；
+// 上屏放大模式：0 = 缩放拷贝（双线性；S2A_SCALING_FILTER=Nearest 时最近邻，见 wsi_compose_blit）；1 = 只 EASU（S2A_SCALING_FILTER=Easu）；
 // 2 = FSR1（EASU + RCAS，S2A_SCALING_FILTER=Fsr）；3 = 华为 XEngine 空域超分（S2A_SCALING_FILTER=XEngine，不可用时回落 2）；
 // 4 = XEngine AI 超分（只有调试开关 nvk_upscale=4 能选；没有时退空域超分）。
-// 玩家选项由外壳在宿主创建前设（游戏设置「画质提升」）；旧的 S2A_HIGH_QUALITY=1 仍等于 1。
+// 玩家选项只有这一个入口：外壳在宿主创建前设 S2A_SCALING_FILTER（设置页「画质提升」，四档同 iOS，见 ScalingFilter.java）。
 // 调试开关 nvk_upscale（0–3）设了就以它为准（A/B 用）；锐化：nvk_rcas_sharp（百分之一档，缺省 20 = 0.2 档，AMD 缺省值）、
 // nvk_xeg_sharp（百分比，缺省 50 = 0.5，华为建议 0–1）。
 static int wsi_upscale_mode(void) {
     static int env_mode = -1;
     int up = nvn_plat_flag("nvk_upscale", -1);
     if (env_mode < 0) {
-        const char *f = wsi_scaling_filter(), *hq = getenv("S2A_HIGH_QUALITY");
-        env_mode = f && !strcmp(f, "Fsr") ? 2 : f && !strcmp(f, "XEngine") ? 3 : hq && hq[0] == '1' ? 1 : 0;
+        const char *f = wsi_scaling_filter();
+        env_mode = f && !strcmp(f, "Fsr") ? 2 : f && !strcmp(f, "XEngine") ? 3 : f && !strcmp(f, "Easu") ? 1 : 0;
         // 一行写全：外壳给的画质提升、调试开关 nvk_upscale（设了以它为准）、最终模式
         char b[200]; snprintf(b, sizeof b, "上屏放大：画质提升=%s、调试开关 nvk_upscale=%d → 模式 %d（0 拷贝 / 1 EASU / 2 FSR / 3 XEngine）",
                               f ? f : "未设", up, up < 0 || up > 4 ? env_mode : up);

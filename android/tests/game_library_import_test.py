@@ -36,8 +36,8 @@ STUBS = {
  public static ClipData newRawUri(CharSequence label,Uri uri){throw new AssertionError("diagnostic share unexpectedly called");}
  public static ClipData newPlainText(CharSequence label,CharSequence text){return new ClipData();} }''',
 'android/content/SharedPreferences.java': '''package android.content; public interface SharedPreferences {
- boolean getBoolean(String key,boolean fallback); int getInt(String key,int fallback); Editor edit();
- interface Editor { Editor putBoolean(String key,boolean value); Editor putInt(String key,int value); void apply(); } }''',
+ boolean getBoolean(String key,boolean fallback); int getInt(String key,int fallback); String getString(String key,String fallback); Editor edit();
+ interface Editor { Editor putBoolean(String key,boolean value); Editor putInt(String key,int value); Editor putString(String key,String value); Editor remove(String key); void apply(); } }''',
 'android/provider/OpenableColumns.java': '''package android.provider; public interface OpenableColumns { String DISPLAY_NAME="_display_name"; }''',
 'android/database/Cursor.java': '''package android.database; public interface Cursor extends AutoCloseable {
  boolean moveToNext(); String getString(int i); void close(); }''',
@@ -65,10 +65,14 @@ STUBS = {
   private final java.util.Map<String,Object> values=new java.util.HashMap<>();
   public boolean getBoolean(String key,boolean fallback){return (Boolean)values.getOrDefault(key,fallback);}
   public int getInt(String key,int fallback){return (Integer)values.getOrDefault(key,fallback);}
+  public String getString(String key,String fallback){return (String)values.getOrDefault(key,fallback);}
   public SharedPreferences.Editor edit(){return new SharedPreferences.Editor(){private final java.util.Map<String,Object> staged=new java.util.HashMap<>();
    public SharedPreferences.Editor putBoolean(String key,boolean value){staged.put(key,value);return this;}
    public SharedPreferences.Editor putInt(String key,int value){staged.put(key,value);return this;}
-   public void apply(){values.putAll(staged);}
+   public SharedPreferences.Editor putString(String key,String value){staged.put(key,value);return this;}
+   private final java.util.Set<String> removed=new java.util.HashSet<>();
+   public SharedPreferences.Editor remove(String key){removed.add(key);return this;}
+   public void apply(){values.keySet().removeAll(removed);values.putAll(staged);}
   };}
  } }''',
 'android/content/pm/ApplicationInfo.java': '''package android.content.pm; public class ApplicationInfo {
@@ -200,7 +204,7 @@ STUBS = {
  save_diagnostics=116, save_diagnostics_done=117, save_diagnostics_failed=118,
  player_err_all_files=130, player_err_all_files_next=131, player_err_in_place=132, player_err_in_place_next=133,
  in_place_game=134, in_place_access_title=135, in_place_access_text=136, in_place_access_open=137, in_place_not_local=138,
- last_session_dismiss=119, quality_high=139, quality_saver=140, quality_note=141, ui_language_restart=9601,
+ last_session_dismiss=119, scaling_filter=139, scaling_filter_note=141, ui_language_restart=9601,
  mods_title=142, mods_for_game=143, mods_no_game=144, mods_import_zip=145, mods_import_folder=146, mods_none=147, mods_item=148, mods_remove=149,
  mods_working=150, mods_imported=151, mods_failed=152, mods_err_not_archive=153, mods_err_too_many=154, mods_err_too_large=155, mods_err_no_romfs=156,
  mods_err_missing=157, mods_err_name_taken=158, mods_note_other_game=159, mods_note_exefs=160, mods_note_empty=161, mods_note=162,
@@ -213,7 +217,7 @@ STUBS = {
  import_games=204, import_refresh=205, import_how=206, import_how_title=207, import_how_text=208, import_dismiss=209, import_running=210, import_opening=211,
  import_missing_img=212, import_missing_s2arm=213, import_pair_mismatch=214, import_format_unsupported=215, import_abi_mismatch=216, import_app_too_old=217,
  import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231, fps_overlay_position=9301, fps_overlay_item_fps=9303, fps_overlay_item_memory=9304, fps_overlay_item_temperature=9305, fps_overlay_fps=9306; }
- public static class array { public static final int fps_overlay_positions=9302; } }''',
+ public static class array { public static final int fps_overlay_positions=9302, scaling_filter_labels=9303; } }''',
 'org/s2arm/android/NativeBridge.java': '''package org.s2arm.android; final class NativeBridge {
  static final int LIBRARY_STALE=2; static int libraryState(String revisionRoot){return 0;}
  static RuntimeLibrary loaded(){throw new AssertionError("save import unexpectedly called");}
@@ -656,7 +660,7 @@ class GameLibraryImportTest(unittest.TestCase):
             sources = []
             for relative, content in STUBS.items():
                 if preferences_not_published and relative == 'android/content/Context.java':
-                    before = 'public void apply(){values.putAll(staged);}'
+                    before = 'public void apply(){values.keySet().removeAll(removed);values.putAll(staged);}'
                     self.assertEqual(content.count(before), 1)
                     content = content.replace(before, 'public void apply(){}')
                 path = base / 'src' / relative
