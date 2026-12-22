@@ -908,11 +908,12 @@ static uint64_t present_impl_(const tex_t *t, struct rp_ext_src *x, double perio
 #if defined(__ANDROID__) || defined(__OHOS__)
         s2a_present_fps_note(S2A_PRESENT_NVN);   // 上屏帧率行：与浮层计数 g_n_shown（rp_present_stats）同一处记
 #endif
-        if (!t && (!g_n_shown++ || g_n_shown % 600 == 0)) {   // 外部图：首帧一行，之后每 600 帧一行（回放贴图的诊断不适用）
+        const int log_now = !g_n_shown++ || g_n_shown % 600 == 0;   // 首帧一行，之后每 600 帧一行
+        if (log_now && !t) {   // 外部图：回放贴图的诊断不适用
             char b[200]; snprintf(b, sizeof b, "第 %llu 帧已交给呈现：外部图 %ux%u → 屏 %ux%u 的 %d,%d %dx%d（丢 %llu）",
                                   (unsigned long long)g_n_shown, src_w, src_h, dr.w, dr.h, d.dst[0], d.dst[1], d.dst[2], d.dst[3], (unsigned long long)g_n_dropped);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
-        } else if (t && (!g_n_shown++ || g_n_shown % 600 == 0)) {   // 首帧一行，之后每 600 帧一行
+        } else if (log_now) {
             uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
             char b[300]; snprintf(b, sizeof b, "第 %llu 帧已交给呈现：源 #%llu（格式 %#x，%s）%ux%u 裁剪 %d,%d %dx%d → 屏 %ux%u 的 %d,%d %dx%d（丢 %llu）；累计绘制 %llu 笔、跳过 %llu 笔", (unsigned long long)g_n_shown,
                                   (unsigned long long)t->serial, (unsigned)t->d.format, nvn_be_tex_gpu_owned(t->serial) == 1 ? "GPU 写过" : "GPU 没写过", t->d.width, t->d.height, d.crop[0], d.crop[1], d.crop[2], d.crop[3], dr.w, dr.h, d.dst[0], d.dst[1], d.dst[2], d.dst[3], (unsigned long long)g_n_dropped,
