@@ -228,22 +228,31 @@ public final class LibraryActivity extends Activity {
         });
         fpsPosRow.addView(fpsPos);
         appSection.addView(fpsPosRow);
-        // 画质：高画质（打开 EASU 等上屏增强）/ 更省电（缺省）。存在 display 偏好 quality_high，游戏进程开局时读（MainActivity → NativeBridge.configureHighQuality）
-        android.widget.RadioGroup quality = new android.widget.RadioGroup(this);
-        quality.setOrientation(android.widget.RadioGroup.HORIZONTAL);
-        android.widget.RadioButton high = new android.widget.RadioButton(this), saver = new android.widget.RadioButton(this);
-        high.setId(android.view.View.generateViewId()); saver.setId(android.view.View.generateViewId());
-        high.setText(R.string.quality_high); saver.setText(R.string.quality_saver);
-        high.setTextColor(0xFFFFFFFF); saver.setTextColor(0xFFFFFFFF);
-        quality.addView(high); quality.addView(saver);
-        quality.check(display.getBoolean("quality_high", false) ? high.getId() : saver.getId());
-        quality.setOnCheckedChangeListener((group, id) -> {
-            boolean on = id == high.getId();
-            if (display.getBoolean("quality_high", false) != on) display.edit().putBoolean("quality_high", on).apply();
+        // 画质提升（#3413，同 iOS 同名项四档）：标准（缺省）/ 2D 游戏专用 / 锐利放大（EASU）/ FSR 锐化放大。存 display/scaling_filter，
+        //   游戏进程开局时读（MainActivity → NativeBridge.configureScalingFilter）；旧「高画质 / 更省电」按 ScalingFilter.index 迁过来
+        android.widget.LinearLayout qualityRow = new android.widget.LinearLayout(this);
+        qualityRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        TextView qualityLabel = new TextView(this);
+        qualityLabel.setText(R.string.scaling_filter); qualityLabel.setTextColor(0xFFFFFFFF);
+        qualityRow.addView(qualityLabel);
+        android.widget.Spinner quality = new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<CharSequence> qualityItems = android.widget.ArrayAdapter.createFromResource(this,
+            R.array.scaling_filter_labels, android.R.layout.simple_spinner_item);
+        qualityItems.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        quality.setAdapter(qualityItems);
+        quality.setSelection(ScalingFilter.index(display.getString(ScalingFilter.PREF, null), display.getBoolean(ScalingFilter.LEGACY_PREF, false)));
+        quality.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, android.view.View view, int which, long id) {
+                String value = ScalingFilter.value(which);
+                if (!value.equals(display.getString(ScalingFilter.PREF, null)))
+                    display.edit().putString(ScalingFilter.PREF, value).remove(ScalingFilter.LEGACY_PREF).apply();
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
         });
-        appSection.addView(quality);
+        qualityRow.addView(quality);
+        appSection.addView(qualityRow);
         android.widget.TextView qualityNote = new android.widget.TextView(this);
-        qualityNote.setText(R.string.quality_note); qualityNote.setTextColor(0xFFB0B0B0); qualityNote.setTextSize(12);
+        qualityNote.setText(R.string.scaling_filter_note); qualityNote.setTextColor(0xFFB0B0B0); qualityNote.setTextSize(12);
         appSection.addView(qualityNote);
         // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：七项，重开 App 后生效（下面那句常驻提示，选了再弹一次）
         Button uiLanguage = new Button(this);

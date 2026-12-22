@@ -37,7 +37,7 @@ FILES = {
     'en': RES / 'values/strings.xml',
     'zh': RES / 'values-zh/strings.xml',
 }
-APP_ITEMS = ['importButton', 'fpsOverlay', 'quality', 'qualityNote', 'ldnButton', 'exportButton']   # exportButton = 故障报修（保存到文件在报修页里）
+APP_ITEMS = ['importButton', 'fpsOverlay', 'qualityRow', 'qualityNote', 'ldnButton', 'exportButton']   # exportButton = 故障报修（保存到文件在报修页里）
 GAME_ITEMS = ['modsGame', 'stallRow', 'importSaveButton', 'exportSaveButton', 'exportBackupButton', 'patchesButton', 'languageButton',
               'languageNote', 'modsHeader', 'modsZip', 'modsFolder', 'modsList', 'modsNote']
 

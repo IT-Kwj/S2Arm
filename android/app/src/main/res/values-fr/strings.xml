@@ -74,9 +74,14 @@
     <string name="ldn_saved">Enregistré. Quittez complètement l\'app et rouvrez-la pour appliquer.</string>
     <string name="ldn_help">Tous les joueurs doivent utiliser le même relais. Gardez l\'app du relais au premier plan. Utilisez une IPv4 joignable : publique, de réseau local ou d\'un VPN configuré séparément ; aucun VPN n\'est inclus. Le port TCP fixe 30456 doit être joignable. L\'hébergement écoute sur toutes les interfaces réseau et ouvre le port 30456 aux appareils qui peuvent le joindre ; utilisez-le uniquement sur des réseaux de confiance. Le mode manuel ne découvre ni n\'élit de relais. Après une modification, quittez complètement l\'app et rouvrez-la ; revenir à un jeu en cours conserve ses réglages précédents.</string>
     <string name="fps_overlay_show">Afficher l’indicateur de performance (choisissez les éléments ci-dessous ; FPS = images soumises avec succès)</string>
-    <string name="quality_high">Haute qualité</string>
-    <string name="quality_saver">Économie de batterie</string>
-    <string name="quality_note">Haute qualité active la mise à l\'échelle spatiale adaptative aux contours et des fonctions similaires pour une image plus nette.</string>
+    <string name="scaling_filter">Qualité d\'image</string>
+    <string-array name="scaling_filter_labels">
+        <item>Standard</item>
+        <item>Pour les jeux 2D</item>
+        <item>Agrandissement net</item>
+        <item>FSR</item>
+    </string-array>
+    <string name="scaling_filter_note">L\'agrandissement net et FSR ajoutent un peu de travail GPU à chaque image : la fréquence d\'images et l\'autonomie peuvent en être légèrement affectées.</string>
     <string name="fps_overlay_description">Images du jeu soumises avec succès par seconde, pas la fréquence de rafraîchissement de l\'écran ; la mémoire de cette app, mise à jour toutes les 5 secondes ; la température de la batterie et le niveau de chauffe du système, mis à jour chaque seconde</string>
     <string name="fps_overlay_fps">%1$s FPS</string>
     <string name="fps_overlay_item_fps">FPS</string>

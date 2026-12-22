@@ -107,15 +107,14 @@ static int easu_compose(struct nvn_gpu_cmd_s *c,VkImage image,VkExtent2D extent,
 }
 struct scenario {const char *name;int sw,sh,dw,dh,eligible,succeeds,want_attempt,mip,flip,encode,defaults,linear,invalid,single;};
 // 画质提升 → 上屏放大模式（argv：环境值 期望模式 期望缩放拷贝是否最近邻）。环境进程内只读一次，所以每组一个进程。
-static int env_case(const char *filter,const char *hq,int want_mode,int want_nearest){
+static int env_case(const char *filter,int want_mode,int want_nearest){
  label=filter;upscale_flag=-1;
  if(strcmp(filter,"-"))setenv("S2A_SCALING_FILTER",filter,1);
- if(strcmp(hq,"-"))setenv("S2A_HIGH_QUALITY",hq,1);
  int m=wsi_upscale_mode();CHECK(m==want_mode);
  nvn_gpu_present_desc d={.filter=1};VkFormatProperties fp={.optimalTilingFeatures=VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT};
  CHECK(wsi_blit_filter(&d,&fp)==(want_nearest?VK_FILTER_NEAREST:VK_FILTER_LINEAR));
  upscale_flag=2;CHECK(wsi_upscale_mode()==2);   // 调试开关设了就以它为准
- printf("ENV filter=%s hq=%s mode=%d checks=%d failures=%d\n",filter,hq,m,checks,failures);return failures?1:0;
+ printf("ENV filter=%s mode=%d checks=%d failures=%d\n",filter,m,checks,failures);return failures?1:0;
 }
 // 模式 2–4 的选择：直接调 wsi_compose_easu，看调了 FSR / XEngine / EASU 里的哪个、失败往哪回落
 struct mode_case {const char *name;int mode,prerot,flip,encode,fsr_ok,xeg_ok,want_er,want_fsr,want_xeg,want_easu,want_neural;};
@@ -171,7 +170,7 @@ static void run_mode_cases(void){
  src_pct=100;upscale_flag=1;
 }
 int main(int argc,char **argv){
- if(argc==5)return env_case(argv[1],argv[2],atoi(argv[3]),atoi(argv[4]));
+ if(argc==4)return env_case(argv[1],atoi(argv[2]),atoi(argv[3]));
  const struct scenario scenarios[]={
  {"same",64,32,64,32,1,1,0,0,0,0,0,1,0,0},
  {"integers-2x3",32,16,64,48,1,1,0,0,0,0,0,1,0,0},

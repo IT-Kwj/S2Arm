@@ -44,6 +44,12 @@ elif mode == "fsr_maps_to_easu":
     if wsi.count(needle) != 1:
         raise SystemExit("Expected exactly one Fsr mapping")
     wsi = wsi.replace(needle, '!strcmp(f, "Fsr") ? 1')
+elif mode == "easu_maps_to_copy":
+    # 变异体：画质提升 Easu（锐利放大）读成模式 0（缩放拷贝）；ENV Easu 期望模式 1 必红。
+    needle = '!strcmp(f, "Easu") ? 1'
+    if wsi.count(needle) != 1:
+        raise SystemExit("Expected exactly one Easu mapping")
+    wsi = wsi.replace(needle, '!strcmp(f, "Easu") ? 0')
 elif mode == "xengine_no_fsr_fallback":
     # 变异体：XEngine 录不了时不再按 FSR、直接报失败；xengine-fails-to-fsr 必红。
     needle = "        mode = 2;\n    }\n    const VkRect2D phys_scissor"

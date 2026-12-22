@@ -1075,15 +1075,18 @@ Java_org_s2arm_android_NativeBridge_configureThreadedRenderer(JNIEnv *env, jclas
 #endif
 }
 
-// 玩家画质选项：宿主创建前设 S2A_HIGH_QUALITY（1 = 高画质，0 = 更省电），后端上屏读它决定是否走 EASU（调试开关 nvk_upscale 可覆盖）。
-//   玩家入口，发布包也认（不走 s2a_debug_entries_open）
+// 玩家「画质提升」：宿主创建前设 S2A_SCALING_FILTER（外壳每次起局都显式设，值见 ScalingFilter.java，四档同 iOS），
+//   后端上屏读它定放大模式（backend_vulkan_wsi.inc wsi_upscale_mode；调试开关 nvk_upscale 设了以它为准）。
+//   玩家入口，发布包也认（不走 s2a_debug_entries_open）；四档以外的值 EINVAL，不按标准处理。
 extern "C" JNIEXPORT jint JNICALL
-Java_org_s2arm_android_NativeBridge_configureHighQuality(JNIEnv *, jclass, jboolean on) {
+Java_org_s2arm_android_NativeBridge_configureScalingFilter(JNIEnv *env, jclass, jstring filter) {
 #ifdef S2A_ANDROID_GAME_RUNTIME
     if (g_game_host) return EBUSY;
-    return ::setenv("S2A_HIGH_QUALITY", on ? "1" : "0", 1) == 0 ? 0 : errno;
+    std::string value = jstring_or(env, filter, "");
+    if (value != "Bilinear" && value != "Nearest" && value != "Easu" && value != "Fsr") return EINVAL;
+    return ::setenv("S2A_SCALING_FILTER", value.c_str(), 1) == 0 ? 0 : errno;
 #else
-    (void)on;
+    (void)env; (void)filter;
     return ENOSYS;
 #endif
 }

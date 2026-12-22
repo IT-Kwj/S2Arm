@@ -114,7 +114,7 @@ final class NativeBridge {
     /** 拆线程：GAL 套 ThreadedRenderer，GPU 模拟与 Vulkan 录制提交分两条线程。mode = "0"（单线程基线）| "1" | "auto"（按本游戏上局记录）；只能在宿主创建前设置。 */
     static native int configureThreadedRenderer(String mode);
     /** 玩家画质选项：true = 高画质（上屏 EASU 放大等），false = 更省电。只能在宿主创建前设置。 */
-    static native int configureHighQuality(boolean on);
+    static native int configureScalingFilter(String filter);
     /** 金手指（同 iOS 面板）：宿主创建前登记金手指宿主、设这款的金手指目录 S2A_CHEATS_DIR（绝对路径）。0 / errno；诊断包 ENOSYS。 */
     static native int configureCheats(String dir);
     /** 游戏音量（同 iOS 局中「声音」，0–100，超范围按 0 / 100 截）：当场生效，AAudio 会话下次写环就按它乘（runtime/src/game_volume.c S2A_AudioSetVolume）。 */
