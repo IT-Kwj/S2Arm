@@ -190,5 +190,21 @@ int main(void) {
     uint32_t entries,bytes,dropped;s2a_source_stats(&entries,&bytes,&dropped);
     CHECK(bytes>0,"pinned bytes retained");nvk_compute_request_release(&r);s2a_source_stats(&entries,&bytes,&dropped);
     CHECK(bytes==0,"last release reclaims source");BAD("missing source");
+    // 拿不到计算源时具名拒收（D-8MSP）：原先五种情形合成一句，现在逐种写出键与原因
+    {
+        static const uint8_t nokey[8] = {0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x01};
+        memcpy(s.keys[0], nokey, 8);
+        BAD("unregistered CS key is rejected");
+        CHECK(!strcmp(why, "missing complete pinned CS source: key deadbeef00000001 not found (never registered or evicted)"), "unregistered key: named reason with the key");
+        // 同一短键登记两份不同内容：键被判歧义，查找一律失败，拒收原因说明是歧义而不是没登记
+        uint8_t acode[16] = {9, 8, 7, 6}, bcode[16] = {5, 4, 3, 2}, akey[8];
+        keep(ctl, acode, akey);
+        CHECK(s2a_source_keep(akey, 5, bcode, 16, ctl, 0x760) != 0, "same short key with different content is refused");
+        memcpy(s.keys[0], akey, 8);
+        BAD("ambiguous CS key is rejected");
+        char want[64]; snprintf(want, sizeof want, "missing complete pinned CS source: key %02x%02x", akey[0], akey[1]);
+        CHECK(!strncmp(why, want, strlen(want)) && strstr(why, " is ambiguous (") != NULL, "ambiguous key: named reason with the key");
+        CHECK(s2a_source_miss_kind(akey) == 2 && s2a_source_miss_kind(nokey) == 1, "miss kinds: ambiguous = 2, never registered = 1");
+    }
     fprintf(stderr,"%d checks, %d failures\n",checks,failed);return failed?1:0;
 }

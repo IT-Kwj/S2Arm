@@ -230,11 +230,33 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
                 { REJECT("duplicate CS texture query"); }
     }
     if (nvk_compute_profile_parse(c, &out->profile, why, cap)) return -1;
-    if (!s2a_source_acquire(s->keys[0], &out->source) || !out->source.ref || !out->source.complete ||
-        !out->source.code || !out->source.code_bytes || (out->source.code_bytes & 3u) ||
-        !out->source.control ||
-        out->source.control_bytes < (nvn_ctl_v2_bytes(out->source.control, out->source.control_bytes) ? (uint32_t)NVN2_CTL_MIN : 0x75cu))
-        { REJECT("missing complete pinned CS source"); }
+    // 拿不到可用的计算源：按哪一种具名拒收（D-8MSP：一款格斗游戏每局同一份计算着色器在这里被拒、派发整笔跳过，
+    //   原先五种情形合成一句，诊断分不出该修源存储、登记还是长度门槛）。键用十六进制写出，可与 setshaders 诊断行对上
+    {
+        char k16[17]; for (int i = 0; i < 8; i++) snprintf(k16 + 2 * i, 3, "%02x", s->keys[0][i]);
+        char message[200];
+        if (!s2a_source_acquire(s->keys[0], &out->source) || !out->source.ref) {
+            const int kind = s2a_source_miss_kind(s->keys[0]);
+            snprintf(message, sizeof message, "missing complete pinned CS source: key %s %s", k16,
+                     kind == 2 ? "is ambiguous (the same short key was registered with different content)" :
+                     kind == 3 ? "not found (source store not initialised)" : "not found (never registered or evicted)");
+            REJECT(message);
+        }
+        const uint32_t need = nvn_ctl_v2_bytes(out->source.control, out->source.control_bytes) ? (uint32_t)NVN2_CTL_MIN : 0x75cu;
+        if (!out->source.complete || !out->source.code || !out->source.control) {
+            snprintf(message, sizeof message, "missing complete pinned CS source: key %s has no %s", k16,
+                     !out->source.code && !out->source.control ? "code or control" : !out->source.code ? "code" : "control");
+            REJECT(message);
+        }
+        if (!out->source.code_bytes || (out->source.code_bytes & 3u)) {
+            snprintf(message, sizeof message, "missing complete pinned CS source: key %s code is %u bytes (not a positive multiple of 4)", k16, out->source.code_bytes);
+            REJECT(message);
+        }
+        if (out->source.control_bytes < need) {
+            snprintf(message, sizeof message, "missing complete pinned CS source: key %s control segment is %u bytes, need at least 0x%x", k16, out->source.control_bytes, need);
+            REJECT(message);
+        }
+    }
     // Switch 2（NVN2）程序：控制段只凭字节认（nvn_ctl.h）。代码区直接是 Ampere 指令（计算阶段没有 SPH、没有 0x12345679 头），整段交编译器，
     //   编译器按控制段 +0x38 只取指令区（graphics/tools/direct/nvn2/Nvn2Control.cs）
     const int cs_v2 = nvn_ctl_v2_bytes(out->source.control, out->source.control_bytes);
