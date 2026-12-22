@@ -23,6 +23,9 @@ namespace S2Arm.GameDec
         readonly MemoryManager _mm;
         readonly ICpuContext _cpu;
         readonly ulong _heapSize;
+        readonly ulong _heapPa;   // 客体堆在后备内存里的起点（模块映像 + 桩页 + 栈 + TLS 之后）
+        ulong _heapCommitted;     // 客体堆已提交的字节数（从 _heapPa 起）：用到才提交，见 Grow
+        const ulong CommitStep = 64 << 20;
         readonly List<string> _imports = new() { "<返回>" };
         readonly Dictionary<string, int> _idx = new(StringComparer.Ordinal);
         readonly HashSet<ulong> _sites = new();   // 模块里被原地改成 svc #i 的入口（接管的分配函数）：这里的 svc 也是宿主函数，不是系统调用
@@ -60,8 +63,16 @@ namespace S2Arm.GameDec
                 if (va > Stub) throw new InvalidOperationException("模块映像太大，摆不进桩页之前的地址空间");
             }
             ulong total = imgTotal + StubSize + StackSize + TlsSize + heapSize;
-            _backing = new MemoryBlock(total);
-            _mm = new MemoryManager(_backing, 1ul << 39);
+            // 后备内存只保留不提交（12-21）：缺省标志在 Windows 上是 MEM_RESERVE|MEM_COMMIT，客体堆 1 GiB（解码）/ 2 GiB（GLSLC）整块记进系统提交量，
+            //   Mac / Linux 是用到才有物理页。出包机上一单多个实例并跑，整块提交吃光系统可用提交，同机别的进程 MemoryError。
+            //   现在模块映像 / 桩页 / 栈 / TLS 这一小段开头就提交，客体堆随分配（Alloc 顶 _brk）按 64 MB 一步提交，三个平台一样
+            _backing = new MemoryBlock(total, MemoryAllocationFlags.Reserve);
+            _heapPa = total - heapSize;
+            CommitRange(0, _heapPa);
+            // 软件页表按地址空间大小一次建好（每 4 KB 页 8 字节）：原先给 2^39 → 页表 1 GiB，Windows 上同样整块提交。
+            //   客体只用到 Heap + 堆大小以下（模块、桩页、栈、TLS 都在 4 GiB 以下），取盖住它的最小 2 的幂：堆 1–2 GiB 时 2^33，页表 16 MB
+            ulong asSize = 1ul << 32; while (asSize < Heap + heapSize) asSize <<= 1;
+            _mm = new MemoryManager(_backing, asSize);
             ulong pa = 0;
             var maps = new List<(ulong, ulong)>();
             for (int k = 0; k < n; k++) maps.Add((Bases[k], _sizes[k]));
@@ -192,7 +203,29 @@ namespace S2Arm.GameDec
         {
             ulong a = (_brk + align - 1) & ~(align - 1);
             if (a + n > Heap + _heapSize) throw new OutOfMemoryException($"客体堆不够：要 {n} 字节，已用 {_brk - Heap} / {_heapSize}");
+            Grow(a + n - Heap);
             _brk = a + n; return a;
+        }
+
+        // 客体堆用到 used 字节：没提交到的按 64 MB 一步补提交（不超过堆大小）。Release 退回的不撤提交，下次分配直接复用
+        void Grow(ulong used)
+        {
+            if (used <= _heapCommitted) return;
+            ulong want = Math.Min(_heapSize, (used + CommitStep - 1) / CommitStep * CommitStep);
+            try { CommitRange(_heapPa + _heapCommitted, want - _heapCommitted); }
+            catch (SystemException e) when (e is not OutOfMemoryException)
+            {
+                throw new OutOfMemoryException($"系统可用内存（提交量）不够：客体堆要提交到 {want >> 20} MB，已提交 {_heapCommitted >> 20} MB（{e.Message}）");
+            }
+            _heapCommitted = want;
+        }
+
+        // 按本机页大小外扩到整页再提交（重叠已提交的页无妨）
+        void CommitRange(ulong off, ulong size)
+        {
+            if (size == 0) return;
+            ulong pg = (ulong)Environment.SystemPageSize, lo = off & ~(pg - 1), hi = Math.Min(_backing.Size, (off + size + pg - 1) & ~(pg - 1));
+            _backing.Commit(lo, hi - lo);
         }
 
         // 调客体函数 fn（AAPCS64：前 8 个整数参数走 x0–x7，其余每个 8 字节依次放栈上）→ x0。
