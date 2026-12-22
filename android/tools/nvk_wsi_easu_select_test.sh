@@ -22,8 +22,11 @@ for mode in candidate omit_integer_guard skip_logged_as_failure return_zero_as_s
   env -u S2A_SCALING_FILTER "$BUILD/$mode/test" $env >> "$BUILD/$mode/log" 2>&1 || code=1
  done
  set -e
+ # 变异体的 FAIL 行是预期的红：包在负对照标记里，守望 / 红因摘取不把它们当真红（12-22 有一次被摘成画质提升断言红）
+ [ "$mode" = candidate ] || echo "【负对照开始】$mode"
  cat "$BUILD/$mode/log"
  echo "$mode EXIT=$code"
+ [ "$mode" = candidate ] || echo "【负对照结束】$mode"
  if [ "$mode" = candidate ]; then
   [ "$code" -eq 0 ] || exit 1
  else
