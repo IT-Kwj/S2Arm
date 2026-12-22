@@ -41,7 +41,9 @@ static inline int nvn_wide_fixed_pitch(int ww, const nvn_texdesc *d) {
 static inline int nvn_wide_store_width(int ww, const nvn_texdesc *d) {
     return ww && (int)d->width == ww && (nvn_wide_video_desc(d) || nvn_wide_fixed_pitch(ww, d)) ? 1920 : (int)d->width;
 }
-// 上屏裁剪：宽屏开且是视频帧 → 1920x1080 原比例
+// 上屏裁剪：宽屏开且是视频帧 → 把放宽过的裁剪（宽 = 屏幕宽，或没设 = 整张放宽的窗口贴图）还原成 1920x1080 原比例。
+//   游戏自己设的、没被放宽的裁剪原样保留：掌机模式窗口贴图按 1920 建（被放到屏幕宽）、游戏只画左上 1280x720 并把裁剪设成 1280x720，
+//   这时强改成 1920x1080 会把 1280x720 的画面连同四周空白一起上屏，画面缩在左下角（#3389 真机局）
 static inline void nvn_wide_present_crop(int ww, int video_frame, int crop[4]) {
-    if (ww && video_frame) { crop[0] = 0; crop[1] = 0; crop[2] = 1920; crop[3] = 1080; }
+    if (ww && video_frame && (crop[2] <= 0 || crop[2] == ww)) { crop[0] = 0; crop[1] = 0; crop[2] = 1920; crop[3] = 1080; }
 }
