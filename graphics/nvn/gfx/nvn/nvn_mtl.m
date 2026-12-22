@@ -6501,13 +6501,31 @@ static uint64_t g_tex_zeroed;
 static void tex_fill(id<MTLTexture> mt, int poison);
 static int wd_poison(void), wd_on(void);
 static void tex_zero_fill(id<MTLTexture> mt) { tex_fill(mt, wd_poison() == 2); }   // S2A_WIDEN_POISON=2: every new texture, not only widened storages
-// Fresh depth / stencil textures (tex_fill skips their formats). On the Switch new memory reads 0, so a newly created depth texture reads depth 0 before anything writes it;
+// Fresh depth / stencil textures over new memory (tex_fill skips their formats; ds_storage_new). On the guest GPU new memory reads 0, so such a depth texture reads depth 0 before anything writes it;
 // a new Metal texture is undefined instead. The texture's first pass that attaches it clears both planes to 0 (rp_begin_ex_): same result as the Switch, and no separate pass.
 static nvn_hmap g_ds_fresh = {.klen = 8};   // serials of depth / stencil textures whose Metal contents are still undefined (submit thread only)
 static void ds_fresh_mark(const tex_t *t) {
     if (!t || !t->serial) return;
     if (g_ds_fresh.n > 4096) nvn_hm_clear(&g_ds_fresh, NULL);   // never expected; keeps a long run's tables bounded
     nvn_hm_put(&g_ds_fresh, &t->serial, (void *)1);
+}
+// Whether the texture's storage is new memory: no other host texture lived over its bytes (alias table) and no GPU write covered them (write ledger). Only new memory reads 0
+//   on the guest GPU. Storage a transient allocator hands out again holds what the GPU wrote there before, and a game may draw over it without clearing: an action game
+//   (12-22) rebuilds a 427x240 depth texture every frame at moving offsets of one pool and never clears it; clearing it to 0 made the fog vanish and the floor flicker while running
+static int ds_storage_new(const tex_t *t) {
+    alias_key ak; alias_key_of(&ak, t);
+    nvn_texlayout L; nvn_tex_layout(&ak.d, &L);
+    int64_t lo = ak.off, hi = ak.off + (int64_t)L.size; int over = 0;
+    pthread_mutex_lock(&g_smu);
+    alias_pool_list *pl = nvn_hm_get(&g_alias_pool, &ak.pool);
+    for (uint32_t i = 0; pl && i < pl->n && !over; i++) { const alias_pool_ent *e = &pl->e[i]; over = e->k.off < hi && e->k.off + (int64_t)e->size > lo && memcmp(&e->k, &ak, sizeof ak); }
+    pthread_mutex_unlock(&g_smu);
+    if (over) return 0;
+    if (t->mem && L.size) { uint64_t *runs = NULL, b = 0; gpw_stale(t->mem, L.size, &runs, &b); free(runs); if (b) return 0; }
+    return 1;
+}
+static void ds_fresh_drop(const tex_t *t) {   // a copy or clear wrote the texture before any pass attached it: its contents are defined now and its first pass loads them
+    if (t && t->serial && g_ds_fresh.n) nvn_hm_del(&g_ds_fresh, &t->serial);
 }
 static int ds_fresh_take(const tex_t *t) {
     if (!t || !t->serial) return 0;
@@ -8877,7 +8895,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
             static int nf; if (nf++ < 8) MLOG("内部分辨率：渲染目标 ser=%llu %ux%u 格式 %#x 超过贴图上限 %lu，按 %.4f 缩建成 %lux%lu（画面完整，这张目标分辨率降一档）",
                                                (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (unsigned long)rs_dev_max(), fit, (unsigned long)mt.width, (unsigned long)mt.height);
         }
-        res_add(mt); stl0 = stl_now(); int filled_ = fit == 1.0 && tex_init_fill(t, mt); if (!filled_) { if (mtl_fmt_depth(mt.pixelFormat)) ds_fresh_mark(t); tex_zero_fill(mt); } stl_add(STL_FILL, stl0);
+        res_add(mt); stl0 = stl_now(); int filled_ = fit == 1.0 && tex_init_fill(t, mt); if (!filled_) { if (mtl_fmt_depth(mt.pixelFormat) && ds_storage_new(t)) ds_fresh_mark(t); tex_zero_fill(mt); } stl_add(STL_FILL, stl0);
         if (g_snap_newtex_log > 0) { g_snap_newtex_log--; MLOG("即时存档诊断：恢复后新建贴图 ser=%llu %ux%ux%u 级 %u 格式 %#x 目标 %d flags %#x 池 %p+%#llx 内容=%s", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.levels,
                                           t->d.format, t->d.target, t->d.flags, (void *)t->pool, (unsigned long long)t->off, filled_ ? "游戏内存" : "全零"); }   // register residency before filling (the copy destination must be resident too)
         if (big_tex_on() && mt.allocatedSize >= (4u << 20)) {   // 大贴图建立账（big_tex_res）：NVN 侧描述 + 存储有没有被游戏碰过（mincore，不读页）
@@ -25707,12 +25725,12 @@ void nvn_be_exec(const uint8_t *p) {
             case OP_PRIM_RESTART: state_op(h.op, a, h.size); break;
             case OP_SET_PATCH_SIZE: case OP_ALPHA_REF: state_op(h.op, a, h.size); break;
             case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a, h.size); break;
-            case OP_COPY_B2T: dsnap_stale_tex(((const p_copy_b2t *)a)->tex); copy_b2t(a); break;
+            case OP_COPY_B2T: dsnap_stale_tex(((const p_copy_b2t *)a)->tex); ds_fresh_drop(((const p_copy_b2t *)a)->tex); copy_b2t(a); break;
             case OP_COPY_T2B: copy_t2b(a); break;
-            case OP_COPY_T2T: dsnap_stale_tex(((const p_copy_t2t *)a)->dst); copy_t2t(a); break;
+            case OP_COPY_T2T: dsnap_stale_tex(((const p_copy_t2t *)a)->dst); ds_fresh_drop(((const p_copy_t2t *)a)->dst); copy_t2t(a); break;
             case OP_DLSS: dsnap_stale(); dlss_eval(a, h.size); break;   // NVN2 EvaluateDlss → MetalFX temporal upscale (nvn_dlss.inc)；写出贴图可能与深度同存储，按改过算（同 OP_DISPATCH）
             case OP_PUSH_CONST: case OP_PUSH_CONST_PTR: state_op(h.op, a, h.size); break;
-            case OP_CLEAR_TEX: dsnap_stale_tex_mode(((const p_clear_tex *)a)->tex, 1, 1, 2); clear_tex(a); break;   // it may clear the depth texture the copy was taken from (audit P2-247)
+            case OP_CLEAR_TEX: dsnap_stale_tex_mode(((const p_clear_tex *)a)->tex, 1, 1, 2); ds_fresh_drop(((const p_clear_tex *)a)->tex); clear_tex(a); break;   // it may clear the depth texture the copy was taken from (audit P2-247)
             case OP_DISPATCH: dispatch(a); break;   // 精确失效：由 dispatch -> dsnap_stale_dispatch 按写图像与首次写入地址判是否重叠 g_dsnap
             case OP_BARRIER: { int32_t bits; memcpy(&bits, a, 4);   // ordered at the next draw pass (enc_r_begin_pass); inside a pass with shader writes, the pass ends first (swrite_note)
                 int split = g_enc && g_pass_swrite && (bits & (NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT));

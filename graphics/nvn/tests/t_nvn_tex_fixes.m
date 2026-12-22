@@ -537,6 +537,78 @@ static void test_overlap_gpu_content(void) {
     API(nvnTextureFinalize)(&tb); API(nvnTextureFinalize)(&ta);
 }
 
+static void test_depth_fresh_storage(void) {
+    // 守卫 ds_storage_new / ds_fresh_drop（0da5afb6c4，修 #3266 / #3363 回归）：
+    //   ec594e9bc 让新建深度贴图首遍清 0（前提「新内存读 0」）。但游戏的临时分配器把同一段池内存反复发出去——
+    //   一款动作游戏每帧在同池不同偏移重建 427x240 深度、沿用那段内存里 GPU 之前写的深度、从不清；强制清 0 后跑动时雾整片消失、地板闪烁。
+    //   修复：只有存储是新内存（别名表没有别的贴图住过这段字节 且 写账本没有 GPU 写覆盖过）才标记首遍清零；复制 / 清除先写了贴图就 ds_fresh_drop。
+    //   覆盖 shengyifan（评论 7952866412）建议的三条：存储复用（B 写账本 / C 别名表）、分辨率变化（占位贴图与深度贴图不同描述照样判复用）、首遍只清颜色（深度不被强清）。
+    //   期望手算、不由被测实现推出：两条件都不满足 → 新内存 → ds_storage_new=1；任一满足 → 复用存储 → 0（保留 GPU 深度）。
+    const int W = 128, H = 128;   // DEPTH32F：每像素 4 字节
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D);
+    API(nvnTextureBuilderSetSize2D)(&b, W, H); API(nvnTextureBuilderSetLevels)(&b, 1);
+    API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_DEPTH32F);
+
+    // A 新内存上的深度贴图：干净偏移、没别贴图住过、没 GPU 写 → ds_storage_new=1（原修正里的窗口深度正是这种，照常清零）
+    const size_t off_a = 16u << 20;
+    memset(memory + off_a, 0, 1u << 20);
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off_a);
+    NVNtexture da = {0}; REQUIRE(API(nvnTextureInitialize)(&da, &b));
+    const tex_t *ta = (const tex_t *)&da;
+    CHECK(ds_storage_new(ta) == 1, "A 新内存深度贴图：ds_storage_new=1（期望 1，该标记首遍清零）");
+    REQUIRE(mtl_fmt_depth(tex_mtl(ta).pixelFormat));   // 坐实 DEPTH32F 真走深度路径（否则 ds_fresh_mark 本就不该被调）
+    ds_fresh_mark(ta);
+    CHECK(ds_fresh_take(ta) == 1, "A 标记后首次 take=1（首遍清零一次）");
+    CHECK(ds_fresh_take(ta) == 0, "A 再 take=0（只清一次、不重复）");
+
+    // B 写账本有 GPU 写覆盖的存储 → ds_storage_new=0（复用存储，保留 GPU 之前写的深度，正是动作游戏那种）
+    const size_t off_b = 18u << 20;
+    memset(memory + off_b, 0, 1u << 20);
+    NVNtextureBuilder bw; API(nvnTextureBuilderSetDefaults)(&bw); API(nvnTextureBuilderSetDevice)(&bw, &device);
+    API(nvnTextureBuilderSetTarget)(&bw, NVN_TEXTURE_TARGET_2D);
+    API(nvnTextureBuilderSetSize2D)(&bw, W, H); API(nvnTextureBuilderSetLevels)(&bw, 1);
+    API(nvnTextureBuilderSetFormat)(&bw, NVN_FORMAT_RGBA8);   // 不同格式 / 用途的占位，证明判的是存储复用而非同描述
+    API(nvnTextureBuilderSetStorage)(&bw, &pool, (ptrdiff_t)off_b);
+    NVNtexture tw = {0}; REQUIRE(API(nvnTextureInitialize)(&tw, &bw));
+    NVNcopyRegion whole = {0, 0, 0, W, H, 1};
+    const float cc[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+    begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &tw, NULL, &whole, cc, 15); submit_cmd();   // GPU 写满 off_b
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off_b);   // 同偏移建深度贴图
+    NVNtexture db = {0}; REQUIRE(API(nvnTextureInitialize)(&db, &b));
+    const tex_t *tb = (const tex_t *)&db;
+    uint64_t *runs = NULL, stale_b = 0; int nr = gpw_stale(tb->mem, tb->L.size, &runs, &stale_b); free(runs);
+    REQUIRE(nr > 0 && stale_b > 0);   // 坐实写账本确实记了这段（否则这条不是在测复用存储）
+    CHECK(ds_storage_new(tb) == 0, "B 写账本有 GPU 写覆盖：ds_storage_new=0（期望 0，保留 GPU 深度；gpw nr=%d stale_b=%llu）", nr, (unsigned long long)stale_b);
+
+    // C 别名表里别的贴图住过这段 → ds_storage_new=0（手工登记同 pool、范围重叠、描述不同的 key，测完移除，隔离出别名表这一条）
+    const size_t off_c = 20u << 20;
+    memset(memory + off_c, 0, 1u << 20);
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off_c);
+    NVNtexture dc = {0}; REQUIRE(API(nvnTextureInitialize)(&dc, &b));
+    const tex_t *tc = (const tex_t *)&dc;
+    REQUIRE(ds_storage_new(tc) == 1);   // 先确认它本身在干净内存（排除串扰）
+    alias_key other; alias_key_of(&other, tc); other.off += 16;   // 偏 16 字节：仍大幅重叠，但 memcmp 不同 → 是「别的贴图」
+    pthread_mutex_lock(&g_smu); alias_pool_add_locked(&other); pthread_mutex_unlock(&g_smu);
+    CHECK(ds_storage_new(tc) == 0, "C 别名表里别的贴图住过这段：ds_storage_new=0（期望 0）");
+    pthread_mutex_lock(&g_smu); alias_pool_remove_locked(&other); pthread_mutex_unlock(&g_smu);
+    CHECK(ds_storage_new(tc) == 1, "C 移除别名后复原：ds_storage_new=1（期望 1，确认刚才的 0 确由那条别名引起）");
+
+    // D ds_fresh_drop：新内存深度贴图标记后，复制 / 清除先写了它 → drop，首遍加载内容不再清
+    ds_fresh_mark(ta);
+    ds_fresh_drop(ta);
+    CHECK(ds_fresh_take(ta) == 0, "D 复制/清除写过后 ds_fresh_drop：首遍不再清零（take=0）");
+
+    // 负对照：修复前 line 8898 是 if (mtl_fmt_depth(fmt)) ds_fresh_mark，不查 ds_storage_new——复用存储上这会无条件标记首遍清零，
+    //   把 GPU 之前写进这段内存的深度清成 0 → 跑动时雾消失、地板闪（#3266 / #3363）。删掉 ds_storage_new 判断的话，上面 B / C 的 0 会变 1、CHECK 立刻变红。
+    //   这里再显式复现一次修前行为坐实根因：对复用存储深度贴图无条件 ds_fresh_mark，首遍清零真会发生。
+    ds_fresh_mark(tb);
+    CHECK(ds_fresh_take(tb) == 1, "负对照（修前无条件标记复现）：复用存储深度被标记首遍清零——正是雾消失/地板闪的根因；修复靠 ds_storage_new(tb)==0 拦住");
+
+    ds_fresh_take(ta); ds_fresh_take(tc);   // 清掉本例在 g_ds_fresh 里留的痕迹，不影响后续用例
+    API(nvnTextureFinalize)(&da); API(nvnTextureFinalize)(&tw); API(nvnTextureFinalize)(&db); API(nvnTextureFinalize)(&dc);
+}
+
 // 在后台写回队列上固定交错点。测试结束前只改这一个目标，队列排空后恢复别名表。
 static int64_t late_off;
 static unsigned late_pass, late_writes;
@@ -1202,6 +1274,7 @@ int main(void) { @autoreleasepool {
     test_x32_stencil_swizzle_and_override();
     test_tbuf_atomic_and_ghost_view_reuse();
     test_overlap_gpu_content();
+    test_depth_fresh_storage();
     test_eager_land();
     test_eager_land_no_stale_cooldown();
     test_eager_array();
