@@ -247,10 +247,6 @@ def plumesign_env():
 
 def sign_install(exe, ipa, dev_id, name, log, out_ipa, bundle=None, register=True):
     """register=False：只签名出 out_ipa、不登记设备也不装（设备已在团队里、plumesign 却认不出时用，见 ALREADY_REGISTERED），装机另走 install_signed"""
-    import apple_login   # #3374：签名前换掉报 macOS; 的 anisette 源（与 Mac 登录、作业 prepareAnisette 共用 _switch_source 这一份探测）
-    sw = apple_login._switch_source(Path(impactor.data_base()) / 'PlumeImpactor')
-    if sw:
-        print(sw[1], flush=True)   # S2A_ANISETTE_SRC 可见行进安装日志 / 诊断
     cmd = [exe, 'sign', '--package', str(ipa), '--apple-id'] + (['--register-and-install', '--udid', str(dev_id)] if register else []) + ['-o', str(out_ipa)]
     if name: cmd += ['--custom-name', name]
     # 账号在多个团队里时用哪个（补丁 0007 的 plumesign 才有 --team；不带也能跑：它自己按存档里那个团队挑）。和别处（App ID、描述文件、包名）同一个来源

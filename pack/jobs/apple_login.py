@@ -138,12 +138,10 @@ def _anisette_dir(W):
 
 
 def _source_clean(url):
-    """探 anisette 源 <url>/v3/client_info 的系统名：Mac OS X; → True（干净）、macOS; → False（会被苹果 503）、读不到 / 认不出 → None。
-    带 akd UA：默认源 mac-ani.jkcoxson.com 对 urllib 缺省 UA（Python-urllib/*）回 403，不带就一律探不到、永远不会换源（Windows 没有 503 后兜底那条路，更不能漏）。"""
+    """探 anisette 源 <url>/v3/client_info 的系统名：Mac OS X; → True（干净）、macOS; → False（会被苹果 503）、读不到 / 认不出 → None。"""
     import urllib.request
     try:
-        req = urllib.request.Request(url.rstrip("/") + "/v3/client_info", headers={"User-Agent": "akd/1.0"})
-        with urllib.request.urlopen(req, timeout=V3_PROBE_TIMEOUT) as r:
+        with urllib.request.urlopen(url.rstrip("/") + "/v3/client_info", timeout=V3_PROBE_TIMEOUT) as r:
             ci = json.loads(r.read().decode("utf-8", "replace")).get("client_info", "")
     except Exception:
         return None
@@ -154,17 +152,10 @@ def _source_clean(url):
     return None
 
 
-def _plume_dir():
-    """不经登录上下文的 plumesign 数据目录（Windows %APPDATA%\\PlumeImpactor、别的系统 $XDG_CONFIG_HOME/~/.config 下；与 _anisette_dir(W) 同口径）。
-    Windows 启动器开 Impactor 前（作业 prepareAnisette）、install_win 签名前换源都用它。"""
-    import impactor
-    return Path(impactor.data_base()) / "PlumeImpactor"
-
-
-def _effective_source_in(anisette_dir):
+def _effective_source(W):
     """这个数据目录当前用的 anisette 源（anisette-v3-url 覆盖默认），与 omnisette effective_anisette_url_v3 同口径。"""
     try:
-        s = (anisette_dir / V3_URL_FILE).read_text(encoding="utf-8").strip()
+        s = (_anisette_dir(W) / V3_URL_FILE).read_text(encoding="utf-8").strip()
         if s:
             return s
     except OSError:
@@ -172,16 +163,11 @@ def _effective_source_in(anisette_dir):
     return V3_DEFAULT
 
 
-def _effective_source(W):
-    return _effective_source_in(_anisette_dir(W))
-
-
-def _switch_source(anisette_dir, after_503=False):
+def _avoid_poisoned_source(W, after_503=False):
     """生效源报 macOS;（会被苹果 503）就按 V3_CANDIDATES 逐个探测、换到第一个报 Mac OS X; 的源，写进 anisette-v3-url。
-    与平台无关：Mac 登录、Windows 开 Impactor 前（prepareAnisette）、install_win 签名前共用这一份探测 + 换源（#3374，别在 C# 另写一份）。
     返回 (新源 url, host.log 可见行) 或 None（没换）。登录前（after_503=False）探不到源就不猜、照常登录；核账号前 GSA 503 后
     （after_503=True）源确认干净时不换（503 另有原因，换也没用）。只去系统名，不碰机型 / 版本。"""
-    cur = _effective_source_in(anisette_dir).rstrip("/")
+    cur = _effective_source(W).rstrip("/")
     ok = _source_clean(cur)
     if ok is True:
         return None                       # 源干净，不动（不给已登录账号添乱）
@@ -192,23 +178,11 @@ def _switch_source(anisette_dir, after_503=False):
         if cand.rstrip("/") == cur:
             continue
         if _source_clean(cand) is True:
-            make_dirs(anisette_dir, mode=0o700)
-            (anisette_dir / V3_URL_FILE).write_text(cand, encoding="utf-8")   # omnisette 下次登录改用这个源
+            d = _anisette_dir(W)
+            make_dirs(d, mode=0o700)
+            (d / V3_URL_FILE).write_text(cand, encoding="utf-8")   # omnisette 下次登录改用这个源
             return cand, f"{SRC_MARK} anisette 源：{cand}（原因：{why}）"   # 非玩家句（只进 host.log 诊断）
     return None                           # 当前源有问题但没有更干净的候选：照常登录、如实失败
-
-
-def _avoid_poisoned_source(W, after_503=False):
-    """Mac 通用壳登录的换源（#3374）：换源逻辑与 Windows / install_win 共用 _switch_source 这一份。"""
-    return _switch_source(_anisette_dir(W), after_503)
-
-
-def prepare_source():
-    """#3374 Windows / Linux：打开 Impactor 登录或装机之前，用与 Mac 同一套探测（_switch_source）换掉报 macOS; 的 anisette 源，
-    把干净源写进 plumesign 数据目录的 anisette-v3-url（Impactor 补丁 0001 effective_anisette_url_v3 读它）。探测短超时、失败不挡登录；
-    源干净不动。换了返回 host.log 可见行（S2A_ANISETTE_SRC …），没换返回 None。main.py prepareAnisette 子命令与 install_win 签名共用这一份，C# 不另写探测。"""
-    sw = _switch_source(_plume_dir())
-    return sw[1] if sw else None
 
 
 def _run_login(c, exe, account, password, W):
