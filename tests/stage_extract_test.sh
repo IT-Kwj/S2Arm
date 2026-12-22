@@ -368,9 +368,7 @@ ck "⑯ 热出包：扫 0 次（${n3}）、判跳过" '[ "$n3" = 0 ] && [[ "$o3"
 kh=$(u3k > /dev/null; cut -f2 $KS); u3edit c; n4=$(u3k); kc2=$(cut -f2 $KS)
 ck "⑯ ue3pkg.py 一改，记录失效：再算扫 1 次（${n4}）、键变（$kh → ${kc2}）" '[ "$n4" = 1 ] && [ -n "$kh" ] && [ "$kh" != "$kc2" ]'
 [ -n "${KEEP:-}" ] || _root_rm $T   # 现行 RomFS 存储整棵只读，裸 rm -rf 删不掉（pack/roots.sh）
-# KF 清单里的每个文件在本仓库真实存在（10-25：清单里留着已删掉的 s2a_progress.py，夹具照清单造假文件、单测照绿，main 上抽取阶段取不到对象号、所有正式包退成纯通用）
-KF=$(sed -n '/^KF="/,/"$/p' "$H/pack/stage_extract.sh" | tr -d '"' | sed 's/^KF=//')
-miss=$(for f in $KF; do git -C "$H" rev-parse -q --verify "HEAD:$f" > /dev/null || git -C "$H" ls-files --error-unmatch "$f" > /dev/null 2>&1 || echo "$f"; done)
-ck "KF 清单里的文件都在仓库里（缺：${miss:-无}）" '[ -z "$miss" ]'
+# 「抽取代码键里的文件都在仓库里」由 tests/stage_keys_test.sh ① 核（表里每个文件都在 HEAD）。这里原有一项按 KF="…" 切清单，
+#   10-26 键改由 pack/stage_inputs/extract.tsv 声明后脚本里不再有 KF，切到空清单、缺件判空照绿，空转两个月（12-21 删）
 [ $bad = 0 ] && echo "抽取阶段单测：全通" || echo "抽取阶段单测：有不通"
 exit $bad
