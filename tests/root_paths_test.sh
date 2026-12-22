@@ -1,5 +1,5 @@
 #!/bin/bash
-# First-run and symlink aliases must preserve pack/roots.sh shared-write guard.
+# First-run and symlink aliases must preserve the shared-write guard (pack/roots.sh → pack/roots_cli.py shared / identity).
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -25,9 +25,6 @@ expect 0 "$T/alias/../shared/new" "$T/shared/new"
 # A cycle must not bypass the guard or hang.
 ln -s loop "$T/loop"
 expect 0 "$T/loop" "$T/shared"
-# The frequent predicate needs no Python process.
-( python3() { echo 'unexpected Python invocation' >&2; return 99; }
-  S2A_ROOTS=$T/alias/new S2A_ROOTS_SHARED=$T/physical/new _root_shared )
 # 包身份（pack/ipa.sh：共享 = 正式 io.s2arm.<款>，私有 = 实验 io.s2arm-exp.<款>；10-21 实验包冒充正式身份覆盖过测试设备正式 App）。测试出包线 10-23 要求逐格写死（0 = 共享）：
 #   S2A_ROOTS 不设（缺省 = 共享目录，存在）→ 0；共享目录不存在、S2A_ROOTS 不设 → 0（缺省配置即共享，两边同一路径）；
 #   指向共享目录的软链 / 尾斜杠 / 含 .. → 0；存在的私有目录 → 1；不存在的私有目录 → 1

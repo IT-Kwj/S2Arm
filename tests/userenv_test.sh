@@ -57,7 +57,7 @@ cp "$H/pack/direct_profile_input.py" "$R/pack/"   # 一键出包写直连版本�
 cp "$H/pack/multi_program.py" "$R/pack/"   # 一键出包刷新后调它补多程序合集子程序（#2243；单程序直接返回）
 mkdir -p "$R/pack/jobs" "$R/compat/tree"; cp "$H"/pack/jobs/*.py "$R/pack/jobs/"; cp "$H/compat/tree/global.json" "$R/compat/tree/"   # 一键出包判 .NET SDK 调 pack/jobs/ipa.py dotnet_sdk()（版本按 global.json，全仓一处判法）
 cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/build_id.sh" "$R/pack/"
-mkdir -p "$R/pack/orch" && cp "$H/pack/orch/current.py" "$R/pack/orch/"   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
+for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$R/${f%/*}" && cp "$H/$f" "$R/$f"; done   # 产物根实现（pack/roots.sh 转调 pack/roots_cli.py，判定在 pack/orch/roots.py）要的文件
 for f in cores.sh progress.sh machine.sh nospace.sh clip.sh; do cp "$H/tools/$f" "$R/tools/"; done
 mkdir -p "$R/graphics/nvn/tools"; cp "$H/graphics/nvn/tools/romfs_list.py" "$R/graphics/nvn/tools/"   # --from-extract 播种键盘点 romfs/ aoc/（审计 #1534 P1-54）
 mkdir -p "$R/tools"; cp "$H/tools/pool_workers.py" "$R/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）

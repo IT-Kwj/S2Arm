@@ -562,8 +562,7 @@ def reader_values(destination):
     env = _bash_env()
     out = {}
     for name, call in (("sh_commit9", 'src_commit9 "$1"'), ("sh_scan", 'scan_tree "$1"'), ("sh_romfs", 'romfs_writer_oids "$1"'),
-                       *((f"sh_key_{st}", f'stage_files_key {st} "$1"') for st in SNAP_STAGES),
-                       ("sh_root_src", 'source "$1/pack/roots.sh" && _root_head')):
+                       *((f"sh_key_{st}", f'stage_files_key {st} "$1"') for st in SNAP_STAGES)):   # 产物根来源提交号（.root_src）只有 Python 一个读方（py_head）：pack/roots.sh 转调 pack/orch/roots.py
         p = subprocess.run([_bash(), "-c", 'source "$1/pack/stage_keyfiles.sh" && ' + call, "_", destination], capture_output=True, text=True,
                            env=env)
         out[name] = [p.returncode, p.stdout]

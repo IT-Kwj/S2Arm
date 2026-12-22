@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# 门禁覆盖：pack/roots.sh pack/orch/current.py
+# 门禁覆盖：pack/roots.sh pack/roots_cli.py pack/orch/roots.py pack/orch/current.py
 # bash 侧现行指针文件单测（玩家诊断 #0fd185：现行不再是目录软链，<款>@现行 是普通文件、内容 = 版本目录名；约 15 秒）：bash tests/roots_current_ptr_test.sh
 # 期望值全部手写：
 #   ① 读写：root_commit 后 <款>@现行 是普通文件、内容「g@c1 + 换行」，root_cur 打印该版本目录；空 / 带路径 / 指向不在的目录 / 指向 .tmp、.tmp.rb /
@@ -31,7 +31,7 @@ printf 'g@c1\r\n' > $S2A_ROOTS/g@现行
 ck "① Windows 换行照认" '[ "$(basename "$(P)")" = g@c1 ]'
 printf 'g@c1\n' > $S2A_ROOTS/g@现行
 for raw in 'g@gone' 'g@w_x.tmp' 'sub/g@c1' 'h@v1'; do
-  _root_ptr_py write "$S2A_ROOTS" g "$raw" 2> /dev/null; rc=$?
+  python3 -B -I "$H/pack/orch/current.py" write "$S2A_ROOTS" g "$raw" 2> /dev/null; rc=$?
   ck "① 写坏值 ${raw} 被拒（rc=${rc}）、原指针不动" '[ $rc != 0 ] && [ "$(cat $S2A_ROOTS/g@现行)" = g@c1 ]'
 done
 
@@ -63,20 +63,21 @@ check "实目录：只写了临时指针"
 fresh m6; mkdir -p $S2A_ROOTS/g@v0 $S2A_ROOTS/g@v1; echo v1 > $S2A_ROOTS/g@v1/id; echo g@v1 > $S2A_ROOTS/g@v1/.root_tag; echo g@v1 > $S2A_ROOTS/.g@现行.new-k6
 check "实目录：目录已改名、指针没就位"
 
-# ④ 并发：写方后台真提交（不修剪：留存规则与切换无关），读方同时反复读
+# ④ 并发：写方后台真提交（各版本先被一个活进程钉住、修剪不删：留存规则与切换无关），读方同时反复读
 #   按次数不按时长（12-05：原来 6 秒内要提交 >5 次，入车快检查在正跑门禁的机器上只提交了 3–4 次就判红；本项证的是并发读写不出错，不是快慢）
-fresh r4; W=$(root_begin g w0) && echo g@w0 > "$W/id" && root_commit g w0
-( _root_prune() { :; }; i=0
+fresh r4; ( sleep 600 ) & SP=$!; for i in $(seq 0 10); do echo "$SP $(_root_lstart $SP)" > "$S2A_ROOTS/.pin.g@w$i.$SP"; done
+W=$(root_begin g w0) && echo g@w0 > "$W/id" && root_commit g w0
+( i=0
   while [ $i -lt 10 ]; do i=$((i + 1)); W=$(root_begin g w$i) && echo g@w$i > "$W/id" && root_commit g w$i 2> /dev/null || echo fail >> $T/wfail; done
   echo $i > $T/commits ) &
 WP=$!; reads=0; errs=0; seen=
 while kill -0 $WP 2> /dev/null; do
-  c=$(_root_ptr_read "$S2A_ROOTS" g) || { errs=$((errs + 1)); continue; }
+  c=$(root_cur_in "$S2A_ROOTS" g) || { errs=$((errs + 1)); continue; }
   id=$(< "$c/id"); reads=$((reads + 1))
   [ "$id" = "${c##*/}" ] || errs=$((errs + 1))
   case " $seen " in *" $id "*) ;; *) seen="$seen $id";; esac
 done
-wait $WP; n=$(wc -w <<< "$seen" | tr -d ' ')
+wait $WP; kill $SP 2> /dev/null; n=$(wc -w <<< "$seen" | tr -d ' ')
 ck "④ 写方提交 $(cat $T/commits) 次（失败 $(cat $T/wfail 2> /dev/null | wc -l | tr -d " ") 次）；读 ${reads} 次、见到 ${n} 个版本、错 ${errs} 次" '[ $errs = 0 ] && [ ! -e $T/wfail ] && [ "$(cat $T/commits)" = 10 ] && [ $reads -gt $n ] && [ $n -gt 3 ]'
 
 [ $bad = 0 ] && echo "现行指针 bash 单测全过" || { echo "现行指针 bash 单测有不通"; exit 1; }

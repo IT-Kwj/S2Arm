@@ -144,10 +144,12 @@ ck "着色器段 'shaders !shaders/direct' 后提交：gal.idx=g1、直连新库
 A=$(root_begin acnh esh); B=$(root_begin acnh edl); echo m2 > $B/shaders/direct/shader_map.tsv; ROOT_REPLAY='shaders/direct .stage_direct' root_commit acnh edl 2>/dev/null
 rm -f $A/shaders/direct/shader_map.tsv; echo g2 > $A/shaders/gal.idx; ROOT_REPLAY='shaders .stage_shaders' root_commit acnh esh 2>/dev/null
 ck "反证：只声明 'shaders'（10-25 前的写法）→ 直连新表被退回（shader_map.tsv 没了、b-x/ 还在），即事故形态" 'c=$(root_cur acnh); [ "$(cat $c/shaders/gal.idx)" = g2 ] && [ ! -e $c/shaders/direct/shader_map.tsv ] && [ -f $c/shaders/direct/b-x/f ]'
-A=$(root_begin acnh copy_a); B=$(root_begin acnh copy_b); echo incomplete > "$B/copy_failure.txt"; root_commit acnh copy_a
+# 重放复制真失败（不打桩 cp / mv：产物根实现在 Python 里，bash 函数桩碰不到它）：B 里声明的产物是个软链，产物根拒绝复制链接；
+#   声明写成通配（copy_failure.tx[t]）走逐文件复制那条路，不走顶层字面路径的整个挪
+A=$(root_begin cpx copy_a); B=$(root_begin cpx copy_b); ln -s "$T/nowhere" "$B/copy_failure.txt"; root_commit cpx copy_a
 copy_rejected=0
-( cp() { return 1; }; mv() { return 1; }; ROOT_REPLAY=copy_failure.txt root_commit acnh copy_b ) > "$T/copy_failure.log" 2>&1 || copy_rejected=1   # 顶层路径改为整个挪（mv，11-05）：拷 / 挪都打桩成失败
-ck "重放复制失败 → 中止、不切现行、不提交缺失产物" '[ "$copy_rejected" = 1 ] && [ "$(basename "$(root_cur acnh)")" = acnh@copy_a ] && [ ! -e "$T/roots/acnh@copy_b" ] && [ ! -e "$T/roots/acnh@copy_b.tmp" ] && [ ! -e "$T/roots/acnh@copy_b.tmp.rb" ]'
+ROOT_REPLAY='copy_failure.tx[t]' root_commit cpx copy_b > "$T/copy_failure.log" 2>&1 || copy_rejected=1
+ck "重放复制失败 → 中止、不切现行、不提交缺失产物" '[ "$copy_rejected" = 1 ] && grep -q "不复制链接" "$T/copy_failure.log" && [ "$(basename "$(root_cur cpx)")" = cpx@copy_a ] && [ ! -e "$T/roots/cpx@copy_b" ] && [ ! -e "$T/roots/cpx@copy_b.tmp" ] && [ ! -e "$T/roots/cpx@copy_b.tmp.rb" ]'
 # 共享根只许往前（10-24 宽屏线报：各线工作树停在不同 main 轮流刷共享现行，键来回变、反复重烘）：两棵版本不同的树（来源 OLD 是 NEW 的祖先）先后对同一款开工——
 #   ① 新树先提交了同一阶段 k（.stage_k 变了）→ 旧树后提交 k 被拒、丢弃、不重放，现行仍是新树的 k、来源 NEW（下次新树刷时键相同、不重烘）；
 #   ② 新树先提交的是别的阶段 j（k 没动过）→ 旧树的 k 照常重放上去，j 也在，来源留 NEW 不退回（10-24 首版不分阶段一律作废：合入几分钟一笔、烘焙 20 分钟，

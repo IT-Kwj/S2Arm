@@ -42,6 +42,8 @@ STAGE_INPUTS = (
     "tools/fps_generic.py", "tools/fps_relocate.py", "tools/fps_warehouse.py", "tools/nostall.py", "tools/nro_exports.py",
     "tools/nso_plain.py", "tools/pool_workers.py", "tools/progress.py", "tools/reglist.py", "tools/ue_cvar_loc.py", "tools/widen_accept.py",
 )
+# 产物根实现（pack/roots.sh 转调 pack/roots_cli.py）要的文件：唯一清单在 roots_cli.py
+STAGE_INPUTS += tuple(n for n in subprocess.check_output([sys.executable, str(ROOT / "pack/roots_cli.py"), "deps"], text=True).split() if n not in STAGE_INPUTS)
 
 
 def hashes(root):

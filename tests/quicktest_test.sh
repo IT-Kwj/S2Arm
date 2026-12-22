@@ -31,7 +31,7 @@ R=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'chmod -R u+w "$T" 2> 
 chk() { if [ "$2" = "$3" ]; then echo "🟢 $1"; else echo "🔴 $1：期望「$2」→ 真结果「$3」"; bad=1; fi; }
 python3 "$R/tools/quicktest/verdict.py" --selftest > "$T/st.out"; chk "① verdict 自测" 0 $?
 F=$T/repo; mkdir -p "$F/tools/quicktest" "$F/pack/stages" "$F/pack/oneclick"
-cp "$R"/tools/quicktest/*.sh "$R"/tools/quicktest/*.py "$F/tools/quicktest/"; cp "$R/pack/roots.sh" "$F/pack/"; mkdir -p "$F/pack/orch" && cp "$R/pack/orch/current.py" "$F/pack/orch/"
+cp "$R"/tools/quicktest/*.sh "$R"/tools/quicktest/*.py "$F/tools/quicktest/"; cp "$R/pack/roots.sh" "$F/pack/"; for f in $(python3 "$R/pack/roots_cli.py" deps); do mkdir -p "$F/${f%/*}" && cp "$R/$f" "$F/$f"; done
 cat > "$F/pack/stages/unpack.sh" <<'EOF'
 echo "unpack" >> "$FAKE/calls"; [ -f "$FAKE/bit32" ] && { echo "🔴 main.npdm 不是 64 位：32 位程序不支持"; exit 1; }
 [ -f "$FAKE/probefail" ] && { echo "【红】机器原因：原件探测出错（nx_unpack --nacp-only 退出 131，不是游戏的问题）：You must install .NET to run this application. （/s/g.nsp）" >&2; echo "【红】列原始包失败（/s）" >&2; exit 1; }

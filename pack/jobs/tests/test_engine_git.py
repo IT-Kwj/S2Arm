@@ -117,13 +117,10 @@ class ReaderValuesPassesPython(unittest.TestCase):
             (snap / "graphics/nvn/tools").mkdir(parents=True)
             (snap / "tools").mkdir(parents=True)
             shutil.copy2(self.ROOT / "pack/stage_keyfiles.sh", snap / "pack/stage_keyfiles.sh")
-            shutil.copy2(self.ROOT / "pack/roots.sh", snap / "pack/roots.sh")
             shutil.copytree(self.ROOT / "pack/orch", snap / "pack/orch")
-            shutil.copy2(self.ROOT / "pack/share_std.py", snap / "pack/share_std.py")   # pack/orch/roots.py 认共用 RomFS 镜像软链用它（12-21）
-            shutil.copy2(self.ROOT / "pack/jobs/filelock.py", snap / "pack/jobs/filelock.py")
-            shutil.copy2(self.ROOT / "graphics/nvn/tools/romfs_list.py", snap / "graphics/nvn/tools/romfs_list.py")
+            for rel in subprocess.check_output([sys.executable, str(self.ROOT / "pack/roots_cli.py"), "deps"], text=True).split():   # 产物根实现要的文件（唯一清单）
+                (snap / rel).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(self.ROOT / rel, snap / rel)
             shutil.copy2(self.ROOT / "tools/stage_deps.py", snap / "tools/stage_deps.py")
-            shutil.copy2(self.ROOT / "tools/pool_workers.py", snap / "tools/pool_workers.py")
             (snap / "engine.json").write_text(json.dumps({
                 "commit": commit,
                 "scanTree": scan_tree,
@@ -147,7 +144,7 @@ class ReaderValuesPassesPython(unittest.TestCase):
         self.assertEqual(vals["sh_commit9"], [0, commit[:9] + "\n"])
         self.assertEqual(vals["sh_scan"], [0, scan_tree + "\n"])
         self.assertEqual(vals["sh_romfs"], [0, "\n".join(romfs_oids) + "\n"])
-        self.assertEqual(vals["sh_root_src"], [0, commit + "\n"])
+        self.assertNotIn("sh_root_src", vals)   # 来源提交号只剩 Python 读方（py_head），bash 侧不再自己读
         for st, key in stage_keys.items():
             self.assertEqual(vals[f"sh_key_{st}"], [0, key + "\n"])
 

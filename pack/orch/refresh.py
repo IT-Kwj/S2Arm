@@ -55,7 +55,7 @@ def seed(roots, game, source, *, move_romfs=False):
     #   按出包进度协议写「播种 已拷 / 总数」（tools/progress.py，每秒最多一行；没给 S2A_PROGRESS 不写）；整目录改名搬进来的 RomFS 一次计满
     tick = _ticker('播种', files)
     # 不独占 RomFS 开工：下面先 remove_owned 再放新的（死机重起续接的前提，Windows 端到端线 11-06），独占克隆来的整份 RomFS 立刻就被删掉，白拷白删
-    tx = roots.begin(game, roots.tag(game, 'seed-' + str(time.time_ns())), reseed=True)   # 现行 RomFS 镜像认不出就不克隆它，下面重播
+    tx = roots.begin(game, roots.tag(game, 'seed-' + str(time.time_ns())), reseed=True)   # 现行 RomFS 认不出就不克隆它，下面重播
     moved = None
     try:
         w = tx.path

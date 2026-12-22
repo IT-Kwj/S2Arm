@@ -44,9 +44,6 @@ ALLOW = {
         "误判：$OUT/romfs 是预编工具包自带的系统数据目录（编出来刚 mv 到位），du 只为打印大小，不是游戏 RomFS",
     ("pack/stage_uilayout.sh", "$OV/romfs"):
         "误判：$OV/romfs 是界面布局覆盖包（只含改过的几个包），列出来进键，不是游戏 RomFS",
-    ("tools/clonedir.py", "mac_snapshot:walk"):
-        "误判：pack/roots.sh 给 clonedir 的 romfs 是「跳过名单」（RomFS 是共享存储软链，克隆时跳过、另建软链），不是要它遍历的目录；"
-        "这处 os.walk 是克隆完给目录补写权限，整根快照本来就要逐目录走",
     ("pack/onphone/native_extract/nxsh/NxshExtract.cs", "*"):
         "误判：LoadZdicts 列的是出包输出目录下的 zsdict/（FindZsdicts 刚从 RomFS 挑出写进去的 zstd 字典，或 NXSH_ZSDICT 指的目录），不是 RomFS；RomFS 本身经 RomfsList 读",
     ("pack/onphone/native_extract/split/ShaderSplit.cs", "*"):

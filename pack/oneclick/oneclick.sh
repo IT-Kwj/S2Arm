@@ -309,7 +309,9 @@ source "$P/roots.sh"
 aocj() { local f s=; while IFS= read -r f; do s="$s${s:+,}\"$(jesc "$f")\""; done < <(root_aoc_missing "$(root_cur "$G")"); printf '"aoc_missing":[%s],' "$s"; }
 _root_identity_shared && die "产物根被判成共享根（${S2A_ROOTS}）：不出，免得冒充正式身份"
 lap 播种
-if [ "$(cat "$OUT/.seeded" 2> /dev/null)" != "$K" ] || [ -z "$(root_cur "$G")" ]; then
+# 现行的 RomFS 认不出（中途断掉的旧根、解包重做 / 删掉过）也重播：不阻断玩家，认不出的就重做（播种不克隆它，pack/orch/roots.py begin reseed）
+if [ "$(cat "$OUT/.seeded" 2> /dev/null)" != "$K" ] || ! why=$(root_cur_ok "$G"); then
+  [ -z "${why:-}" ] || [ "$why" = 没有现行 ] || t "④ 现行产物根的 RomFS 认不出（${why}）：重新播种"
   bash "$P/seed_root.sh" "$G" "oc-${K:0:8}" "$X" > "$OUT/logs/seed.log" 2>&1 || die "播种失败：$(tail -1 "$OUT/logs/seed.log")（$OUT/logs/seed.log）"
   echo "$K" > "$OUT/.seeded"; t "④ 播种：$(basename "$(root_cur "$G")")"
 fi

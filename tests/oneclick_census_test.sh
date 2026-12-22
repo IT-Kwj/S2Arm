@@ -14,6 +14,7 @@
 #   ⑦ --target android / ohos：报红「开发中」、退出 3，一个阶段都不跑（不刷新、不出包、不建输出目录）
 #   ⑨ --lite（普查精简档，11-07 随通用模式拆掉）：已不是参数 → 报「不认得的参数 --lite」、非零退出、一个阶段都不跑
 #   ⑩b 解包目录只换了 romfs 里的文件 / 只多了追加内容 → 要重播种（审计 #1534 P1-54）
+#   ⑩c 不阻断玩家：键没变、但现行 romfs.std 是认不出的软链（没有身份记录，旧根 / 建链后中途断掉）→ 照样重播种、出包成功、打一行认不出
 #   ⑧ 不认得的目标（--target windows）→ 报红、退出 2，一个阶段都不跑；旧的 --mac 不再认（报「不认得的参数」、退出非 0）
 #   ⑪ 多程序合集：Mac 运行版与 iPhone 包都解序号 1、物化 programs/1/，title_id 为 …8001；只给序号 0 的解包目录且无原件 → 报红
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; trap 'rm -rf "$T"' EXIT
@@ -23,7 +24,8 @@ cp "$H/pack/oneclick/oneclick.sh" "$H/pack/oneclick/cachehits.py" "$H/pack/onecl
 cp "$H/pack/direct_profile_input.py" $R/pack/   # 一键出包写直连版本旁注调它（算法只一份，解包阶段也调它）
 mkdir -p "$R/pack/jobs" "$R/compat/tree"; cp "$H"/pack/jobs/*.py "$R/pack/jobs/"; cp "$H/compat/tree/global.json" "$R/compat/tree/"   # 一键出包判 .NET SDK 调 pack/jobs/ipa.py dotnet_sdk()（版本按 global.json，全仓一处判法）
 cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/build_id.sh" "$H/pack/multi_program.py" $R/pack/
-mkdir -p "$R/pack/orch" && cp "$H/pack/orch/current.py" "$R/pack/orch/"   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
+for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$R/${f%/*}" && cp "$H/$f" "$R/$f"; done   # 产物根实现（pack/roots.sh 转调 pack/roots_cli.py，判定在 pack/orch/roots.py）要的文件
+git -C "$R" init -q && git -C "$R" -c user.email=t@t -c user.name=t commit -q --allow-empty -m t   # 产物根记来源提交号（.root_src）：假仓库也要有 HEAD
 mkdir -p $R/graphics/nvn/tools; cp "$H/graphics/nvn/tools/romfs_list.py" $R/graphics/nvn/tools/   # 播种键盘点 romfs/ 与 aoc/（审计 #1534 P1-54）
 mkdir -p "$R/tools"; cp "$H/tools/pool_workers.py" "$H/tools/clonedir.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$R/tools/"   # romfs_list / 多程序物化与产物根锁
 for f in cores.sh progress.sh machine.sh clip.sh; do cp "$H/tools/$f" $R/tools/; done
@@ -149,6 +151,12 @@ printf 'BBBB' > $R/x/romfs/a.bin; OC --from-extract $R/x --target mac --out $T/o
 OC --from-extract $R/x --target mac --out $T/o10b > /dev/null; k3=$(cat $T/o10b/.seeded)
 mkdir -p $R/x/aoc/0; printf 'dlc' > $R/x/aoc/0/d.bin; OC --from-extract $R/x --target mac --out $T/o10b > /dev/null; k4=$(cat $T/o10b/.seeded); rm -rf $R/x/romfs $R/x/aoc
 ck "⑩b 只换 romfs 文件 / 只多追加内容要重播种：播种桩 $(cat $T/seed.n 2> /dev/null || echo 0) 次（期望 3）、键 ${k1} → 换 romfs ${k2} → 不变 ${k3} → 加 aoc ${k4}" '[ "$(cat $T/seed.n)" = 3 ] && [ "$k1" != "$k2" ] && [ "$k2" = "$k3" ] && [ "$k3" != "$k4" ]'
+# ⑩c 键没变、现行 romfs.std 换成没有身份记录的软链（玩家机上的旧根形态）→ 要重播种、rc 0、说明原因；删掉坏链接再出一次（认得出、键没变）不再重播
+rm -f $T/seed.n; OC --from-extract $R/x --target mac --out $T/o10c > /dev/null
+c=$(cd -P "$T/o10c/roots/$(cat "$T/o10c/roots/t0100abcd00001000@现行")" && pwd); printf 'IMG' > "$T/o10c/old.std"; rm -f "$c/romfs.std"; ln -s "$T/o10c/old.std" "$c/romfs.std"
+o10c=$(OC --from-extract $R/x --target mac --out $T/o10c); r10c=$?; n1=$(cat $T/seed.n)
+rm -f "$c/romfs.std"; OC --from-extract $R/x --target mac --out $T/o10c > /dev/null; n2=$(cat $T/seed.n)
+ck "⑩c 现行镜像认不出要重播种：rc=${r10c}、播种桩 ${n1} 次（期望 2）、再出一次 ${n2} 次（期望 2）、输出提到认不出" '[ $r10c = 0 ] && [ "$n1" = 2 ] && [ "$n2" = 2 ] && [[ "$o10c" == *"RomFS 认不出"* ]]'
 # ⑪ 多程序合集：两条苹果交付路都调用共享构建器；假读取器按 --program-index 写序号 1 的合成 NSO。
 mkdir -p "$T/multi-src" "$T/multi-x"; cp -R "$R/x/exefs" "$T/multi-x/"; printf 'synthetic' > "$T/multi-src/game.nsp"; printf 'header_key = %064d\n' 0 > "$T/multi.keys"
 printf 'title_id\t0100C6F01C4F8000\nname\tMulti Fixture\ndisplay_version\t1.3.0\nbase\t4096\nprograms\t2\nprogram_index\t0\n' > "$T/multi-x/unpack.tsv"
