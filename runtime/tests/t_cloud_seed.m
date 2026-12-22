@@ -104,12 +104,17 @@ int main(void) { @autoreleasepool {
     CHECK(s2a_cloud_seed_attempts() - at0 == 3);
     CHECK([rd(seed) isEqual:bs]);
 
-    // ⑫ 断一下又好了：首次失败（文件不在）后、重试前把包放回 → 第 2 次取到，表 = 新包；只发了 2 次
+    // ⑫ 断一下又好了：首次失败（文件不在）后、重试前把包放回 → 第 2 次取到，表 = 新包；只发了 2 次。
+    //   「首次失败后、重试前」用扣住重试钉住（12-22 门禁时红时绿：原先睡 0.1 秒赌赶在 0.2 秒后的重试之前，机器忙就到第 3 次才取到）：
+    //   扣住 → 等到有一份重试停着（= 首次已失败）→ 放回包 → 放开
     NSString *body5 = @"S\t5555666677778888_b\t1\n", *want5 = [head stringByAppendingString:body5];
     at0 = s2a_cloud_seed_attempts();
-    s2a_cloud_seed_fetch(docs.UTF8String, G.UTF8String, 1); usleep(100000);
-    CHECK(s2a_cloud_seed_attempts() - at0 == 1);
+    s2a_cloud_seed_test_hold(1);
+    s2a_cloud_seed_fetch(docs.UTF8String, G.UTF8String, 1);
+    for (int i = 0; i < 400 && s2a_cloud_seed_test_parked() == 0; i++) usleep(25000);
+    CHECK(s2a_cloud_seed_test_parked() == 1 && s2a_cloud_seed_attempts() - at0 == 1);
     CHECK([gz(u8(body5)) writeToFile:site_g atomically:YES]);
+    s2a_cloud_seed_test_hold(0);
     CHECK(s2a_cloud_seed_wait(G.UTF8String, 10) == 0);
     CHECK([rd(seed) isEqual:want5] && s2a_cloud_seed_attempts() - at0 == 2);
     bs = want5;
