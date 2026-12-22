@@ -939,6 +939,18 @@ namespace S2A.Services
             return false;
         }
 
+        // 实体手柄少于 need 时在本线程上等（PadWait）：接回到够数回 true，玩家取消 / 收局回 false；不需要等直接回 true
+        internal static bool WaitForPads(int need)
+        {
+            int live = InputPump.LivePhysical;
+            if (live < 0 || live >= need || !InputPump.HadSecondPhysical) return true;
+            Console.Error.WriteLine($"S2A 手柄设置小程序：游戏要 {need} 人，实体手柄只连着 {live} 只（多人局里断开了一只），等玩家接回或点取消");
+            bool back = PadWait.Wait(need, () => InputPump.LivePhysical, () => InputPump.Stopping);
+            Console.Error.WriteLine(back ? $"S2A 手柄设置小程序：手柄接回，连着 {InputPump.LivePhysical} 只，照常应答"
+                                         : InputPump.Stopping ? "S2A 手柄设置小程序：收局，不再等手柄" : $"S2A 手柄设置小程序：玩家点取消（连着 {InputPump.LivePhysical} 只，不够游戏下限），小程序以取消结束、游戏退回上一步");
+            return back;
+        }
+
         private int _controllerStuck;
         private (PlayerIndex Player, ControllerType Type, int Pads)? _controllerConfiguration;
 
@@ -950,6 +962,9 @@ namespace S2A.Services
             // 游戏声明至少 2 人（强制本地合作）：真机上要再连一个手柄，这里开出第二个虚拟手柄（InputPump.SetPads，镜像第一个的输入）
             // 先按上限收回多的（#809：要 1 人、连着两个时原先照配两格，重验不过反复重开），再按下限补开
             InputPump.CapPads(Host.Device, args.PlayerCountMax);
+            // #3180：本局连过第二只实体手柄、现在实体手柄不够游戏要的人数（多人局里断开了一只）——照真机停在「连接手柄」等接回，
+            //   不再立即答「已配好」让游戏每 0.1 秒重开一次。等的时候前端出提示；玩家点「取消」回 false，人数不够游戏下限，小程序以取消结束（ControllerApplet 回 Cancel），游戏退回上一步
+            if (!WaitForPads(args.PlayerCountMin)) return false;
             // 先交给 S2Arm 面板的「分配玩家」（#520 E：面板与游戏同步）：玩家在面板上按键登记，登记了几位就开几格（不超过游戏的上限）；
             //   启动器没开 / 没人接 / 取消回 0，照下面原来的自动应答
             int assigned = InputPump.AssignViaLauncher(args.PlayerCountMin, args.PlayerCountMax, args.SupportedStyles);

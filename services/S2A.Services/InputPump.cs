@@ -70,6 +70,12 @@ namespace S2A.Services
         //   而只接一只、自动玩家接管二号）照旧配上——那时第二格镜像一号 / 收自动玩家的键，拆掉就过不了那道界面
         private static int _everLive;
         internal static delegate* unmanaged<int> PlayerMask;
+        // 采样泵上一拍看到的在线位图（#3180）：变了就唤醒在小程序里等手柄接回的线程（PadWait）
+        private static int _lastLiveMask = int.MinValue;
+        // 现在连着几只实体手柄（宿主没登记玩家位图时 -1）；本局二号起有没有连过实体手柄（只有这时断开才等接回，从没有过的照旧镜像开格）
+        internal static int LivePhysical => PlayerMask == null ? -1 : System.Numerics.BitOperations.PopCount((uint)Math.Max(0, ClampMask(PlayerMask(), _padCap)));
+        internal static bool HadSecondPhysical => (_everLive & ~1) != 0;
+        internal static bool Stopping => _stop;
         private static delegate* unmanaged<int, void> _vpadSetCap;   // 宿主分槽按游戏人数上限压缩名次（runtime/src/pad.c s2a_vpad_set_cap；没导出的宿主为空）
         private static void PublishCap() { if (_vpadSetCap != null) _vpadSetCap(_padCap < MaxPads ? _padCap : 0); }
         // 平台登记的宿主（安卓）：游戏声明收的玩家号也算上限，从 Player1 起连续收几个就是几人；超出的手柄由宿主并回玩家 1
@@ -537,6 +543,7 @@ namespace S2A.Services
             lock (_followSync) _disarmed = true;   // 先于摘回调：此后迟到的跟随不再改手柄、不再起泵
             _stop = true;
             if (_padWake != null) _padWake();
+            PadWait.Signal();   // 小程序里正等手柄接回的线程：收局了，不再等
             _thread?.Join();
             // 收局摘回调（审计 P1-192）：之后服务线程的声明不再改这一局已拆掉的手柄；正在跑的那次跟随做完再往下复位（同一把锁）
             Action<Switch> follow = FollowNow;
@@ -557,6 +564,7 @@ namespace S2A.Services
             _type = ControllerType.Handheld;
             _physicalMask = -1;
             _everLive = 0;
+            _lastLiveMask = int.MinValue;
             _pads = EnvPads;
             _padCap = MaxPads;   // 上一局小程序给的上限不带进下一局
             PublishCap();
@@ -1015,6 +1023,7 @@ namespace S2A.Services
                 if (neededPads > _pads && neededPads <= MaxPads) SetPads(device, neededPads);   // SetPads 里按 _physicalMask 配，先开格再定位图
                 int effectiveMask = ConfiguredMask(_pads, liveMask, _everLive);
                 if (effectiveMask != _physicalMask) { _physicalMask = effectiveMask; SetPrimary(device, _player, _type); }
+                if (liveMask != _lastLiveMask) { _lastLiveMask = liveMask; PadWait.Signal(); }   // 先按新位图配好 Npad 再唤醒：醒来的小程序重验看到的是新配置
                 device.System.S2ASetLocalMultiplayer(neededPads >= 2);   // 实接 ≥ 2 只（或高槽位仍在玩）：游戏看到主机运行模式；变化时同真机插拔底座发通知
                 if (Environment.TickCount64 >= nextFollow) { FollowNow(device); PublishHostCap(device); nextFollow = Environment.TickCount64 + 250; }
 

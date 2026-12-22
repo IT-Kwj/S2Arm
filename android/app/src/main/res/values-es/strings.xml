@@ -415,6 +415,9 @@
     <string name="dguard_copy">Copiar diagnóstico</string>
     <string name="dguard_go">Iniciar de todos modos</string>
     <string name="save_atomic_notice">Aviso sobre las partidas guardadas: este almacenamiento no puede guardar de forma segura; forzar el cierre mientras se guarda puede dejar una partida a medio escribir. Espera a que el juego termine de guardar antes de salir.</string>
+    <string name="pad_wait_title">Conecta los mandos</string>
+    <string name="pad_wait_body">El juego necesita %1$d mandos y hay %2$d conectados. Vuelve a conectar el mando que se desconectó y el juego continuará.</string>
+    <string name="pad_wait_cancel">Cancelar</string>
     <string name="keyboard_title">Introducir texto</string>
     <string name="keyboard_ok">Entendido</string>
     <string name="keyboard_cancel">Cancelar</string>

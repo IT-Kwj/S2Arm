@@ -10,6 +10,10 @@
 static int g_atomic, g_atomic_calls, g_session = S2A_SESSION_RUNNING;
 __attribute__((visibility("default"), used)) int S2A_SaveAtomicState(void) { g_atomic_calls++; return g_atomic; }
 int s2a_host_session_state(void) { return g_session; }
+// 等手柄接回（#3180）：服务层 S2A_PadWaitState / S2A_PadWaitCancel 的桩（被测代码在苹果侧按 dlsym 取）
+static int g_wait_gen, g_wait_need, g_wait_have, g_cancelled = -1;
+__attribute__((visibility("default"), used)) int S2A_PadWaitState(int *need, int *have) { *need = g_wait_need; *have = g_wait_have; return g_wait_gen; }
+__attribute__((visibility("default"), used)) void S2A_PadWaitCancel(int generation) { g_cancelled = generation; }
 
 // 画面没出来：直连层三个计数（被测代码按 dlsym 取）、图形模式、安全网的桩
 static unsigned long long g_dsh_ok, g_dsh_fail, g_draws, g_presents; static int g_gfx = 1, g_settled = 1, g_evidence; static char g_why[160];
@@ -55,7 +59,16 @@ int main(void) {
         g_session = S2A_SESSION_STARTING; WANT(s2a_no_direct_lib_poll() == 0); g_session = S2A_SESSION_RUNNING; WANT(s2a_no_direct_lib_poll() == 1); });
     CASE("缺直连库：开发强制直连（S2A_GFX=direct）不提示", { g_packaged = 0; setenv("S2A_GFX", "direct", 1); WANT(s2a_no_direct_lib_poll() == 0); });
 
+    // 等手柄接回（#3180，期望手写）：会话跑着、服务层在等 → 返回代号与 要几只 / 连着几只；没在等 / 会话没跑 → 0 且两数清 0；
+    //   取消按给的代号转给服务层，代号 0 / 负数不转（前端没有在显示的等待）
+    CASE("等手柄：在等时返回代号与人数", { g_wait_gen = 3; g_wait_need = 2; g_wait_have = 1; int n = -1; int h = -1;
+        WANT(s2a_pad_wait_poll(&n, &h) == 3 && n == 2 && h == 1); WANT(s2a_pad_wait_poll(NULL, NULL) == 3); });
+    CASE("等手柄：没在等 / 会话没跑 → 0、人数清 0", { g_wait_gen = 0; g_wait_need = 2; g_wait_have = 1; int n = -1; int h = -1;
+        WANT(s2a_pad_wait_poll(&n, &h) == 0 && n == 0 && h == 0); g_wait_gen = 4; g_session = S2A_SESSION_STARTING; n = h = -1;
+        WANT(s2a_pad_wait_poll(&n, &h) == 0 && n == 0 && h == 0); });
+    CASE("等手柄：取消按代号转给服务层、代号 0 不转", { s2a_pad_wait_cancel(0); WANT(g_cancelled == -1); s2a_pad_wait_cancel(5); WANT(g_cancelled == 5); });
+
     if (fails) { printf("✗ t_direct_prompt：%d 例不符\n", fails); return 1; }
-    printf("✓ t_direct_prompt：12 例全符\n");
+    printf("✓ t_direct_prompt：15 例全符\n");
     return 0;
 }

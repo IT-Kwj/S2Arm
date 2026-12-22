@@ -53,13 +53,28 @@ static void answer(BOOL accept) { void (^cb)(BOOL) = g_onAnswer; g_onAnswer = ni
 static void show(NSString *title, NSString *body, NSString *accept, NSString *decline, double seconds) {
     g_title.text = title; g_title.hidden = title.length == 0; g_body.text = body;
     [g_accept setTitle:accept ?: S2APICK(S2A_DPROMPT_OK) forState:UIControlStateNormal];
-    [g_decline setTitle:decline forState:UIControlStateNormal]; g_decline.hidden = accept == nil;
+    [g_decline setTitle:decline forState:UIControlStateNormal]; g_decline.hidden = accept == nil || decline == nil;   // 只给 accept：单按钮条（#3180 等手柄接回）
     s2a_dprompt_layout();
     g_banner.hidden = NO; [g_banner.superview bringSubviewToFront:g_banner]; NSInteger gen = ++g_gen;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (gen == g_gen && !g_banner.hidden) { if (accept) answer(NO); else hide(); } });
 }
+// 等手柄接回（#3180；判定 runtime/src/direct_prompt.c s2a_pad_wait_poll，服务层 PadWait.cs）：多人局里断开一只手柄、游戏拉起手柄设置小程序时，
+//   服务层照真机等接回。在等就出单按钮条「取消」（不超时收起，盖过别的提示：游戏这时停着等它），人数变了改正文；
+//   接回够数服务层自己醒、下次问到 0 就收起；点按钮按代号取消这一次等待。g_padWaitGen = 横幅上这条的等待代号（0 = 横幅上不是它）
+static int g_padWaitGen;
+static void pad_wait_poll(void) {
+    int need = 0, have = 0;
+    const int gen = s2a_pad_wait_poll(&need, &have);
+    if (!gen) { if (g_padWaitGen && !g_banner.hidden) { g_onAnswer = nil; hide(); } g_padWaitGen = 0; return; }
+    NSString *body = [NSString stringWithFormat:S2APICK(S2A_DPROMPT_PAD_WAIT_BODY), need, have];
+    if (gen == g_padWaitGen && !g_banner.hidden) { g_body.text = body; return; }
+    g_padWaitGen = gen;
+    g_onAnswer = ^(BOOL accept) { if (accept) s2a_pad_wait_cancel(gen); };
+    show(S2APICK(S2A_DPROMPT_PAD_WAIT_TITLE), body, S2APICK(S2A_DPROMPT_PAD_WAIT_CANCEL), nil, 365.0 * 86400);
+}
 static void poll(void) {
+    pad_wait_poll();
     // 存档不能原子提交（审计 P2-45，Mac 同款判定 runtime/src/direct_prompt.c）：第一次读到非 0 时用这条横幅提示一次
     if (s2a_save_atomic_poll()) s2a_dprompt_notice(S2APICK(S2A_DPROMPT_SAVE_ATOMIC_TITLE), S2APICK(S2A_DPROMPT_SAVE_ATOMIC_IOS), 0, 15);
     // 画面没出来（体验梳理线 11-14：直连现编全失败、起局 20 秒一次绘制都没画）：游戏上方横幅，不挡游戏；「故障报修」走现有报修（诊断包带上现编失败次数那行日志），

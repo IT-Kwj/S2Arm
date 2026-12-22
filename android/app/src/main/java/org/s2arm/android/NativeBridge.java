@@ -278,6 +278,10 @@ final class NativeBridge {
     static native void setHostBuild(String build);
     /** 存档原子提交判定（共用 direct_prompt.c）：每秒轮询，正数 = 服务层报出原因位（只报一次），负数 = 状态未知（服务层缺导出，不提示）。 */
     static native int pollSaveAtomic();
+    /** 等手柄接回（#3180，共用 direct_prompt.c）：返回等待代号，0 = 没在等；out[0] / out[1] = 游戏要几只、现在连着几只。 */
+    static native int pollPadWait(int[] out);
+    /** 玩家在「连接手柄」提示里点取消：只取消给出代号的那一次等待。 */
+    static native void cancelPadWait(int generation);
     /** 游玩时间落盘（共用 runtime/src/playtime.c）：游戏在前台时每 10 秒、onPause 与收局前各一次；没攒够 1 秒不写。 */
     static native void flushPlaytime();
 

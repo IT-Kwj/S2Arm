@@ -415,6 +415,9 @@
     <string name="dguard_copy">複製診斷資訊</string>
     <string name="dguard_go">仍要啟動</string>
     <string name="save_atomic_notice">存檔提醒：目前的儲存空間不能安全儲存：儲存過程中強制結束，可能留下寫了一半的存檔。請等遊戲存完再結束。</string>
+    <string name="pad_wait_title">連接手把</string>
+    <string name="pad_wait_body">遊戲需要 %1$d 支手把，目前連著 %2$d 支。把中斷的手把重新連上，遊戲就會繼續。</string>
+    <string name="pad_wait_cancel">取消</string>
     <string name="keyboard_title">輸入</string>
     <string name="keyboard_ok">好</string>
     <string name="keyboard_cancel">取消</string>

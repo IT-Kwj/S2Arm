@@ -27,6 +27,46 @@ int s2a_save_atomic_poll(void) {
     return bits;
 }
 
+// 等手柄接回（接口与口径见 runtime/include/s2a_direct_prompt.h；服务层 PadWait.cs）
+typedef int (*s2a_pad_wait_state_fn)(int *, int *);
+typedef void (*s2a_pad_wait_cancel_fn)(int);
+static void pad_wait_exports(s2a_pad_wait_state_fn *state, s2a_pad_wait_cancel_fn *cancel) {
+    static int looked; static s2a_pad_wait_state_fn st; static s2a_pad_wait_cancel_fn ca;
+    if (!looked) {
+        looked = 1;
+#if defined(__ANDROID__) || defined(__OHOS__)
+        // 同 S2A_SaveAtomicState：服务层静态并入同一个 DSO，dlsym 找不到隐藏导出，用链接期弱引用
+        // 不带服务层的门禁链接里两条都为空，照旧不提示
+        // 弱链接[androidpoll]：S2A_PadWaitState
+        // 弱链接[androidpoll]：S2A_PadWaitCancel
+        extern int S2A_PadWaitState(int *, int *) __attribute__((weak));
+        extern void S2A_PadWaitCancel(int) __attribute__((weak));
+        st = S2A_PadWaitState; ca = S2A_PadWaitCancel;
+#else
+        st = (s2a_pad_wait_state_fn)dlsym(RTLD_DEFAULT, "S2A_PadWaitState");
+        ca = (s2a_pad_wait_cancel_fn)dlsym(RTLD_DEFAULT, "S2A_PadWaitCancel");
+#endif
+    }
+    *state = st; *cancel = ca;
+}
+int s2a_pad_wait_poll(int *need, int *have) {
+    int n = 0, h = 0, generation = 0;
+    s2a_pad_wait_state_fn state; s2a_pad_wait_cancel_fn cancel;
+    if (s2a_host_session_state() == S2A_SESSION_RUNNING) {
+        pad_wait_exports(&state, &cancel);
+        if (state) generation = state(&n, &h);
+    }
+    if (generation <= 0) n = h = generation = 0;
+    if (need) *need = n;
+    if (have) *have = h;
+    return generation;
+}
+void s2a_pad_wait_cancel(int generation) {
+    s2a_pad_wait_state_fn state; s2a_pad_wait_cancel_fn cancel;
+    pad_wait_exports(&state, &cancel);
+    if (cancel && generation > 0) { LOG("手柄：玩家在「连接手柄」提示里点了取消（等待 %d）", generation); cancel(generation); }
+}
+
 // 画面没出来（接口与口径见 runtime/include/s2a_direct_prompt.h）
 int s2a_no_picture_decide(double secs, unsigned long long fails, unsigned long long draws, unsigned long long presents) {
     return secs >= S2A_NOPIC_AFTER_S && presents > 0 && fails > 0 && draws == 0;

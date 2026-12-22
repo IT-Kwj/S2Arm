@@ -415,6 +415,9 @@
     <string name="dguard_copy">Copier le diagnostic</string>
     <string name="dguard_go">Lancer quand même</string>
     <string name="save_atomic_notice">Avertissement de sauvegarde : ce stockage ne peut pas enregistrer de façon sûre ; forcer la fermeture pendant l\'enregistrement peut laisser une sauvegarde à moitié écrite. Attendez que le jeu ait fini d\'enregistrer avant de quitter.</string>
+    <string name="pad_wait_title">Connectez les manettes</string>
+    <string name="pad_wait_body">Le jeu a besoin de %1$d manettes et %2$d sont connectées. Reconnectez la manette déconnectée et le jeu reprendra.</string>
+    <string name="pad_wait_cancel">Annuler</string>
     <string name="keyboard_title">Saisir du texte</string>
     <string name="keyboard_ok">OK</string>
     <string name="keyboard_cancel">Annuler</string>
