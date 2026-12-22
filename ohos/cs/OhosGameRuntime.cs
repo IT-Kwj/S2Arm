@@ -189,6 +189,12 @@ namespace S2A.Android.Aot
                 Exports.AudioFactory = &CreateAudio;
                 InputPump.InputHook = &ReadInput;
 
+                // H.264：OhosH264Decoder（ohos/native/ohos_h264.c，OH_AVCodec 缓冲模式硬解）早已编进引擎，但从没登记，
+                //   Nvdec 一直走「没登记 → Unavailable」，视频帧全零按 YUV 显示成整屏绿（11-29 Unity 款开场过场）。Host.Boot 之前登记一次
+                Ryujinx.Graphics.Nvdec.S2AVideoDecoders.H264 = static () => new OhosH264Decoder();
+                // VP8：libvpx 同样早已链进引擎（tools/harmony/build.py link --vpx，DirectPInvoke s2a_vpx），也从没登记：标题背景是 VP8 视频的款
+                //   整屏绿 / 噪点（12-21，解码器一帧不写，平面是没初始化的内存）。VP8 没有托管退路，必须登记；VP9 不登记时走托管软解，画面对
+                Ryujinx.Graphics.Nvdec.S2AVideoDecoders.Vp8 = static () => new Ryujinx.Graphics.Nvdec.Vpx.VpxVp8Decoder();
                 stage = ServiceError.Initialize;
                 EnsureStarting();
                 Exports.Initialize(configuration);
