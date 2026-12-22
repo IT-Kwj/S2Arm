@@ -6,7 +6,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <vulkan/vulkan_core.h>
-struct nvn_gpu_tex_s { uint32_t w,h; VkImage image; VkFormat format; };
+struct nvn_gpu_tex_s { uint32_t w,h; VkImage image; VkFormat format; uint8_t ext_native; };   // ext_native：B′ 外部图（合成段尾交还）
 struct nvn_gpu_view_s { struct nvn_gpu_tex_s *tex; uint32_t base_level,base_layer; };
 struct nvn_gpu_cmd_s { VkCommandBuffer cb; };
 struct nvn_gpu_surface_s {
@@ -44,6 +44,7 @@ static void nvn_plat_log(int level,const char *cls,const char *text){
 }
 static int easu_eligible(struct nvn_gpu_tex_s *t,VkFormat format){(void)t;(void)format;return eligible;}
 static int nvn_gpu_ok(nvn_gpu_rc rc){return rc==0;}
+static void ni_release(struct nvn_gpu_cmd_s *c,struct nvn_gpu_tex_s *t){(void)c;CHECK(t->ext_native!=0);}   // 交还只给外部图
 static nvn_gpu_rc wsi_encoded_target(struct nvn_gpu_surface_s *s,nvn_gpu_err *err){
  (void)err;s->encoded=(VkImage)(uintptr_t)3;return 0;
 }
