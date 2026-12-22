@@ -4088,16 +4088,37 @@ typedef struct {
   int n;
   uint32_t w[FPS_VEN_MAX];
   char kind[FPS_VEN_MAX]; /* 0 = 原样；'a' = adrp:x<w>（w 存寄存器号）；'t' = tid:x<w>（w 存寄存器号）；'l' = bl:<w>（w 存目标偏移） */
+  const char* literal[FPS_VEN_MAX]; /* 's': str:xN:text (fix only), lifetime = fix_rows input line */
 } FpsVeneer;
 static void gen_fps_veneer(void* p) {
   FpsVeneer* v = p;
   A start = here();
+  size_t first = g->patch.n;
   for (int i = 0; i < v->n; i++)
     emit(v->kind[i] == 'a'   ? adrp((int)v->w[i], here(), g->key)
          : v->kind[i] == 't' ? (noredzone() ? 0xd53bd040u : 0xd53bd060u) | v->w[i] /* mrs Xn, tpidr_el0 / tpidrro_el0：同 tp() 的平台分法 */
          : v->kind[i] == 'l' ? branch(here(), (A)v->w[i]) | 0x80000000u
                              : v->w[i]);
   emit(branch(here(), v->off + 4));
+  /* 回跳后面放原函数入口和内联字符串。只回填跳板内的相对地址，切岛重试时重新计算。 */
+  for (int i = 0; i < v->n; i++) {
+    if (v->kind[i] == 'o') {
+      g->patch.v[first + i] = branch(start + 4 * i, here()) | 0x80000000u;
+      emit(iw(v->off));
+      emit(branch(here(), v->off + 4));
+    } else if (v->kind[i] == 's') {
+      /* ADR 位移按字节，目标四字节对齐。字符串和指令一起受 fix 行 512 字节的上限约束。 */
+      uint32_t words = (uint32_t)(g->patch.n - first - i);
+      g->patch.v[first + i] = 0x10000000u | (words << 5) | v->w[i];
+      const char* str = v->literal[i];
+      size_t len = strlen(str) + 1;
+      for (size_t j = 0; j < len; j += 4) {
+        uint8_t buf[4] = {0};
+        memcpy(buf, str + j, len - j < 4 ? len - j : 4);
+        emit(u32(buf));
+      }
+    }
+  }
   put(v->off, branch(v->off, start)); /* B，不是 BL：跳板末尾自己跳回原位下一条 */
 }
 /* 体字 i（共 n 条）能不能原样搬进跳板：与位置无关的指令照搬；条件跳只许落在 [0, n]（n = 末尾的回跳）。不行返回原因 */
@@ -4194,7 +4215,7 @@ static void sdk_movie_stop(void) {
     return;
   }
   A callee = stop + ((A)((int32_t)(iw(stop) << 6)) >> 6) * 4, next = fin ? to + ((A)((int32_t)(w << 6)) >> 6) * 4 : 0;
-  FpsVeneer v = {to, 4, {0xf9400260u, 0xb4000040u, (uint32_t)callee, fin ? (uint32_t)next : w}, {0, 0, 'l', fin ? 'l' : 0}};
+  FpsVeneer v = {to, 4, {0xf9400260u, 0xb4000040u, (uint32_t)callee, fin ? (uint32_t)next : w}, {0, 0, 'l', fin ? 'l' : 0}, {0}};
   g->guarding = 1;
   int ok = unit_run(to, gen_fps_veneer, &v, NULL);
   g->guarding = 0;
@@ -4208,11 +4229,27 @@ static void sdk_movie_stop(void) {
 }
 /* veneer 行（帧率表 / 游戏缺陷修补表共用）：解析体字与记号、核能否原样搬进跳板、在补丁区生成；失败记缺口（tag 为缺口类别）返回 0 */
 static int veneer_row(A off, char* a1, char* a2, char* a3, const char* tag) {
-  FpsVeneer v = {off, 0, {0}, {0}};
+  FpsVeneer v = {.off = off};
   const char* why = NULL;
   for (char* t = a1; t && !why; t = v.n == 1 ? a2 : v.n == 2 ? a3 : strtok(NULL, " \t\r\n")) {
     if (v.n == FPS_VEN_MAX) { why = "体字超过 32 条"; break; }
     char* e;
+    if (eq(tag, "fix") && eq(t, "original")) {
+      /* 只搬可独立重放的 sub sp, sp, #imm，位置相关指令不可原样复制。 */
+      if ((iw(off) & 0xff8003ffu) != 0xd10003ffu) { why = "original 要求函数入口为 sub sp, sp, #imm"; break; }
+      v.kind[v.n++] = 'o';
+      continue;
+    }
+    if (eq(tag, "fix") && !strncmp(t, "str:", 4)) {
+      char* sep = strchr(t + 4, ':');
+      if (!sep || !sep[1]) { why = "str: 缺寄存器或字符串"; break; }
+      *sep = 0;
+      int x = fps_reg(t + 4, 'x');
+      if (x < 0) { why = "str: 后寄存器不认"; break; }
+      v.literal[v.n] = sep + 1;
+      v.kind[v.n] = 's'; v.w[v.n++] = (uint32_t)x;
+      continue;
+    }
     if (!strncmp(t, "adrp:", 5)) {
       int x = fps_reg(t + 5, 'x');
       if (x < 0) { why = "adrp: 后寄存器不认"; break; }
