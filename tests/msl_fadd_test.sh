@@ -7,8 +7,10 @@
 #   ② 同一份 MSL 按正式出库参数编得过 macOS 和 iOS（iOS 走 CAS 循环那支）
 #   ②b 编出的 AIR：Mac 有原生浮点加（air.atomic.global.add.f32），iOS 没有。只看 MSL 文本和 ③ 的和查不出 Mac 悄悄退回 CAS 循环（12-23：编译器不定义 __METAL_MACOS__）
 #   ③ GPU（本机 Mac）：256 组 × 64 线程各加 1.0，设备字 = 16384.0、每组共享字 = 64.0（手算，不跑被测实现推期望）
+#   ③c iOS 走的 CAS 循环那支在本机 GPU 上算得同样对：同一份 MSL 按 macOS 编、去掉 macOS 部署目标宏（-U）→ 编出的就是 iOS 那支
+#      （AIR 不带原生浮点加为证），跑同一个核，期望同 ③。iOS 上这 12 键产物变了（少一层包装）但仍是 CAS，语义以此为证
 #   ④ 命令行版（Windows 随包，spvc_inproc.py cli）是上游原样：同一份 SPIR-V 出的 MSL 不带 spvS2AFAddBits
-# 反证：把 spvS2AFAddBits 的 Mac 分支改成 v * 0 → ③ 红；upstream_msl 不去标记段 → ④ 红
+# 反证：把 spvS2AFAddBits 的 Mac 分支改成 v * 0 → ③ 红；CAS 那支改成只写不比 → ③c 红；upstream_msl 不去标记段 → ④ 红
 # 门禁只看：graphics/third_party/spirv_cross/spirv_msl.cpp tests/msl_fadd/* tests/msl_fadd_test.sh translator/spvc_inproc.py
 set -u
 R=$(cd "$(dirname "$0")/.." && pwd)
@@ -31,6 +33,10 @@ ck "②b Mac 产物带原生浮点加、iOS 产物不带" $([ "${am:-0}" -gt 0 ]
 clang -fobjc-arc -O2 -framework Metal -framework Foundation "$R/tests/msl_fadd/run.m" -o "$T/run" || { echo "缺 Metal 编译环境，本机做不了"; exit 75; }
 out=$("$T/run" "$T/mac.metallib"); rc=$?; echo "$out"
 ck "③ GPU：设备字与每组共享字的和都对" $([ $rc = 0 ] && echo 1)
+xcrun -sdk macosx metal "${MATH[@]}" -U__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ -c "$T/new.metal" -o "$T/cas.air" 2> "$T/cas.err" && xcrun -sdk macosx metallib "$T/cas.air" -o "$T/cas.metallib"; okc=$?
+[ $okc = 0 ] || cat "$T/cas.err"; ac=$(grep -ac 'air\.atomic\.global\.add\.f32' "$T/cas.air" 2> /dev/null)
+out=$([ $okc = 0 ] && "$T/run" "$T/cas.metallib"); rcc=$?; echo "${out}"
+ck "③c iOS 那支（CAS 循环，AIR 原生浮点加 ${ac:-?} 处）在本机 GPU 上和同 ③" $([ $okc = 0 ] && [ "${ac:-1}" = 0 ] && [ $rcc = 0 ] && echo 1)
 CLI=$(cd "$R/translator" && "$PY" spvc_inproc.py cli) || { echo "不通 命令行版编不出"; exit 1; }
 "$CLI" "${XC[@]}" "$T/t.spv" --output "$T/cli.metal" 2> /dev/null
 ck "④ 命令行版（上游原样）不带 spvS2AFAddBits" $(! grep -q spvS2AFAddBits "$T/cli.metal" 2> /dev/null && echo 1)
