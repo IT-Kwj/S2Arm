@@ -12,8 +12,7 @@ static struct s2a_gles_host g_host;
 static int g_ready;   // 0 没配、-1 配置中、1 可用（__atomic_* 读写）
 
 // 后续块的入口（弱引用：没链就当没有）。EGL 层接管窗口 / 表面 / 上下文（第 2 块），差异层补 GLES 没有的桌面 GL 函数（第 4 块）
-// 弱链接[glestest]：s2a_gles_egl_entry（单测不链 EGL 层，测「没链」分支；ELF 弱未定义为 0，macOS 要放行）
-// 弱链接[glestest]：s2a_gles_diff_entry
+// 弱引用 s2a_gles_egl_entry（单测不链 EGL 层，测「没链」分支；ELF 弱未定义为 0，macOS 要放行）
 extern void *s2a_gles_egl_entry(const char *name) __attribute__((weak));
 extern void *s2a_gles_diff_entry(const char *name) __attribute__((weak));
 

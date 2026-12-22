@@ -33,14 +33,7 @@ extern void nvk_w2_capsule_returned(struct nvk_w2_capsule *) __attribute__((weak
 extern void nvk_w2_capsule_release(struct nvk_w2_capsule *) __attribute__((weak));
 extern int s2a_json_parse_object(const uint8_t *, size_t, s2a_json_object *, char *, size_t) __attribute__((weak));
 extern const s2a_json_field *s2a_json_get(const s2a_json_object *, const char *) __attribute__((weak));
-// 弱链接[androiddraw]：s2a_compile_export_open（w2_request_worker_test「缺解析器」一例故意不链 json.c，靠弱符号为空；macOS ld64 要按 tools/weak_link_decl.py 登记放行）
-// 弱链接[androiddraw]：nvk_w2_capsule_claim
-// 弱链接[androiddraw]：nvk_w2_capsule_publish
-// 弱链接[androiddraw]：nvk_w2_capsule_abandon
-// 弱链接[androiddraw]：nvk_w2_capsule_returned
-// 弱链接[androiddraw]：nvk_w2_capsule_release
-// 弱链接[androiddraw]：s2a_json_parse_object
-// 弱链接[androiddraw]：s2a_json_get
+// 弱引用 s2a_compile_export_open（w2_request_worker_test「缺解析器」一例故意不链 json.c，靠弱符号为空）
 
 #define DIAG_ATTEMPTS_MAX 8u
 #define DIAG_REQUEST_MAX (1u << 20)

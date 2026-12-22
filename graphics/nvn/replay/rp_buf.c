@@ -15,16 +15,11 @@
 #include "rp_gw_cover.h"
 #include "rp_rscale.h"
 // 内部分辨率（rp_rscale.h）：这些入口在 rp_res.c / rp_pass.c 里；只编回放核一部分的宿主单测不链它们（地址为空），开关关着时也走不到调用
-// 弱链接[replay]：rp_rs_native
 #pragma weak rp_rs_native
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
 #include "nvn_hmap.h"
 #include "nvn_fmt_info.h"
-// 弱链接[replay]：nvn_dirty_rw_lock_depth
-// 弱链接[replay]：nvn_dirty_rw_nowait
-// 弱链接[replay]：nvn_dirty_rw_alias
-// 弱链接[replay]：nvn_dirty_rw_written
 #include "rp_readwait.h"
 #include "nvn_mtl.h"
 #include <pthread.h>
@@ -33,14 +28,11 @@
 #include <stdio.h>
 #include <string.h>
 
-// 弱链接[replay]：rp_pass_tex_clear_xfer
 #pragma weak rp_pass_tex_clear_xfer
 static int clear_xfer_buf(uint64_t addr, uint64_t len) {
     return rp_pass_tex_clear_xfer &&
            rp_pass_tex_clear_xfer(NULL, &(struct rp_tex_clear_access){.addr = addr, .len = len});
 }
-// 弱链接[replay]：rp_tex_clear_active
-// 弱链接[replay]：rp_pass_tex_clear_before_buf
 #pragma weak rp_tex_clear_active
 #pragma weak rp_pass_tex_clear_before_buf
 
@@ -242,9 +234,7 @@ int rp_test_gw_get(uint64_t pool_key, int i, uint64_t *off, uint64_t *len) {   /
 
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // rp_entry.c
 // 只链接镜像的后端夹具可能没有回放通道或池表。缺少任一证明时保留原同步顺序。
-// 弱链接[replay]：rp_pass_is_open
 int rp_pass_is_open(void) __attribute__((weak));
-// 弱链接[replay]：rp_pool_mirror_epoch
 uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) __attribute__((weak));
 
 // ---------- 回放窗口：别的线程销毁池时，回放手里的镜像缓冲不能当场放 ----------
@@ -286,7 +276,6 @@ static void alias_seq_step(void) { __atomic_add_fetch(&g_alias_seq, 1, __ATOMIC_
 uint64_t rp_buf_alias_seq(void) { return __atomic_load_n(&g_alias_seq, __ATOMIC_SEQ_CST); }
 static _Thread_local uint64_t g_tl_sync, g_tl_sync_at, g_tl_logev, g_tl_rebuild, g_tl_evin, g_tl_ev_a, g_tl_ev_b, g_tl_cur0, g_tl_cur1, g_tl_prev_ser, g_tl_prev_gap, g_tl_ev_ser; static _Thread_local int g_tl_sync_how;   // g_tl_ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
 static uint64_t g_rdk;   // 读数：镜像日志被读的总次数（持 g_bmu 加）
-// 弱链接[replay]：nvn_dirty_log_serial
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));   // + 本线程从脏页日志读到的事件数 / 日志读失败重建次数   // 本线程真同步的次数 / 最近一次的游戏地址（比对档只认本线程：别的线程的同步不是这一笔的）
 uint64_t rp_buf_thread_syncs(uint64_t *last_addr) { if (last_addr) *last_addr = g_tl_sync_at; return g_tl_sync; }
 int rp_buf_thread_sync_how(void) { return g_tl_sync_how; }
@@ -320,7 +309,6 @@ static void stale_clear_range(struct mirror *m, uint64_t p, uint64_t q) {
         if (!m->stale[w]) m->stale_sum[w >> 6] &= ~(1ull << (w & 63));
     }
 }
-// 弱链接[replay]：nvn_dirty_protect_armed
 int nvn_dirty_protect_armed(const void *addr, size_t len) __attribute__((weak));
 static int g_dirty_fast_clear = -1;
 static unsigned g_dirty_fast_clear_k;
@@ -389,10 +377,6 @@ static int log_arm(struct shadow *s, struct mirror *m) {
 }
 // 日志不可用且重建不了：这份镜像改走逐页路径（synced 一直按同步时刻记着，逐页路径接得上；checked 没维护，关掉它的快路一次）
 static void log_drop(struct mirror *m) { free(m->stale); free(m->stale_sum); m->stale = m->stale_sum = NULL; m->path = MP_PLAIN; m->seen_ok = 0; m->rd_clean_ok = 0; }
-// 弱链接[replay]：nvn_vk_cold_mirror_track
-// 弱链接[replay]：nvn_vk_cold_mirror_host_write
-// 弱链接[replay]：nvn_gpu_buf_mirror_track
-// 弱链接[replay]：nvn_gpu_buf_mirror_upload
 void nvn_gpu_buf_mirror_track(nvn_gpu_buf b, nvn_gpu_mirror_snapshot_fn snapshot, const void *user) __attribute__((weak));
 int nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t bytes) __attribute__((weak));
 static int mirror_snapshot(nvn_gpu_buf b, const void *pool, uint64_t off, uint64_t bytes, void *dst);
@@ -1114,7 +1098,6 @@ static void gpu_write_land(uint64_t pool_key, uint64_t id, int ok, const uint8_t
 // （顶点流按整段绑定范围记，一次 70–1182 页）下包络盖住大半个池，本次提交没读过的页也被判成读过，第一次同步就进主段、
 // 切通道加全屏障（实测一款游戏的室内场景每帧 228 次，GPU 忙 45 ms 里约 2/3 在绘制以外）。
 // 表长不了（内存不足）时整份镜像按「全读过」算：只会多走有序传输，不会漏。
-// 弱链接[replay]：rp_test_readset_grow_fail
 int rp_test_readset_grow_fail(void) __attribute__((weak));   // 宿主用例的替身钩子（弱符号，生产里没有实现）：非 0 时区间表扩容当作失败
 static void mirror_note_read(struct mirror *m, uint64_t lo, uint64_t hi) {
     struct read_set *x = &m->reads; const uint64_t sub = rp_sub_serial();
@@ -1208,8 +1191,6 @@ static int mirror_direct_ok(const struct mirror *m, uint64_t lo, uint64_t hi) {
 // 逐段各抢一次全局锁时「找池取镜像」在重叠档读到 13.7–16.6 毫秒/帧（5627 次、每次约 2.4 微秒）——
 // 大头是这把锁与完成线程（落地 GPU 写）互抢，所以另给批量入口，一笔绘制只抢一次。
 // 把第 i..j 页（池内页号，含）这一串从游戏内存同步进镜像：先保护、取代号、再读；记下同步代号与所在提交（两条核对路共用）。
-// 弱链接[replay]：rp_rec_want
-// 弱链接[replay]：rp_rec_note
 int rp_rec_want(void) __attribute__((weak));               // 逐帧记录（rp_draw.c）：本笔要不要逐页记同步判定；只编回放核一部分的单测不链它
 void rp_rec_note(const char *line) __attribute__((weak));
 static void rec_page(const char *what, const struct shadow *s, const struct mirror *m, uint64_t i, uint64_t j, int extra) {
@@ -1521,7 +1502,6 @@ static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t 
 }
 // 宿主用例的替身钩子（弱符号，生产里没有实现）：返回非 0 时解析一律失败，
 // 用来构造「准备阶段给不出镜像」这条只能靠故障注入覆盖的路径。
-// 弱链接[replay]：rp_test_buf_resolve_block
 int rp_test_buf_resolve_block(void) __attribute__((weak));
 
 int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off) {
@@ -1922,7 +1902,6 @@ void rp_op_clear_buf(const p_clear_buf *cb, const void *rec) {   // 32 位样式
 }
 
 // 缓冲到贴图：未落地的 GPU 写在池镜像中，纯 CPU 源仍走上传入口（含格式转换）。
-// 弱链接[replay]：rp_tex_backend_by_serial
 #pragma weak rp_tex_backend_by_serial
 static void clear_xfer_tex(nvn_gpu_cmd c, const tex_t *t, uint32_t level) {
     if (!rp_pass_tex_clear_xfer || !(&rp_tex_clear_active && rp_tex_clear_active)) return;
@@ -2012,7 +1991,6 @@ void rp_op_copy_b2t(nvn_gpu_cmd c, const p_copy_b2t *o, const void *rec) {
     rp_tex_mark_gpu_written(t);   // 这张贴图的内容从此不再从它自己的存储重传
 }
 
-// 弱链接[replay]：nvn_gpu_blit_msaa_color
 #pragma weak nvn_gpu_blit_msaa_color
 
 // 贴图 → 贴图的拷贝（nvn_mtl.m copy_t2t_ @14049）。源 / 目标各按自己视图的级与起始层；同尺寸、同格式、不镜像的逐层直接拷（三维的一次拷若干片）；

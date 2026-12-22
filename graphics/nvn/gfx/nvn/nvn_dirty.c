@@ -710,7 +710,7 @@ void nvn_dirty_rw_stall_dump(void) {
         (unsigned long long)v[NVN_DIRTY_RW_UNREADABLE], (unsigned long long)v[NVN_DIRTY_RW_OTHER], (unsigned long long)v[NVN_DIRTY_RW_LAST_ADDR]);
 }
 #if !defined(__APPLE__)
-// 弱链接[androiddraw]：s2a_crash_wait_dump_register（runtime/src/direct_host.c 提供；安卓宿主单测只链本文件，没有它）
+// 弱引用 s2a_crash_wait_dump_register（runtime/src/direct_host.c 提供；安卓宿主单测只链本文件，没有它）
 extern void s2a_crash_wait_dump_register(void (*fn)(void)) __attribute__((weak));   // runtime/src/direct_host.c；只链本文件的单测没有它
 #endif
 void nvn_dirty_rw_enable(int (*done)(uint64_t fence)) {
@@ -1182,7 +1182,6 @@ int nvn_dirty_lw_arm_wo(const void *addr, size_t len, uint64_t id) { (void)addr;
 #endif
 // 缺页现场的 pc：判断是游戏代码（要等）还是宿主代码（只解除）。读不到 pc 按游戏代码保守处理。
 // module_of 在宿主单测里没有实现：按弱引用声明，缺实现时指针为空，一律当游戏代码（保守等，不读旧值）。
-// 弱链接[replay,androiddraw]：module_of
 extern module_t *module_of(const void *p) __attribute__((weak));
 static uintptr_t rw_pc(void *uc) {
 #if defined(__APPLE__)
@@ -1198,7 +1197,7 @@ static int lw_wait(rw_t *q, uint64_t id, int ev, uint64_t cap_us, uintptr_t a, u
 #if defined(__APPLE__)
 static int (*const s2a_android_fault_dfsc)(const void *, unsigned *) = 0;   // Mach-O 不认未定义的弱符号
 #else
-// 弱链接[androiddraw]：s2a_android_fault_dfsc（安卓 / 鸿蒙 fault.c 提供；安卓宿主单测不链它）
+// 弱引用 s2a_android_fault_dfsc（安卓 / 鸿蒙 fault.c 提供；安卓宿主单测不链它）
 int s2a_android_fault_dfsc(const void *context, unsigned *dfsc) __attribute__((weak));
 #endif
 static _Atomic int g_unreadable_red;

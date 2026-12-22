@@ -22,7 +22,7 @@ def build(out, includes, sanitizer=None, extra_flags=()):
     link = (["-Wl,-dead_strip", "-Wl,-exported_symbol,_main"]
             if sys.platform == "darwin" else ["-Wl,--gc-sections"])
     if sys.platform == "darwin":
-        # 单独编译的 rp_buf.c 不链接脏页模块，按回放核心登记的弱引用链接。
+        # 单独编译的 rp_buf.c 不链接脏页模块，按源码推出的弱引用放行集链接。
         link += subprocess.check_output([sys.executable, str(ROOT / "tools/weak_link_decl.py"),
                                          "flags", "replay"], cwd=ROOT, text=True).split()
     san = ["-fsanitize=" + sanitizer, "-fno-omit-frame-pointer"] if sanitizer else []

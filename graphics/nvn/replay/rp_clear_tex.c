@@ -2,11 +2,9 @@
 // Copyright 2026 S2Arm contributors
 #include "rp_exec.h"
 #include "rp_res.h"
-// 弱链接[replay]：rp_tex_ensure_view_format
 #pragma weak rp_tex_ensure_view_format
 #include "rp_rscale.h"
 // 内部分辨率（rp_rscale.h）：这些入口在 rp_res.c / rp_pass.c 里；只编回放核一部分的宿主单测不链它们（地址为空），开关关着时也走不到调用
-// 弱链接[replay]：rp_rs_scale_of
 #pragma weak rp_rs_scale_of
 #include "rp_state.h"
 #include "nvn_unimpl.h"
@@ -16,13 +14,9 @@
 #include <stdio.h>
 #include <string.h>
 
-// 弱链接[replay]：rp_pass_park_tex_clear
 #pragma weak rp_pass_park_tex_clear
-// 弱链接[replay]：rp_pass_prepare_tex_clear
 #pragma weak rp_pass_prepare_tex_clear
-// 弱链接[replay]：rp_tex_fold_count
 #pragma weak rp_tex_fold_count
-// 弱链接[replay]：nvn_gpu_view_create_color_attachment
 nvn_gpu_rc nvn_gpu_view_create_color_attachment(nvn_gpu_tex, const view_t *, nvn_gpu_view *, nvn_gpu_err *) __attribute__((weak));
 
 static int clear_color_format(uint32_t fmt, nvn_fmt_info *fi) {

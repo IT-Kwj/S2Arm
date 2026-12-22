@@ -3,7 +3,11 @@
 #   python3 tools/weak_link_decl.py check          runtime/src 里每个 __attribute__((weak_import)) 都要有「弱链接[…host…]」登记；全仓（除本工具与 .md）不许手写链接放行参数；缺了 / 有了逐个报出、退出 1
 #   python3 tools/weak_link_decl.py flags <场合>    打印该场合的 -Wl,-U,_<符号> 参数（给不走 make 的测试用，如 Mac 图形 Python 测试），
 #                                                    后接该场合登记的系统库（「// 系统库[<场合,…>]：-lxxx」或「-framework Xxx」）
-#   python3 tools/weak_link_decl.py refs <场合> <nm> <产物…>   Linux 产物里缺定义的弱引用都要在该场合登记，否则红（ELF 照样链过、macOS 才链接红）
+#   python3 tools/weak_link_decl.py refs <场合> <nm> <产物…>   Linux 产物里缺定义的弱引用都要在源码里推得出（安卓 / 回放场合）或在该场合登记（苹果场合），否则红
+# 12-22 合一：安卓 / 回放这些两边都跑的场合（replay、androiddraw 等）不再登记，放行集由源码里的弱声明直接推出（source_weak()）：
+#   加一个弱引用只写声明这一处。原先每个弱引用还要再写一行登记、测试脚本还要记得取放行参数，一处漏了 Linux 照样绿、
+#   换到 macOS 门禁机才链接红（58f85ae3e9 nvn_warm.c、12-21 两个未登记弱引用）。推出集比实际引用的多也无妨：多放行的符号
+#   若有强引用而缺定义，同一测试的 Linux 链接照样红。苹果场合（APPLE_PLACES）只在 macOS 上链、没有 Linux 兜底，仍按登记。
 # 系统库登记（11-19）：直连层单测要链的系统框架 / 库原先写死在 graphics/nvn/Makefile 与 runtime/build.mk 的 NVN_TEST_WEAK 一行，谁加减一个库都改这一行
 #   （快照压缩的 -lcompression 撤回 / 合回三次、每次都和别的支撞同一行）。改成在用到它的源文件里登记，那一行只调本工具、不再有人改。
 # 11-01 合入线：原先 5 个单测 mk、gfxmode 单测替身、Mac 图形 Python 测试各抄一份放行清单，加一个弱符号要改 7 处、漏一处门禁就红（织梦岛 s2a_vi_entry 连退两次）。
@@ -22,6 +26,82 @@ REG = re.compile(r"弱链接\[([^\]]*)\]：([A-Za-z0-9_]+)")
 SYSLIB = re.compile(r"系统库\[([^\]]*)\]：(-l[A-Za-z0-9_+.-]+|-framework [A-Za-z0-9_]+)")
 SYSLIB_EXTRA_GLOBS = ("graphics/nvn/gfx/*/*.inc",)   # 系统库登记另扫直连层的 .inc（被 .m / .c 收进来编的那几份，如贴图快照压缩 nvn_frame_rec.inc）；弱链接登记范围不变
 WEAK = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*__attribute__\(\(weak_import\)\)")
+
+
+# 推放行集扫的源码：安卓 / 回放场合的测试会链进来的生产代码（含头文件里的内联弱声明）
+SOURCE_WEAK_GLOBS = ("android/native/**/*.c", "android/native/**/*.h", "android/native/**/*.inc",
+                     "graphics/nvn/replay/*.c", "graphics/nvn/replay/*.h", "graphics/nvn/replay/*.inc",
+                     "graphics/nvn/gfx/**/*.c", "graphics/nvn/gfx/**/*.h", "graphics/nvn/gfx/**/*.inc",
+                     "runtime/src/*.c", "runtime/src/*.h")
+WEAK_WORD = re.compile(r"\b(?:__)?weak(?:_import)?(?:__)?\b")
+ATTR = re.compile(r"__attribute__\s*\(\((.*?)\)\)", re.S)
+PRAGMA_WEAK = re.compile(r"^[ \t]*#[ \t]*pragma[ \t]+weak[ \t]+([A-Za-z_]\w*)[ \t]*$", re.M)
+WEAK_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+__attribute__\s*\(\(\s*(?:__)?weak(?:_import)?(?:__)?\s*\)\)[ \t]*$", re.M)
+
+
+def _strip(text):
+    """去注释与字符串字面量（保留换行，预处理行仍按行认）"""
+    text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    text = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', text)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def _split_top(s):
+    parts, depth, cur = [], 0, []
+    for ch in s:
+        depth += ch in "([" and 1 or ch in ")]" and -1 or 0
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    return parts + ["".join(cur)]
+
+
+def weak_decls(text):
+    """一份 C 源码里以弱声明（只声明、不定义）引用的符号：__attribute__((weak / weak_import)) 的声明（函数体里的内联 extern 也算、
+    逗号连写的逐个算）、#pragma weak 名、#define X __attribute__((weak)) 宏修饰的声明。带函数体的弱定义、带初值的不算"""
+    if "weak" not in text:
+        return set()
+    t = _strip(text)
+    out = set(PRAGMA_WEAK.findall(t))
+    macros = set(WEAK_MACRO.findall(t))
+    t = re.sub(r"^[ \t]*#.*$", "", t, flags=re.M)
+    hit = re.compile(WEAK_WORD.pattern + ("|\\b(?:" + "|".join(sorted(macros)) + ")\\b" if macros else ""))
+    seen = set()
+    for m in hit.finditer(t):
+        a = max(t.rfind(";", 0, m.start()), t.rfind("{", 0, m.start()), t.rfind("}", 0, m.start())) + 1
+        if a in seen:
+            continue
+        seen.add(a)
+        e = re.compile(r"[;{]").search(t, m.end())
+        if not e or e.group(0) != ";":
+            continue   # 弱定义（带函数体）
+        stmt = t[a:e.start()]
+        if not (any(WEAK_WORD.search(x.group(1)) for x in ATTR.finditer(stmt)) or any(re.search(r"\b%s\b" % x, stmt) for x in macros)):
+            continue   # 只是叫 weak 的标识符
+        bare = ATTR.sub(" ", stmt)
+        for x in macros:
+            bare = re.sub(r"\b%s\b" % x, " ", bare)
+        for part in _split_top(bare):
+            if "=" in part:
+                continue
+            f = re.search(r"\b([A-Za-z_]\w*)\s*\(", part)
+            if f and f.group(1) not in ("__typeof__", "__typeof", "typeof", "sizeof"):
+                out.add(f.group(1))
+                continue
+            v = re.findall(r"\b([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$", part.strip())
+            if v:
+                out.add(v[-1])
+    return out - {"main"}   # ld64 不许 -U 入口
+
+
+def source_weak(root=ROOT):
+    """安卓 / 回放场合的放行集：SOURCE_WEAK_GLOBS 里全部弱声明"""
+    out = set()
+    for p in sorted({q for g in SOURCE_WEAK_GLOBS for q in Path(root).glob(g)}):
+        out |= weak_decls(p.read_text(errors="replace"))
+    return out
 
 
 def decl_files(root=ROOT, place=None):
@@ -54,7 +134,19 @@ def u_flags(symbols):
 
 
 def flags(place, root=ROOT):
-    return u_flags(registered(place, root)) + syslibs(place, root)
+    return u_flags(registered(place, root) if place in APPLE_PLACES else source_weak(root)) + syslibs(place, root)
+
+
+def stale(root=ROOT):
+    """苹果场合以外的登记：放行集已由源码推出，这种登记不生效，留着只会让人以为还要登记"""
+    bad = []
+    for p in decl_files(root, place="android"):
+        for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
+            for m in REG.finditer(line):
+                extra = [s.strip() for s in m.group(1).split(",") if s.strip() not in APPLE_PLACES]
+                if extra:
+                    bad.append((p.relative_to(root), n, m.group(2), ",".join(extra)))
+    return bad
 
 
 def missing(root=ROOT):
@@ -104,30 +196,33 @@ def weak_refs(nm, binary):
 
 def main(argv):
     if argv[1:2] == ["check"]:
-        bad, hand = missing(), handwritten()
+        bad, hand, old = missing(), handwritten(), stale()
         for path, n, flag in hand:
             print(f"【红】{path}:{n} 手写了链接放行参数（{flag}）：make 改读 $(call S2A_WEAK_U,<场合>) / $(NVN_TEST_WEAK)，脚本改读 python3 tools/weak_link_decl.py flags <场合>，"
                   "符号在引用它的源文件里登记「// 弱链接[<场合>]：<符号>」一处")
         for path, n, sym in bad:
             print(f"【红】弱符号 {sym}（{path}:{n} 声明 weak_import）没有登记：在引用它的源文件里加一行「// 弱链接[host]：{sym}（谁提供）」，"
                   "Mac 宿主、原生单测与探针、Mac 图形测试的放行参数都从这行生成，不要再手改链接行")
+        for path, n, sym, places in old:
+            print(f"【红】{path}:{n} 登记了「弱链接[{places}]：{sym}」：这些场合的放行集由源码弱声明直接推出、不用登记，删掉这一行（苹果场合 {'/'.join(APPLE_PLACES)} 才登记）")
         print(f"弱链接登记：runtime/src 的 weak_import 已登记 {'全部' if not bad else '缺 ' + str(len(bad)) + ' 个'}（已登记 host 场合 {len(registered('host'))} 个）")
-        print(f"弱链接登记：全仓手写链接放行参数 {len(hand)} 处")
-        return 1 if bad or hand else 0
+        print(f"弱链接登记：全仓手写链接放行参数 {len(hand)} 处，非苹果场合的多余登记 {len(old)} 处")
+        return 1 if bad or hand or old else 0
     if argv[1:2] == ["flags"] and len(argv) == 3:
         print(" ".join(flags(argv[2])))
         return 0
     if argv[1:2] == ["refs"] and len(argv) > 4:
         place, nm, bins = argv[2], argv[3], argv[4:]
-        known, seen, bad = registered(place), set(), 0
+        known, seen, bad = registered(place) if place in APPLE_PLACES else source_weak(), set(), 0
         for b in bins:
             refs = weak_refs(nm, b)
             seen |= refs
             for sym in sorted(refs - known):
                 bad += 1
-                print(f"【红】{Path(b).name} 弱引用 {sym} 没有登记：Linux 链得过、macOS 链接会红；"
-                      f"在引用它的源文件里加一行「// 弱链接[{place}]：{sym}」")
-        print(f"弱引用核对：扫 {len(bins)} 个产物，弱引用 {len(seen)} 个，没登记 {bad} 处")
+                how = (f"在引用它的源文件里加一行「// 弱链接[{place}]：{sym}」" if place in APPLE_PLACES else
+                       f"源码里推不出这个弱引用（声明写法 weak_decls 没认出，或声明不在 SOURCE_WEAK_GLOBS 里）：补 tools/weak_link_decl.py 的推导，不要加登记")
+                print(f"【红】{Path(b).name} 弱引用 {sym} 不在 {place} 放行集：Linux 链得过、macOS 链接会红；{how}")
+        print(f"弱引用核对：扫 {len(bins)} 个产物，弱引用 {len(seen)} 个，不在放行集 {bad} 处")
         return 1 if bad else 0
     print(__doc__ or "用法：weak_link_decl.py check | flags <场合> | refs <场合> <nm> <产物…>", file=sys.stderr)
     return 2

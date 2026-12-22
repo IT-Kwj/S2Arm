@@ -395,7 +395,6 @@ int nvn_be_pool_addressed(const void *mem, uint64_t size) {
 }
 
 // ---------- 贴图：初始化只登记序号，建图在首次使用（nvn_mtl.m:2597 / :4113）----------
-// 弱链接[replay]：rp_tex_pre_reg
 void rp_tex_pre_reg(const tex_t *t) __attribute__((weak));
 static nvn_hmap g_tex_live; static int g_tex_live_inited;
 static _Atomic uint64_t g_tex_init_n, g_tex_rel_n;
@@ -450,8 +449,6 @@ static int tex_content_in_guest_memory(const tex_t *t) {
     if (nvn_be_tex_gpu_owned(t->serial)) return 0;
     return t->has_layout || rp_tex_cpu_written(t->serial) || (nvn_ft_written && nvn_ft_written(t));
 }
-// 弱链接[replay]：nvn_hle_submit_lock
-// 弱链接[replay]：nvn_hle_submit_unlock
 #include "rp_read_texels.inc"   // ② 内容归 GPU 的读回（rt_gpu）
 // 线性存储（LINEAR / LINEAR_RENDER_TARGET）的读回现在也接游戏线程与诊断读回：单级 2D 线性按行拷（move_linear），
 //   GPU 写过的走 rt_gpu 拷出。开关保留为兼容接口，不再改变准入。
@@ -607,28 +604,8 @@ int nvn_be_fps_target(void) { return dm_fps_setting && dm_fps_setting() == 30 ? 
 // 帧录（nvn_frec_on / nvn_frec_submit / nvn_frec_present）：本文件末尾的 rp_frec.inc
 
 // 帧录对前端 / 运行时的引用都是弱的（只编回放核一部分的宿主单测不链它们，录时缺了报红、不录那一份）：
-// 弱链接[replay]：s2a_window_get
-// 弱链接[replay]：s2a_hle_cmdshadow_list
-// 弱链接[replay]：nvn_gva_snapshot
-// 弱链接[replay]：s2a_source_pin_key   // rp_frec.inc 载回源快照逐条 pin（#331）；宿主单测不链接 hle 时为空
-// 弱链接[replay]：hle_snap_save
-// 弱链接[replay]：s2a_hle_pk_save
-// 弱链接[replay]：hle_snap_restore
-// 弱链接[replay]：s2a_hle_pk_load
-// 弱链接[replay]：nvn_gva_restore
-// 弱链接[replay]：s2a_source_keep
-// 弱链接[replay]：nvn_dirty_add_range
-// 弱链接[replay]：rp_res_frec_save
-// 弱链接[replay]：s2a_source_export
-// 弱链接[replay]：s2a_source_pin_key（帧回放载回源快照逐条 pin，rp_frec.inc）
-// 弱链接[replay]：s2a_direct_provider_compile_context
-// 弱链接[replay]：s2a_cmd_arena_has
-// 弱链接[replay]：s2a_vp_arena_has
-// 弱链接[replay]：s2a_hle_vpool_save
-// 弱链接[replay]：s2a_hle_vpool_load
-// 弱链接[replay]：s2a_hle_vpool_alias_replay
-// 弱链接[replay]：nvn_gpu_ts_total_ns
-// 弱链接[replay]：s2a_maps_overlap
+// 弱引用 s2a_source_pin_key   // rp_frec.inc 载回源快照逐条 pin（#331）；宿主单测不链接 hle 时为空
+// 弱引用 s2a_source_pin_key（帧回放载回源快照逐条 pin，rp_frec.inc）
 #include "rp_frec.inc"   // 帧录：要读本文件的池表与全局开关
 
 // 窗口表与池表各有一把锁。先拍窗口，再在池锁内取交集；中间有重建则拒绝混用新旧窗口。

@@ -24,14 +24,7 @@ extern void s2a_compile_diag_finish(struct s2a_compile_diag_attempt *, int) __at
 extern void s2a_compile_diag_abandon(struct s2a_compile_diag_attempt *, int) __attribute__((weak));
 extern void s2a_compile_diag_returned(struct s2a_compile_diag_attempt *) __attribute__((weak));
 extern void s2a_compile_diag_release(struct s2a_compile_diag_attempt *) __attribute__((weak));
-// 弱链接[androiddraw]：s2a_compile_diag_take（W2 宿主单测 w2_compute_integration_test 不链 compile_request.c；macOS ld64 不接受未定义弱引用，按 tools/weak_link_decl.py 登记放行）
-// 弱链接[androiddraw]：s2a_compile_diag_retain
-// 弱链接[androiddraw]：s2a_compile_diag_enter
-// 弱链接[androiddraw]：s2a_compile_diag_leave
-// 弱链接[androiddraw]：s2a_compile_diag_finish
-// 弱链接[androiddraw]：s2a_compile_diag_abandon
-// 弱链接[androiddraw]：s2a_compile_diag_returned
-// 弱链接[androiddraw]：s2a_compile_diag_release
+// 弱引用 s2a_compile_diag_take（W2 宿主单测 w2_compute_integration_test 不链 compile_request.c）
 static int diag_hooks(void) {
     return s2a_compile_diag_take && s2a_compile_diag_retain && s2a_compile_diag_enter &&
         s2a_compile_diag_leave && s2a_compile_diag_finish && s2a_compile_diag_abandon &&

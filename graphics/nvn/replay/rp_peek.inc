@@ -15,11 +15,9 @@
 // 计算（12-17）：推到的派发按完整计算输入身份交后台取程序、取到就在后台建计算管线（pk_dispatch / pk_cs_done）；计算管线首遇也像图形接手一样触发推演（rp_dispatch）。
 //   12-17 真机：一次 98.6 秒的提交里计算管线全在提交线程建，累计 46.7 秒。
 // 线程：[提交]（回放线程）。读数行「首遇推演」每 5 秒（有活动时）一行。
-// 弱链接[replay]：rp_exec_cursor
-// 弱链接[replay]：nvn_cmd_call_resolve
 int rp_exec_cursor(const uint8_t **at, const uint8_t *const **conts, const uint64_t **rest, int *nrest) __attribute__((weak));
 int nvn_cmd_call_resolve(uint64_t h, uint64_t *to) __attribute__((weak));   // hle_nvn.c：同回放的 OP_CALL 目标解析
-// 弱链接[replay]：nvn_gpu_cpipe_prepare_dirty（backend_vulkan_dirty_dispatch.inc 提供，随 backend_vulkan.c。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链后端的单测：replay-gs-topology 独立夹具、runtime/tests/mk/nvn_replay.mk 等）
+// 弱引用 nvn_gpu_cpipe_prepare_dirty（backend_vulkan_dirty_dispatch.inc 提供，随 backend_vulkan.c。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链后端的单测：replay-gs-topology 独立夹具、runtime/tests/mk/nvn_replay.mk 等）
 void nvn_gpu_cpipe_prepare_dirty(nvn_gpu_pipe p) __attribute__((weak));   // backend_vulkan_dirty_dispatch.inc：后台备脏页记录变体
 
 enum { PK_KICK_MAX = 64, PK_SCAN_MAX = 200000, PK_QUEUED_MAX = 512, PK_DEPTH = 64, PK_USE_SET = 4096, PK_COV = 64 };

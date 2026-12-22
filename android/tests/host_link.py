@@ -12,7 +12,7 @@
   以链接器报错为准，-dead_strip / --gc-sections 剥掉的死代码引用不多拉文件；测试自己给了替身（强定义）的符号
   不会被补，替身照旧生效。找不到 / 多处定义则不猜，链接红并逐个点名。
 - 只有弱引用（`__attribute__((weak))`）的符号：生产语义是「缺定义即空指针」（ELF），不补链；macOS ld64 不接受
-  未定义弱引用，按目标文件实算的弱引用集生成 -U 放行（tools/weak_link_decl.u_flags），不再手工登记。
+  未定义弱引用，按目标文件实算的弱引用集生成 -U 放行（tools/weak_link_decl.u_flags）。
 Linux 与 macOS 走同一套推导，补链结果一致；只有 -U 放行是 macOS 专有。
 """
 import os

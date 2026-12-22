@@ -26,20 +26,15 @@
 #include <stdio.h>
 #include <string.h>
 
-// 弱链接登记（tools/weak_link_decl.py，场合 replay = 回放核心宿主单测）：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用
-// 弱链接[replay]：s2a_fu_rt_mark_fresh
-// 弱链接[replay]：nvn_gpu_pass_area_saved
+// 弱引用：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用（macOS 宿主单测的放行参数由 tools/weak_link_decl.py 按这些声明推出）
 #pragma weak nvn_gpu_pass_area_saved
 
 // 首用跳过开关（安卓 demand 层，弱引用）：iOS / 鸿蒙 / 宿主单测没有实现 → 不标记，行为同现状。
 int nvn_vk_pipe_demand_on(void) __attribute__((weak));
 #pragma weak s2a_fu_rt_mark_fresh   // 只编回放核的宿主门禁可能没链接 nvn_first_use.c；缺实现时 enabled 为假、不会调用
-// 弱链接[replay]：nvk_fu_reflect_on
 int nvk_fu_reflect_on(void) __attribute__((weak));
 static int rp_pass_fu_enabled(void) { return nvn_vk_pipe_demand_on && nvn_vk_pipe_demand_on(); }
 // 内部分辨率（rp_rscale.h）：这些入口在 rp_res.c / rp_pass.c 里；只编回放核一部分的宿主单测不链它们（地址为空），开关关着时也走不到调用
-// 弱链接[replay]：rp_rs_pass_pre
-// 弱链接[replay]：rp_rs_pass_post
 #pragma weak rp_rs_pass_pre
 #pragma weak rp_rs_pass_post
 
@@ -136,7 +131,6 @@ static uint8_t select_colors_rt(const p_set_rt *rt, uint8_t wanted) {
         if ((wanted >> i & 1) && rt->color[i] && !dup_slot_rt(rt, i, selected)) selected |= (uint8_t)(1u << i);
     return selected;
 }
-// 弱链接[replay]：rp_tex_ensure_view_format
 #pragma weak rp_tex_ensure_view_format
 static uint8_t select_colors_now(uint8_t wanted) { return select_colors_rt(&P.rt, wanted); }
 // 上面这个结果只由（目标快照 P.rt，wanted）决定，而每笔绘制要算三四次（准备、超集挂法、开通道入口），换目标一帧才一百多次：
@@ -216,7 +210,6 @@ static uint8_t mask_slots(uint32_t color_write_mask) {
 //   换回同一组目标（rt_same，nvk_rt_cont 开着时回放续接、不收通道）接着看。
 //   量过（12-15，一款大型 3D 游戏 720p）：「写掩码变了」收通道的 100% 是「要写的槽开通道时没挂」，前瞻原先停在子列表与同目标重设上。
 enum { PLAN_SCAN = 4096, PLAN_DEPTH = 16 };
-// 弱链接[replay]：nvn_cmd_call_resolve
 int nvn_cmd_call_resolve(uint64_t h, uint64_t *to) __attribute__((weak));   // hle_nvn.c：同回放的 OP_CALL 目标解析
 // 本笔（rec 那一条）按它确切的写掩码算（w0：状态写掩码与程序输出掩码相与之后的槽），从下一条起往后只看状态写掩码
 #ifdef S2A_TEST_SEL_MEMO
@@ -733,12 +726,9 @@ void rp_tex_fold_count(enum rp_tex_fold_result result) {
     __atomic_fetch_add(&g_tex_fold_stats.counts[result], 1, __ATOMIC_RELAXED);
 }
 
-// 弱链接[replay]：nvn_gpu_cmd_keep_clear_view
 #pragma weak nvn_gpu_cmd_keep_clear_view
-// 弱链接[replay]：nvn_gpu_clear_kept_view
 #pragma weak nvn_gpu_clear_kept_view
 
-// 弱链接[replay]：nvn_gpu_clear_kept_batch
 #pragma weak nvn_gpu_clear_kept_batch
 
 static void tex_clear_count(const parked_tex_clear *p, enum rp_tex_fold_result reason) {
@@ -1215,7 +1205,6 @@ static int pass_area_contains(int32_t x, int32_t y, uint32_t w, uint32_t h) {
 }
 // 局部遍只续接已知落在区域内的命令。扩大或失去范围证明时整面 LOAD 重开，
 // 既保留已经画出的内容，也限制同一遍因连续扩大剪裁而反复重开。
-// 弱链接[replay]：nvn_gpu_note_texture_barrier
 void nvn_gpu_note_texture_barrier(nvn_gpu_cmd c) __attribute__((weak));
 // 这一笔的片元要读「本笔之前」的颜色附件（高级混合的目标快照 NVN_RB_FBC）：每笔都要重拍，不等游戏屏障（同一通道里连着几笔高级混合，后一笔要看到前一笔的结果）
 void rp_pass_force_feedback(void) { P.tex_bar_pend = 1; }
@@ -1435,10 +1424,6 @@ static int tex_clear_slot(const parked_tex_clear *p, const nvn_gpu_pass_desc *d,
 // 这组目标里另有按 LOAD 挂上、又裁不掉的附件（trim_park_clear 不成：尺寸不一、别名、影子、视图换格式……）时，那几个附件整片载入再原样存回，
 // 是纯浪费。这时改为只把要清的附件在通道外清（后端 nvn_gpu_clear_att_image：同一级同一层、同一个值，同步同通道外传输），通道不开。
 // 只在「要清的每个附件后端都接得住」时才改，任何一个接不住就照旧开通道（一个都不先清）；影子附件、分层、缩比例、诊断开关开着的不改。
-// 弱链接[replay]：nvn_gpu_clear_att_image
-// 弱链接[replay]：nvn_gpu_clear_att_image_ok
-// 弱链接[replay]：nvn_gpu_clear_att_begin
-// 弱链接[replay]：nvn_gpu_clear_att_end
 int nvn_gpu_clear_att_image(nvn_gpu_cmd c, nvn_gpu_view v, uint32_t aspects, const void *color16, float depth, uint32_t stencil) __attribute__((weak));
 int nvn_gpu_clear_att_image_ok(nvn_gpu_view v, uint32_t aspects) __attribute__((weak));
 void nvn_gpu_clear_att_begin(nvn_gpu_cmd c) __attribute__((weak));   // 同组多个外清只包一次 full_barrier（安卓后端；没有就逐笔）
@@ -1796,8 +1781,6 @@ void rp_pass_flush_copy(nvn_gpu_cmd c) { pass_flush(c, 0); }
 //   · reads：后端贴图 / 整池快照，比法同绘制前的 rp_pass_land_reads（rp_tex_is_read）。
 //   ntex < 0 = 调用方列不全身份 → 全部落地（同 rp_pass_flush）。三样都空 = 操作不碰任何贴图存储（屏障一类），只收通道。
 // 已折进通道的贴图清除表（rp_tex_clear_active）照旧在这里整表落地，不改。
-// 弱链接[replay]：nvn_sparse_pool
-// 弱链接[replay]：nvn_sparse_runs
 int nvn_sparse_pool(const void *pool) __attribute__((weak));
 int nvn_sparse_runs(const void *pool, uint64_t a, uint64_t n, uint64_t (*out)[2], int max) __attribute__((weak));
 #define PARK_RUNS_MAX 64

@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -121,15 +122,20 @@ class WeakServiceReferenceTest(unittest.TestCase):
             return audit_module.weak_service_references([{"path": str(source)}])
 
     def test_real_consumers_are_found(self):
+        # 期望集不手抄（#3180：手写的出口清单漏了合法新弱引用，入车被退）：用 tools/weak_link_decl.py 的弱声明推导
+        #   （与被测扫描器各写一份、互不调用）逐文件推出，取托管服务出口命名（S2A_ 驼峰）的。thread.c 的弱声明是原生 s2a_capacity_*，不算
         root = HERE.parents[1]
+        sys.path.insert(0, str(root / "tools"))
+        import weak_link_decl
         sources = [{"path": str(root / rel)} for rel in
                    ("runtime/src/direct_prompt.c", "graphics/nvn/gfx/nvn/hle_nvn.c", "runtime/src/thread.c")]
-        # thread.c 的弱声明是原生 s2a_capacity_*，不是托管服务出口
-        self.assertEqual(audit_module.weak_service_references(sources),
-                         {"S2A_SaveAtomicState": [sources[0]["path"]],
-                          "S2A_PadWaitState": [sources[0]["path"]],    # #3180 等手柄接回提示（direct_prompt.c 轮询 / 取消）
-                          "S2A_PadWaitCancel": [sources[0]["path"]],
-                          "S2A_NvMapFromGuest": [sources[1]["path"]]})
+        expected = {}
+        for source in sources:
+            for name in sorted(weak_link_decl.weak_decls(Path(source["path"]).read_text(encoding="utf-8", errors="replace"))):
+                if re.fullmatch(r"S2A_[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*", name):
+                    expected.setdefault(name, []).append(source["path"])
+        self.assertGreaterEqual(len(expected), 4)   # 推导本身失效（读出空集）不能让本例空着绿：现有 4 个
+        self.assertEqual(audit_module.weak_service_references(sources), expected)
 
     def test_only_weak_declarations_of_service_exports_count(self):
         found = self.scan(

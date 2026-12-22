@@ -185,15 +185,6 @@ static void pd_frag_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i
 #include "nvn_vk_memacct.h"
 #include "backend_vulkan_memacct.inc"   // 设备显存账（诊断，常开）：从这里往下 vkFreeMemory 过账
 // 宿主后端夹具可能不链回放布局；缺来源时能力关闭并明确报原因。
-// 弱链接[androiddraw]：nvn_deswizzle_geom
-// 弱链接[androiddraw]：nvn_deswizzle
-// 弱链接[androiddraw]：nvn_bl_offset
-// 弱链接[androiddraw]：nvn_tex_layout
-// 弱链接[androiddraw]：nvn_tex_level_offset
-// 弱链接[androiddraw]：nvn_tex_level_gobs
-// 弱链接[androiddraw]：nvn_gob_switch2
-// 弱链接[androiddraw]：s2a_fatal_note
-// 弱链接[androiddraw]：s2a_fatal_note_blob
 extern void nvn_tex_layout(const nvn_texdesc *, nvn_texlayout *) __attribute__((weak));
 extern int nvn_deswizzle_geom(const nvn_texdesc *, unsigned, unsigned, uint32_t *, uint32_t *, uint32_t *, uint64_t *, unsigned *, unsigned *, uint32_t *) __attribute__((weak));
 extern int nvn_deswizzle(const nvn_texdesc *, unsigned, unsigned, const void *, void *, size_t) __attribute__((weak));
@@ -1812,7 +1803,6 @@ void nvn_gpu_seg_cost_take(uint64_t out[SEGC_DIAG_FIRST]);
 void nvn_gpu_seg_cost_take(uint64_t out[SEGC_DIAG_FIRST]) {
     for (int i = 0; i < SEGC_DIAG_FIRST; i++) out[i] = __atomic_exchange_n(&g_segc[i], 0, __ATOMIC_RELAXED);
 }
-// 弱链接[androiddraw]：nvn_vk_diag_longframe_take
 #include "backend_vulkan_diag.inc"
 static uint64_t now_ns(void);
 static void seg_kept_cmds_note_locked(void);
@@ -10864,7 +10854,7 @@ int nvn_gpu_pipe_lookup(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out) {
 // 非阻塞驱动缓存探测（VK_EXT_pipeline_creation_cache_control）：内存管线表未命中时，以
 // VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT 探测盘上/驱动 VkPipelineCache。
 // 命中 → 零编译装入缓存并返回 1（前台零跳笔/零唤醒后台）；未命中 → 驱动在编译前立即回 VK_PIPELINE_COMPILE_REQUIRED，返回 0 交后台。
-// 弱链接[androiddraw]：nvk_pipe_warm_miss_key（独立后端夹具可不链预热清单）
+// 弱引用 nvk_pipe_warm_miss_key（独立后端夹具可不链预热清单）
 int nvk_pipe_warm_miss_key(const nvn_gpu_pipe_desc *, const uint8_t[32], uint64_t *) __attribute__((weak));
 int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, const uint8_t identity[32], nvn_gpu_pipe *out) {
     if (out) *out = NULL;
@@ -16454,7 +16444,7 @@ int nvn_gpu_clear_att_image(nvn_gpu_cmd ch, nvn_gpu_view vh, uint32_t aspects, c
     return 1;
 }
 
-// 整图清零（弱链接[replay]：nvn_gpu_tex_zero）：单条 vkCmdClearColorImage 清所有 mip 与层（含 3D 全部深度片），
+// 整图清零：单条 vkCmdClearColorImage 清所有 mip 与层（含 3D 全部深度片），
 // 消除多 mip/多层/3D/非附件首用贴图的 CPU calloc + 逐级逐层暂存上传；展开格式（如 RGB8→RGBA8 补 A=1）与压缩/深度/MSAA/通道内退回 CPU 路径。
 int nvn_gpu_tex_zero(nvn_gpu_cmd ch, nvn_gpu_tex th) {
     struct nvn_gpu_cmd_s *c = ch;

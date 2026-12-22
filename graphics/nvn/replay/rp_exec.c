@@ -187,12 +187,6 @@ static void fr_perf_project(int i, uint64_t v) {
 }
 // 逐帧帧日志的 fence 字段（nvn_vk_frame_log.c，#1501 D①）：每次同步等待 / Finish 等待记一次，口径同 RP_PERF_WAIT_N + RP_PERF_WAIT_FIN_N
 //   （含「进等待时已完成」与放行的那几次）。弱引用：宿主单测 / 鸿蒙不链帧日志。开关关着时函数里只判一次缓存标志。
-// 弱链接[replay]：nvn_vk_frame_log_fence_wait
-// 弱链接[replay]：nvn_plat_safepoint_quiesce
-// 弱链接[replay]：nvn_plat_safepoint_epoch_ptr
-// 弱链接[replay]：s2a_trace_begin
-// 弱链接[replay]：s2a_trace_end
-// 弱链接[replay]：s2a_trace_count
 void nvn_vk_frame_log_fence_wait(uint64_t wait_ns) __attribute__((weak));
 // 等围栏的进程累计（常开，慢帧行用：上屏那边每帧取一次差）：回放侧所有等待点都过这里
 static _Atomic uint64_t g_wait_all_ns, g_wait_all_n;
@@ -302,9 +296,8 @@ static void idle_account(int was_idle, uint64_t t_call) {
     if (t_call > s) { pf_add(RP_PERF_IDLE_REPLAY_NS, t_call - s); s = t_call; }
     if (t > s) pf_add(RP_PERF_IDLE_SUBMIT_NS, t - s);
 }
-// 弱链接[replay]：rp_res_byte_upload_failed
 #pragma weak rp_res_byte_upload_failed
-// 弱链接[replay]：rp_res_tex_evict（贴图副本回收，rp_res.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链 rp_res.c 的单测：tests/nvn_frame_gap_test.sh、replay_exec_time_test 等）
+// 弱引用 rp_res_tex_evict（贴图副本回收，rp_res.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链 rp_res.c 的单测：tests/nvn_frame_gap_test.sh、replay_exec_time_test 等）
 #pragma weak rp_res_tex_evict
 static void pre_done(void *user, const nvn_gpu_done *d) {
     seg_done_note(d);
@@ -322,7 +315,6 @@ static void pre_done(void *user, const nvn_gpu_done *d) {
 //   （rp_pre_flush 同路：前置段本来就排在本段之前执行，早交只是早开工、已录命令的先后不变），再开新的前置段接着录。
 //   只在「来要前置段」这一刻切：调用方拿到段后录完这一份资源才会再来要，不会切掉别人手里正在录的段。
 //   一次提交的中间值有限（SUB_STEP），用完就不切（退回原样攒到段末，正确性不变）。0 = 关
-// 弱链接[replay]：nvn_gpu_cmd_staging_bytes
 uint64_t nvn_gpu_cmd_staging_bytes(nvn_gpu_cmd c) __attribute__((weak));
 uint64_t rp_pre_stg_cap = 64ull << 20;
 static _Atomic uint64_t g_pre_cap_cuts;
@@ -412,24 +404,12 @@ static void ts_free(struct sub *s) { struct ts_segment *t = s->ts_head;
     while (t) { struct ts_segment *next = t->next; free(t); t = next; }
 }
 
-// 弱链接[replay]：nvn_gpu_readback_enabled
 int nvn_gpu_readback_enabled(void) __attribute__((weak));
-// 弱链接[replay]：nvn_gpu_readback_cmd_enabled
 int nvn_gpu_readback_cmd_enabled(nvn_gpu_cmd c) __attribute__((weak));
-// 弱链接[replay]：nvn_gpu_readback_record
 uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, uint32_t count) __attribute__((weak));
-// 弱链接[replay]：nvn_vk_diag_hooks
-// 弱链接[replay]：rp_buf_gpu_write_snapshot_diag
 void rp_buf_gpu_write_snapshot_diag(const struct rp_gpu_write_ref *, uint32_t, nvn_gpu_readback_span *, uint8_t *) __attribute__((weak));
-// 弱链接[replay]：rp_buf_gpu_write_note_source
 uint64_t rp_buf_gpu_write_note_source(uint64_t, uint64_t, uint64_t, uint64_t *, int *, unsigned) __attribute__((weak));
-// 弱链接[replay]：nvn_gpu_readback_dirty_take
-// 弱链接[replay]：nvn_gpu_readback_dirty_put
-// 弱链接[replay]：rp_buf_gpu_write_land_masked
-// 弱链接[replay]：rp_buf_gpu_write_note_ssbo
-// 弱链接[replay]：nvn_gpu_cmd_dispatch_count
 uint64_t nvn_gpu_cmd_dispatch_count(nvn_gpu_cmd c) __attribute__((weak));
-// 弱链接[replay]：nvn_gpu_cmd_pass_cut_why
 #pragma weak nvn_gpu_readback_dirty_take
 #pragma weak nvn_gpu_readback_dirty_put
 #pragma weak rp_buf_gpu_write_land_masked
@@ -988,7 +968,6 @@ static void fsync_defer(sync_t *s, uint32_t gen) {
     }
     g_fsync[g_nfsync].s = s; g_fsync[g_nfsync++].gen = gen;
 }
-// 弱链接[replay]：rp_tex_pre_tick
 void rp_tex_pre_tick(void) __attribute__((weak));
 static uint64_t sub_commit_body(int *committed_ok);
 uint64_t nvn_be_sub_commit(void) {
@@ -999,7 +978,6 @@ uint64_t nvn_be_sub_commit(void) {
     rp_buf_hold_end();   // 回放窗口关（各条返回路径都经过这里）：窗口里别的线程销毁池延后的镜像缓冲此刻才放，命令已 cmd_ref 的由后端保活
     return f;
 }
-// 弱链接[replay]：rp_pass_flush_submit
 void rp_pass_flush_submit(nvn_gpu_cmd c) __attribute__((weak));
 static uint64_t sub_commit_body(int *committed_ok) {
     struct rp_rec *const R = rp_rec_cur;
@@ -1227,10 +1205,10 @@ static void wait_log(uint64_t fence, uint64_t ns, int effect) {
 //   空过 nvk_lwb_readwait_idle 帧（缺省 60）没回写就从头数。
 // 缺省分端口径与 nvk_sync_lag 同处一处：见 nvk_sync_lag.h 的 NVK_LWB_READWAIT_DEFAULT（安卓 128 / 其他平台 0）。
 // nvn_dirty 的入口按弱符号声明：只链回放核心的宿主用例里没有 nvn_dirty.c，开关缺省关时不会调用。
-// 弱链接[replay]：nvn_dirty_rw_enable（nvn_dirty.c，宿主用例不链）
-// 弱链接[replay]：nvn_dirty_rw_arm（同上）
-// 弱链接[replay]：nvn_dirty_rw_land（同上）
-// 弱链接[replay]：nvn_dirty_rw_stats（同上）
+// 弱引用 nvn_dirty_rw_enable（nvn_dirty.c，宿主用例不链）
+// 弱引用 nvn_dirty_rw_arm（同上）
+// 弱引用 nvn_dirty_rw_land（同上）
+// 弱引用 nvn_dirty_rw_stats（同上）
 void nvn_dirty_rw_enable(int (*)(uint64_t)) __attribute__((weak)); int nvn_dirty_rw_arm(const void *, size_t, uint64_t) __attribute__((weak));
 void nvn_dirty_rw_land(uint64_t) __attribute__((weak)); void nvn_dirty_rw_stats(uint64_t *) __attribute__((weak));
 enum { LRW_N = 256, LRW_T = 128 };
@@ -1282,7 +1260,7 @@ static uint64_t wait_left(uint64_t start, uint64_t timeout_ns) {
     const uint64_t elapsed = wait_now() - start;
     return elapsed < timeout_ns ? timeout_ns - elapsed : 0;
 }
-// 弱链接[replay]：nvn_gpu_fence_failed（部分回放夹具未提供后端时间线）
+// 弱引用 nvn_gpu_fence_failed（部分回放夹具未提供后端时间线）
 #pragma weak nvn_gpu_fence_failed
 static int wait_failed(uint64_t fence) {
     const uint64_t bad = __atomic_load_n(&g_bad_readback_fence, __ATOMIC_ACQUIRE);
@@ -1487,7 +1465,6 @@ static void post_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
 #ifdef S2A_GPU_LAND_TEST
 int s2a_test_fail_gw_alloc;
 #endif
-// 弱链接[replay]：rp_rec_gw
 void rp_rec_gw(uint64_t addr, uint64_t bytes, uint64_t row, uint32_t rows, uint32_t images) __attribute__((weak));   // 逐帧记录（rp_draw.c）：只编回放核一部分的单测不链它
 static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_bytes, uint64_t row, uint64_t image,
                                uint32_t rows, uint32_t images, unsigned source, nvn_gpu_buf mirror, uint64_t mirror_off) {
@@ -2103,8 +2080,6 @@ static void ar_note(uint64_t t0, uint64_t t3) {
 int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
 #endif
 // 一次 NVN 队列提交（hle_nvn.c nvnQueueSubmitCommands）。跨队列停靠（等别的队列还没回放的信号）未接：见 OP_SIGNAL_EVENT+WAIT。
-// 弱链接[replay]：rp_frec_note_submit
-// 弱链接[replay]：rp_peek_submit
 void rp_peek_submit(const uint64_t *h, int n) __attribute__((weak));   // rp_draw.c（rp_peek.inc）；只编回放核一部分的单测不链 rp_draw.c
 void rp_frec_note_submit(void *q, const uint64_t *h, int n) __attribute__((weak));   // 帧录（rp_frec.inc）：录这一帧时记下队列对象与句柄，平时第一行判相位就返回
 #if defined(__OHOS__)

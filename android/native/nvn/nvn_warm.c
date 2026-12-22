@@ -57,7 +57,7 @@ static void warm_thread_name(const char *name) {
 // 后台预热线程放进 capacity_affinity 的中小核组：预热只是提前做关键路径上本来就要做的编译，不能占顶核
 //   （真机 #3270：温控降频后 submit_cpu 翻倍，预热线程还在大核上抢核）。弱链接：宿主单测 / 不链亲和表的构建跳过；
 //   之后建出来的 GPL 预热工作线程继承这里的掩码，名字也归 capacity_affinity 的 background 分类。
-// 弱链接[nvnwarm]：s2a_capacity_pin_little（capacity_affinity.cpp 提供；android/tools/nvn_warm_test.sh 宿主单测不链）
+// 弱引用 s2a_capacity_pin_little（capacity_affinity.cpp 提供；android/tools/nvn_warm_test.sh 宿主单测不链）
 static void warm_pin_little(void) {
     extern void s2a_capacity_pin_little(void) __attribute__((weak));
     if (s2a_capacity_pin_little) s2a_capacity_pin_little();

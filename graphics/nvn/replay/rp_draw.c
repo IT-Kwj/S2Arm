@@ -13,15 +13,7 @@
 #include "rp_rec.h"
 #include "rp_state.h"
 #include "rp_res.h"
-// 弱链接[replay]：rp_tex_ensure_storage
-// 弱链接[replay]：rp_tex_afbc_generation
-// 弱链接[replay]：nvn_gpu_xfb_set
-// 弱链接[replay]：rp_pool_ranges
-// 弱链接[replay]：rp_sub_fence
-// 弱链接[replay]：rp_fence_done
-// 弱链接[replay]：nvn_dirty_since
-// 弱链接[replay]：nvn_dirty_protect_armed
-// 弱链接[replay]：nvn_gpu_cmd_record_ok（backend_vulkan.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链后端的单测：replay-gs-topology 独立夹具、runtime/tests/mk/nvn_replay.mk 等）
+// 弱引用 nvn_gpu_cmd_record_ok（backend_vulkan.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链后端的单测：replay-gs-topology 独立夹具、runtime/tests/mk/nvn_replay.mk 等）
 #pragma weak nvn_dirty_protect_armed
 #pragma weak nvn_gpu_cmd_record_ok
 #pragma weak rp_pool_ranges
@@ -48,15 +40,6 @@ static uint64_t afbc_generation(void) {
 #include "rp_pipe_norm.h"   // 管线键归一（与预热派生变体共用）
 #include "rp_vac.h"   // 顶点存储拆分：vb_info / 工作组数 / 顺序索引的纯计算部分
 // 内部分辨率（rp_rscale.h）：这些入口在 rp_res.c / rp_pass.c 里；只编回放核一部分的宿主单测不链它们（地址为空），开关关着时也走不到调用
-// 弱链接[replay]：rp_rs_live
-// 弱链接[replay]：rp_rs_state_id
-// 弱链接[replay]：rp_rs_native
-// 弱链接[replay]：rp_rs_native_id
-// 弱链接[replay]：rp_rs_queued
-// 弱链接[replay]：rp_rs_flush
-// 弱链接[replay]：rp_pass_rscale
-// 弱链接[replay]：rp_rs_scale_id
-// 弱链接[replay]：rp_rs_exact_note
 #pragma weak rp_rs_live
 #pragma weak rp_rs_state_id
 #pragma weak rp_rs_native
@@ -67,7 +50,6 @@ static uint64_t afbc_generation(void) {
 #pragma weak rp_rs_scale_id
 #pragma weak rp_rs_exact_note
 // 「贴图类型不符」诊断的位置（rp_res.c）：只编回放核一部分、不链 rp_res.c 的宿主单测里地址为空，调用前判
-// 弱链接[replay]：rp_decl_where
 #pragma weak rp_decl_where
 #ifndef S2A_REPLAY_LINKED
 // 单独链接绘制模块时，资源接口可能由宿主替身提供，只有原来的逐次入口。
@@ -95,52 +77,9 @@ static uint64_t afbc_generation(void) {
 #include <string.h>
 #include <time.h>
 
-// 弱链接登记（tools/weak_link_decl.py，场合 replay = 回放核心宿主单测）：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用
-// 弱链接[replay]：nvk_fu_frame_ms
-// 弱链接[replay]：nvk_fu_item_ms
-// 弱链接[replay]：nvk_fu_unsafe_ms
-// 弱链接[replay]：nvk_pipe_warm_note_prog
-// 弱链接[replay]：nvk_shader_cs_lib_note
-// 弱链接[replay]：nvn_vk_depth_latez_needed
-// 弱链接[replay]：rp_shader_cs_tensor
-// 弱链接[replay]：rp_shader_reflect_compute
-// 弱链接[replay]：nvn_gpu_tensor_domain
-// 弱链接[replay]：nvn_gpu_easu
-// 弱链接[replay]：nvn_gpu_dlss_temporal
-// 弱链接[replay]：nvn_vk_pipe_demand_kick
-// 弱链接[replay]：nvn_vk_pipe_demand_claim
-// 弱链接[replay]：nvn_vk_pipe_demand_kick_urgent
-// 弱链接[replay]：nvn_vk_pipe_demand_kick_peek
-// 弱链接[replay]：nvn_vk_pipe_demand_urgent_ups
-// 弱链接[replay]：s2a_guest_read_prep
-// 弱链接[replay]：rp_shader_peek
-// 弱链接[replay]：rp_shader_peek_fetch
-// 弱链接[replay]：rp_shader_peek_fetch_busy
-// 弱链接[replay]：rp_shader_peek_fetch_stats
-// 弱链接[replay]：rp_shader_peek_compute
-// 弱链接[replay]：rp_shader_peek_compute_stats（两个都由 gfx_plat/nvk_shader.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链 nvk_shader.c 的单测：b2t-source、replay-land-bound 等回放独立夹具、tests/rp_draw_same_test.sh 等）
-// 弱链接[replay]：nvn_aq_peek
-// 弱链接[replay]：nvn_vk_pipe_demand_mark
-// 弱链接[replay]：nvn_vk_pipe_demand_marks
-// 弱链接[replay]：nvn_vk_pipe_demand_on
-// 弱链接[replay]：rp_shader_lib_reject
-// 弱链接[replay]：nvn_vk_pipe_demand_wait
-// 弱链接[replay]：s2a_fu_budget_left_ms
-// 弱链接[replay]：s2a_fu_budget_spend
-// 弱链接[replay]：s2a_fu_rt_fresh_now
-// 弱链接[replay]：s2a_fu_rt_mark_seen
-// 弱链接[replay]：s2a_fu_rt_seen_cache_stats
-// 弱链接[replay]：s2a_fu_rt_seen_steady
-// 弱链接[replay]：s2a_fu_wait_decide
+// 弱引用：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用（macOS 宿主单测的放行参数由 tools/weak_link_decl.py 按这些声明推出）
+// 弱引用 rp_shader_peek_compute_stats（两个都由 gfx_plat/nvk_shader.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链 nvk_shader.c 的单测：b2t-source、replay-land-bound 等回放独立夹具、tests/rp_draw_same_test.sh 等）
 
-// 弱链接[replay]：rp_cold_submit_scope
-// 弱链接[replay]：rp_pass_slot_planned
-// 弱链接[replay]：nvn_gpu_pipe_lookup
-// 弱链接[replay]：nvn_vk_pipe_demand_cold_kick
-// 弱链接[replay]：nvn_vk_cold_guard_auto
-// 弱链接[replay]：nvn_vk_cold_guard_draw
-// 弱链接[replay]：nvn_plat_host_block_begin
-// 弱链接[replay]：nvn_plat_host_block_end
 void nvn_plat_host_block_begin(void) __attribute__((weak));
 void nvn_plat_host_block_end(void) __attribute__((weak));
 int rp_cold_submit_scope(nvn_gpu_cmd, nvn_gpu_cmd *) __attribute__((weak));
@@ -151,12 +90,7 @@ int nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *, const uint8_t[32], c
 int nvn_vk_cold_guard_auto(nvn_gpu_cmd, nvn_gpu_cmd, nvn_gpu_pipe, nvn_gpu_pipe,
                            const nvn_gpu_draw_args *, const struct nvn_gpu_cold_domain *) __attribute__((weak));
 int nvn_vk_cold_guard_draw(nvn_gpu_cmd, const nvn_gpu_draw_args *) __attribute__((weak));
-// 弱链接[replay]：nvn_vk_vattr_scaled_ok_mask
 uint32_t nvn_vk_vattr_scaled_ok_mask(void) __attribute__((weak));
-// 弱链接[replay]：nvn_vattr_must_cpu_decode
-// 弱链接[replay]：nvn_vattr_cpu_decode
-// 弱链接[replay]：rp_buf_cpu_read_source
-// 弱链接[replay]：rp_buf_cpu_snapshot
 int nvn_vattr_must_cpu_decode(uint32_t fmt) __attribute__((weak));
 int nvn_vattr_cpu_decode(uint32_t fmt, const uint8_t *src, float out[4]) __attribute__((weak));
 int rp_buf_cpu_read_source(uint64_t addr, uint64_t len, const uint8_t **source) __attribute__((weak));
@@ -298,15 +232,10 @@ uint32_t nvk_fu_unsafe_ms(void) __attribute__((weak));
 #pragma weak s2a_fu_rt_mark_seen
 #pragma weak s2a_fu_rt_seen_cache_stats
 
-// 弱链接[replay]：rp_occl_want
 #pragma weak rp_occl_want
-// 弱链接[replay]：rp_occl_active
 #pragma weak rp_occl_active
-// 弱链接[replay]：nvk_fu_reflect_on
 int nvk_fu_reflect_on(void) __attribute__((weak));
-// 弱链接[replay]：rp_occl_live
 #pragma weak rp_occl_live
-// 弱链接[replay]：nvn_vk_ub_opt_on
 int nvn_vk_ub_opt_on(void) __attribute__((weak));
 static int rp_fu_enabled(void) { return nvn_vk_pipe_demand_on && nvn_vk_pipe_demand_on(); }
 static uint64_t rp_fu_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
@@ -1625,8 +1554,6 @@ static void hist_note(uint64_t target, const uint64_t *tex, int ntex) {
 uint32_t rp_test_hist_count(void) { return g_hist_n < HIST_N ? g_hist_n : HIST_N; }
 uint64_t rp_test_hist_latest_tex(void) { return g_hist_n ? g_hist[(g_hist_n - 1) % HIST_N].tex[0] : 0; }
 #endif
-// 弱链接[replay]：rp_sample_pin_begin
-// 弱链接[replay]：rp_sample_pin_end
 #pragma weak rp_sample_pin_begin
 #pragma weak rp_sample_pin_end
 static struct {
@@ -2128,7 +2055,6 @@ static int compute_read_view(nvn_gpu_view v) {
     if ((!img || !buf) && !(nvn_gpu_view_texture(v) ? img : buf)) return 0;
     return compute_read_view_span(v);
 }
-// 弱链接[replay]：nvn_gpu_pool_access_view
 static int compute_read_pool(nvn_gpu_pool_table table) {
     // Sampled image tables cannot alias a buffer-only write. Avoid walking the table in that case.
     if (!g_compute_access.img_bloom) return 0;
@@ -2142,14 +2068,10 @@ static int compute_read_pool(nvn_gpu_pool_table table) {
     }
     return 0;
 }
-// 弱链接[replay]：nvn_gpu_shader_write_end
-// 弱链接[replay]：rp_post_gpu_write_prefix
 // Optional backend reflection for the final compute module. Zero means no proven endpoint.
 uint64_t nvn_gpu_shader_write_end(nvn_gpu_shader, unsigned, unsigned, unsigned, uint32_t) __attribute__((weak));
 int rp_post_gpu_write_prefix(uint64_t, uint64_t, uint64_t) __attribute__((weak));
-// 弱链接[replay]：rp_post_gpu_write_source
 int rp_post_gpu_write_source(uint64_t, uint64_t, unsigned) __attribute__((weak));
-// 弱链接[replay]：rp_post_gpu_write_ssbo
 int rp_post_gpu_write_ssbo(uint64_t, uint64_t, uint64_t, nvn_gpu_buf, uint64_t) __attribute__((weak));
 // 首个会话直接派发；退出时只清缓存，以便下个会话使用自己的属性值。
 static int g_land_bound = -1;
