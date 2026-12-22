@@ -20,6 +20,9 @@ CFLAGS=(-std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE
   -I "$android/native" -I "$android/native/nvn"
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include")
 cc_bin="${CC:-cc}"
+# nvn_warm.c 的 warm_pin_little 弱引用 s2a_capacity_pin_little（capacity_affinity.cpp 提供，本测不链）：ELF 认未定义弱符号，
+#   苹果 ld 要逐个放行。清单从源码登记生成（nvn_warm.c「弱链接[nvnwarm]」）；本脚本每次编译都直接链接，放进 CFLAGS 一处生效
+if [ "$(uname -s)" = Darwin ]; then read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags nvnwarm)"; CFLAGS+=("${weak[@]}"); fi
 # 只替换时间源和短等待；启动、停止、落盘仍走生产调度。
 sed -e '/^static int64_t warm_now_ms(void) {/a\
     extern int64_t retry_clock_ms(void); return retry_clock_ms();
