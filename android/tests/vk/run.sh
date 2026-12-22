@@ -42,10 +42,13 @@ fi
 vk_fixtures=()   # 本次默认档要跑的独立夹具（文件路径）
 # 独立夹具分片：按实测耗时装箱（最长先放、每个放进当前最轻的一份；同耗时按名字，结果只由名单和用时表定）。
 #   原先按序号 % n 分：12-17 CI 一份分到的重夹具占全部用时的一半，十五档串行撞 40 分钟被掐，别的份只跑 7–12 分钟。
-#   用时表 fixture_times.tsv 由 fixture_times.py 从 CI 日志的「夹具用时表｜」行生成；表里没有的（新夹具）按表内中位数算。
+#   用时表 fixture_times.tsv 由 fixture_times.py 从 CI 日志的「夹具用时表｜」行生成；表里没有的（新夹具）按表内该列中位数算。
+#   两列（12-22）：设 S2A_SIM_TIER（CI 模拟档，重夹具跳过反证段）用第 2 列模拟档平均，不设（门禁 / 单跑 / 基线）用第 3 列基线；
+#   原先一列各档平均，门禁按它装箱，libpack-ssbo-window 基线 248 秒记成 34 秒，fixtures7 一片实跑 400–1000 秒被掐
 vk_fixture_shard() {   # vk_fixture_shard <k> <n>：读标准输入的夹具名（每行一个），打出第 k 份的名字
-    local tbl="$repo/android/tests/vk/fixture_times.tsv"
-    awk -F '\t' -v tbl="$tbl" 'BEGIN { while ((getline l < tbl) > 0) { if (l ~ /^#/ || l == "") continue; split(l, a, "\t"); t[a[1]] = a[2] + 0; v[++nv] = a[2] + 0 }
+    local tbl="$repo/android/tests/vk/fixture_times.tsv" col=3
+    [ -z "${S2A_SIM_TIER:-}" ] || col=2
+    awk -F '\t' -v tbl="$tbl" -v c="$col" 'BEGIN { while ((getline l < tbl) > 0) { if (l ~ /^#/ || l == "") continue; split(l, a, "\t"); t[a[1]] = a[c] + 0; v[++nv] = a[c] + 0 }
             for (i = 2; i <= nv; i++) { x = v[i]; for (j = i - 1; j >= 1 && v[j] > x; j--) v[j + 1] = v[j]; v[j + 1] = x }
             med = nv ? v[int((nv + 1) / 2)] : 1 }
          { print (($1 in t) ? t[$1] : med) "\t" $1 }' | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 |
