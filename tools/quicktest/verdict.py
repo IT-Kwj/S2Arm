@@ -23,6 +23,9 @@ GUEST_PC = re.compile(r'CRASH 信号 [0-9]* 地址 \S* pc ((?:main|sdk|subsdk[0-
 BREAK = re.compile(r'Break 原因 .* 位于 [a-z0-9]*\+0x[0-9a-f]+')
 EXC = re.compile(r'EXCEPTION : ([^\n]+)')   # 游戏自己打的托管异常（C# / Unity / MonoGame 类引擎退出前）
 RED = re.compile(r'^.*?(?:【红】|\[RED\])')
+# 平台没登记视频解码器（S2AVideoDecoders 工厂为空）：Nvdec 落到 Unavailable、一帧不写，画面整屏绿 / 噪点。哪一端漏登记，第一局就判失败
+#   （11-29 H.264、12-21 VP8 各漏一次，红行一直在日志里，只进了红行列、没判失败）
+NVDEC_MISSING = re.compile(r'Nvdec (\S+) backend=unavailable')
 
 
 def read(p):
@@ -118,6 +121,9 @@ def verdict(d, d2=None):
         verd, fail = '失败', '首帧'
     elif a['anom'] == '是':
         verd, fail = '失败', '直连异常'
+    elif NVDEC_MISSING.search(a['host']):
+        codecs = sorted(set(NVDEC_MISSING.findall(a['host'])))
+        verd, fail = '失败', '视频解码器没登记：' + ' / '.join(codecs)
     if verd == '通过' and a['cr'] == '收局':
         fail = f'收局崩溃：{crash_kind(a["host"])}'
     if verd == '通过' and a['cr'] == '收局超时':
@@ -167,6 +173,7 @@ def selftest():
         (mk(ok + 'Break 原因 0 载荷 0x7 位于 main+0x1234\n', frames=3), None, ['失败', '游戏Break：原因 0 载荷 0x7 位于 main+0x1234']),
         (mk('图形模式：通用\n【红】NVN 缺函数 X\n【红】NVN 缺函数 X\n'), None, ['失败', '首帧']),
         (mk(ok + '[s2a] 【红】直连异常（不切换，继续跑）：GPU 命令缓冲报错：x\n', frames=9), None, ['失败', '直连异常']),
+        (mk(ok + '【红】Nvdec VP8 backend=unavailable stage=select reason=no declared backend rid=x\n' * 2, frames=9), None, ['失败', '视频解码器没登记：VP8']),
         (mk(ok, out='收局 rc=3\n', frames=9), None, ['失败', '崩溃：局异常退出（无崩溃信号：超时 / 被杀 / 构建失败，看 run.out 末尾）']),
         # 超墙钟被杀、无崩溃信号、出过帧 → 局内没崩、通过并标收局超时（11-02 御天之剑 HD）；没出过帧照旧算异常退出
         (mk(ok, out='Killed: 9\n🔴 t：超墙钟 630 秒没收局\n', frames=9, rc='1'), None, ['通过', '收局超时：超墙钟没收局（无崩溃信号，局已跑满时长）', '是', '812.5', '9', '通用', '否', '收局超时']),
