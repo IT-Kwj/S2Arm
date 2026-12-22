@@ -396,6 +396,12 @@ static void check_fatal_note(char *out, size_t cap) {
     s2a_fatal_note("cpipe cs=0102030405060708");
     emit_line(out, cap, 0x7000000080, 1, 0, NULL, 0);
     eq("注记：doing= 在 chained 之前", 1, count_str(out, " doing=cpipe cs=0102030405060708 chained"));
+    // 图形管线注记带管线状态摘要（android/native/nvn/nvn_vk_pipe_note.h，最坏 405 字节 + 键前缀约 120）：500 字节的注记要整段出现在致命行里
+    char longnote[501];
+    memset(longnote, 'q', 500); memcpy(longnote, "pipe vs=0011223344556677 st ", 28); longnote[499] = 'Z'; longnote[500] = 0;
+    s2a_fatal_note(longnote);
+    emit_line(out, cap, 0x7000000080, 0, 0, NULL, 0);
+    eq("注记：500 字节注记整段进致命行（不截断）", 1, count_str(out, longnote));
     s2a_fatal_note(NULL);
 }
 

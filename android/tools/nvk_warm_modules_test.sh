@@ -216,6 +216,28 @@ for name, old, new, want in cases:
     assert r.returncode != 0 and want in r.stderr, (name, r.stderr)
     print(f'SPIR-V 导出 负对照 {name}：红在「{want}」')
 PY
+# 建图形管线致命注记的管线状态摘要（nvn_vk_pipe_note.h）+ 负控：不看格式就写混合槽 → ④ 红；不看混合位 → ① 红
+pn_inc=(-I "$android/native" -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include")
+"$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE -I "$android/native/nvn" "${pn_inc[@]}" \
+  -o "$tmp/t_pipenote" "$android/tests/nvn_vk_pipe_note_test.c"
+"$tmp/t_pipenote"
+python3 - "$repo" "$tmp" "${pn_inc[@]}" <<'PY'
+import os, pathlib, subprocess, sys
+repo, tmp, inc = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3:]
+hdr = (repo/'android/native/nvn/nvn_vk_pipe_note.h').read_text()
+cases = [('slot-without-format', '        if (!d->cfmt[i]) continue;\n        NVK_PN("%s%u:%x"', '        NVK_PN("%s%u:%x"', '④ 没格式的槽'),
+         ('blend-bit-ignored', '        if ((d->color.blend_en >> i) & 1u) {', '        if (1) {', '① 典型状态')]
+for name, old, new, want in cases:
+    assert hdr.count(old) == 1, name
+    mut = tmp/f'pipenote_{name}'; mut.mkdir(exist_ok=True)
+    (mut/'nvn_vk_pipe_note.h').write_text(hdr.replace(old, new))
+    exe = mut/'t'
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', '-I', str(mut),
+                    *inc, '-o', str(exe), str(repo/'android/tests/nvn_vk_pipe_note_test.c')], check=True)
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert r.returncode != 0 and want in r.stderr, (name, r.stderr)
+    print(f'管线状态注记 负对照 {name}：红在「{want}」')
+PY
 # 首局预热随包种子（nvn_vk_{prog,pipe}_warm.h「随包种子」）：两个模块一起链，本机清单为空读种子 / 本机优先 / 坏种子打黄不用 / 坏条目逐条跳过 /
 #   程序没定时管线稍后重试 / 种子配方逐字段对上手写字节
 "$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE \

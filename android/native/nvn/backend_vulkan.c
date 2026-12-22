@@ -87,6 +87,7 @@ void nvn_vk_pd_non_replay_submit(void) {
 #include "nvk_atomic_file.h"       // 跨局清单原子落盘（rp_pre / teximg_pre 共用；见头文件）
 #include "nvn_vk_pipe_diag.h"     // 计算管线现建慢行的文本（带阶段键与出库标记）
 #include "nvn_vk_spv_dump.h"      // 诊断：按程序键导出交给驱动的 SPIR-V（nvk_spv_dump，缺省关）
+#include "nvn_vk_pipe_note.h"     // 建图形管线致命注记里的管线状态摘要
 #include "nvn_vk_driver_cache.h"   // 驱动管线缓存的落盘文件层（见「驱动管线缓存」一节）
 #include "nvn_vk_gfx_warm.h"
 #include "nvn_fmt_info.h"
@@ -9599,9 +9600,9 @@ static nvn_gpu_rc late_depth_module(struct nvn_gpu_shader_s *sh, int blend, int 
 #include "backend_vulkan_gpl.inc"
 
 // 驱动编译现场注记（crash_android_fatal.inc s2a_fatal_note）：驱动在建管线时崩（#2464 高通 libllvm-qgl.so），致命行带出各阶段程序键
-static void pipe_fatal_note(const char *kind, const nvn_gpu_stage_desc *st, unsigned n) {
+static void pipe_fatal_note(const char *kind, const nvn_gpu_stage_desc *st, unsigned n, const nvn_gpu_pipe_desc *d) {
     static const char *const names[5] = {"vs", "fs", "gs", "tcs", "tes"};
-    char b[160]; int o = snprintf(b, sizeof b, "%s", kind);
+    char b[640]; int o = snprintf(b, sizeof b, "%s", kind);   // 640 = crash_android_fatal.inc 的 S2A_FATAL_NOTE_LEN
     for (unsigned i = 0; i < n && o > 0 && (size_t)o < sizeof b; ++i) {
         const struct nvn_gpu_shader_s *sh = st[i].sh;
         if (!sh) continue;
@@ -9611,8 +9612,10 @@ static void pipe_fatal_note(const char *kind, const nvn_gpu_stage_desc *st, unsi
     }
     // 每次建管线都传的两样（Mali 族不同着色器都崩在建管线里，要分清是不是它们）：plc = 有没有缓存、起局读进来多少旧数据（-1 = 没缓存）；fb = 挂没挂建管线反馈结构
     if (o > 0 && (size_t)o < sizeof b)
-        snprintf(b + o, sizeof b - (size_t)o, " plc=%lld fb=%d", g_plc ? (long long)g_plc_loaded : -1ll,
+        o += snprintf(b + o, sizeof b - (size_t)o, " plc=%lld fb=%d", g_plc ? (long long)g_plc_loaded : -1ll,
                  atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON && (n > 1 || compute_feedback_safe()));
+    // 图形管线再带管线状态摘要（nvn_vk_pipe_note.h）：Mali 族建图形管线崩的着色器本身分不出来，要比崩 / 不崩两边交给驱动的状态
+    if (d && o > 0 && (size_t)o + 1 < sizeof b) { b[o++] = ' '; nvk_pipe_state_note(b + o, sizeof b - (size_t)o, d); }
     if (s2a_fatal_note) s2a_fatal_note(b);
 }
 // 程序键 8 字节按日志里的写法（逐字节十六进制，同 pipe_fatal_note）拼成一个 64 位数
@@ -10352,7 +10355,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     const int want_feedback = atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON;
     if (want_feedback) gp.pNext = &feedback_info;
     const uint64_t pl_t0 = now_ns();   // 驱动编译管线是同步的：超过 3 毫秒就打一行（走路/进新场景时会集中出现）
-    pipe_fatal_note("pipe", d->st, 5);   // GPL 链接与普通建管线都在驱动里编着色器
+    pipe_fatal_note("pipe", d->st, 5, d);   // GPL 链接与普通建管线都在驱动里编着色器
     const char *create_op = "vkCreateGraphicsPipelines";
     int create_error = NVN_GPU_E_COMPILE;
     VkResult gvr = VK_SUCCESS;
@@ -11146,7 +11149,7 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
       } }
     const uint64_t pc_t0 = now_ns();
     const nvn_gpu_stage_desc cst = {.sh = sh};
-    pipe_fatal_note("cpipe", &cst, 1);
+    pipe_fatal_note("cpipe", &cst, 1, NULL);
     if (s2a_fatal_note_blob && sh->fatal_spv) s2a_fatal_note_blob(sh->fatal_spv, sh->fatal_spv_bytes);
     VkResult cpvr = cpipe_create_handle(sh->mod, sh->entry, p->layout, &p->pipe);
     if (s2a_fatal_note) s2a_fatal_note(NULL);
