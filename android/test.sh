@@ -147,6 +147,11 @@ s2a_gate_step bash "$android_dir/tests/vk_dev_ext_test.sh"
 # 支持范围下限：GPU 只支持 Vulkan 1.0（物理设备 apiVersion < 1.1）具名拒绝，原因短语与外壳 PlayerError 一致；3 个负对照。
 s2a_gate_step bash "$android_dir/tests/vk_api_floor_test.sh"
 s2a_gate_step bash "$android_dir/tests/npdm_selfcheck_test.sh"
+# 安卓 / 鸿蒙地址窗口保留（vawin_android.inc）：75 GiB 一次成、保留不到退 72 GiB、都不到不持有；整块在 2^39 以下、trim 后尾部按实际保留算。
+#   读 /proc/self/maps、macOS 不按提示地址放大块：只在 Linux 上跑，macOS 由 Linux 门禁执行
+if [ "$(uname -s)" = Linux ]; then
+    s2a_gate_step bash "$android_dir/tests/win_reserve_test.sh"
+fi
 # 整台设备能力形态档（#1749 只看能力）：每份设备档案（tests/devprofiles/*.json：Adreno、Mali、Vulkan 1.1 保守档）下各跑一遍建设备 /
 #   caps JSON / 几何着色器路径 / 数组层夹取缺省 / 设备事实落盘，生成的档案与档案文件逐字段比、再当形态档回读一遍；两台真机档另与
 #   devices/*.json 逐项比；「能力判断改坏」与「设备事实漏记」的负对照必须红在对应档（宿主 cc + 假驱动，约 12 秒）

@@ -14,10 +14,31 @@ int main(int argc, char **argv) {
     assert(s2a_android_layout_requirements_read(argv[1], 0x0100000000abcdefull, &r, &why) == 0);
     assert(!s2a_android_layout_split(&r, 0, &why, note, sizeof note));
     if (atoi(argv[5])) {
-        s2a_layout_requirements too_large = r;
-        too_large.heap_size = 8ull << 30;   // 上限不定档：72 GiB − 固定 2146 MiB − 63 GiB = 7070 MiB 放不下
-        assert(s2a_android_layout_split(&too_large, 0, &why, note, sizeof note) == -1);
-        assert(too_large.heap_size == 8ull << 30); // 超预算不悄悄截堆
+        // 上限不定档，期望手算：固定部分 2 + 2048 + 96 = 2146 MiB，别名区 63 GiB = 64512 MiB，窗口 75 GiB = 76800 MiB，
+        //   堆最多 76800 − 64512 − 2146 = 10142 MiB。原先窗口 72 GiB（73728 MiB）只剩 7070 MiB，8 GiB / 9 GiB 的堆起局即报布局失败。
+        const uint64_t mb = 1ull << 20;
+        s2a_layout_requirements big = r;
+        big.heap_size = 8ull << 30;
+        assert(!s2a_android_layout_split(&big, 0, &why, note, sizeof note) && big.alias_gb == 63 && big.heap_size == 8ull << 30);
+        big.heap_size = 0x240000000ull;   // Switch 2 应用池 9 GiB = 9216 MiB：需求 64512 + 2146 + 9216 = 75874 MiB
+        assert(!s2a_android_layout_split(&big, 0, &why, note, sizeof note) && big.heap_size == 9216 * mb);
+        assert(s2a_android_layout_need(3, 16ull << 20, &big) == 75874 * mb);
+        s2a_layout b;
+        // 39 位上限边界：窗口贴着 2^39 放（起点 512 − 75 = 437 GiB），整块布局不越过 2^39
+        const uint64_t top = 1ull << 39, W75 = top - 76800 * mb;
+        assert(!s2a_android_layout_compute(3, 16ull << 20, &big, W75, 76800 * mb, &b));
+        assert(b.win_base == W75 && b.win_size == 75874 * mb && b.win_base + b.win_size <= top);
+        assert(b.heap_size == 9216 * mb && b.heap_base + b.heap_size + 96 * mb == W75 + 75874 * mb);
+        assert(b.alias_size == 64512 * mb + 0x8000 - 2 * mb && b.stack_size == 2048 * mb);
+        // 只保留到退路 72 GiB 时：布局照实失败（-2），不截堆
+        assert(s2a_android_layout_compute(3, 16ull << 20, &big, W75, 73728 * mb, &b) == -2);
+        // 窗口边界：10142 MiB 放得下，再多 2 MiB 放不下，失败说明带堆 / 固定部分 / 窗口的具体数字
+        big.heap_size = 10142 * mb;
+        assert(!s2a_android_layout_split(&big, 0, &why, note, sizeof note) && big.heap_size == 10142 * mb);
+        assert(s2a_android_layout_need(3, 16ull << 20, &big) == 76800 * mb);
+        big.heap_size = 10144 * mb;
+        assert(s2a_android_layout_split(&big, 0, &why, note, sizeof note) == -1 && big.heap_size == 10144 * mb);   // 超预算不悄悄截堆
+        assert(strstr(why, "上限不定") && strstr(note, "普通堆 10144 MiB") && strstr(note, "固定部分 2146 MiB") && strstr(note, "= 76802 MiB") && strstr(note, "窗口 76800 MiB"));
         assert(s2a_android_layout_compute(3, 16ull << 20, &r, 0x6000000000ull, 64ull << 30, &l) == -2);
     }
     assert(!s2a_android_layout_compute(3, 16ull << 20, &r, 0x6000000000ull, 72ull << 30, &l));

@@ -73,17 +73,26 @@ __attribute__((constructor(101))) static void vawin_reserve(void) {
         return;
     }
     void *base = NULL;
-    int error = plat_vm_reserve(S2A_WIN_SIZE, 1ull << 30, 1ull << 39, &base);
+    // 先按最大值 75 GiB 保留（别名区上限不定 + Switch 2 大堆的款要这么多，s2a_window.h）；保留不到退回 72 GiB：
+    //   只有那类款起不来（布局失败行写明窗口和需求），其余款的布局与原先相同。两次都不到就不持有窗口。
+    uint64_t want = S2A_WIN_SIZE;
+    int error = plat_vm_reserve(want, 1ull << 30, 1ull << 39, &base);
     if (error) {
-        LOG("【红】Android 地址窗口：72 GiB 保留失败 errno=%d，不回退", error);
+        LOG("【红】Android 地址窗口：%llu GiB 保留失败 errno=%d，退回 %llu GiB", (unsigned long long)(want >> 30), error,
+            (unsigned long long)(S2A_WIN_SIZE_MIN >> 30));
+        want = S2A_WIN_SIZE_MIN;
+        error = plat_vm_reserve(want, 1ull << 30, 1ull << 39, &base);
+    }
+    if (error) {
+        LOG("【红】Android 地址窗口：%llu GiB 保留失败 errno=%d，不再回退", (unsigned long long)(want >> 30), error);
         return;
     }
     uint64_t b = (uint64_t)(uintptr_t)base;
-    if (!b || (b & ((1ull << 30) - 1)) || b > (1ull << 39) - S2A_WIN_SIZE)
+    if (!b || (b & ((1ull << 30) - 1)) || b > (1ull << 39) - want)
         die("Android plat_vm_reserve 返回不符合 39 位 / 1 GB 对齐契约的窗口");
     // 所有权留到进程退出或 layout 主动 trim。不能像能力探针那样立刻 munmap。
     g_base = b;
-    g_size = g_res = S2A_WIN_SIZE;
+    g_size = g_res = want;
     g_ok = 1;
     LOG("Android 所有游戏初始窗口已持有 [%#llx, %#llx)，%llu MiB；非不定款按原布局 trim；客体地址约束 39 位（非宿主 VA 位宽）",
         (unsigned long long)b, (unsigned long long)(b + g_size), (unsigned long long)(g_size >> 20));
@@ -160,8 +169,8 @@ void s2a_low_holes(uint64_t *total, uint64_t *largest) {
     struct map_range r = {.lo = 1ull << 32, .hi = g_ok ? g_base : 1ull << 39};
     *total = *largest = 0;
     if (range_holes(&r)) return;
-    if (g_ok && g_size < S2A_WIN_SIZE) {
-        struct map_range tail = {.lo = g_base + g_size, .hi = g_base + S2A_WIN_SIZE};
+    if (g_ok && g_size < g_res) {
+        struct map_range tail = {.lo = g_base + g_size, .hi = g_base + g_res};
         if (range_holes(&tail)) return;
         r.total += tail.total;
         if (tail.largest > r.largest) r.largest = tail.largest;
