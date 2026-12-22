@@ -345,11 +345,15 @@ static _Thread_local struct {
     unsigned count, last, next;
 } g_gva_memo;
 
+// 段后间隔：至少 64 KB，且不小于段自身长度（取整到 64 KB）。游戏会在池上建伸出池尾的缓冲对象（D-6VG6 / D-V66Z / #3427），
+//   BufferInitialize 靠 gva_extend 把段扩到缓冲对象末尾；间隔只有固定 64 KB 时，伸出超过 64 KB 就扩不开（#3427：56 MiB 的池伸出 0x15f80），
+//   池尾之后的缓冲区地址换不回 CPU 地址。按段长留间隔，伸出不超过池长都能扩；窗口 256 GiB，整体占用翻倍仍远够（游戏池总量是 GB 级）。
+static uint64_t gva_gap(uint64_t n) { const uint64_t r = (n + GVA_ALIGN - 1) & ~(GVA_ALIGN - 1); return r > GVA_ALIGN ? r : GVA_ALIGN; }
 static uint64_t gva_alloc(uint64_t c, uint64_t n) {
     uint64_t need = (n + GVA_ALIGN - 1) & ~(GVA_ALIGN - 1), g = GVA_LO; int at;
     if (c && c < GVA_HI && c + n > GVA_LO) { LOG("【红】 池存储 CPU %#llx+%#llx 落进 GPU 地址窗口：换算会认错，这个池的缓冲区地址退回 CPU 地址", (unsigned long long)c, (unsigned long long)n); return 0; }
     pthread_rwlock_wrlock(&g_gva_lk);
-    for (at = 0; at < g_ngva && g + need + GVA_ALIGN > g_gva[at].g; at++) g = (g_gva[at].g + g_gva[at].n + 2 * GVA_ALIGN - 1) & ~(GVA_ALIGN - 1);   // 第一个放得下（含间隔）的空档
+    for (at = 0; at < g_ngva && g + need + gva_gap(n) > g_gva[at].g; at++) g = (g_gva[at].g + g_gva[at].n + gva_gap(g_gva[at].n) + GVA_ALIGN - 1) & ~(GVA_ALIGN - 1);   // 第一个放得下（含两侧间隔）的空档
     if (g + need <= GVA_HI) {
         gva_ent *entries = g_gva;
         int cap = g_cgva;
@@ -383,7 +387,7 @@ static void gva_free(uint64_t g) {
     }
     pthread_rwlock_unlock(&g_gva_lk);
 }
-// 池的 GPU 地址段扩到 n 字节（D-6VG6：池上伸出池尾的缓冲对象，尾部的缓冲区地址也要换得回 CPU 地址）。不碰下一段才扩（段间留的 64 KB 间隔够大多数情况）；
+// 池的 GPU 地址段扩到 n 字节（D-6VG6：池上伸出池尾的缓冲对象，尾部的缓冲区地址也要换得回 CPU 地址）。不碰下一段才扩（段间间隔见 gva_gap：不小于段长）；
 //   碰了就不扩、返回 0（调用方记一行）。扩到「恰好等于下一段起点」不算碰（[g, g+n) 与下一段不重叠；nvn_ga2ca 对等于下一段起点的地址取下一段）：
 //   #2521 / D-V66Z（01007EF00011E000 拍照）0x24000 的池上建 0x40000 的缓冲，gva_alloc 给下一段的起点正好是 g + 0x40000（池长取整到 64 KB 再留 64 KB），
 //   原先用严格小于判，382 次全被拒、池尾之后地址换不回，GPU 挂死
