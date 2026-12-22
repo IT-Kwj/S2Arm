@@ -40,6 +40,8 @@ old = ('"$cm" --build "$out" --target s2arm_android > "$out/build.log" 2>&1 \\\n
        "  || { grep -E 'error|undefined symbol|FAILED' \"$out/build.log\" | head -20; echo \"【红】安卓门禁：新层取值编译或链接失败（未定义符号见上）\"; exit 1; }\n")
 open(sys.argv[2], 'w', encoding='utf-8').write(s[:i] + old + s[j:])
 PY
+nrc=$?   # 造不出修前版本（钩子里的标记改了 → .index 抛错）时下面两项对着不存在的脚本也会绿：负对照空转，当场判红（12-21）
+ck "负对照：造得出修前版本（标记 rc=0; \"\$cm\" --build 在钩子里，真结果 rc=${nrc}）" '[ "$nrc" = 0 ] && [ -s "$T/r0/android/native/gfx_plat/gate.sh" ]'
 out0=$(run "$T/r0"); rc0=$?
 ck "负对照：修前也退非 0（真结果 rc=${rc0}）" '[ "$rc0" -ne 0 ]'
 ck "负对照：修前看不到失败原因" '! grep -qF "$REASON" <<< "$out0"'

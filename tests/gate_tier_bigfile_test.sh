@@ -21,5 +21,7 @@ chk "② 再加 1 个 runtime/ 路径 → full" full "$(tier "$TOOLS"$'\n'"runti
 chk "③ 4000 个 docs/*.md → doc" doc "$(tier "$DOCS")"
 chk "④ 小列表照旧：docs/a.md + tools/b.sh → tool" tool "$(tier $'docs/a.md\ntools/b.sh')"
 body=$(sed -n '/^gate_tier() {/,/^}/p' "$H/tools/gate_plan.sh")
+# 先核切到了整段函数体（12-21）：函数改名 / 改写法时 body 为空，下一项「<<< 出现 0 次」会照绿（空转）
+chk "⑤ 切得到 gate_tier 函数体（开头 gate_tier() {、结尾单独一行 }）" yes "$([[ "$body" == 'gate_tier() {'* && "$body" == *$'\n}' ]] && echo yes || echo no)"
 chk "⑤ gate_tier 函数体不用 here-string（<<<）" 0 "$(grep -c '<<<' <<< "$body")"
 [ $bad = 0 ] && echo "gate_tier 大文件列表单测全绿" || { echo "gate_tier 大文件列表单测有红"; exit 1; }

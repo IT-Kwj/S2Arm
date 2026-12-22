@@ -83,26 +83,34 @@ DL=$(GATE_LIST=1 GATE_TIER=full GATE_CHANGED="docs/常见问题.md README.md" ba
 ck "只改文档的清单只有公开仓扫描（实得 $(grep -c . <<< "$DL") 行：${DL:0:60}）" '[ "$DL" = "公开仓扫描" ]'
 # #949：期望按属主路径规则手写。读取真实列车 tier 定义，直接调用；不运行列车/队列。
 # $0 指回生产 train.sh，保证其中的同目录 source 与正式/冻结副本语义相同。
-TRAIN_TIER=$(python3 - <<'PY'
+TRAIN_OUT=$(python3 - <<'PY'
 from pathlib import Path
 import re
 import os
-p = Path(os.environ.get('S2A_PRIVATE_TOOLS', 'tools')) / 'train.sh'
-if not p.exists():
-    raise SystemExit(0)   # 公开检出没有列车（维护方设施）：列车一腿退成公共定档，只比公共定档与真实门禁
+pt = os.environ.get('S2A_PRIVATE_TOOLS')
+if not pt:
+    raise SystemExit(0)   # 公开检出没有列车（维护方设施，没设 S2A_PRIVATE_TOOLS）：列车一腿退成公共定档，只比公共定档与真实门禁
+# 设了私有工具就必须找到列车：原先只找 <私有工具>/train.sh，列车早在 train/ 子目录下，找不到按「公开检出」静默跳过，这条腿从没真跑（12-21）
+c = [Path(pt) / 'train' / 'train.sh', Path(pt) / 'train.sh']
+p = next((x for x in c if x.is_file()), None)
+if p is None:
+    raise SystemExit('S2A_PRIVATE_TOOLS=%s 下找不到列车 train.sh（找过 %s）' % (pt, '、'.join(map(str, c))))
 s = p.read_text()
 m = re.search(r'(?ms)^tier\(\) \{.*?(?=^rd\(\))', s)
 if not m:
-    raise SystemExit('找不到生产 tier 函数边界')
+    raise SystemExit('找不到生产 tier 函数边界（%s）' % p)
+print(p)
 print(m.group(0))
 PY
-) || exit 1
+) || { echo "不通 读列车定档函数"; exit 1; }
+TRAIN_SH=; TRAIN_TIER=; [ -z "$TRAIN_OUT" ] || { TRAIN_SH=${TRAIN_OUT%%$'\n'*}; TRAIN_TIER=${TRAIN_OUT#*$'\n'}; }
+[ -n "$TRAIN_SH" ] && echo "列车一腿：读 $TRAIN_SH 的 tier()" || echo "列车一腿：公开检出（没设 S2A_PRIVATE_TOOLS），退成公共定档"
 # 路径矩阵只测定档：复制真实 gate/helper/train 到最小假仓库，避免每例扫描整仓路由。
 # 清单只列步骤，不执行下面的占位钩子或扫描；TSV 的真实路由另在完整克隆里验一次。
 FULL_REPO=$PWD
 mkdir -p "$T/tier/tools" "$T/tier/native"
 cp tools/gate.sh tools/gate_plan.sh tools/public_repo_scan.py "$T/tier/tools/"
-[ -z "$TRAIN_TIER" ] || cp "${S2A_PRIVATE_TOOLS:-tools}/train.sh" "$T/tier/tools/"
+[ -z "$TRAIN_TIER" ] || cp "$TRAIN_SH" "$T/tier/tools/train.sh"
 printf '#!/bin/bash\nexit 1\n' > "$T/tier/native/gate.sh"   # 列表阶段绝不能执行
 cd "$T/tier" || exit 1
 g init -q; g add -A; g commit -q -m classifier-fixture; g update-ref refs/remotes/origin/main HEAD
