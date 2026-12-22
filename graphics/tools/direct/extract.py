@@ -109,6 +109,19 @@ def main(argv):
     dirs = [ROOT + '/romfs'] + AOCS
     with open(X + '/roms.lst', 'w', encoding='utf-8', newline='\n') as f: f.write(''.join(d + '\n' for d in dirs))
     with open(X + '/mains.lst', 'w', encoding='utf-8', newline='\n') as f: f.write(''.join(ROOT + '/exefs/main\n' for _ in dirs))
+    def short(t):   # 失败原因里的产物根 / 输出目录换成占位（#3315：诊断脱敏把「<路径>: 错误原文」整段当路径换掉，原因只剩一个占位符），游戏里的相对路径与错误原文照留
+        for p, name in sorted(((X, '<抽取目录>'), (ROOT, '<产物根>')), key=lambda x: -len(x[0])):
+            t = t.replace(p, name)
+            if WIN: t = t.replace(p.replace('/', '\\'), name)
+        return t
+    def gap(code):   # 退 3 / 4 之前：RomFS（含追加内容）的扩展名与文件头统计写 romfs_census.log，随直连缓存日志进诊断包（#3315）；只有统计，写不成不改退出码
+        try:
+            with open(X + '/romfs_census.log', 'wb') as f:
+                for d in dirs:
+                    f.write(f'## {d[len(ROOT) + 1:]}\n'.encode()); f.flush()
+                    subprocess.run([PY, NX + '/tools/romfs_list.py', 'census', d], stdout=f, stderr=subprocess.STDOUT)
+        except OSError as e: say(f'🟡 RomFS 普查没写成：{e}')
+        raise Exit(code)
     # S2Arm 抽取（nxsh_extract）只读 romfs / exefs / aoc，不依赖下面三步的产出：开头就在后台起，与三步并行，末尾等它（11-03 火纹 S2Arm 293 秒 + 直连抽取 132 秒原先串行）。
     #   各步经无进展看门狗起（tools/nostall.py：S2A_NOSTALL_S，缺省 600 秒没有任何进展才判挂死、退 124）。前面三步出错提前退出时，退出前停掉这一路
     # 两路并行时合计不超过本阶段分到的 J（11-04）：S2Arm 抽取分 JX = ⌈J/2⌉ 路，三步分其余 JR = J − JX 路（下限 1）；ok 里 jobs 仍记本阶段总路数 JT
@@ -128,14 +141,14 @@ def main(argv):
         if subprocess.run([PY, NX + '/tools/romfs_list.py', 'has-ext', ROOT + '/romfs', '.pak', '.utoc'], stderr=subprocess.DEVNULL).returncode == 0:
             # 也经无进展看门狗起（12-21 #3323：内嵌布局逐条过游戏解码器要十几分钟，原先没套、真卡死就一直等）；ue_pak.py 逐条写进度，看门狗按它判前进
             if run([PY, R + '/tools/nostall.py', '--watch', X, NS, '--', PY, R + '/pack/ue_pak.py', ROOT + '/romfs', X + '/ue_shaders'], X + '/ue_pak.log') != 0:
-                say(f'🔴 直连库失败：Unreal 着色器存档抽不出（{why(X + "/ue_pak.log")}；{X}/ue_pak.log）'); raise Exit(4)
+                say(f'🔴 直连库失败：Unreal 着色器存档抽不出（{short(why(X + "/ue_pak.log"))}；{X}/ue_pak.log）'); gap(4)
             say(last_line(X + '/ue_pak.log'))
         tu = secs() - s; s = secs()
         # 运行时 GLSLC 款：出包期用游戏自带的编译器离线编（要不要编由 glslc_offline.py 自己判；宿主 DM_GLSLC_HOST：Mac 是 s2arm-host 工具模式，
         #   Windows / Linux 是 gamedec 的 GLSLC 模式，pack/orch/oneclick_win.py glslc_gate 设）
         prog(f'GLSLC 离线编（{JR} 路）')
         if run([PY, R + '/tools/nostall.py', '--watch', X, NS, '--', PY, NX + '/../../translator/glslc_offline.py', ROOT, X + '/glslc_capture'], X + '/glslc.log') != 0:
-            say(f'🔴 直连库失败：GLSLC 离线编失败（{why(X + "/glslc.log")}；{X}/glslc.log）'); raise Exit(4)
+            say(f'🔴 直连库失败：GLSLC 离线编失败（{short(why(X + "/glslc.log"))}；{X}/glslc.log）'); gap(4)
         say(last_line(X + '/glslc.log'))
         env = dict(os.environ, DM_UE_SHADERS=X + '/ue_shaders', DM_OODLE_LOG_DIR=X)
         if glob.glob(glob.escape(X + '/glslc_capture') + '/*.glslc'): env['DM_GLSLC_CAPTURE'] = X + '/glslc_capture'   # 编出了才指给 shader_split
@@ -143,7 +156,7 @@ def main(argv):
         prog(f'抽取着色器（直连抽取，{JR} 路）')
         if run([PY, R + '/tools/nostall.py', '--watch', X, NS, '--', PY, NX + '/../../translator/shader_split.py', '@' + X + '/roms.lst', '@' + X + '/mains.lst', X + '/pkg',
                 X + '/split/shader_map.tsv', X + '/split/shader_facts.tsv', X + '/split/shader_pairs.tsv'], X + '/split.log', env=env) != 0:
-            say(f'🔴 直连库失败：直连抽取失败（{why(X + "/split.log")}；{X}/split.log）'); tail(X + '/split.log', 3); raise Exit(4)
+            say(f'🔴 直连库失败：直连抽取失败（{short(why(X + "/split.log"))}；{X}/split.log）'); tail(X + '/split.log', 3); gap(4)
         ts = secs() - s; s = secs()
         prog(f'抽取着色器（S2Arm，{JX} 路，开头已在后台起）')
         sxrc = sxp.wait(); sxp = None
@@ -156,7 +169,7 @@ def main(argv):
         sw = red[-1][:200] if red else next((l for l in reversed(ls) if l), '')[:200] or f'退出码 {sxrc}'
         lost = next((int(m[1]) for m in (re.search(r'着色器已抽到 (\d+) 支，收尾没做成', l) for l in reversed(ls)) if m), 0)   # nxsh_extract 收尾出错时写的；更早就停了的数不出
         if lost: sw = f'缺 {lost} 支：{sw}'
-        say(f'🟡 S2Arm 抽取没跑成（{sw}；{X}/s2x.log），只用直连抽取的结果'); tail(X + '/s2x.log', 3)
+        say(f'🟡 S2Arm 抽取没跑成（{short(sw)}；{X}/s2x.log），只用直连抽取的结果'); tail(X + '/s2x.log', 3)
         try:
             os.makedirs(X + '/s2x/src', exist_ok=True)
             for n, t in (('rows.tsv', '# 键\t阶段\t来源\t变体号\n'), ('index.tsv', '# 键\t阶段\t首个来源\t变体号\n'),
@@ -171,7 +184,7 @@ def main(argv):
     if nsp == 0 and nsx == 0:
         red = [l for l in lines_of(X + '/split.log') or [] if l.startswith('[RED]')]
         w = re.sub(r'^\[RED\] *', '', red[-1])[:200] if red else ''
-        say(f'🔴 直连库失败：直连抽取 0 支着色器（缺口：{w or "游戏文件里没有认得出的着色器容器"}；{X}/split.log）'); raise Exit(3)
+        say(f'🔴 直连库失败：直连抽取 0 支着色器（缺口：{short(w) or "游戏文件里没有认得出的着色器容器"}；{X}/split.log）'); gap(3)
     if tk[0] is None: tk[0] = Ticker('抽取', 4, every=0)
     tk[0].step(4)
     with open(X + '/ok', 'w', encoding='utf-8', newline='\n') as f: f.write(f'ue\t{tu}\nglslc\t{tg}\nsplit\t{ts}\ns2a_extract\t{tx}\njobs\t{JT}\n')

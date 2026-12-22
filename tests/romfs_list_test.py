@@ -6,6 +6,7 @@
   ③ 清单：首次写一份 <标签>-<32 位身份>.json；同身份再来从清单取、不读盘；只改内容不改大小与修改时间 = 身份不变（清单假设，同 make）；
      修改时间变 = 身份变 → 重读、另写一份；同标签只留 2 份；S2A_ROMFS_WALK=off 不写；不叫 romfs 的目录不落盘（追加内容等）
   ④ 命令行：files0 与 find -type f -print0 同集合；has-ext 与 find -iname … -print -quit 同真假；sizes 与 lstat 大小同
+  ⑤ census（#3315 直连抽取 0 支时的 RomFS 普查）：build() 那 7 个文件逐行手算的扩展名表 / 文件头表；limit 截断后其余合成一行；输出里没有文件名；命令行同函数
 """
 import os
 from pathlib import Path
@@ -207,6 +208,46 @@ class CrossTagReuse(unittest.TestCase):   # 11-06：同身份、别的标签的�
             b = t / "roots" / "t0100@seed" / "romfs"; b.mkdir(parents=True); (b / "y.bin").write_bytes(b"OTHER!")   # 内容 / 大小不同
             tree = romfs_list.heads(b, listing)
             self.assertEqual({e.rel: e.read() for e in tree.files()}, {"y.bin": (6, b"OTHER!")})
+
+
+class Census(unittest.TestCase):
+    # 期望按 build() 手算：7 个文件 + 指向 a/d.txt 的软链 link_file（跟随后是普通文件，读取方同样看得到它，算 1 字节「x」）；
+    #   (无) = e 0 + .hidden/f 80 + big 1024 + link_file 1 = 4 个 1105 字节；.bin 44、.nro 28、.pak 3、.txt 1；共 8 个 1181 字节
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.top = self.tmp / "romfs"
+        build(self.top)
+        os.environ["S2A_ROMFS_WALK"] = "off"
+
+    def tearDown(self):
+        os.environ.pop("S2A_ROMFS_WALK", None)
+        shutil.rmtree(self.tmp)
+
+    def test_tables(self):
+        self.assertEqual(romfs_list.census(str(self.top)), [
+            "# 普通文件 8 个、1181 字节",
+            "# 扩展名\t个数\t字节数",
+            "(无)\t4\t1105", ".bin\t1\t44", ".nro\t1\t28", ".pak\t1\t3", ".txt\t1\t1",
+            "# 文件头前 8 字节\t可读\t个数\t字节数\t最多的扩展名",
+            "00 01 02 03 04 05 06 07\t........\t1\t1024\t(无)×1",
+            "53 41 52 43 53 41 52 43\tSARCSARC\t1\t80\t(无)×1",
+            "42 4e 53 48 00 00 00 00\tBNSH....\t1\t44\t.bin×1",
+            "00 00 00 00 00 00 00 00\t........\t1\t28\t.nro×1",
+            "50 41 4b\tPAK\t1\t3\t.pak×1",
+            "78\tx\t2\t2\t(无)×1 .txt×1",
+            "\t\t1\t0\t(无)×1"])
+
+    def test_limit_and_no_names(self):
+        got = romfs_list.census(str(self.top), limit=2)
+        self.assertEqual(got[2:5], ["(无)\t4\t1105", ".bin\t1\t44", "（其余 3 种\t3\t32）"])
+        self.assertEqual(got[-1], "（其余 5 种\t6\t77）")   # 文件头表留 1024、80 两种，其余 5 种 6 个：44 + 28 + 3 + 2（d.txt 与 link_file）+ 0 = 77；扩展名表其余 .nro 28 + .pak 3 + .txt 1
+        text = "\n".join(romfs_list.census(str(self.top)))
+        for name in ("c.bin", "d.txt", "A.pak", "hidden", "w.nro", "big", "link_file", str(self.tmp)):
+            self.assertNotIn(name, text)
+
+    def test_cli(self):
+        r = subprocess.run([sys.executable, str(TOOL), "census", str(self.top)], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.splitlines()), (0, romfs_list.census(str(self.top))))
 
 
 if __name__ == "__main__":

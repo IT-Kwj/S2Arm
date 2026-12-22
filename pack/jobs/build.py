@@ -953,6 +953,35 @@ def reader_program(c):
     return exe
 
 
+DIRECT_LOG_TAIL = 256 << 10   # 直连缓存每份日志拷进任务日志的尾部字节数（单份诊断日志上限 8 MiB 的零头：0 支 / 工具出错的结论都在末尾）
+
+
+def keep_direct_logs(c):
+    """直连库只能运行时现编时（warn_offline_empty）：这款直连缓存 logs/ 里抽取各步的日志（extract / split / s2x / ue_pak / glslc 与 RomFS 普查 romfs_census，
+    graphics/tools/direct/direct_lib.py 出空库时留下）取尾部拷进本任务的 logs/<任务>-stages/direct_<名>，诊断包随任务收（#3315：原先诊断里只有一句结论，
+    得回头找玩家要日志和文件清单）。拷不成只记一行，不改变出包结果"""
+    gid = c.r.get("gameId")
+    if not gid:
+        return
+    import library
+    src, dest = library.direct_cache_dir(c, gid) / "logs", c.logs / (c.task + "-stages")
+    try:
+        for log in sorted(src.glob("*.log")) if src.is_dir() else []:
+            if layout.os_junk(log.name) or log.is_symlink() or not log.is_file():
+                continue
+            with open(log, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(max(0, size - DIRECT_LOG_TAIL))
+                data = f.read(DIRECT_LOG_TAIL)
+            if size > DIRECT_LOG_TAIL:   # 从整行起，开头记一笔丢了多少
+                cut = data.find(b"\n") + 1
+                data = f"（前 {size - len(data) + cut} 字节略）\n".encode() + data[cut:]  # 非玩家句
+            make_dirs(dest)
+            (dest / ("direct_" + log.name)).write_bytes(data)
+    except OSError as error:
+        print(f"[s2a] 直连抽取日志没拷进任务日志：{c.redact(str(error))}", file=sys.stderr)  # 非玩家句
+
+
 def warn_offline_empty(c, root, prev=None):
     """直连库只能运行时现编（runtime_only_lib.sh 写 shaders/direct/runtime_only.txt，原因由 core.runtime_only_why 取）：出包照常算成功，但完成页要说（#470：
     抽取红、离线 0 支，完成页却是纯绿的「出包完成」、diagnostics 为空）。Mac 包（build.prepare）与 iPhone 包（ipa.build）共用。
@@ -961,6 +990,7 @@ def warn_offline_empty(c, root, prev=None):
     if not p.is_file():
         return
     from core import pkg_srcs, runtime_only_why
+    keep_direct_logs(c)
     why = runtime_only_why(p.parent)
     if prev:
         if pkg_srcs().direct_src(str(root), prev)[1]:   # 出包侧的同一份判法（pack/pkg_srcs.py）

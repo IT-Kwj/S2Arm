@@ -1291,6 +1291,30 @@ class JobsTests(unittest.TestCase):
         self.assertEqual([x["code"] for x in d], ["direct_kept_previous"])
         self.assertIn("沿用手机上已有的", str(d[0]))
 
+    def test_offline_empty_keeps_direct_logs(self):
+        # #3315：出空库时这款直连缓存 logs/ 里抽取各步的日志取尾部拷进本任务的 logs/<任务>-stages/direct_<名>（诊断包随任务收）。期望手写：
+        #   没有 runtime_only.txt 不拷；小份原样；大份 300000 字节（每行 10 字节）只留尾部 256 KiB = 262144 字节，起点 37856 落在第 3785 行中间，
+        #   从下一整行 37860（第 3786 行）起，开头写「（前 37860 字节略）」；不是 .log 的不拷
+        import build, library
+        gid = "0400C460219B2000"
+        self.c.r["gameId"] = gid
+        logs = library.direct_cache_dir(self.c, gid) / "logs"
+        logs.mkdir(parents=True)
+        (logs / "split.log").write_text("[RED] <产物根>/romfs/a.bin: container left out (bad magic)\n", encoding="utf-8")
+        big = b"".join(b"%09d\n" % i for i in range(30000))
+        (logs / "s2x.log").write_bytes(big)
+        (logs / "notes.txt").write_text("x", encoding="utf-8")
+        stages = self.c.logs / (self.c.task + "-stages")
+        root = self.root / "r3315"; (root / "shaders/direct").mkdir(parents=True)
+        build.warn_offline_empty(self.c, root)
+        self.assertFalse(stages.exists())
+        (root / "shaders/direct/runtime_only.txt").write_text("本款离线直连库为空\n直连库失败：直连抽取失败\n", encoding="utf-8")
+        build.warn_offline_empty(self.c, root)
+        self.assertEqual(sorted(p.name for p in stages.iterdir()), ["direct_s2x.log", "direct_split.log"])
+        self.assertEqual((stages / "direct_split.log").read_bytes(), (logs / "split.log").read_bytes())
+        self.assertEqual((stages / "direct_s2x.log").read_bytes(), "（前 37860 字节略）\n".encode() + big[37860:])
+        self.assertEqual(big[37860:37870], b"000003786\n")
+
     def test_degrade_notes_and_log(self):
         # v0.3.1 降级继续（开发丙线约定）：产物根 degrade.<阶段>.tsv，五列 阶段 / 类别 / 处数 / 玩家提示 / 说明，# 开头是表头。
         #   期望手写：两个阶段各一行 + 一行重复提示 → 完成卡提示两条（去重、按文件名序：direct 在 rewrite 前）；
