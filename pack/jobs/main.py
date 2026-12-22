@@ -347,7 +347,6 @@ def parser():
     sub = ap.add_subparsers(dest="command")
     run = sub.add_parser("run", help="run one request")
     run.add_argument("--request", required=True)
-    sub.add_parser("prepareAnisette", help="#3374: before opening Impactor, switch away from a macOS;-reporting anisette source (writes anisette-v3-url; prints the S2A_ANISETTE_SRC line if it switched)")
     for name, help_text in (("get", "print the journal of one task"), ("cancel", "signal the worker this task recorded")):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--private-root", required=True)
@@ -387,11 +386,6 @@ def cli(argv, *, context_class=Context, operation_overrides=None):
     args = parser().parse_args(argv)
     if args.command == "run":
         return run_request(args.request, context_class=context_class, operation_overrides=operation_overrides)
-    if args.command == "prepareAnisette":   # #3374：C# 启动器开 Impactor 前调；换源靠 apple_login._switch_source 这一份，失败不挡登录
-        mark = apple_login.prepare_source()
-        if mark:
-            print(mark)
-        return 0
     if not Path(args.private_root).is_dir():
         print(json.dumps({"error": "私有目录不存在。"}, ensure_ascii=False))
         return 2

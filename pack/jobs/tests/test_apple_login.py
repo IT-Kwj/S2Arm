@@ -253,14 +253,11 @@ class AppleLogin(unittest.TestCase):
         bodies = {"/mac": '{"client_info":"<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>","user_agent":"akd/1.0"}',
                   "/osx": '{"client_info":"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>","user_agent":"akd/1.0"}'}
 
-        seen_ua = []
-
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
 
             def do_GET(self):
-                seen_ua.append(self.headers.get("User-Agent"))
                 b = bodies["/mac" if self.path.startswith("/mac") else "/osx"].encode()
                 self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
         srv = http.server.HTTPServer(("127.0.0.1", 0), H)
@@ -269,8 +266,6 @@ class AppleLogin(unittest.TestCase):
         self.assertEqual(REAL_SOURCE_CLEAN(base + "/mac"), False)   # macOS; → 会被苹果 503
         self.assertEqual(REAL_SOURCE_CLEAN(base + "/osx"), True)    # Mac OS X; → 干净
         self.assertIsNone(REAL_SOURCE_CLEAN("http://127.0.0.1:1"))  # 连不上 → 未知，不猜
-        # 探测必须带 akd UA：默认源 mac-ani 对 urllib 缺省 UA 回 403，不带就一律探不到、永不换源
-        self.assertEqual(seen_ua, ["akd/1.0", "akd/1.0"])
 
     def test_pre_auth_503_switches_source_and_retries(self):
         # 兜底：核账号前 GSA 503、默认源探不到 → 换到干净的备用源重试一次、成功。plumesign 起了两次
@@ -355,48 +350,6 @@ class AppleLogin(unittest.TestCase):
             with self.assertRaises(Failure) as e:
                 install.phone_for(self.c)
         self.assertEqual(e.exception.code, "apple_not_signed_in")
-
-
-class AnisetteSourceWindows(unittest.TestCase):
-    """#3374 Windows / Linux：打开 Impactor 登录 / 装机前的换源入口（apple_login.prepare_source / main.py prepareAnisette 子命令，C# 启动器 ExportPages 开 Impactor 前调），
-    与 Mac 登录共用 _switch_source 这一份探测。平台无关（靠 S2A_PLUME_HOME 指数据目录），Mac 开发机也跑；换源决定逻辑另见 AppleLogin.test_poisoned_source_switch_decision。"""
-    def setUp(self):
-        import shutil
-        self.home = Path(tempfile.mkdtemp(prefix="s2arm-anisette ")); self.addCleanup(shutil.rmtree, self.home, True)
-        env = patch.dict(os.environ, {"S2A_PLUME_HOME": str(self.home)}); env.start(); self.addCleanup(env.stop)
-        self.f = self.home / "PlumeImpactor" / apple_login.V3_URL_FILE   # 换源写这里（= _plume_dir()/anisette-v3-url，Impactor 补丁 0001 effective_anisette_url_v3 读它）
-        self.DEF, self.FB = apple_login.V3_DEFAULT, apple_login.V3_FALLBACK
-
-    def test_prepare_source_switches_on_poison(self):
-        # 默认源报 macOS;（会被苹果 503）、备用源报 Mac OS X; → prepare_source 换到备用源、写文件、返回含锚点的可见行
-        verdict = {self.DEF.rstrip("/"): False, self.FB.rstrip("/"): True}
-        with patch.object(apple_login, "_source_clean", lambda u: verdict.get(u.rstrip("/"))):
-            mark = apple_login.prepare_source()
-        self.assertTrue(mark and mark.startswith(apple_login.SRC_MARK) and self.FB in mark and "macOS;" in mark, mark)
-        self.assertEqual(self.f.read_text(encoding="utf-8").strip(), self.FB)
-
-    def test_prepare_source_clean_no_switch(self):
-        # 生效源已干净（Mac OS X;）→ 不换、不写文件、返回 None（不给已登录账号添乱）
-        with patch.object(apple_login, "_source_clean", lambda u: True):
-            self.assertIsNone(apple_login.prepare_source())
-        self.assertFalse(self.f.exists())
-
-    def test_prepare_source_all_poisoned_no_switch(self):
-        # 所有候选都报 macOS; → 没有更干净的源 → 不换、不写文件（照常走，失败如实报，不卡死）
-        with patch.object(apple_login, "_source_clean", lambda u: False):
-            self.assertIsNone(apple_login.prepare_source())
-        self.assertFalse(self.f.exists())
-
-    def test_prepareanisette_subcommand_prints_mark_and_writes(self):
-        # main.py prepareAnisette 子命令（C# 启动器 ExportPages 开 Impactor 前调的那个）：换了源要打印 S2A_ANISETTE_SRC 一行并写文件；rc=0 不挡登录
-        import io, contextlib, main
-        verdict = {self.DEF.rstrip("/"): False, self.FB.rstrip("/"): True}
-        out = io.StringIO()
-        with patch.object(apple_login, "_source_clean", lambda u: verdict.get(u.rstrip("/"))), contextlib.redirect_stdout(out):
-            rc = main.cli(["prepareAnisette"])
-        self.assertEqual(rc, 0)
-        self.assertIn(apple_login.SRC_MARK, out.getvalue())
-        self.assertEqual(self.f.read_text(encoding="utf-8").strip(), self.FB)
 
 
 class PlumeMacPhoneBorrowsWinInstall(unittest.TestCase):

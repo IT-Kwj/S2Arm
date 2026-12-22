@@ -41,25 +41,6 @@ public sealed partial class EnvironmentWindow
         return log;
     }
 
-    /// <summary>#3374：打开 Impactor 之前，用随包 Python（pack/jobs/main.py prepareAnisette，与 Mac 登录同一套探测 apple_login._switch_source）把报 macOS;
-    /// 的 anisette 源换掉，写进 %APPDATA%\PlumeImpactor\anisette-v3-url（Impactor 补丁 0001 effective_anisette_url_v3 读它）。探测逻辑只在 Python 里一份、这里不另写；
-    /// 必须开 Impactor 前跑完（源没换好就开，Impactor 读到的还是毒源）。尽力而为：跑不起来 / 超时 / 没随包 Python 都不挡打开 Impactor（最坏照旧用默认源，和改前一样）。
-    /// 换了源 Python 打印 S2A_ANISETTE_SRC 一行，这里追加进 Impactor 日志，诊断能一眼看到用的哪个源。</summary>
-    private void PrepareAnisetteSource(string log)
-    {
-        try
-        {
-            // Windows 实机实测：main.py prepareAnisette 真源跑一次 ~2 秒（import 链 + 两次 client_info 探测）。
-            // 封顶 4 秒：正常 ~2 秒内换完、窗口按预算开；源卡死就到点照常打开 Impactor（换源尽力而为，不挡登录）。
-            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            var mark = AnisetteSourceClient.RunAsync(paths, privateRoot, limit.Token).GetAwaiter().GetResult();
-            if (mark is not null)
-                try { File.AppendAllText(log, mark + Environment.NewLine); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-        }
-        catch (Exception error) when (error is OperationCanceledException or InvalidOperationException) { }
-    }
-
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
     private const int SwRestore = 9;
@@ -114,7 +95,6 @@ public sealed partial class EnvironmentWindow
             // 自编 Impactor 补丁 0004：窗口程序没有控制台，日志（登录提交 / 成功 / 失败原因）追加进这个文件，诊断包按 logs/*.log 收（同一套脱敏）
             var log = ImpactorLog();
             start.Environment["S2A_IMPACTOR_LOG"] = log;
-            PrepareAnisetteSource(log);   // #3374：开 Impactor 前先把报 macOS; 的 anisette 源换掉（否则登录照样被苹果 503）；尽力而为，不挡打开
             long before = 0; try { before = new FileInfo(log) is { Exists: true } f ? f.Length : 0; } catch (IOException) { }
             var p = Process.Start(start);
             if (p is null) installDiagnostics = T("process.start_failed");
