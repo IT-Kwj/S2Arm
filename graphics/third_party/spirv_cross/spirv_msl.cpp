@@ -8361,7 +8361,9 @@ void CompilerMSL::emit_custom_functions()
 			// S2A: see emit_atomic_func_op
 			statement("static inline __attribute__((always_inline)) float spvS2AFAddBits(device uint* p, float v)");
 			begin_scope();
-			statement_no_indent("#if defined(__METAL_MACOS__)");
+			// 12-23: the Metal compiler (32023.928, offline and at run time) defines no __METAL_MACOS__ for metal3.x / 4.0, which left the Mac on the loop below;
+			//   the deployment target macro is defined for macOS on both routes and never for iOS
+			statement_no_indent("#if defined(__METAL_MACOS__) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)");
 			statement("return atomic_fetch_add_explicit((device atomic_float*)p, v, memory_order_relaxed);");
 			statement_no_indent("#else");
 			statement("uint e = atomic_load_explicit((device atomic_uint*)p, memory_order_relaxed);");
