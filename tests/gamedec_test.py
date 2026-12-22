@@ -21,6 +21,8 @@
      证明：跨模块按装载顺序解析（fake_copy / vfprintf 跑 sdk 真代码）、模块初始化跑了、分配回调可调、往 stdout 写被吞（不吞就执行到 svc 报红）、
      往自己的 FILE 写交还真实现（吞了 +0x4c 就不是 0x5A：12-07 以撒 忏悔 一支都编不过的根因）、候选阶段按顺序取第一个编过的。
      负对照：删掉 Program.cs 的 GLSLC 分派，gamedec 回用法退 2，build() 报 [RED] 退 1 → 本项不通（12-07 实做过一遍）
+  ⑦ 日志夹具：压缩长 1 字节时 LZ5 经导入 fputs 打日志并返回 -1（同游戏 Oodle 判输入损坏）；服务模式先发它再发正常请求 → 第一个回 0、第二个原样、
+     stderr 带出日志原文、退 1（12-21：fputs 原先是未实现导入，整个服务退出、后面的请求全失败）
 GAMEDEC_EXE=<预编 gamedec(.exe)>：不现编、直接测这一份（#2135：发版的 NativeAOT 件要在 Windows 上照这套夹具测，JIT 编出的测不到 AOT 缺代码）"""
 import os, struct, subprocess, sys, tempfile
 from pathlib import Path
@@ -35,7 +37,8 @@ def chk(name, want, got):
 LZ5, MALLOC, FREE, GOT = 0x100, 0x200, 0x210, 0x1800
 FREE_P, MALLOC_P, RELR = 0x1808, 0x1810, 0x1320   # RELR 夹具：两个函数指针槽（数据段）、RELR 表（只读段，JMPREL 之后）
 def bl(pc, to): return 0x94000000 | ((to - pc) // 4 & 0x3ffffff)
-def code(relr=False, pac=False, udf=False):
+GOT2, MSG = 0x1808, 0x1400   # ⑦ 日志夹具：第二个导入 fputs 的 GOT 槽、日志字符串（只读段）
+def code(relr=False, pac=False, udf=False, log=False):
     w = {}; pc = LZ5
     def emit(x):
         nonlocal pc; w[pc] = x; pc += 4
@@ -46,6 +49,13 @@ def code(relr=False, pac=False, udf=False):
     if udf: emit(0x00000000)          # ⑤ 未定义指令夹具：udf #0，入口第一条就执行不下去
     if pac: emit(0xD503237F)          # pacibsp（提示空间，原本就当空操作）
     emit(0xF81F0FFE)                  # str x30, [sp, #-16]!
+    if log:   # ⑦ 压缩长 1 字节 = 「损坏」：经导入 fputs(MSG, 0) 打日志、返回 -1（同游戏 Oodle 判输入损坏时的走法）
+        emit(0x7100045F); skip = pc; emit(0)                # cmp w2, #1；b.ne skip（下面回填）
+        d = MSG - pc; emit(0x10000000 | (d & 3) << 29 | ((d >> 2) & 0x7ffff) << 5)   # adr x0, MSG
+        emit(0xD2800001)                                    # mov x1, #0（流指针，工具不解引用）
+        emit(0x58000000 | ((GOT2 - pc) // 4 & 0x7ffff) << 5 | 16); emit(0xD63F0200)   # ldr x16, GOT2；blr x16
+        emit(0x12800000); emit(0xF84107FE); emit(RET)      # movn w0, #0（-1）；ldr x30, [sp], #16；ret
+        w[skip] = 0x54000001 | ((pc - skip) // 4 & 0x7ffff) << 5
     emit(0xAA0003E9); emit(0xAA0103EA); emit(0x2A0203EB)   # mov x9, x0；mov x10, x1；mov w11, w2
     if pac: emit(0xDAC123E9); emit(0xDAC133E9)   # paciza x9；autiza x9（不开密钥时指针原样：x9 = src 不变）
     emit(0xD2A00100)                  # movz x0, #0x8, lsl #16（0x80000）
@@ -64,20 +74,21 @@ def code(relr=False, pac=False, udf=False):
     w[FREE] = 0xD65F03C0                                   # free：ret
     return w
 
-def nso(relr=False, pac=False, udf=False):
+def nso(relr=False, pac=False, udf=False, log=False):
     img = bytearray(0x1820)
-    for a, x in code(relr, pac, udf).items(): struct.pack_into('<I', img, a, x)
+    for a, x in code(relr, pac, udf, log).items(): struct.pack_into('<I', img, a, x)
     struct.pack_into('<I', img, 4, 0x1000)                 # 映像 +4：MOD0 偏移
     img[0x1000:0x1004] = b'MOD0'; struct.pack_into('<6i', img, 0x1004, 0x40, 0x810, 0x810, 0, 0, 0)   # 动态段在 MOD0+0x40；bss / eh_frame_hdr 不用
-    names = [b'', b'LZ5_decompress_safe', b'malloc', b'free', b'memcpy']
+    names = [b'', b'LZ5_decompress_safe', b'malloc', b'free', b'memcpy'] + ([b'fputs'] if log else [])
     strtab, offs = b'\0', []
     for n in names[1:]: offs.append(len(strtab)); strtab += n + b'\0'
     SYM = 0x1100; STR = SYM + 24 * len(names)
-    syms = [(0, 0, 0, 0)] + [(offs[0], 1, LZ5, 0x60), (offs[1], 1, MALLOC, 8), (offs[2], 1, FREE, 4), (offs[3], 0, 0, 0)]
+    syms = [(0, 0, 0, 0)] + [(offs[0], 1, LZ5, 0x60), (offs[1], 1, MALLOC, 8), (offs[2], 1, FREE, 4), (offs[3], 0, 0, 0)] + ([(offs[4], 0, 0, 0)] if log else [])
     for i, (no, shndx, val, size) in enumerate(syms): struct.pack_into('<IBBHQQ', img, SYM + 24 * i, no, 0x12 if shndx else 0, 0, shndx, val, size)
     img[STR:STR + len(strtab)] = strtab
     struct.pack_into('<QQQ', img, 0x1300, GOT, 4 << 32 | 1026, 0)   # R_AARCH64_JUMP_SLOT memcpy
-    dyn = [(6, SYM), (5, STR), (10, len(strtab)), (11, 24), (23, 0x1300), (2, 24)]   # SYMTAB STRTAB STRSZ SYMENT JMPREL PLTRELSZ
+    if log: struct.pack_into('<QQQ', img, 0x1318, GOT2, 5 << 32 | 1026, 0); img[MSG:MSG + 29] = b'OODLE ERROR : LZ corruption\n\0'   # JUMP_SLOT fputs
+    dyn = [(6, SYM), (5, STR), (10, len(strtab)), (11, 24), (23, 0x1300), (2, 48 if log else 24)]   # SYMTAB STRTAB STRSZ SYMENT JMPREL PLTRELSZ
     if relr:   # 槽里放模块内偏移（RELR 的加数就是槽里原值）；表：地址项 FREE_P（游标随后到 FREE_P + 8 = MALLOC_P）、位图项第 1 位 → 游标后第 0 字 = MALLOC_P
         struct.pack_into('<QQ', img, FREE_P, FREE, MALLOC); struct.pack_into('<QQ', img, RELR, FREE_P, 1 | 1 << 1)
         dyn += [(36, RELR), (35, 16), (37, 8)]   # DT_RELR DT_RELRSZ DT_RELRENT
@@ -237,6 +248,26 @@ with tempfile.TemporaryDirectory() as t:
     except subprocess.TimeoutExpired: p.kill(); p.wait(); rc = '15 秒没退出'
     err = p.stderr.read().decode(errors='replace')
     chk('⑤ 未定义指令：stdin 关掉后 15 秒内退出、报错带出未定义指令', (True, True), (rc != '15 秒没退出', '未定义指令' in err))
+
+    # ⑦ 解码器判输入损坏时经导入 fputs 打日志（12-21 一款大型体育游戏的数据卷：卷里旧数据带像样的块头，游戏 Oodle 判损坏、经 fputs 报错；
+    #   原先 fputs 当未实现导入、整个服务退出，同一工作进程后面的请求全失败）：服务模式先发一个「损坏」请求（1 字节）、再发一个正常请求。
+    #   期望（手算）：第一个回 0、第二个原样解回、stderr 带出客体日志原文、stdin 关掉后退出且退出码 1（服务模式有失败请求退 1）
+    (t / 'log/exefs').mkdir(parents=True); (t / 'log/exefs/main').write_bytes(nso(log=True))
+    p = subprocess.Popen([*tool, str(t / 'log')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, DM_OODLE_SERVE='1'))
+    ans = []
+    try:
+        for c in (b'x', b'hello gamedec'):
+            p.stdin.write(struct.pack('<QQ', len(c), len(c)) + c); p.stdin.flush()
+            n, = struct.unpack('<Q', p.stdout.read(8)); ans.append(p.stdout.read(n))
+    except (OSError, struct.error): ans.append('服务已退出')
+    try: p.stdin.close()
+    except OSError: pass
+    try: rc = p.wait(timeout=15)
+    except subprocess.TimeoutExpired: p.kill(); p.wait(); rc = '15 秒没退出'
+    err = p.stderr.read().decode(errors='replace')
+    chk('⑦ fputs 日志：损坏请求回 0、下一个请求照常解回', [b'', b'hello gamedec'], ans)
+    chk('⑦ fputs 日志：stderr 带出客体日志、退 1', (True, 1), ('客体日志：OODLE ERROR : LZ corruption' in err, rc))
+    if ans != [b'', b'hello gamedec']: print(err[-1500:])
 
     # ⑥ GLSLC 模式
     (t / 'gl/exefs').mkdir(parents=True)

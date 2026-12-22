@@ -997,6 +997,10 @@ def big_split(p):   # 要分段扫 zlib 的大文件：顶层不是 zstd / Yaz0 
     try:
         n = romfs_list.file_size(p)
         if n <= BIG: return False
+        if os.fspath(p).lower().endswith('.cas'):   # Frostbite 数据卷：work 里按块解开扫（cas_visit），不再分段盲扫压缩字节里的 zlib 流
+            import frostbite_cas
+            with romfs_list.map_file(p) as mm:
+                if frostbite_cas.recognize(p, mm, n): return False
         with romfs_list.open_file(p) as f:
             m = f.read(0x80)
             if m[:4] == ue3pkg.TAG: return ue3pkg.chain_file(f, n) is None   # UE3 式包：按块 Oodle 压缩的整读后解块（只读段头判）；同标签的不压缩包、别的压缩的纹理缓存照旧分段扫
@@ -1021,6 +1025,35 @@ def mdb1_visit(path, arc, rows, blobs, stat, depth=0):
         stat['【红】MDB1 条目解不出'] += 1
         print(f'【红】MDB1 归档条目解不出：{path}（{type(e).__name__}：{e}）', file=sys.stderr, flush=True); return
     stat['MDB1 归档'] += 1; stat['MDB1 着色器条目'] += len(rows) - n0
+_WIN_OFF = re.compile(r'[a-z]*(0x[0-9a-f]+)')
+def _cas_win(tag, d, cut, rows, blobs, stat):
+    """visit 一窗；cut（不是最后一窗时 = 窗长 − 重叠）：起点落在窗尾重叠里的记录不收——窗尾截断的控制段会被「分表配对」配上窗里别处没认领的机器码、
+    算出假键（12-21 单测 t_frostbite_cas ③：每块一窗时多出 1 支），而重叠（16 MB）大于单支着色器，同一段字节在下一窗开头完整，那里再收。
+    起点取来源里窗名后第一段的十六进制偏移（相邻 / 容器各扫描都这样记）；按名字记的子项（没有偏移）照收"""
+    rr, bb = [], {}
+    visit(tag, d, rr, bb, stat, 1)
+    for r in rr:
+        o = _WIN_OFF.match(r[2], len(tag) + 1) if cut is not None else None
+        if o and int(o.group(1), 16) >= cut: stat['Frostbite cas 窗尾重叠里的（下一窗再收）'] += 1; continue
+        rows.append(r); put_blob(blobs, r[0], *bb[r[0]])
+def cas_visit(root, p, rows, blobs, stat):
+    """Frostbite 数据卷 *.cas（frostbite_cas）：认出 → 映射着按块解开（Oodle 块用游戏自带解码器，同 PKZ / UE3 式包），分窗逐个 visit，返回 True；
+    认不出 → False（照旧按普通文件扫）。12-21 #3315：一款大型体育游戏的着色器在卷里按块 Oodle 压缩，原先整卷当未知文件盲扫、0 支"""
+    import frostbite_cas as fc
+    rel = _rel(p, root)
+    with romfs_list.map_file(p) as m:
+        n = len(m)
+        if not fc.recognize(p, m, n): return False
+        stat['顶层文件'] += 1; stat['Frostbite cas'] += 1
+        try:
+            prev, i = None, 0
+            for d in fc.windows(m, n, pkz_oodle, stat):   # 看下一窗来了才知道上一窗不是最后一窗
+                if prev is not None: _cas_win(f'{rel}@cas{i - 1}', prev, len(prev) - fc.OVL, rows, blobs, stat)
+                prev, i = d, i + 1
+            if prev is not None: _cas_win(f'{rel}@cas{i - 1}', prev, None, rows, blobs, stat)
+        except (ValueError, RuntimeError, zlib.error) as e:   # RuntimeError：没有 Oodle 宿主（pkz_oodle）
+            stat['frostbite_cas 读不了'] += 1; print(f'frostbite_cas：{rel} 读不了（{e}）', file=sys.stderr, flush=True)
+    return True
 # 按文件计的进度（12-02：一款大型赛车游戏 Windows 出包「抽取着色器 4/4」两小时以上进度不动、看着像卡住）：最后那段普通文件按 8 × J 份分给进程池，
 #   原先完成一份才进一格，一份要几分钟。工作进程每扫完一个文件给共享计数加一（进程池初始化时交进来），主进程每 PROG_POLL 秒按「已扫完的文件 + 已完成的
 #   大文件分段」写进度（wait_progress）。只改进度粒度，任务怎么分、结果按什么次序收都不变（次序决定 index.tsv 的「首个来源」）。
@@ -1051,6 +1084,7 @@ def work(args):
             # 读内容按路径经 romfs_list（目录形态同 open / mmap；RomFS 不落散文件、只有镜像时从镜像读）
             with romfs_list.open_file(p) as f: head4 = f.read(4)
             pk = head4 == b'pkzl'
+            if os.fspath(p).lower().endswith('.cas') and cas_visit(root, p, rows, blobs, stat): continue   # Frostbite 数据卷：按块解开分窗扫（12-21 #3315，见 cas_visit）
             if head4 == b'MDB1':   # MVGL 归档：条目逐个解出逐个 visit（不整读大归档，见 mdb1_visit）
                 stat['顶层文件'] += 1
                 with romfs_list.open_file(p) as f:

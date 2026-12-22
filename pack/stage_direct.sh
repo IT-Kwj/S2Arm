@@ -10,8 +10,9 @@
 #   与现行 .stage_direct 相同就跳过。键变了也只重编内容变了的键（direct_lib.py 的 dmsh 内容寻址缓存在 S2A_DIRECT_CACHE）。
 # 未登记/外置档先经 direct_profile 准备并校验；所选档内容哈希进键，出库按同一份档。
 set -u
-# ue3pkg.py（UE3 式包，12-17 #3288）只按本款判出的结果进键（stage_extract.sh），实际读入清单不整份记它：否则人人都导入它，改它会让所有款重跑
-export S2A_DEPS_KEYED=graphics/tools/shbake/ue3pkg.py${S2A_DEPS_KEYED:+:$S2A_DEPS_KEYED}
+# ue3pkg.py（UE3 式包，12-17 #3288）/ frostbite_cas.py（Frostbite 数据卷，12-21 #3315）只按本款判出的结果进键（stage_extract.sh），
+#   实际读入清单不整份记它们：否则人人都导入它们，改它们会让所有款重跑
+export S2A_DEPS_KEYED=graphics/tools/shbake/ue3pkg.py:graphics/tools/shbake/frostbite_cas.py${S2A_DEPS_KEYED:+:$S2A_DEPS_KEYED}
 G=${1:?款}; H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/.." && pwd); source "$H/roots.sh"; source "$H/stage_keyfiles.sh"; stage_deps_on || exit 1; SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # 实际读入进键（pack/stage_keyfiles.sh）
 CUR=$(root_cur "$G"); [ -n "$CUR" ] && { [ -d "$CUR/romfs" ] || [ -f "$CUR/romfs.std" ]; } && [ -f "$CUR/exefs/main" ] || { echo "【红】$G 现行产物根没有 romfs/（或镜像 romfs.std）或 exefs/main"; exit 1; }   # RomFS 目录或镜像都行（romfs_list.py image_of）
 # Direct invocations need the same profile preflight as refresh. The profile

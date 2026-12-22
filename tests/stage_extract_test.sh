@@ -21,6 +21,7 @@ cp "$H/graphics/nvn/tools/romfs_list.py" $T/repo/graphics/nvn/tools/
 mkdir -p "$T/repo/tools"; cp "$H/tools/pool_workers.py" "$H/tools/progress.py" "$T/repo/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
 cp "$H/graphics/nvn/tools/gfx_api.py" $T/repo/graphics/nvn/tools/
 cp "$H/graphics/tools/shbake/ue3pkg.py" $T/repo/graphics/tools/shbake/   # 判本款有没有按块 Oodle 压缩的 UE3 式包（有才并进键，12-17 #3288）
+cp "$H/graphics/tools/shbake/frostbite_cas.py" $T/repo/graphics/tools/shbake/   # 判本款有没有带 Oodle 块的 Frostbite 数据卷（有才并进键，12-21 #3315）
 for f in translator/uepak.py translator/unityfs.py graphics/nvn/games/game.py graphics/nvn/tools/nso_syms.py graphics/nvn/tools/nso_image.py graphics/nvn/tools/lz4blk.py; do echo x > $T/repo/$f; done   # 只进键，假抽取器不导入
 # 假抽取器：记一行「工具 J DM_GAME DM_UE_SHADERS」（另记一行「splitcap DM_GLSLC_CAPTURE」），出最小产物；FAKE_FAIL=split 时 shader_split 失败；
 #   FAKE_FAIL=zero：shader_split 照常退 0、打运行时 GLSLC 的红行、表里 0 行，S2Arm 抽取 rows.tsv 只有表头（两边都 0 支）
@@ -367,6 +368,26 @@ n3=$(u3n S); o3=$(cat $T/u3.log)
 ck "⑯ 热出包：扫 0 次（${n3}）、判跳过" '[ "$n3" = 0 ] && [[ "$o3" == *现行已是抽取* ]]'
 kh=$(u3k > /dev/null; cut -f2 $KS); u3edit c; n4=$(u3k); kc2=$(cut -f2 $KS)
 ck "⑯ ue3pkg.py 一改，记录失效：再算扫 1 次（${n4}）、键变（$kh → ${kc2}）" '[ "$n4" = 1 ] && [ -n "$kh" ] && [ "$kh" != "$kc2" ]'
+# ⑰ 12-21 #3315：frostbite_cas.py 同 ue3pkg.py 只在本款 RomFS 真有带 Oodle 块的 Frostbite 数据卷时进键（期望按规则手写）；
+#   改 frostbite_cas.py = 末尾加一行注释再提交。夹具卷：开头裸数据 + 5 块，第 3 块载荷开头是 Oodle 块头（同 tests/host_decoder_test.py ⑯）
+fbedit() { echo "# $1" >> $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam "fb-$1"); }
+ke=$(kk); fbedit a; kf=$(kk)
+ck "⑰ 没有 Frostbite 数据卷的款：改 frostbite_cas.py 键不变（$ke → ${kf}）" '[ -n "$ke" ] && [ "$ke" = "$kf" ]'
+cat > $T/mkcas.py <<'PY'
+import struct, sys
+b = b'RIFF' + b'\x5a' * 0x40
+for i in range(5):
+    c = b'\x8c\x0c' + b'\x11' * 0x30 if i == 2 else bytes([i + 1]) * 0x100
+    b += struct.pack('>IBBH', 0x100, 0x19 if i == 2 else 0, 0x70, len(c)) + c
+open(sys.argv[1], 'wb').write(b)
+PY
+rin "mkdir -p romfs/Data/sb && python3 $T/mkcas.py romfs/Data/sb/cas_01.cas"
+kg=$(kk); fbedit b; kh2=$(kk)
+ck "⑰ 有带 Oodle 块的 Frostbite 数据卷的款：改 frostbite_cas.py 键变（$kg → ${kh2}）" '[ -n "$kg" ] && [ -n "$kh2" ] && [ "$kh2" != "$kg" ]'
+cp $T/repo/graphics/tools/shbake/frostbite_cas.py $T/fbcas.keep; echo 'raise SystemExit(2)' > $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam fb-bad)
+o=$(S 2>&1); r=$?
+ck "⑰ 判不了（frostbite_cas.py need 退 2）→ 报红退出（rc=${r}），不当没有" '[ $r != 0 ] && [[ "$o" == *判\ Frostbite\ 数据卷失败* ]]'
+cp $T/fbcas.keep $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam fb-back)
 [ -n "${KEEP:-}" ] || _root_rm $T   # 现行 RomFS 存储整棵只读，裸 rm -rf 删不掉（pack/roots.sh）
 # 「抽取代码键里的文件都在仓库里」由 tests/stage_keys_test.sh ① 核（表里每个文件都在 HEAD）。这里原有一项按 KF="…" 切清单，
 #   10-26 键改由 pack/stage_inputs/extract.tsv 声明后脚本里不再有 KF，切到空清单、缺件判空照绿，空转两个月（12-21 删）

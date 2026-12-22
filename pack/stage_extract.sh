@@ -8,8 +8,9 @@
 # 并行：J = 调用方给的 J / S2A_CPU_BAKE（tools/cores.sh）/ 本机核数，两个抽取器都按 J 开进程池。
 set -u
 G=${1:?款}; H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/.." && pwd); source "$H/roots.sh"
-# ue3pkg.py（UE3 式包，12-17 #3288）只按本款判出的结果进键（stage_extract.sh），实际读入清单不整份记它：否则人人都导入它，改它会让所有款重跑
-export S2A_DEPS_KEYED=graphics/tools/shbake/ue3pkg.py${S2A_DEPS_KEYED:+:$S2A_DEPS_KEYED}
+# ue3pkg.py（UE3 式包，12-17 #3288）/ frostbite_cas.py（Frostbite 数据卷，12-21 #3315）只按本款判出的结果进键（下面「按块压缩的厂商包」一节），
+#   实际读入清单不整份记它们：否则人人都导入它们，改它们会让所有款重跑
+export S2A_DEPS_KEYED=graphics/tools/shbake/ue3pkg.py:graphics/tools/shbake/frostbite_cas.py${S2A_DEPS_KEYED:+:$S2A_DEPS_KEYED}
 source "$H/stage_keyfiles.sh"; stage_deps_on || exit 1; SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # 实际读入进键（声明表管调用到的代码，实际读入管真读了哪些文件和表）
 # 安卓 guest 的 /dev/shm 是 root:root 0000（glibc POSIX 具名信号量 + Python multiprocessing 共享内存堆）：
 # 只在本阶段进程树里经 libshmredirect.so（LD_PRELOAD）把 /dev/shm 改写到可写目录。抽取链全是
@@ -52,23 +53,27 @@ KV=$("$VPY" -c 'import sys, lz4, numpy; print(sys.version.split()[0], lz4.__vers
 # 试跑开关 S2A_DIRECT_RUNTIME_ONLY=1（普查第②层：不抽不预编，全部着色器运行时首遇现编，9.9 万支的款几分钟起局）：开了才进键，不开时键与原先逐字节相同
 RTO=; [ "${S2A_DIRECT_RUNTIME_ONLY:-0}" = 1 ] && RTO='
 runtime-only'
-# 按块 Oodle 压缩的 UE3 式包（12-17 #3288）：graphics/tools/shbake/ue3pkg.py 在 extract.tsv 归「外」，只在本款 RomFS 真有这种包时把它的内容哈希并进键——
-#   别的游戏键与原先逐字节相同（它对认不出这种包的游戏不改产物；nxsh_extract.py / decoder_need.sh / 本脚本为接它改的那几行登记在 equiv.tsv）
-#   判一次要读遍 RomFS 每个文件的头（大款十几秒），结果只取决于 RomFS 内容与 ue3pkg.py：按游戏输入键 KR（本阶段判跳过用的同一把键）+ ue3pkg.py 哈希
-#   记在产物根外 $S2A_ROOTS/.ue3-need/（同游戏输入键自己的根外记录 .resource-input-cache/，只算键模式也写），键命中的热出包不再扫
-U3S=$(shasum -a 256 < "$R/graphics/tools/shbake/ue3pkg.py" | cut -c1-16); U3C="$(dirname "$CUR")/.ue3-need/$KR-$U3S"
-U3=; case $(cat "$U3C" 2> /dev/null) in 0|1) U3R=$(cat "$U3C");; *)
-  "$VPY" "$R/graphics/tools/shbake/ue3pkg.py" need "$CUR/romfs" > /dev/null; U3R=$?
-  case $U3R in 0|1)
-    if mkdir -p "${U3C%/*}" && echo $U3R > "$U3C.$$" && mv -f "$U3C.$$" "$U3C"; then :; else echo "【黄】$G UE3 式包判定结果没记下（${U3C}），下次出包会再扫一遍"; fi;;
-  esac;;
-esac
-case $U3R in
-  0) U3="
-ue3pkg-$U3S";;
-  1) ;;
-  *) echo "【红】$G 判 UE3 式包失败（graphics/tools/shbake/ue3pkg.py need）"; exit 1;;
-esac
+# 按块压缩的厂商包：UE3 式包（12-17 #3288，ue3pkg.py）、Frostbite 数据卷（12-21 #3315，frostbite_cas.py）。两个模块在 extract.tsv 归「外」，
+#   只在本款 RomFS 真有这种包时把它的内容哈希并进键（每种一行「<模块>-<哈希>」，次序固定）——别的游戏键与原先逐字节相同
+#   （它们对认不出这种包的游戏不改产物；nxsh_extract.py / decoder_need.sh / 本脚本为接它们改的那几行登记在 equiv.tsv）。
+#   判一次要读遍 RomFS 每个文件的头（大款十几秒），结果只取决于 RomFS 内容与模块：按游戏输入键 KR（本阶段判跳过用的同一把键）+ 模块哈希
+#   记在产物根外 $S2A_ROOTS/.<简名>-need/（同游戏输入键自己的根外记录 .resource-input-cache/，只算键模式也写），键命中的热出包不再扫
+U3=
+for VM in "ue3pkg:ue3:UE3 式包" "frostbite_cas:frostbite:Frostbite 数据卷"; do   # 模块:简名:说法
+  VN=${VM%%:*}; VW=${VM#*:}; VD=${VW%%:*}; VW=${VW#*:}; VS=$(shasum -a 256 < "$R/graphics/tools/shbake/${VN}.py" | cut -c1-16); VC="$(dirname "$CUR")/.${VD}-need/$KR-$VS"
+  case $(cat "$VC" 2> /dev/null) in 0|1) VR=$(cat "$VC");; *)
+    "$VPY" "$R/graphics/tools/shbake/${VN}.py" need "$CUR/romfs" > /dev/null; VR=$?
+    case $VR in 0|1)
+      if mkdir -p "${VC%/*}" && echo $VR > "$VC.$$" && mv -f "$VC.$$" "$VC"; then :; else echo "【黄】$G ${VW}判定结果没记下（${VC}），下次出包会再扫一遍"; fi;;
+    esac;;
+  esac
+  case $VR in
+    0) U3="$U3
+${VN}-$VS";;
+    1) ;;
+    *) echo "【红】$G 判 ${VW}失败（graphics/tools/shbake/${VN}.py need）"; exit 1;;
+  esac
+done
 K=$(printf '%s\n%s\n%s\n%s\n%s%s%s\n' "$KR" "$KT" "$KV" "$PK" "${API%%	*}" "$RTO" "$U3" | shasum -a 256 | cut -c1-16)
 KB=$K; K=$(stage_deps_key "$CUR" extract "$KB" "$SELF") || exit 1
 root_stage_done "$CUR" extract "$K" && { echo "🟢 $G 现行已是抽取 ${K}，跳过"; exit 0; }

@@ -140,6 +140,7 @@
 入	graphics/tools/shbake/unreal_pak.py
 入	graphics/tools/shbake/volition_vpp.py
 外	graphics/tools/shbake/ue3pkg.py	nxsh_extract 解按块 Oodle 压缩的 UE3 式包（12-17 #3288）：只改有这种包的款，经抽取阶段键带进本阶段键（stage_extract.sh 按本款判出的结果并进它的内容），不整份进键
+外	graphics/tools/shbake/frostbite_cas.py	nxsh_extract 解 Frostbite 数据卷 *.cas（12-21 #3315）：只改有这种卷的款，经抽取阶段键带进本阶段键（stage_extract.sh，同 ue3pkg.py）
 入	graphics/tools/shbake/zstd_lib.py
 入	graphics/tools/shbake/unity_res.py
 入	graphics/tools/spirv_msl.py

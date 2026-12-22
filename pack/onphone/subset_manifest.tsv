@@ -601,6 +601,7 @@
 目录	graphics/tools/shbake
 文件	graphics/tools/shbake/casc_flat.py
 文件	graphics/tools/shbake/cri_cpk.py
+文件	graphics/tools/shbake/frostbite_cas.py
 文件	graphics/tools/shbake/hgpak.py
 文件	graphics/tools/shbake/idtech_idcl.py
 文件	graphics/tools/shbake/kitpak.py

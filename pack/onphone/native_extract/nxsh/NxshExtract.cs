@@ -15,6 +15,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using ZstdSharp.Unsafe;
@@ -1145,6 +1146,43 @@ public static partial class NxshExtract
         }
     }
 
+    // Frostbite 数据卷 *.cas（同 nxsh_extract.cas_visit）：认出 → 按块解开（Oodle 块要游戏自带解码器：手机上没有，按「读不了」计），分窗逐个 Visit，返回 true；认不出 → false
+    static readonly Regex WinOff = new(@"\G[a-z]*(0x[0-9a-f]+)", RegexOptions.CultureInvariant);
+    // 同 nxsh_extract._cas_win：不是最后一窗时（cut ≥ 0），起点落在窗尾重叠里的记录不收（窗尾截断的控制段会被分表配对配出假键），下一窗开头完整再收
+    static void CasWin(string tag, byte[] d, long cut, Ctx x)
+    {
+        var t = new Ctx { Stat = x.Stat, UnityTTObj = x.UnityTTObj };
+        Visit(tag, Mem.Of(d), t, 1); x.UnityTTObj = t.UnityTTObj;
+        foreach (var r in t.Rows)
+        {
+            var o = cut >= 0 ? WinOff.Match(r.Src, tag.Length + 1) : null;
+            if (o != null && o.Success && Convert.ToInt64(o.Groups[1].Value.Substring(2), 16) >= cut) { x.Stat.Add("Frostbite cas 窗尾重叠里的（下一窗再收）"); continue; }
+            x.Rows.Add(r); var (_, code, ctl) = t.Blobs.L[t.Blobs.Idx[r.Key]]; x.Blobs.Put(r.Key, code, ctl);
+        }
+    }
+    static bool CasVisit(string root, string p, Ctx x)
+    {
+        var rel = Rel(p, root);
+        using var mm = RomfsList.MapFile(p);
+        long n = mm.M.N;
+        if (!FrostbiteCas.Recognize(p, mm.M, n)) return false;
+        x.Stat.Add("顶层文件"); x.Stat.Add("Frostbite cas");
+        try
+        {
+            byte[] prev = null; int i = 0;
+            foreach (var d in FrostbiteCas.Windows(mm.M, n, PkzOodle, PkzZstd, (k, v) => x.Stat.Add(k, v)))   // 看下一窗来了才知道上一窗不是最后一窗
+            {
+                if (prev != null) CasWin($"{rel}@cas{i - 1}", prev, prev.Length - FrostbiteCas.OVL, x);
+                prev = d; i++;
+            }
+            if (prev != null) CasWin($"{rel}@cas{i - 1}", prev, -1, x);
+        }
+        catch (Exception e) when (e is PyValueError || e is PyRuntimeError || e is ZlibError)   // PyRuntimeError：没有 Oodle 宿主（PkzOodle）
+        {
+            x.Stat.Add("frostbite_cas 读不了"); Err($"frostbite_cas：{rel} 读不了（{e.Message}）");
+        }
+        return true;
+    }
     static void Mdb1Visit(string path, Mdb1 arc, Ctx x, int depth = 0)
     {
         int n0 = x.Rows.Count;
@@ -1196,7 +1234,13 @@ public static partial class NxshExtract
         byte[] m;
         try
         {
-            if (RomfsList.FileSize(p) <= BIG) return false;
+            long n = RomfsList.FileSize(p);
+            if (n <= BIG) return false;
+            if (p.EndsWith(FrostbiteCas.EXT, StringComparison.OrdinalIgnoreCase))   // Frostbite 数据卷：Work 里按块解开扫（CasVisit），不再分段盲扫（同 nxsh_extract.big_split）
+            {
+                using var cm = RomfsList.MapFile(p);
+                if (FrostbiteCas.Recognize(p, cm.M, n)) return false;
+            }
             using var f = RomfsList.OpenFile(p); m = f.Read(0x80);
             if (m.Length >= 4 && m[0] == 0xc1 && m[1] == 0x83 && m[2] == 0x2a && m[3] == 0x9e) return !Vendor.Ue3File(f);   // UE3 式包（同 nxsh_extract.big_split）：按块 Oodle 压缩的整读后解块，同标签的其它照旧分段扫
         }
@@ -1220,6 +1264,7 @@ public static partial class NxshExtract
             {
                 byte[] head4; using (var f = RomfsList.OpenFile(p)) head4 = f.Read(4);
                 bool pk = head4.AsSpan().SequenceEqual("pkzl"u8);
+                if (p.EndsWith(FrostbiteCas.EXT, StringComparison.OrdinalIgnoreCase) && CasVisit(root, p, x)) continue;   // Frostbite 数据卷：按块解开分窗扫（12-21 #3315，见 CasVisit）
                 if (head4.AsSpan().SequenceEqual("MDB1"u8))
                 {
                     x.Stat.Add("顶层文件");
