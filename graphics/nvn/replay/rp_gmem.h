@@ -8,7 +8,7 @@
 enum {
     GM_ENTRIES = 1 << 13, GM_WORDS = 8, GM_TABLE = GM_ENTRIES * GM_WORDS * 4,
     GM_LOG = GM_TABLE + GM_ENTRIES / 8, GM_LOG_BYTES = GM_ENTRIES / 8,
-    GM_HEADER = GM_LOG + GM_LOG_BYTES, GM_PIECE_MAX = 32 << 20, GM_SLOTS = 4
+    GM_HEADER = GM_LOG + GM_LOG_BYTES, GM_PIECE_MAX = 32 << 20, GM_SLOTS = 4, GM_SLOTS_MAX = 8
 };
 struct gm_piece {
     struct rp_pool_range r;
@@ -24,7 +24,8 @@ struct gm_slot {
     int count, unarmed;
     struct gm_piece *pieces;
 };
-static struct gm_slot gm_slots[GM_SLOTS], *gm_current;
+static struct gm_slot gm_slots[GM_SLOTS_MAX], *gm_current;
+static int gm_nslots = GM_SLOTS;   // 在用的槽数：起步 4 个，全被本次提交占着时 gm_grow 加到至多 GM_SLOTS_MAX
 static struct gm_piece *gm_history;
 static int gm_count;
 static uint64_t gm_serial;
@@ -43,11 +44,11 @@ static void *gm_scratch(size_t n) {
 }
 
 static void gm_reset(void) {
-    for (int i = 0; i < GM_SLOTS; i++) {
+    for (int i = 0; i < GM_SLOTS_MAX; i++) {
         if (gm_slots[i].buf) nvn_gpu_buf_release(gm_slots[i].buf, NULL, NULL);
         free(gm_slots[i].pieces);
     }
-    memset(gm_slots, 0, sizeof gm_slots);
+    memset(gm_slots, 0, sizeof gm_slots); gm_nslots = GM_SLOTS;
     free(gm_history); gm_history = NULL; gm_count = 0; gm_current = NULL; gm_serial = 0;
     free(gm_ranges); gm_ranges = NULL;
     free(gm_tmp); gm_tmp = NULL; gm_tmp_cap = 0;
@@ -123,9 +124,23 @@ static void gm_table(struct gm_slot *s, uint32_t *table) {
 
 // 只消费已完成提交的位图。旧表是不可变快照；同一地址重建池时也只能命中热度，内容总要重新同步。
 // avoid：尽量不选它（上一槽，新槽要从它继承内容，原地继承做不到）；别的都不空才退回它。
+// 槽全在飞时等谁：只等栅栏小于本次提交栅栏（cur = rp_sub_fence()）的槽里最小的那个——那些已交出去，等得到；
+//   栅栏等于 cur 的槽被本次提交占着（本次建的表，或本次从它继承、拷贝要读它：gm_inherit 把上一槽的栅栏改成本次的，提交号却还是旧的），
+//   本次没交出去之前等不得（会自锁），所以按栅栏判、不按提交号判。全被本次占着返回 0，由 gm_grow 加槽。
+//   vivo 12-21：一次提交换了三回池纪元，本次三槽 + 被继承的上一槽（提交号 47615、栅栏已是本次的）占满四个，按提交号判去等它，等不到、整笔跳过
+static uint64_t gm_wait_fence(uint64_t cur) {
+    uint64_t f = 0;
+    for (int i = 0; i < gm_nslots; i++) {
+        const struct gm_slot *s = &gm_slots[i];
+        if (s->fence && s->fence < cur && (!f || s->fence < f)) f = s->fence;
+    }
+    return f;
+}
+// 加一个槽（全零：没缓冲、没片表，gm_prepare 照首次建）；到 GM_SLOTS_MAX 返回 NULL，照旧具名跳过
+static struct gm_slot *gm_grow(void) { return gm_nslots < GM_SLOTS_MAX ? &gm_slots[gm_nslots++] : NULL; }
 static struct gm_slot *gm_take(const struct gm_slot *avoid) {
     struct gm_slot *free_slot = NULL, *fallback = NULL;
-    for (int i = 0; i < GM_SLOTS; i++) {
+    for (int i = 0; i < gm_nslots; i++) {
         struct gm_slot *s = &gm_slots[i];
         if (s->fence && !rp_fence_done(s->fence)) continue;
         if (s == avoid) { if (!fallback) fallback = s; }
@@ -389,6 +404,11 @@ static const char *gm_prepare(nvn_gpu_cmd c, unsigned st, int writes) {
     gm_current = NULL;
     gm_serial++;
     struct gm_slot *s = gm_take(prev);
+    if (!s) {   // 没有空槽：等最早一个已交出的槽做完再取，不整笔跳过（原先这里直接 pool_map_in_flight，一局跳过 25–162 笔）
+        const uint64_t f = gm_wait_fence(rp_sub_fence());
+        if (f && nvn_gpu_ok(nvn_gpu_fence_wait(f, 5000000000ull, NULL))) s = gm_take(prev);
+    }
+    if (!s) s = gm_grow();   // 全被本次提交占着：加槽
     if (!s) return "pool_map_in_flight";
     if (!s->pieces) s->pieces = calloc(GM_ENTRIES, sizeof *s->pieces);
     if (!gm_history) gm_history = calloc(GM_ENTRIES, sizeof *gm_history);
