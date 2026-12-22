@@ -8,7 +8,7 @@
 enum {
     GM_ENTRIES = 1 << 13, GM_WORDS = 8, GM_TABLE = GM_ENTRIES * GM_WORDS * 4,
     GM_LOG = GM_TABLE + GM_ENTRIES / 8, GM_LOG_BYTES = GM_ENTRIES / 8,
-    GM_HEADER = GM_LOG + GM_LOG_BYTES, GM_LIMIT = 32 << 20, GM_SLOTS = 4
+    GM_HEADER = GM_LOG + GM_LOG_BYTES, GM_PIECE_MAX = 32 << 20, GM_SLOTS = 4
 };
 struct gm_piece {
     struct rp_pool_range r;
@@ -64,9 +64,17 @@ static int gm_same(const struct rp_pool_range *a, const struct rp_pool_range *b)
 
 // 按实际地址复用热度，不跨池复用数据。大池切开，避免一次标量读取拖进数百 MiB。
 // 向量读取最宽 16 字节，只能在自然边界切分；表放不下就增大粒度重算，禁止截断。
+// 热数据合在一块共享缓冲里、按一个存储缓冲绑定交给着色器：总量上限就是设备的两条硬上限（描述符范围 maxStorageBufferRange、单次分配
+//   maxMemoryAllocationSize，nvn_gpu_caps 的 max_ssbo_range / max_buf_bytes）取小，不另设固定预算。原先另卡 32 MiB（GM_LIMIT）：
+//   一款大型 3D 游戏进局热数据 35–65 MB，超了就整笔跳过用裸全局内存的绘制 / 派发（一局 6501 笔，曝光归约、体积雾等输出一直是 0，整屏发白）。
+//   GM_PIECE_MAX 只管单块粒度（切块步长上限、写回时单块长度核对），与总量无关
+static uint64_t gm_budget(const nvn_gpu_caps *caps) {
+    const uint64_t a = caps->max_ssbo_range, b = caps->max_buf_bytes;
+    return a && b ? (a < b ? a : b) : a ? a : b;
+}
 static int gm_plan(struct gm_slot *s, struct rp_pool_range *p, int n, uint64_t limit) {
     qsort(p, (size_t)n, sizeof *p, gm_order);
-    for (uint64_t step = 64u << 10; step <= GM_LIMIT; step *= 2) {
+    for (uint64_t step = 64u << 10; step <= GM_PIECE_MAX; step *= 2) {
         int j = 0, k = 0;
         uint64_t end = 0, used = GM_HEADER;
         for (int i = 0; i < n && j < GM_ENTRIES; i++) {
@@ -90,7 +98,7 @@ static int gm_plan(struct gm_slot *s, struct rp_pool_range *p, int n, uint64_t l
             end = a;
         }
         if (j < GM_ENTRIES) {
-            if (used > limit || used > GM_LIMIT) return 0;
+            if (used > limit) return 0;
             s->count = j; s->used = used;
             return 1;
         }
@@ -329,7 +337,7 @@ static void gm_writeback(void *arg, int ok) {
     for (int i = 1; i <= s->count; i++) {
         if (!(cpu[GM_LOG + (i >> 3)] & (1u << (i & 7)))) continue;
         const struct gm_piece *v = &s->pieces[i];
-        if (!v->offset || !v->r.bytes || v->r.bytes > GM_LIMIT) continue;
+        if (!v->offset || !v->r.bytes || v->r.bytes > GM_PIECE_MAX) continue;
         const uint64_t a = v->r.cpu, end = a + v->r.bytes;
         if (!rp_pool_find(a, v->r.bytes, NULL, NULL)) {   // 池在提交期间退役：不写已还给系统的地址
             atomic_fetch_add_explicit(&gmw[GMW_GONE], 1, memory_order_relaxed);
@@ -388,7 +396,7 @@ static const char *gm_prepare(nvn_gpu_cmd c, unsigned st, int writes) {
     struct rp_pool_range *const ranges = gm_ranges;
     if (!ranges || !s->pieces || !gm_history) return "pool_map_alloc";
     int n = rp_pool_ranges(ranges, GM_ENTRIES-1, &s->epoch);
-    int ok = n >= 0 && gm_plan(s, ranges, n, caps->max_ssbo_range);
+    int ok = n >= 0 && gm_plan(s, ranges, n, gm_budget(caps));
     if (!ok) return n < 0 ? "pool_map_snapshot" : "pool_map_size_or_alignment";
     if (s->capacity < s->used) {
         if (s->buf) nvn_gpu_buf_release(s->buf, NULL, NULL);
