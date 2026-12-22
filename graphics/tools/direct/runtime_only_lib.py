@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """运行时现编空直连库（runtime_only_lib.sh 的实现；抽取缺口时用）：一个进程里做完，不再起子进程。
-  runtime_only_lib.py <输出目录> <链号> <程序号> <inputs 标签> <缺口原因文件> [配置档 game.tsv] [--gap-from <抽取日志>] [--swap-to <正式输出目录> --logs-from <工作目录> --logs-to <缓存目录>]
+  runtime_only_lib.py <输出目录> <链号> <程序号> <inputs 标签> <缺口原因文件> [配置档 game.tsv] [--gap-from <抽取日志>] [--swap-to <正式输出目录> --logs-from <工作目录>… --logs-to <缓存目录>]
   --gap-from：缺口原因从抽取日志里取（最后一行「直连库失败：…」），写进缺口原因文件
 出：<输出目录>/b-<链号>/lib.idx 空容器（48 字节头、0 条 0 分片，graphics/nvn/lib_pack.inc）+ b-<链号>/inputs.tsv 戳 + 空 shader_map.tsv / keys.tsv + 空答案表 / 配对表
   + game.tsv（给了配置档才拷）+ runtime_only.txt（原因）。标签写 auto：按缺口原因文件内容算（x + sha256 前 11 位）。
 --swap-to：输出目录先清空重建，做完换进正式输出目录（同 direct_lib.py swap_out：没有就改名；有就三步改名，换下的旧版本落在输出目录名）、
-  工作目录里的 *.log 拷进 <缓存目录>/logs。
+  各 --logs-from 目录第一层的 *.log 拷进 <缓存目录>/logs（同名先给的为准）。
 为什么不用 bash（v0.3.0 Windows 8 GB 机：直连抽取 MemoryError 后走这条兜底，bash 起 rm 时 cygwin fork 失败 Win32 299，兜底一起倒、整单失败）：
   兜底必须在内存吃紧时也做得完，只起这一个进程"""
 import hashlib, os, shutil, stat, struct, sys
@@ -43,16 +43,18 @@ def swap(a, b):
 #   旧 logs 先改名挪开（<logs>.old.<进程号>）、新的改名上位、旧的尽力删：不靠「删完立刻没了」。诊断 D-DCSC（windows/0.6.13，一款走抽取缺口兜底的体育游戏）：
 #   原先 rmtree(logs) 后立刻 os.rename(new, logs)，Windows 上刚删的文件还有别的进程拿着句柄（杀毒 / 索引扫刚拷进来的日志）时目录项要等句柄放掉才消失，
 #   rmtree 报 WinError 145「目录不是空的」或改名报 WinError 183「文件已存在」，空库已出好却整单失败
-def copy_logs(src, dst_dir):
+def copy_logs(srcs, dst_dir):
+    """各 src 第一层的 *.log 拷进 dst_dir/logs/（整份替换上次的）；同名先给的那份为准"""
     new, logs = os.path.join(dst_dir, 'logs.new'), os.path.join(dst_dir, 'logs')
     for n in os.listdir(dst_dir) if os.path.isdir(dst_dir) else []:   # 上次没删掉的旧日志：尽力删
         if n.startswith('logs.old.'):
             try: rmtree(os.path.join(dst_dir, n))
             except OSError: pass
     rmtree(new); os.makedirs(new)
-    for n in os.listdir(src):
-        p = os.path.join(src, n)
-        if n.endswith('.log') and os.path.isfile(p): shutil.copyfile(p, os.path.join(new, n))
+    for src in srcs:
+        for n in os.listdir(src) if os.path.isdir(src) else []:
+            p, q = os.path.join(src, n), os.path.join(new, n)
+            if n.endswith('.log') and os.path.isfile(p) and not os.path.lexists(q): shutil.copyfile(p, q)
     old = None
     if os.path.lexists(logs): old = f'{logs}.old.{os.getpid()}'; os.rename(logs, old)
     os.rename(new, logs)
@@ -62,8 +64,9 @@ def copy_logs(src, dst_dir):
 
 
 def main(argv):
-    opts = {}
-    for k in ('--gap-from', '--swap-to', '--logs-from', '--logs-to'):
+    opts = {'--logs-from': []}
+    while '--logs-from' in argv: i = argv.index('--logs-from'); opts['--logs-from'].append(argv[i + 1]); del argv[i:i + 2]   # 可给多个（direct_lib 抽取退 3 / 4：工作目录 + 抽取目录）
+    for k in ('--gap-from', '--swap-to', '--logs-to'):
         if k in argv: i = argv.index(k); opts[k] = argv[i + 1]; del argv[i:i + 2]
     if len(argv) not in (5, 6): sys.exit(__doc__)
     d, cv, tid, tag, why = argv[:5]; gt = argv[5] if len(argv) == 6 else ''
@@ -79,7 +82,7 @@ def main(argv):
     build(d, cv, tid, tag, why, gt)
     if '--swap-to' in opts:
         swap(d, opts['--swap-to'])
-        if '--logs-from' in opts and '--logs-to' in opts:
+        if opts['--logs-from'] and '--logs-to' in opts:
             try: copy_logs(opts['--logs-from'], opts['--logs-to'])
             except OSError as e: print(f'【黄】运行时现编空直连库已出好，工作目录的日志没拷进缓存目录（{e}），不影响出包', file=sys.stderr)
 

@@ -33,6 +33,7 @@ walk() 与 os.walk(top)（topdown、不跟随软链目录、onerror 同义）逐
 用法（给 shell 阶段）：romfs_list.py has-ext <目录> <后缀>…   任一条目名（不分大小写）以其中一个后缀结尾 → 退 0，否则退 1（同 find -iname '*<后缀>' -print -quit）
                       romfs_list.py sizes <目录> <输出>       普通文件（lstat）每个一行「字节数\\t相对路径」，给 RomFS 索引（services/romfs_index --list，免得它再枚举、逐个打开）
                       romfs_list.py files0 <目录>            普通文件（lstat，不跟随软链；同 find <目录> -type f）每个一行「<目录>/<相对路径>\\0」，scandir 顺序；有读不开的目录退 1（同 find）
+                      romfs_list.py census <目录>            按扩展名、按文件头前 8 字节统计个数与字节数（直连抽取出错 / 0 支时诊断用，#3315）：只有统计，不含文件名、内容与所在路径
 """
 # 核数 / 进程池路数唯一来源 tools/pool_workers.py（#1332），在仓库 / 引擎快照的 tools/ 下。按本文件位置找，不靠调用方的导入路径
 #   （出包 build.clone_tree 按文件路径装载本文件）
@@ -601,7 +602,55 @@ def heads(top, listing=_AUTO, tree=None):
     return tree
 
 
+def census(top, limit=40):
+    """RomFS 普查 → 文本行：按扩展名、按文件头前 8 字节（十六进制 + 可读字符）各统计个数与字节数，每种文件头附它最多的扩展名；
+    各取字节数最多的 limit 种，其余合成一行。不带文件名、文件内容（文件头只取前 8 字节）与目录路径，诊断包可直接收（#3315：直连抽取 0 支，
+    诊断里看不出游戏用的是哪种容器，只能回头找玩家要文件清单）。文件头走 heads()：有清单就不重读盘"""
+    tree = heads(top)
+    by_ext, by_head = {}, {}
+    n = total = bad = 0
+    for e in tree.files():
+        try:
+            size, head = e.read()
+        except OSError:
+            bad += 1
+            continue
+        n, total = n + 1, total + size
+        ext = os.path.splitext(e.name.lower())[1][:16] or "(无)"
+        row = by_ext.setdefault(ext, [0, 0])
+        row[0] += 1
+        row[1] += size
+        magic = bytes(head[:8])
+        row = by_head.setdefault(magic, [0, 0, {}])
+        row[0] += 1
+        row[1] += size
+        row[2][ext] = row[2].get(ext, 0) + 1
+
+    def table(rows, fmt):
+        ranked = sorted(rows.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))   # 同字节数同个数按键排，输出与盘点顺序无关
+        out = [fmt(k, v) for k, v in ranked[:limit]]
+        rest = ranked[limit:]
+        if rest:
+            out.append(f"（其余 {len(rest)} 种\t{sum(v[0] for _, v in rest)}\t{sum(v[1] for _, v in rest)}）")
+        return out
+
+    def shown(magic):
+        return magic.hex(" ") + "\t" + "".join(chr(b) if 32 <= b < 127 else "." for b in magic)
+
+    def top_exts(counts):
+        return " ".join(f"{x}×{c}" for x, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3])
+
+    return ([f"# 普通文件 {n} 个、{total} 字节" + (f"；读不出 {bad} 个" if bad else ""),
+             "# 扩展名\t个数\t字节数"]
+            + table(by_ext, lambda k, v: f"{k}\t{v[0]}\t{v[1]}")
+            + ["# 文件头前 8 字节\t可读\t个数\t字节数\t最多的扩展名"]
+            + table(by_head, lambda k, v: f"{shown(k)}\t{v[0]}\t{v[1]}\t{top_exts(v[2])}"))
+
+
 def main(argv):
+    if len(argv) == 2 and argv[0] == "census":
+        print("\n".join(census(argv[1])))
+        return 0
     if len(argv) >= 3 and argv[0] == "has-ext":
         exts = tuple(x.lower() for x in argv[2:])
         return 0 if any(e.name.lower().endswith(exts) for e in scan(argv[1]).entries) else 1

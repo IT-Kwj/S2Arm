@@ -36,19 +36,22 @@ rc=$(dl 1); ck "③ 反证：桩退 1 → 退 1（真 ${rc}）、🔴 抽取失�
 # ④ 兜底不靠再起子进程（v0.3.0 Windows 8 GB 机：抽取 MemoryError 后兜底里 bash 起 rm 时 cygwin fork 失败 Win32 299，兜底一起倒）：
 #   runtime_only_lib.py 在 PATH 清空的环境里也做得完（不调任何外部命令）——清目录、出空库、换进位、拷日志；direct_lib.py 退 3 那段只起这一个 Python、不做别的文件操作
 Q=$T/q; mkdir -p $Q/w $Q/c/logs $Q/out/b-old; echo old > $Q/out/b-old/old.pak; echo '[直连抽取] 直连库失败：桩缺口' > $Q/w/extract.log; echo log > $Q/w/a.log; mkdir -p $Q/os/junk
-env -i PATH= "$(command -v python3)" "$H/graphics/tools/direct/runtime_only_lib.py" $Q/os v1 0100AAAA00000000 auto $Q/w/gap.txt --gap-from $Q/w/extract.log --swap-to $Q/out --logs-from $Q/w --logs-to $Q/c > $Q/py.log 2>&1; qrc=$?
+#   #3315：抽取目录也作 --logs-from（第二个）：它第一层的 split.log 拷进缓存 logs/；同名 a.log 以先给的工作目录那份为准（期望手写：a.log 内容 log、split.log 内容 split）
+mkdir -p $Q/x; echo split > $Q/x/split.log; echo x > $Q/x/a.log
+env -i PATH= "$(command -v python3)" "$H/graphics/tools/direct/runtime_only_lib.py" $Q/os v1 0100AAAA00000000 auto $Q/w/gap.txt --gap-from $Q/w/extract.log --swap-to $Q/out --logs-from $Q/w --logs-from $Q/x --logs-to $Q/c > $Q/py.log 2>&1; qrc=$?
 blk=$(python3 - "$H/graphics/tools/direct/direct_lib.py" <<'PY'
 import re, sys
 s = open(sys.argv[1], encoding='utf-8').read()
-b = s[s.index('if xrc == 3:'):s.index('if xrc != 0:')]
+if 'if xrc in (3, 4):' not in s or 'if xrc != 0:' not in s: print('找不到退 3 / 4 那段'); raise SystemExit   # 认段的字样改了要跟着改，别让本项空转成通过
+b = s[s.index('if xrc in (3, 4):'):s.index('if xrc != 0:')]
 b = '\n'.join(l for l in b.splitlines() if not l.strip().startswith('#'))
 bad = [w for w in ('subprocess', 'rmtree', 'shutil', 'os.', 'copy', 'Popen') if w in b]
 if b.count('run(') != 1: bad.append(f'run( {b.count("run(")} 次')
 print(' '.join(bad))
 PY
 )
-ck "④ 兜底一个进程做完：PATH 清空也退 0（真 ${qrc}）、空库与原因在、旧库换走、日志拷进缓存；direct_lib.py 退 3 那段只起这一个进程（多出的：${blk:-无}）" \
-  '[ "$qrc" = 0 ] && [ -f $Q/out/b-v1/lib.idx ] && grep -q "直连库失败：桩缺口" $Q/out/runtime_only.txt && [ ! -e $Q/out/b-old ] && [ -f $Q/c/logs/a.log ] && [ -z "$blk" ]'
+ck "④ 兜底一个进程做完：PATH 清空也退 0（真 ${qrc}）、空库与原因在、旧库换走、日志拷进缓存（含第二个 --logs-from 抽取目录的 split.log，同名以先给的为准）；direct_lib.py 退 3 那段只起这一个进程（多出的：${blk:-无}）" \
+  '[ "$qrc" = 0 ] && [ -f $Q/out/b-v1/lib.idx ] && grep -q "直连库失败：桩缺口" $Q/out/runtime_only.txt && [ ! -e $Q/out/b-old ] && [ "$(cat $Q/c/logs/a.log)" = log ] && [ "$(cat $Q/c/logs/split.log 2>/dev/null)" = split ] && [ -z "$blk" ]'
 # ⑥ 拷日志删不掉旧 logs（D-DCSC，windows/0.6.13 一款走缺口兜底的体育游戏：Windows 上刚删的文件还被别的进程拿着，rmtree 报 WinError 145、紧接着改名报 183，空库已出好却整单失败）。
 #   本进程里把 shutil.rmtree 换成遇到 …/logs 或 …/logs.old.* 就报 OSError(145)（门禁机可能以 root 跑，改权限拦不住，所以不用 chmod；不往产品代码加钩子）。
 #   期望（手写）：退 0、空库在、新日志 a.log 就位、旧日志 old.log 不在新 logs 里（旧的改名挪开留成 logs.old.<进程号>）、标准错误没有【黄】（拷成了）

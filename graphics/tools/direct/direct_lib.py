@@ -741,8 +741,10 @@ class Lib:
             # 退 4 = 直连用的工具自己出错（extract.py 头注释）：各目标都同退 3 出空库、运行时现编兜底（11-05 维护者定：直连库编不出照出包；安卓运行时也有现场编译），
             #   另打一行 🔴 写明工具出错（和合法缺口分得开），但不拦出包。12-10 起安卓目标在这里整单报红，Unreal + Oodle 存档这类款安卓出包全部失败（#2584），撤掉
             if xrc in (3, 4):
+                # 抽取各步的日志（split / s2x / ue_pak / glslc、RomFS 普查）在 X 下，工作目录随后整个删掉：X 也作 --logs-from 交给同一个进程拷进直连缓存 logs/，
+                #   出包收尾带进诊断包（#3315：0 支两款的诊断里只有一句结论，只能回头找玩家要日志和文件清单）
                 cmd = [PY, R + '/graphics/tools/direct/runtime_only_lib.py', OS, V, TID, 'auto', W + '/direct_gap.txt', PROF + '/game.tsv', '--gap-from', W + '/extract.log',
-                       '--swap-to', OUT, '--logs-from', W, '--logs-to', C]
+                       '--swap-to', OUT, '--logs-from', W, '--logs-from', X, '--logs-to', C]
                 rc, o = run(cmd, capture=True)
                 if o: print(o, flush=True)
                 if rc != 0: red('出运行时现编空直连库失败', cmd, rc, run.err + '\n' + o)
