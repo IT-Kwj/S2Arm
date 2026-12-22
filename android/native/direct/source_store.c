@@ -436,6 +436,20 @@ int s2a_source_get_key(const uint8_t key[8], struct s2a_source_entry_view *out) 
     return hit;
 }
 
+int s2a_source_miss_kind(const uint8_t key[8]) {
+    if (!key) return 1;
+    int kind = 1;
+    pthread_mutex_lock(&g_mu);
+    if (!g_index_ready) kind = 3;
+    else if (find_key_locked(key)) kind = 0;
+    else if (poisoned_locked(key)) kind = 2;
+    else
+        for (int32_t i = g_bucket[bucket_of(key)]; i >= 0; i = g_next[i])
+            if (live(&g_entries[i]) && !memcmp(g_entries[i].key, key, 8)) { kind = 2; break; }   // 有活条目却查不到：歧义或同 key 两份内容
+    pthread_mutex_unlock(&g_mu);
+    return kind;
+}
+
 int s2a_source_has(const uint8_t key[8]) {
     if (!key) return 0;
     int hit = 0;

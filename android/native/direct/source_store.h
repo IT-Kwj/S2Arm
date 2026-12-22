@@ -74,6 +74,9 @@ int s2a_source_get(const uint8_t key[8], uint32_t array_index, struct s2a_source
 int s2a_source_get_key(const uint8_t key[8], struct s2a_source_entry_view *out);
 // 是否已有一份完整快照（Bind 时用它避免重读可能已失效的 guest control）。
 int s2a_source_has(const uint8_t key[8]);
+// 按 key 查不到时说清是哪种（拒收原因具名用，只读）：0 = 能查到；1 = 没有这个 key 的活条目（没登记 / 已淘汰）；
+//   2 = 这个 key 被判歧义（同一短 key 出现过不同内容，按它的查找一律失败）；3 = 源存储还没建索引
+int s2a_source_miss_kind(const uint8_t key[8]);
 // 生命周期引用：acquire 命中时 pinned，out->ref 是引用令牌；必须用同一令牌 release。
 int s2a_source_acquire(const uint8_t key[8], struct s2a_source_entry_view *out);
 void s2a_source_release(uint64_t ref);
