@@ -47,6 +47,7 @@
 入	pack/stage_extract.sh
 入	pack/decoder_need.sh	要不要游戏自带解码器的 RomFS 容器判据（11-07）：决定抽取前编不编 Mac 宿主，宿主缺了解码器款抽取 0 支，改了会改产物
 外	graphics/tools/shbake/ue3pkg.py	UE3 式包判定与解块（12-17 #3288）：只改本款 RomFS 真有按块 Oodle 压缩的 UE3 式包的款，stage_extract.sh 按判出的结果把它的内容并进键（同 gfx_api.py 按类别进键），别的款键不变
+外	graphics/tools/shbake/frostbite_cas.py	Frostbite 数据卷判定与解块（12-21 #3315）：只改本款 RomFS 真有 *.cas 块链的款，stage_extract.sh 按判出的结果把它的内容哈希并进键（同 ue3pkg.py）
 入	tools/host_build.sh	stage_extract.sh 编宿主（离线编 GLSLC / 解码器）的唯一入口（11-04）
 入	tools/nso_plain.py	graphics/nvn/tools/nso_image.py（读 NSO 的共用加载器）遇 ZBIC 段经它规整：改了会改读出的映像
 入	pack/ue_pak.py

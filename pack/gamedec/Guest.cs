@@ -255,6 +255,7 @@ namespace S2Arm.GameDec
                     case "memset": Fill(a0, (byte)a1, a2); break;
                     case "memcmp": ctx.SetX(0, (ulong)(long)Compare(a0, a1, a2)); break;
                     case "strlen": ctx.SetX(0, Strlen(a0)); break;
+                    case "fputs": Log(a0); ctx.SetX(0, 0); break;   // 解码器判输入损坏时经它打日志（流指针不解引用），之后照常返回失败：原先当未实现导入、整个服务退出，后面的请求全失败（12-21 一款大型体育游戏的数据卷）
                     case "malloc": case "_Znwm": case "_Znam": case "_ZnwmRKSt9nothrow_t": case "_ZnamRKSt9nothrow_t": ctx.SetX(0, Malloc(a0)); break;
                     case "_ZnwmSt11align_val_t": case "_ZnamSt11align_val_t": ctx.SetX(0, Malloc(a0, a1)); break;
                     case "calloc": { ulong n = Math.Max(a0 * a1, 1); ulong p = Malloc(n); Fill(p, 0, n); ctx.SetX(0, p); break; }
@@ -271,6 +272,8 @@ namespace S2Arm.GameDec
         void Copy(ulong dst, ulong src, ulong n) { if (n == 0) return; var t = new byte[n]; _mm.Read(src, t); _mm.Write(dst, t); }
         void Fill(ulong dst, byte v, ulong n) { if (n == 0) return; var t = new byte[n]; if (v != 0) Array.Fill(t, v); _mm.Write(dst, t); }
         int Compare(ulong a, ulong b, ulong n) { var x = new byte[n]; var y = new byte[n]; _mm.Read(a, x); _mm.Read(b, y); return x.AsSpan().SequenceCompareTo(y); }
+        int _logs;   // 客体经 fputs 打的日志：前 8 条转到标准错误（看得到解码器为什么判失败），之后不刷屏
+        void Log(ulong s) { if (_logs++ >= 8) return; var b = new byte[Math.Min(Strlen(s), 300)]; _mm.Read(s, b); Console.Error.WriteLine("  客体日志：" + System.Text.Encoding.UTF8.GetString(b).TrimEnd()); }
         ulong Strlen(ulong a) { ulong n = 0; var c = new byte[1]; for (; ; n++) { _mm.Read(a + n, c); if (c[0] == 0) return n; } }
 
         // 收尾：让常驻执行线程退出执行循环（Execute 返回、翻译器执行线程计数归零才收后台翻译线程），再释放翻译器与后备内存。

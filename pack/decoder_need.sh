@@ -7,4 +7,6 @@
 #   判据只此一处：pack/stage_extract.sh（要不要编 Mac 宿主）与 pack/refresh.sh 快路（抽取等不等改写）都用它
 S2A_DECODER_EXTS=".pak .pkz .utoc .resources .trpfs"
 #   UE3 式包（12-17 #3288，0100F2200C984000 的 *.xxx）：扩展名五花八门（.xxx / .upk / .tfc / .psf），按文件头 + 压缩段链判（graphics/tools/shbake/ue3pkg.py need，只读段头）
-decoder_need() { "${PY:-python3}" "$1/graphics/nvn/tools/romfs_list.py" has-ext "$2" $S2A_DECODER_EXTS 2> /dev/null || "${PY:-python3}" "$1/graphics/tools/shbake/ue3pkg.py" need "$2" > /dev/null 2>&1; }   # $1 = 仓库根，$2 = RomFS 目录；要 → 退 0
+#   Frostbite 数据卷 *.cas（12-21 #3315）：只有块链里真有 Oodle 块才要（同目录树也可能全是不压缩块），按块头判（graphics/tools/shbake/frostbite_cas.py need）
+decoder_need() { "${PY:-python3}" "$1/graphics/nvn/tools/romfs_list.py" has-ext "$2" $S2A_DECODER_EXTS 2> /dev/null || "${PY:-python3}" "$1/graphics/tools/shbake/ue3pkg.py" need "$2" > /dev/null 2>&1 \
+  || "${PY:-python3}" "$1/graphics/tools/shbake/frostbite_cas.py" need "$2" > /dev/null 2>&1; }   # $1 = 仓库根，$2 = RomFS 目录；要 → 退 0

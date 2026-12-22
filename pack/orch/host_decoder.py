@@ -15,6 +15,7 @@
   · HGPAK（无人深空 NMSARC.*.pak）：压缩档案里有块的存储长既不是 0x20000 也不是该块原长（= Oodle 块，同 hgpak.Hgpak.chunk 的判法）
   · id Tech 7 资源包（IDCL 版本 12，DOOM Eternal）：着色器条目（idtech_idcl.TYPES）有压缩的（Oodle Kraken）
   · UE3 式包（包标签 9E2A83C1 + 走得通到文件尾的压缩段链，0100F2200C984000 的 *.xxx）：块是 Oodle（graphics/tools/shbake/ue3pkg.py）
+  · Frostbite 数据卷 *.cas（一款大型体育游戏，12-21 #3315）：块链里有 Oodle 块（载荷开头是 Oodle 块头；graphics/tools/shbake/frostbite_cas.py）
 用法：host_decoder.py <RomFS 或追加内容目录>…   要 → 打印原因、退 1；不要 → 退 0"""
 import os, struct, sys
 from pathlib import Path
@@ -27,6 +28,7 @@ import idtech_idcl  # noqa: E402
 import pkz          # noqa: E402
 import unreal_pak   # noqa: E402
 import ue3pkg       # noqa: E402
+import frostbite_cas  # noqa: E402
 
 ONEPACK = b'ONEPACK\0'   # = translator/shader_split.py ONEPACK（单测核两边相等）
 GAME_CODEC = ('Oodle', 'LZ5')
@@ -78,6 +80,12 @@ def _ue3(path, size):   # 12-17 #3288：0100F2200C984000 的 *.xxx 按块 Oodle 
     with romfs_list.open_file(path) as f: return 'UE3 式包按块压缩（Oodle）' if ue3pkg.chain_file(f, size) else None
 
 
+def _cas(path, size):   # 12-21 #3315：Frostbite 数据卷认得出、且块链里有 Oodle 块（遇到第一块就停）
+    if not size: return None
+    with romfs_list.map_file(path) as m:
+        return 'Frostbite 数据卷按块压缩（Oodle）' if frostbite_cas.recognize(path, m, size) and frostbite_cas.needs_decoder(m, size) else None
+
+
 def need(dirs):
     """→ 原因列表（每条「相对路径：原因」，空 = 不要游戏解码器）"""
     import uepak
@@ -91,7 +99,8 @@ def need(dirs):
                  else _pak(e.path) if n.endswith('.pak') else _utoc(e.path) if h[:16] == uepak.TOC_MAGIC
                  else ('Trinity 包（ONEPACK，着色器在 Oodle 条目里）' if h[:8] == ONEPACK and romfs_list.exists(e.path[:-1] + 'd') else None) if n.endswith('.trpfs')
                  else _pkz(e.path) if h[:4] == b'pkzl' else _idcl(e.path) if idtech_idcl.recognize(h)
-                 else _ue3(e.path, e.size) if ue3pkg.head_says(h) else None)
+                 else _ue3(e.path, e.size) if ue3pkg.head_says(h)
+                 else _cas(e.path, e.size) if n.endswith(frostbite_cas.EXT) else None)
             if r: why.append(f'{e.rel}：{r}')
     return why
 

@@ -10,6 +10,7 @@
   ⑩ id Tech 资源包（IDCL 12）：着色器条目压缩方式 2 → 要；着色器条目不压缩 → 不要；压缩的是非着色器条目 → 不要
   ⑥ 追加内容目录里的也算；空目录 / 不存在的目录 → 不要
   ⑮ UE3 式包（12-17 #3288）：压缩段链走到文件尾 → 要；不压缩的 UE3 包 → 不要；同标签的 UE4 .uasset → 不要
+  ⑯ Frostbite 数据卷（12-21 #3315）：*.cas 块链里有 Oodle 块 → 要；全是不压缩块 → 不要；同样字节不叫 .cas → 不要（Windows 判定与 Mac decoder_need 同判）
   ⑦ 本模块的 ONEPACK = shader_split.py 的 ONEPACK（同一魔数两处，钉住不漂）
   ⑧ Windows 一键出包：解包后要游戏解码器 → 编 gamedec、设 DM_OODLE_HOST / DM_OODLE_MODULES 往下走；gamedec 编不出 → 退 75、之后不起轻阶段（oneclick_win.host_decoder_gate）
   ⑪ uepak.oodle_host_find：宿主是 gamedec 时模块目录认 exefs/main；Mac 宿主照旧要 main.fixups.tsv
@@ -92,6 +93,15 @@ def ue3_file(chain=True, ue4=False):   # UE3 式包：包标签 + 版本 0x009d0
 chk('⑮ UE3 式包、压缩段链走到文件尾（块 Oodle）→ 要', 1, case({'Asset/A_shaders.xxx': ue3_file()}))
 chk('⑮ UE3 式包、没有压缩段链（不压缩）→ 不要', 0, case({'core.u': ue3_file(chain=False)}))
 chk('⑮ 同标签的 UE4 .uasset（负的旧版本号）→ 不要', 0, case({'Game/a.uasset': ue3_file(ue4=True)}))
+def cas_file(oodle=True):   # Frostbite 数据卷：开头一段裸数据 + 5 块（块头 {原长 u32 大端, 压缩码, 0x70 | 压缩长高 4 位, 压缩长低 16 位}）；oodle = 第 3 块载荷开头是 Oodle 块头 8C 0C
+    raw = b'RIFF' + b'\x5a' * 0x40
+    for i in range(5):
+        c = b'\x8c\x0c' + b'\x11' * 0x30 if oodle and i == 2 else bytes([i + 1]) * 0x100
+        raw += struct.pack('>IBBH', 0x100, 0x19 if len(c) != 0x100 else 0, 0x70, len(c)) + c
+    return raw
+chk('⑯ Frostbite 数据卷、块链里有 Oodle 块 → 要', 1, case({'Data/NX/sb/cas_01.cas': cas_file()}))
+chk('⑯ Frostbite 数据卷、全是不压缩块 → 不要', 0, case({'Data/NX/sb/cas_01.cas': cas_file(oodle=False)}))
+chk('⑯ 同样字节不叫 .cas → 不要', 0, case({'Data/NX/sb/cas_01.bin': cas_file()}))
 chk('⑥ 追加内容里的 Oodle pak 也算', 1, case({'x.bin': b'\0' * 40}, aoc={'Paks/dlc.pak': pak_v11(['Oodle'])}))
 chk('⑥ 普通文件 / 空 RomFS → 不要', 0, case({'x.bin': b'\0' * 40, 'y.bntx': b'BNTX' + b'\0' * 60}))
 import ast   # shader_split.py 导入时要 DM_GAME，不导入，按源码取常量
@@ -214,6 +224,10 @@ with tempfile.TemporaryDirectory(prefix='decoder need ') as t:
     for name, body, want in (('Asset/A_shaders.xxx', ue3_file(), 0), ('core.u', ue3_file(chain=False), 1), ('Game/a.uasset', ue3_file(ue4=True), 1)):
         entry = romfs / name; entry.parent.mkdir(parents=True, exist_ok=True); entry.write_bytes(body)
         chk(f'⑮ Mac 容器判据（按头 + 压缩段链，不看扩展名）：{name} → {"要" if want == 0 else "不要"}', want, mac_decoder_need())
+        entry.unlink()
+    for name, body, want in (('Data/sb/cas_01.cas', cas_file(), 0), ('Data/sb/cas_02.cas', cas_file(oodle=False), 1), ('Data/sb/cas_01.bin', cas_file(), 1)):
+        entry = romfs / name; entry.parent.mkdir(parents=True, exist_ok=True); entry.write_bytes(body)
+        chk(f'⑯ Mac 容器判据（Frostbite 数据卷：块链里有 Oodle 块才要）：{name} → {"要" if want == 0 else "不要"}', want, mac_decoder_need())
         entry.unlink()
 
 print(f'{"✓" if not bad else "✗"} host_decoder：{bad} 不通')

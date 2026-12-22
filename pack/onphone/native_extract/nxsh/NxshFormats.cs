@@ -16,6 +16,112 @@ using S2A.OnPhone.Common;
 namespace S2A.OnPhone.Extract;
 
 
+// ---------------- Frostbite 数据卷 *.cas（graphics/tools/shbake/frostbite_cas.py 同一套规则，12-21 #3315） ----------------
+// 块头 8 字节 {原长 u32 大端, 压缩码, 0x70 | 压缩长高 4 位, 压缩长低 16 位 u16 大端}；块链之间夹裸数据。认块不看压缩码：不压缩（压缩长 = 原长）
+//   或载荷开头是 Oodle 块头 / zstd 帧头 / zlib 头。按文件顺序解开首尾相接，分窗（与上一窗重叠）交给 Visit。
+static class FrostbiteCas
+{
+    public const string EXT = ".cas";
+    const long MAXRAW = 1L << 24, PROBE = 4L << 20; const int PROBE_RUN = 4;
+    internal static long WIN = 128L << 20, OVL = 16L << 20;   // 同 frostbite_cas.WIN / OVL
+    static readonly byte[] ZSTD = { 0x28, 0xb5, 0x2f, 0xfd };
+    public static readonly string[] NAMES = { "", "raw", "oodle", "zstd", "zlib" };
+    public const int RAW = 1, OODLE = 2, ZST = 3, ZLIB = 4;
+    // o 处的块 → (种类, 原长, 压缩长)；不像块头 → 种类 0
+    public static (int k, long raw, long cl) Kind(Mem m, long o, long n)
+    {
+        if (o + 8 > n) return (0, 0, 0);
+        long raw = m.U32BE(o); int fl = m.U8(o + 5); long cl = (long)(fl & 0x0F) << 16 | m.U16BE(o + 6);
+        if ((fl & 0xF0) != 0x70 || raw <= 0 || raw > MAXRAW || cl == 0 || o + 8 + cl > n) return (0, 0, 0);
+        if (cl == raw) return (RAW, raw, cl);
+        if (UePak.OODLE_HEADS.Any(h => m.Eq(o + 8, h))) return (OODLE, raw, cl);
+        if (m.Eq(o + 8, ZSTD)) return (ZST, raw, cl);
+        int b0 = m.U8(o + 8), b1 = cl >= 2 ? m.U8(o + 9) : -1;
+        if (b1 >= 0 && (b0 & 0x0F) == 8 && ((b0 << 8) | b1) % 31 == 0) return (ZLIB, raw, cl);
+        return (0, 0, 0);
+    }
+    static bool Pair(Mem m, long o, long n)
+    {
+        var k = Kind(m, o, n);
+        if (k.k == 0) return false;
+        long q = o + 8 + k.cl;
+        return q == n || Kind(m, q, n).k != 0;
+    }
+    // 同 frostbite_cas._HDR.search(m, from, end)：首字节 0 / 1、第 6 字节高 4 位 0x7 的下一处（6 字节都在 end 内）；没有 → -1
+    static long NextHdr(Mem m, long from, long end)
+    {
+        const long CH = 16L << 20;
+        for (long a = from; a + 6 <= end; a += CH)
+        {
+            long b = Math.Min(end, a + CH + 5); var sp = m.Span(a, b);
+            for (int i = 0; i + 6 <= sp.Length; i++) if (sp[i] <= 1 && (sp[i + 5] & 0xF0) == 0x70) return a + i;
+        }
+        return -1;
+    }
+    // 按文件顺序 → (是块, 偏移, 种类, 原长, 压缩长) / (裸数据, 偏移, 0, 0, 长)；块链上块头像就认（资源末块后面紧跟裸数据），只有裸数据之后的续走处要两块连得上
+    public static IEnumerable<(bool blk, long o, int k, long raw, long cl)> Walk(Mem m, long n)
+    {
+        long o = 0;
+        while (o < n)
+        {
+            var k = Kind(m, o, n);
+            if (k.k != 0) { yield return (true, o, k.k, k.raw, k.cl); o += 8 + k.cl; continue; }
+            long s = o, r = NextHdr(m, o + 1, n);
+            while (r >= 0 && !Pair(m, r, n)) r = NextHdr(m, r + 1, n);
+            o = r >= 0 ? r : n;
+            yield return (false, s, 0, 0, o - s);
+        }
+    }
+    public static bool Recognize(string name, Mem m, long n)
+    {
+        if (!name.EndsWith(EXT, StringComparison.OrdinalIgnoreCase)) return false;
+        long end = Math.Min(n, PROBE);
+        for (long r = NextHdr(m, 0, end); r >= 0; r = NextHdr(m, r + 1, end))
+        {
+            long o = r; int run = 0;
+            while (run < PROBE_RUN && o < n) { var k = Kind(m, o, n); if (k.k == 0) break; run++; o += 8 + k.cl; }
+            if (run == PROBE_RUN || (run > 0 && o == n)) return true;
+        }
+        return false;
+    }
+    public static byte[] Decode(Mem m, (bool blk, long o, int k, long raw, long cl) b, Func<byte[], long, byte[]> oodle, Func<byte[], long, byte[]> zstd)
+    {
+        var p = m.Bytes(b.o + 8, b.o + 8 + b.cl);
+        byte[] r = b.k == RAW ? p : b.k == OODLE ? oodle(p, b.raw) : b.k == ZST ? zstd(p, b.raw) : Inflater.Decompress(p, Inflater.Zlib);
+        if (r == null || r.Length != b.raw) throw new PyValueError($"Frostbite cas：{Py.Hx(b.o)} 处的块解出 {r?.Length ?? 0} 字节，要 {b.raw}");
+        return r;
+    }
+    // 按文件顺序解开首尾相接，每攒够 WIN 字节交出一窗（与上一窗重叠 OVL）；stat 记各种类块数 / 裸数据字节
+    public static IEnumerable<byte[]> Windows(Mem m, long n, Func<byte[], long, byte[]> oodle, Func<byte[], long, byte[]> zstd, Action<string, long> stat)
+    {
+        var buf = new List<byte[]>(); long size = 0; byte[] tail = Array.Empty<byte>();
+        foreach (var it in Walk(m, n))
+        {
+            byte[] b;
+            if (it.blk)
+            {
+                // 同 frostbite_cas.windows：链尾块（Pair 判否）解不开按裸数据收（卷里旧数据恰好带像样的块头）；两块连得上的块解不开照旧抛
+                try { b = Decode(m, it, oodle, zstd); stat($"Frostbite cas 块（{NAMES[it.k]}）", 1); }
+                catch (Exception e) when ((e is PyValueError || e is ZlibError) && !Pair(m, it.o, n)) { b = m.Bytes(it.o, it.o + 8 + it.cl); stat("Frostbite cas 链尾块解不开（按裸数据）", 1); }
+            }
+            else { b = m.Bytes(it.o, it.o + it.cl); stat("Frostbite cas 裸数据（字节）", b.Length); }
+            buf.Add(b); size += b.Length;
+            if (size >= WIN)
+            {
+                var d = Cat(tail, buf); yield return d;
+                tail = OVL > 0 ? d.AsSpan((int)Math.Max(0, d.Length - OVL)).ToArray() : Array.Empty<byte>(); buf.Clear(); size = 0;
+            }
+        }
+        if (buf.Count > 0) yield return Cat(tail, buf);
+    }
+    static byte[] Cat(byte[] tail, List<byte[]> buf)
+    {
+        var d = new byte[tail.Length + buf.Sum(x => (long)x.Length)]; Buffer.BlockCopy(tail, 0, d, 0, tail.Length); long at = tail.Length;
+        foreach (var x in buf) { Buffer.BlockCopy(x, 0, d, (int)at, x.Length); at += x.Length; }
+        return d;
+    }
+}
+
 // ---------------- SARC（nxfmt.sarc_members） ----------------
 static class Sarc
 {
