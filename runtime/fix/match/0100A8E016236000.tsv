@@ -1,0 +1,12 @@
+# 0100A8E016236000 1.0.0 (v0)：初始化顺序（社区 Issue #3410）。Adapted from seedds/nxnative 2925d7afec6f5ada83a00525c1b2203a0bf3522a
+# dm/games/0100A8E016236000/patches.py (MIT, Copyright (c) 2026 seedds, runtime/rewriter/LICENSES/nxnative-MIT.txt).
+# Info.OnSetup 可能在 BaseSystem 创建 GamePauseManager 前缓存空值，OnUpdate 读 0x8。
+# 保留 Add 的 VM 上下文，先入队，再逐字节比较方法名和类名（含 NUL），只对这一项执行 ExecuteAndWait。
+# 0..1 保存 x0/LR 并调用 Add，2..15 逐级判空并查方法，16..27 查实例类型，28..29 等待，30..31 返回。
+group 0100A8E016236000-init-order
+checked 82af4e16bbc0bec8
+match add main 0xf8 nxn:0904214804ff466cc9a0d9911656bb8888f89d08a9b5819b4709f696b8bdceca
+c main +0x0 veneer d10203ff a9bf7be0 original f94003e8 b4000368 f9400108 b4000328 f9404508 b40002e8 f9400909 b40002a9 str:x10:InitializeBaseSystem 3840152b 3840154c 6b0c017f 54000201 35ffff8b f9400509 b40001a9 f85f8129 b4000169 f9400529 b4000129 str:x10:Scn.Step.Modules 3840152b 3840154c 6b0c017f 54000081 35ffff8b f94003e0 bl:@wait+0x0 a8c17be8 d65f03c0
+match wait main 0xd0 nxn:436e2422d30d906519630af2c9f3da3e7019c30f23d692d5246b39d5f6217494
+match runner main 0x2a0 nxn:6d177ae833a2260661809aeee11c69454659857235deed9000bfc44a9ec33913
+end
