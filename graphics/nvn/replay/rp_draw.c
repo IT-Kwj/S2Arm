@@ -786,6 +786,10 @@ int rp_pipe_fail_class(unsigned c, const char **reason, uint64_t *fails, uint64_
 enum { LFS_PROG, LFS_GPIPE, LFS_CPIPE, LFS_WAIT, LFS_N };
 static uint64_t g_lfs[LFS_N];
 static void lfs_add(int k, uint64_t t0) { __atomic_fetch_add(&g_lfs[k], rp_fu_now() - t0, __ATOMIC_RELAXED); }
+// 只在慢路取时钟：命中快路（取程序查快表、管线查后端缓存）量级可忽略，非采样帧里每笔都取一对时钟违背 #1103「非采样帧不取时钟」。
+//   取程序的快慢只有平台知道（快表命中在 rp_shader_resolve 里面），由平台在慢路自己计时后调这里记账。
+void rp_lf_prog_add(uint64_t ns);
+void rp_lf_prog_add(uint64_t ns) { __atomic_fetch_add(&g_lfs[LFS_PROG], ns, __ATOMIC_RELAXED); }
 void rp_lf_split_take(uint64_t out[4]);
 void rp_lf_split_take(uint64_t out[4]) { for (int k = 0; k < LFS_N; k++) out[k] = __atomic_exchange_n(&g_lfs[k], 0, __ATOMIC_RELAXED); }
 static void rp_host_block_begin(void) {
@@ -794,17 +798,17 @@ static void rp_host_block_begin(void) {
     nvn_plat_host_block_begin();
 }
 static void rp_host_block_end(void) { if (nvn_plat_host_block_end) nvn_plat_host_block_end(); }
-// 同步取图形管线：后端缓存里已有（查表命中）不登记，没有才按宿主阻塞段交后端现建
-static nvn_gpu_rc rp_pipe_get_sync_(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *out, nvn_gpu_err *err);
-static nvn_gpu_rc rp_pipe_get_sync(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *out, nvn_gpu_err *err) {   // 长帧拆账：当场建图形管线
-    const uint64_t t0 = rp_fu_now(); const nvn_gpu_rc r = rp_pipe_get_sync_(pd, out, err); lfs_add(LFS_GPIPE, t0); return r;
-}
-static nvn_gpu_rc rp_pipe_get_sync_(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *out, nvn_gpu_err *err) {
+// 同步取图形管线：后端缓存里已有（查表命中）不登记，没有才按宿主阻塞段交后端现建。
+// 长帧拆账「当场建图形管线」只记后端确认没命中的（查表命中不取时钟，见 rp_lf_prog_add 上方）
+static nvn_gpu_rc rp_pipe_get_sync(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *out, nvn_gpu_err *err) {
     nvn_gpu_pipe hit = NULL;
-    const int build = nvn_plat_host_block_begin && !(nvn_gpu_pipe_lookup && nvn_gpu_pipe_lookup(pd, &hit));
+    const int known = nvn_gpu_pipe_lookup != NULL, miss = !(known && nvn_gpu_pipe_lookup(pd, &hit));
+    const int build = nvn_plat_host_block_begin && miss;
+    const uint64_t t0 = known && miss ? rp_fu_now() : 0;
     if (build) rp_host_block_begin();
     nvn_gpu_rc r = nvn_gpu_pipe_get(pd, NVN_GPU_PIPE_SYNC, out, err);
     if (build) rp_host_block_end();
+    if (known && miss) lfs_add(LFS_GPIPE, t0);
     return r;
 }
 // 首用取管线：kick→PENDING 时按 iOS pso_pend_take 的判定限时等/跳；可安全丢才跳，否则按 unsafe 上限等一次后标 stuck。
@@ -3380,9 +3384,7 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
         for (int i = 0; i < rt->n && i < 8; i++) if (rt->color[i]) q.rt_format[i] = (uint32_t)(rt->has_cview[i] && rt->cview[i].set_format ? rt->cview[i].format : rt->color[i]->d.format);
         q.compile_defer_frame = rp_live_compile_defer_frame;
         const struct rp_prog *np = NULL;
-        const uint64_t lp0 = rp_fu_now();
-        int sr = rp_shader_resolve(&q, &np);
-        lfs_add(LFS_PROG, lp0);   // 长帧拆账：取程序
+        int sr = rp_shader_resolve(&q, &np);   // 长帧拆账「取程序」由平台在慢路记（rp_lf_prog_add）
         if (sr) { skip("program_unresolved", rec); g_prog = NULL; return; }
         if (np != g_prog) { g_prog = np; rp_pso_dirty = 1; }
     }
@@ -5266,9 +5268,7 @@ void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
     if (tensor_take(c)) return;   // 张量核网络的一层：取程序（现编 / 出库编译）与建管线之前就认出、不派发（rp_tensor.inc）
     const struct rp_prog *pg = NULL;
     { const uint64_t sh0 = tm ? dt_now() : 0;
-      const uint64_t lp0 = rp_fu_now();
-      int srx = rp_shader_resolve_compute(&pg);
-      lfs_add(LFS_PROG, lp0);   // 长帧拆账：取程序（计算）
+      int srx = rp_shader_resolve_compute(&pg);   // 长帧拆账「取程序」由平台在慢路记（rp_lf_prog_add）
       if (tm) rp_perf_add(RP_PERF_DISP_SHADER_NS, dt_now() - sh0);
       if (srx) { skip("compute_program_unresolved", rec); return; } }
     static nvn_gpu_view tv[RP_PROG_ENT_MAX]; static nvn_gpu_samp ts[RP_PROG_ENT_MAX];

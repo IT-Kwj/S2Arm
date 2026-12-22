@@ -506,6 +506,7 @@ static int peek_subs_detach_all_locked(struct peek_sub *out, int cap) {
 }
 static void peek_subs_dispatch(const struct peek_sub *subs, int n, int ok, uint64_t cur_epoch);
 void rp_peek_on_shader_miss(void) __attribute__((weak));   // rp_peek.inc：前台现编前提前触发推演；隔离宿主用例不链它
+void rp_lf_prog_add(uint64_t ns) __attribute__((weak));   // rp_draw.c 长帧拆账「取程序」：慢路墙钟纳秒；隔离宿主用例不链它
 
 static void inflight_abort(const uint8_t identity[32]) {
     struct peek_sub detached[PEEK_SUB_MAX]; int n_det = 0; uint64_t ep = 0;
@@ -4397,7 +4398,9 @@ static int shader_resolve_graphics(const struct rp_shader_req *q, const struct r
     }
     struct gfx_source_proof proof = {0};
     const int need_proof = reval || canon || atomic_load_explicit(&g_prog_warm_fast, memory_order_relaxed);
+    const uint64_t slow0 = rp_lf_prog_add ? now_ns() : 0;   // 长帧拆账「取程序」只记慢路：快表命中不取时钟（非采样帧不取时钟，#1103）
     int rc = resolve_slow(q, out, &pc, stages, nst, group, need_proof ? &proof : NULL, diag, canon ? 1 + !!check : 0);
+    if (rp_lf_prog_add) rp_lf_prog_add(now_ns() - slow0);
     const struct rp_prog *candidate = !rc ? *out : g_failed_perm ? &g_prog_failed_mark : NULL;
     if (candidate && (!reval || (proof.epoch == epoch && s2a_source_epoch() == epoch)) &&
         last_put(key, pc.session, pc.generation, bad_gen, candidate) && reval) {
@@ -5051,7 +5054,9 @@ static int shader_resolve_compute(const struct rp_prog **out) {   // 快路在�
         if (logging) { g_cs_hit_ns += now_ns() - t0; if (!((g_cs_hits + g_cs_misses) & 255)) cs_cache_log(); }
         return 0;
     }
+    const uint64_t slow0 = rp_lf_prog_add ? now_ns() : 0;   // 同图形：长帧拆账「取程序」只记慢路
     int rc = resolve_compute_slow(out, &pc);
+    if (rp_lf_prog_add) rp_lf_prog_add(now_ns() - slow0);
     if (!rc && fast) last_put(key, pc.session, pc.generation, bad_gen, *out);
     else if (rc && fast && g_failed_perm) last_put(key, pc.session, pc.generation, bad_gen, &g_prog_failed_mark);
     if (!rc && *out) compute_warm_note(*out, &pc, g_cs_input_len ? g_cs_input : NULL, g_cs_input_len);

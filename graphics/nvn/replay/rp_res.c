@@ -2385,6 +2385,11 @@ static void sers_add(struct rp_tex *x, uint64_t serial) {
 static void sers_remove(struct rp_tex *x, uint64_t serial) {
     for (uint32_t i = 0; i < x->nsers; i++) if (x->sers[i] == serial) { x->sers[i] = x->sers[--x->nsers]; return; }
 }
+// 一张 rp_tex 自己名下的堆内存（节点 / 字节缓存 / 诊断 / 各数组 / 本体）：tex_free 与 rp_res_reset 都走这一处。
+//   两处各写一份时，新加的 x->ph（逐页散列）只进了 tex_free，会话收尾整表放时漏掉（LSan）；新字段只在这里加。
+static void tex_heap_free(struct rp_tex *x) {
+    tex_nodes_free(x); tex_bytes_drop(x); texdiag_drop(x); free(x->runs); free(x->ph); free(x->sers); free(x);
+}
 static void tex_free(struct rp_tex *x) {
     // 增量模式下只唤醒正显示这张图的组表槽（反索引按实际图像挂）；原先全局换底，每放一张贴图所有组表下一笔都整表重建
     if (g_pool_delta_on == 1) { if (x->g) pool_image_wake_locked(x->g); }
@@ -2397,8 +2402,8 @@ static void tex_free(struct rp_tex *x) {
     if (x->nreg > 0) ser_gen_bump();
     for (int r = 0; r < g_ntreg && x->nreg > 0; r++) if (g_treg[r].of == x) treg_drop_view(&g_treg[r]);
     gland_forget(x);
-    tex_handle_release(x); tex_nodes_free(x);   // gland_forget 接走了 x->g 就是空
-    g_built--; tex_bytes_drop(x); texdiag_drop(x); free(x->runs); free(x->ph); free(x->sers); free(x);
+    tex_handle_release(x);   // gland_forget 接走了 x->g 就是空
+    g_built--; tex_heap_free(x);
 }
 static void tex_unref(struct rp_tex *x) {
     if (--x->users > 0) return;
@@ -5149,7 +5154,7 @@ void rp_res_reset(void) {
         if (dup) continue;
         if (n == cap) { cap = cap ? cap * 2 : 64; all = realloc(all, (size_t)cap * sizeof *all); }
         all[n++] = x; }
-    for (int j = 0; j < n; j++) { if (all[j]->g) nvn_gpu_tex_release(all[j]->g); tex_nodes_free(all[j]); tex_bytes_drop(all[j]); texdiag_drop(all[j]); free(all[j]->runs); free(all[j]->sers); free(all[j]); }
+    for (int j = 0; j < n; j++) { if (all[j]->g) nvn_gpu_tex_release(all[j]->g); tex_heap_free(all[j]); }
     free(all);
     tex_limbo_drain(g_limbo); g_limbo = NULL; memset(g_hold_on, 0, sizeof g_hold_on); g_hold_over = 0;   // 收尾：没配上 end 的窗口一并关，里面延后的后端贴图也放掉
     nvn_hmap *clr[] = {&g_by_serial, &g_alias, &g_alias_pools, &g_cpu_ser, &g_bc1_cold_defer, &g_pool_gpu, &g_live, &g_evicted};
