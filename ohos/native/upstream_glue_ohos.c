@@ -23,12 +23,13 @@ int plat_layout_override(const char *npdm, uint32_t as_type, uint64_t sysres,
     if (s2a_android_layout_requirements_read(path, program_id, &req, &why) < 0) {
         snprintf(detail, detail_size, "%s", why ? why : "读取地址需求失败"); return EINVAL;
     }
-    if (s2a_android_layout_split(&req, 0, &why, detail, detail_size) < 0) {
-        snprintf(detail, detail_size, "%s", why ? why : "地址预算无效"); return EINVAL;
+    if (s2a_android_layout_split(&req, 0, &why, detail, detail_size) < 0) {   // 失败时 detail 里是具体数字，接在原因后面
+        char nums[256]; snprintf(nums, sizeof nums, "%s", detail);
+        snprintf(detail, detail_size, "%s%s%s", why ? why : "地址预算无效", nums[0] ? "：" : "", nums); return EINVAL;
     }
     *need = s2a_android_layout_need(as_type, sysres, &req);
     int rc = s2a_android_layout_compute(as_type, sysres, &req, window_base, window_size, out);
-    if (rc) { snprintf(detail, detail_size, "OHOS 地址布局失败：%d", rc); return EINVAL; }
+    if (rc) { snprintf(detail, detail_size, "OHOS 地址布局失败：%d（窗口 %llu MiB，要 %llu MiB）", rc, (unsigned long long)(window_size >> 20), (unsigned long long)(*need >> 20)); return EINVAL; }
     return 0;
 }
 

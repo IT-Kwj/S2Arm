@@ -1,11 +1,13 @@
 // Android 现有地址需求表与布局。容量在占窗口前确定，GetInfo 后不重排。
 #include <stdint.h>
 
-// 布局预算 = 实际保留的整个窗口 72 GiB（普通档原先沿用 64 GiB、窗口 68 GiB；栈区按真值 2 GiB 后上限不定档也放不下）。
+// 布局预算：有界 / 未测别名区按 72 GiB（S2A_WIN_SIZE_MIN，这些款的布局与原先逐项相同）；
+//   别名区上限不定的款按整个窗口 75 GiB（S2A_WIN_SIZE：63 GiB 别名区 + 固定部分 + Switch 2 池 9 GiB 的完整普通堆）。
+//   窗口只保留到 72 GiB 时（vawin_android.inc 退路），布局按实际窗口核，放不下照实报数字。
 typedef struct { unsigned alias_gb, version, unbounded; uint64_t heap_size; } s2a_layout_requirements;
 #include "../../../../runtime/include/s2a_window.h"
 #include "../../../../runtime/src/as_type.h"
-#define S2A_WINDOW_BUDGET S2A_WIN_SIZE
+#define S2A_WINDOW_BUDGET S2A_WIN_SIZE_MIN
 #define S2A_UNBOUNDED_WINDOW_BUDGET S2A_WIN_SIZE
 // 固定部分 = TLS/保护页 2 MiB + 栈区 2 GiB + 共享映射余量 96 MiB。
 //   栈区照 Horizon 39 位给 2 GiB（Ryujinx KPageTableBase stackRegion.Size = 0x80000000；同 runtime/src/layout.c VAMM_STACK）：
@@ -13,6 +15,9 @@ typedef struct { unsigned alias_gb, version, unbounded; uint64_t heap_size; } s2
 //   Unity 款开局建线程把栈区占满后断言中止（11-14 奥日：栈区映射 40 MB、最高到区内 +128 MiB 顶满，CreateAliasStackUnsafe → AbortImpl）
 #define S2A_LAYOUT_STACK (2048ull << 20)
 #define S2A_LAYOUT_FIXED ((2ull << 20) + S2A_LAYOUT_STACK + (96ull << 20))
+_Static_assert(S2A_WIN_SIZE >= (63ull << 30) + S2A_LAYOUT_FIXED + S2A_SWITCH2_POOL,
+               "窗口要放得下上限不定的别名区 + 固定部分 + Switch 2 池大小的普通堆");
+_Static_assert(S2A_WIN_SIZE_MIN <= S2A_WIN_SIZE && !(S2A_WIN_SIZE & ((1ull << 30) - 1)), "窗口按 GiB 对齐、退路不大于最大值");
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -91,7 +96,10 @@ int s2a_android_layout_split(s2a_layout_requirements *req, uint64_t module_span,
         // 不截堆、不把“未证明有界”当静态大区上限；无法完整容纳则明确拒绝。
         if (fixed > S2A_UNBOUNDED_WINDOW_BUDGET - 63 * GB ||
             req->heap_size > S2A_UNBOUNDED_WINDOW_BUDGET - fixed - 63 * GB) {
-            *why = "上限不定的别名区和完整普通堆放不进 72 GiB 窗口"; return -1;
+            snprintf(note, cap, "别名区 63 GiB + 普通堆 %llu MiB + 固定部分 %llu MiB（含模块 %llu MiB）= %llu MiB，窗口 %llu MiB",
+                     (unsigned long long)(req->heap_size / MB), (unsigned long long)(fixed / MB), (unsigned long long)(module_span / MB),
+                     (unsigned long long)((63 * GB + fixed) / MB + req->heap_size / MB), (unsigned long long)(S2A_UNBOUNDED_WINDOW_BUDGET / MB));
+            *why = "上限不定的别名区和完整普通堆放不进窗口"; return -1;
         }
         req->alias_gb = 63;
         snprintf(note, cap, "别名区上限不定：保留 63 GiB 和完整普通堆 %llu MiB", (unsigned long long)(req->heap_size / MB));
@@ -119,7 +127,7 @@ int s2a_android_layout_split(s2a_layout_requirements *req, uint64_t module_span,
 }
 
 // 36 位款（NPDM 地址空间类型 1，老 SDK）：用共用的 36 位布局（runtime/src/layout.c as36），需求表的别名区 / 堆不适用（那是 39 位 VAMM 的事）。
-//   窗口 72 GiB 比 36 位的一块（按 2^36 对齐的 64 GiB，as_type.h s2a_as_type_end）大，只拿窗口起点所在那一块里的部分。
+//   窗口（72 / 75 GiB）比 36 位的一块（按 2^36 对齐的 64 GiB，as_type.h s2a_as_type_end）大，只拿窗口起点所在那一块里的部分。
 //   模块在 APK 映射里、不占代码区，跨度按 0 算
 static int as36_layout(uint64_t sys_resource_size, uint64_t W, uint64_t S, s2a_layout *o) {
     const uint64_t block = s2a_as_type_top(1), room = block - (W & (block - 1));
