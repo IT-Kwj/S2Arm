@@ -135,6 +135,11 @@ double s2a_cloud_seed_retry_after(int attempt, double elapsed_s, int retryable) 
 #ifdef S2A_UNIT_TEST
 static _Atomic int g_attempts;
 int s2a_cloud_seed_attempts(void) { return atomic_load(&g_attempts); }   // 单测：累计发起的请求次数（含重试）
+// 12-22 门禁时红时绿（t_cloud_seed ⑫）：原先单测睡 0.1 秒再放回包，赌它赶在 0.2 秒后的第 2 次之前；机器一忙就落到第 3 次。
+//   改成扣住重试：失败分支排重试前 parked+1，重试块开头等放开再发、parked-1，单测看到 parked 就确定「首次已失败、重试还没发」
+static _Atomic int g_hold, g_parked;
+void s2a_cloud_seed_test_hold(int on) { atomic_store(&g_hold, on); }
+int s2a_cloud_seed_test_parked(void) { return atomic_load(&g_parked); }
 #endif
 static void fetch_try(NSString *g, NSString *path, NSURL *url, NSString *etag, BOOL had, int attempt, double t0);
 
@@ -196,7 +201,16 @@ static void fetch_try(NSString *g, NSString *path, NSURL *url, NSString *etag, B
                 const char *scv = getenv("S2A_CLOUD_SEED_TEST_RETRY_SCALE"); if (scv) sc = atof(scv);   // 单测：等待按比例缩短
 #endif
                 again = YES;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * sc * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ fetch_try(gs, path, url, etag, had, attempt + 1, t0); });
+#ifdef S2A_UNIT_TEST
+                atomic_fetch_add(&g_parked, 1);
+#endif
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * sc * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+#ifdef S2A_UNIT_TEST
+                    while (atomic_load(&g_hold)) usleep(10000);
+                    atomic_fetch_sub(&g_parked, 1);
+#endif
+                    fetch_try(gs, path, url, etag, had, attempt + 1, t0);
+                });
                 return;
             }
             LOG("云端管线种子：%s 没取到（%s%s），开局照常，首遇的管线现编", gs.UTF8String, why.UTF8String, attempt > 1 ? [NSString stringWithFormat:@"；共试 %d 次", attempt].UTF8String : "");

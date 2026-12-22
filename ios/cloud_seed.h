@@ -18,4 +18,7 @@ int s2a_cloud_seed_skipped(void);
 double s2a_cloud_seed_retry_after(int attempt, double elapsed_s, int retryable);
 #ifdef S2A_UNIT_TEST
 int s2a_cloud_seed_attempts(void);
+// 单测：扣住重试（on=1）时，失败后排上的重试停在发起前，计入 parked；放开（on=0）才发。用来钉「首次失败后、重试前」这个时间点，不靠睡眠抢窗口
+void s2a_cloud_seed_test_hold(int on);
+int s2a_cloud_seed_test_parked(void);
 #endif
