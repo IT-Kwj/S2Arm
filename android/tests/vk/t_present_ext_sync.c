@@ -76,7 +76,8 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkWaitForFences(VkDevice d, uint32_t n, co
     return r;
 }
 // 信号量 fd 两个入口换成可控失败的包装（后端按名字取一次就缓存，所以包装一直在、按开关决定失败还是转真函数）
-static int fail_import, fail_export;
+static int fail_import, fail_export, export_minus1;
+static VkResult last_get_rc = VK_NOT_READY; static int last_get_fd = -2;   // 最近一次真导出：返回码与驱动给的 fd
 static PFN_vkImportSemaphoreFdKHR real_import;
 static PFN_vkGetSemaphoreFdKHR real_get;
 static VKAPI_ATTR VkResult VKAPI_CALL fake_import(VkDevice d, const VkImportSemaphoreFdInfoKHR *i) {
@@ -85,7 +86,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL fake_import(VkDevice d, const VkImportSema
 }
 static VKAPI_ATTR VkResult VKAPI_CALL fake_get(VkDevice d, const VkSemaphoreGetFdInfoKHR *i, int *fd) {
     if (fail_export || !real_get) return VK_ERROR_TOO_MANY_OBJECTS;
-    return real_get(d, i, fd);
+    last_get_rc = real_get(d, i, fd);
+    last_get_fd = *fd;
+    if (export_minus1 && last_get_rc == VK_SUCCESS && *fd >= 0) { close(*fd); *fd = -1; }   // 仿驱动回「已发出」的 -1
+    return last_get_rc;
 }
 extern __typeof__(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice d, const char *name) {
@@ -170,12 +174,18 @@ int main(void) {
     done_case(s, "done-no-extension");
     if (has_fd) {
         device.external_semaphore_fd_enabled = 1;
-        const int fd = one_frame(s, -1, 1);   // 对照：能导出时拿到真 fd，且它会发出
+        // 对照：导出走真驱动且必须成功。拿到 fd 就必须发出；驱动回 -1 是规范允许的「信号量已发出」（lavapipe 合成段做得快时就这样），
+        //   这时契约同「-1 = 已做完」：取完成 fd 返回前合成段必须已做完（与导不出时同一条主机等待）
+        last_get_rc = VK_NOT_READY; last_get_fd = -2;
+        const int fd = one_frame(s, -1, 1);
+        const int seen = present_fence_done;
         struct pollfd pf = {fd, POLLIN, 0};
         const int fired = fd >= 0 && poll(&pf, 1, 5000) == 1;
-        char d[64]; snprintf(d, sizeof d, "done_fd_valid=%d fired=%d", fd >= 0, fired);
-        result("done-exported", fired, d);
+        char d[128]; snprintf(d, sizeof d, "export_rc=%d export_fd=%s done_fd_valid=%d fired=%d segment_done_at_return=%d",
+                              (int)last_get_rc, last_get_fd >= 0 ? "valid" : last_get_fd == -1 ? "-1" : "none", fd >= 0, fired, seen);
+        result("done-exported", last_get_rc == VK_SUCCESS && (fd >= 0 ? fired : seen == 1), d);
         if (fd >= 0) close(fd);
+        export_minus1 = 1; done_case(s, "done-export-minus1"); export_minus1 = 0;   // 导出成功但回 -1：照「已做完」，返回前必须等到合成段
         fail_export = 1; done_case(s, "done-export-fails"); fail_export = 0;
     }
     // 等待方向
