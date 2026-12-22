@@ -72,8 +72,8 @@ static int g_creation_feedback_off;
 #endif
 static int g_plc_test_game_only;   // C89/C907 逐条校验游戏管线达到阈值的时机
 static int g_plc_flag_off;   // C88：1 = 调试开关 nvk_pipe_cache 读成 0（管线缓存关）
-// nvk_plc_delta（驱动管线缓存增量段，产品缺省 1）：本文件缺省读成 0——C88/C89/C907/C908 钉的是整份写盘那条路
-//   （没有 VK_EXT_pipeline_creation_cache_control 的设备仍走它）；增量段由 C1218 单独开 1 验。
+// nvk_plc_delta（驱动管线缓存增量段，产品缺省 0，#3213）：本文件缺省读成 0——C88/C89/C907/C908 钉的是整份写盘那条路；
+//   增量段由 C1218 单独开 1 验；-1 = 读成产品缺省（C1221 核玩家包走哪条路：玩家包调试开关一律取缺省，plat_nvn.c）。
 static int g_plc_delta_flag = 0;
 // C207：两套诊断窗口互不清零。用测试钩子仅启用绘制计时，不影响会话的 GPU 时间戳。
 // g_c207_cap = 1 时 nvn_plat_log 把「近 300 帧」读数里的描述符行存下来（g_c207_win），并核每一行「每笔读数」的每笔描述符条数 / 组数（g_c207_nlog、g_c207_badlog）。
@@ -135,7 +135,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if ((!strcmp(name, "nvk_gpu_deswizzle") || !strcmp(name, "nvk_bcdec_prewarm") || !strcmp(name, "nvk_plc_aux")) && g_plc_test_game_only) return 0;
     if (!strcmp(name, "nvk_bcdec_prewarm") && g_bcdec_prewarm_off) return 0;
     if (!strcmp(name, "nvk_pipe_cache") && g_plc_flag_off) return 0;
-    if (!strcmp(name, "nvk_plc_delta")) return g_plc_delta_flag;
+    if (!strcmp(name, "nvk_plc_delta")) return g_plc_delta_flag >= 0 ? g_plc_delta_flag : dflt;
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (!strcmp(name, "nvk_pipe_creation_feedback") && g_creation_feedback_off) return 0;
 #endif
@@ -10942,6 +10942,24 @@ static void c1218_delta(const char *sdir) {
     CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "C1218 参照 close：%d %s", e.rc.code, e.why);
     struct c89_dir ref = c89_scan(dr);
     CHECK(ref.nreg == 1 && c88_name_ok(ref.name), "C1218 参照局应写出 1 个基础文件 → %d 个", ref.nreg);
+    // C1221（#3213）：开关读成产品缺省（玩家包就是这样）→ 不走增量段：统计 pipe_cache_delta = 0，建管线后关会话，目录里恰好 1 个文件、名字 = 基础文件名。
+    //   负对照：产品缺省改回 1 → 统计 1、目录里的文件名 ≠ 基础文件名 → 红。
+    {
+        char dd[600]; snprintf(dd, sizeof dd, "%s/dflt", root);
+        CHECK(mkdir(dd, 0700) == 0, "C1221 建不出子目录");
+        g_plc_delta_flag = -1;
+        uint64_t sd[2];
+        CHECK(c89_open(dd, -1, -1, -1), "C1221 open");
+        c1218_stats(sd);
+        CHECK(sd[0] == 0, "C1221 产品缺省应走整份写盘：统计 pipe_cache_delta 期望 0 → 读到 %llu", (unsigned long long)sd[0]);
+        c88_make_pipes(sdir);
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "C1221 close：%d %s", e.rc.code, e.why);
+        struct c89_dir d0 = c89_scan(dd);
+        CHECK(d0.nreg == 1 && d0.nother == 0 && strcmp(d0.name, ref.name) == 0,
+              "C1221 产品缺省：目录里应恰好 1 个基础文件 %s → %d 个、名字 %s", ref.name, d0.nreg, d0.nreg ? d0.name : "-");
+        if (d0.nreg) { char f[1200]; snprintf(f, sizeof f, "%s/%s", dd, d0.name); unlink(f); }
+        rmdir(dd);
+    }
     g_plc_delta_flag = 1;
     atomic_store(&g_c1218_n, 0);
     uint64_t st0[2], st[2];

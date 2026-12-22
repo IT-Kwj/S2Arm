@@ -1432,7 +1432,10 @@ static uint64_t g_plcw_ok, g_plcw_fail, g_plcw_same;   // （与 g_plcw_started 
 // ---- 驱动管线缓存的增量段（12-18）----
 // 改前：局中补写每次把整份驱动缓存（真机 30–60 MB）取出来整份重写，取数据 13–84 毫秒落在触发它的建管线线程上，
 //   写盘 0.1–1 秒；一局写 26 次，绝大部分字节是起局就读进来、一字没变的旧数据。
-// 现在（设备有 VK_EXT_pipeline_creation_cache_control、开关 nvk_plc_delta 缺省 1）：
+// 12-21 缺省关（nvk_plc_delta 缺省 0，全平台回整份写盘）：Adreno 750 / 830 真机起局时增量段被驱动拒收（vkCreatePipelineCache /
+//   vkMergePipelineCaches 返 -1，只有百 KB 级小段收下），段被删 → 缓存身份变 → 预热完成标记对不上，每局整轮重编（#3213）；
+//   别的 GPU 上也没证过段能被收下。定因根修后再开。下面是开关为 1 时的行为。
+// 开关为 1 时（设备有 VK_EXT_pipeline_creation_cache_control）：
 //   · 盘上 = 基础文件（原来那份，文件名不变）+ 至多 PLC_SEG_MAX 个增量段（同一驱动标识按段号派生的标识，文件层不变）。
 //   · 起局：基础文件建主缓存 g_plc，各段依次合并进去（vkMergePipelineCaches，开会话时还没人建管线）；另建一个空的当前段缓存 g_pld。
 //   · 建管线（plc_vk_gfx / plc_vk_compute）：先带 FAIL_ON_PIPELINE_COMPILE_REQUIRED 只查主缓存和本局换下的段（命中就零编译），
@@ -4409,7 +4412,7 @@ static int pipe_cache_ctl_on(void);
 static void plcd_open(void) {
     plcd_reset();
     if (!g_plc || !g_plc_dir[0] || !g.dev->pipeline_creation_cache_control_enabled || !pipe_cache_ctl_on() ||
-        !nvn_plat_flag("nvk_plc_delta", 1))
+        !nvn_plat_flag("nvk_plc_delta", 0))
         return;
     if (g_plc_loaded) {
         g_plcf[0].size = g_plc_loaded;
