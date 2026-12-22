@@ -233,7 +233,26 @@ static int32_t t_prepare(const struct s2a_graphics_descriptor_v1 *d, uint64_t se
     counts->devices = counts->queues = counts->workers = counts->consumers = 1;
     return 0;
 }
-static const struct s2a_direct_provider t_provider = { "host-fixture", t_available, t_prepare, NULL };
+#ifdef S2A_TEST_GLES_LAYER
+// B′ GL 直通构建：EGL 层链着（runtime 按这个弱符号判），provider 有 prepare_gl。S2A_TEST_GL_PREPARE_FAIL=1 时准备失败。
+void *s2a_gles_egl_entry(const char *name) { (void)name; return NULL; }
+static int g_provider_gl_prepares;
+static int32_t t_prepare_gl(uint64_t sess, const char *state, void *user, struct s2a_direct_api_v1 *table,
+                            struct s2a_direct_counts *counts, char *why, size_t why_size) {
+    (void)state; (void)user;
+    g_provider_gl_prepares++;
+    const char *fail = getenv("S2A_TEST_GL_PREPARE_FAIL");
+    if (fail && *fail == '1') { snprintf(why, why_size, "fixture: no native buffer import"); return S2A_DIRECT_RES_UNSUPPORTED; }
+    table->size = S2A_DIRECT_TABLE_SIZE; table->version = S2A_DIRECT_ABI; table->session = sess; table->context = table;
+    table->activate = tp_activate; table->request_stop = tp_stop; table->query = tp_query;
+    table->poll = tp_poll; table->destroy = tp_destroy;
+    counts->devices = counts->queues = 1; counts->workers = counts->consumers = 0;
+    return 0;
+}
+static const struct s2a_direct_provider t_provider = { "host-fixture", t_available, t_prepare, NULL, t_prepare_gl };
+#else
+static const struct s2a_direct_provider t_provider = { "host-fixture", t_available, t_prepare, NULL, NULL };
+#endif
 const struct s2a_direct_provider *s2a_direct_provider_default(void) { return &t_provider; }
 int s2a_direct_frontend_ready(void) { return g_frontend_ready; }
 int s2a_android_services_start_v2(const struct s2a_android_services_request_v2 *r,
@@ -293,7 +312,7 @@ int main(int argc,char **argv) {
         g_expect_data = "/frozen/game";
         if (is("v2-program")) { r2.program_index = 2; g_expect_data = "/frozen/game/programs/2"; }   // 服务层仍拿根（下面核 g_v2_services）
 
-        int expect_generic = 1, expect_frontend_fail = 0, expect_invalid = 0, expect_manual_direct_fail = 0;
+        int expect_generic = 1, expect_frontend_fail = 0, expect_invalid = 0, expect_manual_direct_fail = 0, expect_gl = 0;
         struct s2a_graphics_descriptor_v1 parsed;
         char why[128];
         assert(!s2a_graphics_descriptor_parse((const uint8_t *)descriptor_json, descriptor_bytes, &parsed, why, sizeof why));
@@ -314,6 +333,10 @@ int main(int argc,char **argv) {
             r2.graphics.bytes = descriptor_bytes;
             g_provider_available = 1; g_frontend_ready = 1;
             expect_generic = 1; g_v2_seen_direct = 0;
+#ifdef S2A_TEST_GLES_LAYER
+            expect_gl = 1; g_frontend_ready = 0;   // GL 直通不要 NVN 前端
+            { const char *f = getenv("S2A_TEST_GL_PREPARE_FAIL"); g_v2_seen_direct = !(f && *f == '1'); }
+#endif
         } else if (is("v2-source-gl") || is("v2-source-gl-direct")) {
             // Android 读面起局、判出 OpenGL 客体：即使描述有效、默认直连（MainActivity 传 direct），也自动改走通用 GPU。
             r2.module_dir = NULL; r2.module_source = (const struct s2a_loader_source *)0x789;
@@ -323,6 +346,10 @@ int main(int argc,char **argv) {
             g_provider_available = 1; g_frontend_ready = 1;
             if (is("v2-source-gl-direct")) r2.mode_preference = S2A_DIRECT_MODE_DIRECT;
             expect_generic = 1; g_v2_seen_direct = 0;
+#ifdef S2A_TEST_GLES_LAYER
+            expect_gl = 1; g_frontend_ready = 0;
+            { const char *f = getenv("S2A_TEST_GL_PREPARE_FAIL"); g_v2_seen_direct = !(f && *f == '1'); }
+#endif
         } else if (is("v2-source-vk-old") || is("v2-source-vk-old-direct")) {
             // #3328：0.8.3 出的旧包没有 direct-vulkan.txt，主模块导入 vk*。NVN 描述有效、前端就绪（照旧会冻结 NVN 直连 → 全黑），
             //   新 App 必须按模块符号表认出 Vulkan 款：不冻结 NVN 直连、把跳过位图交给 vk 直连准备。手动直连同样。
@@ -414,6 +441,24 @@ int main(int argc,char **argv) {
         }
 
         int rc = s2a_android_runtime_run_v2(&r2);
+        (void)expect_gl;
+#ifdef S2A_TEST_GLES_LAYER
+        if (expect_gl) {
+            // 期望值手写：GL 客体 + 层在 → 直连的 GL 一种（不走描述符准入、不调 NVN prepare、不写 attempt 锁、不要 NVN 前端）；
+            //   准备失败 → 报红停（不退通用、不装模块、不起客体）。
+            const struct s2a_direct_selection *sel = s2a_direct_selection_current();
+            const char *f = getenv("S2A_TEST_GL_PREPARE_FAIL");
+            assert(g_provider_gl_prepares == 1 && g_provider_prepares == 0);
+            if (f && *f == '1') {
+                assert(rc == S2A_RUNTIME_DIRECT && !strstr(trace, "load") && !guest_calls && !g_v2_services && !sel);
+            } else {
+                assert(rc == S2A_RUNTIME_RETURNED && guest_calls == 1 && g_v2_services == 1);
+                assert(sel && sel->decision == S2A_DIRECT_DECISION_DIRECT && sel->mode == 1 && sel->kind == S2A_DIRECT_KIND_GL);
+                assert(sel->counts.devices == 1 && sel->counts.queues == 1 && sel->counts.workers == 0);
+                assert(!s2a_direct_attempt_pending(g_v2_state, key));
+            }
+        } else
+#endif
         if (expect_manual_direct_fail) {
             assert(rc == S2A_RUNTIME_DIRECT && !strstr(trace, "load") && !guest_calls && !g_v2_services);
             // 坏描述在进入会话前就被拒：不创建 device、不写 attempt、不需要停止回调。

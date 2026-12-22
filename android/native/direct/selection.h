@@ -43,6 +43,15 @@ struct s2a_direct_provider {
                        char effective_profile_hash[72], struct s2a_direct_counts *counts,
                        char *why, size_t why_size);
     void *user;
+    // B′ GL 直通（可选，放在最后：旧的按位置初始化不受影响）：GL 客体只要 Vulkan 设备 + 上屏器，不读描述符 / 不合成 profile。
+    //   同 prepare：失败自己回收、写清原因；成功给出与 NVN 直连同形的会话表（窗口租约、停止、销毁都走同一套）。
+    int32_t (*prepare_gl)(uint64_t session, const char *state_dir, void *user, struct s2a_direct_api_v1 *table,
+                          struct s2a_direct_counts *counts, char *why, size_t why_size);
+};
+
+enum s2a_direct_kind {   // 直连的哪一种（mode = 1 时有意义）
+    S2A_DIRECT_KIND_NVN = 0,   // NVN 回放（描述符准入、离线着色器库、profile）
+    S2A_DIRECT_KIND_GL = 1,    // B′ GL 直通：egl* / gl* 交 GLES 层，帧经上屏器外部图入口（rp_present_external）
 };
 
 struct s2a_direct_selection {
@@ -55,6 +64,7 @@ struct s2a_direct_selection {
     char effective_profile_hash[72];
     struct s2a_direct_counts counts;
     char reason[192];
+    uint32_t kind;            // s2a_direct_kind（mode = 1 时）
 };
 
 // 返回 S2A_DIRECT_RES_*；只有 decision=DIRECT 时 table 可用。
@@ -67,6 +77,12 @@ int32_t s2a_direct_select(const struct s2a_graphics_descriptor_v1 *descriptor,
 // 不经 NVN 直连准入、直接定成 generic（reason 写原因）：runtime 判出本局是 Vulkan 客体（包里有有效 direct-vulkan.txt）时用，
 // 这类包即使挂着 graphics.v1.json（0.8.3 及以前出的包每款都挂）也不冻结 NVN 直连，vk-direct 才走得到（#3283）。
 int32_t s2a_direct_select_generic(uint64_t session, const char *reason, struct s2a_direct_selection *out);
+
+// B′ GL 直通准入：runtime 判出 OpenGL 客体、且 GLES 直通层链着时用。不读描述符、不写 attempt 锁、不合成 profile
+//   （GL 款没有离线着色器库；上局没正常结束也不退通用——通用画不了 GL 款，退回去只是把报红换成黑屏）。
+//   成功 = mode 1、kind GL；provider 不在 / 没有 prepare_gl / 准备失败都返回负码并写 why，调用方报红停（不悄悄改通用）。
+int32_t s2a_direct_select_gl(uint64_t session, const char *state_dir, const struct s2a_direct_provider *provider,
+                             struct s2a_direct_selection *out, char *why, size_t why_size);
 
 // 进程级冻结：只允许发布一次；发布后 current 只读。失败返回负码。
 int32_t s2a_direct_selection_publish(const struct s2a_direct_selection *selection);

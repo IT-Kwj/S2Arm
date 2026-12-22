@@ -3,6 +3,7 @@
 """Host 组合层测试；合成端点不证明原生 guest 或 GPU 已运行。"""
 import argparse
 import json
+import os
 import pathlib
 import subprocess
 
@@ -36,6 +37,15 @@ for case in cases:
     r = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=10)
     results.append(dict(case=case, returncode=r.returncode, stdout=r.stdout, stderr=r.stderr))
     print(f"{case}: {'PASS' if r.returncode == 0 else 'FAIL'}")
+# B′ GL 直通构建：EGL 层链着、provider 有 prepare_gl。三个 GL 客体例改走直连的 GL 一种；同三例在准备失败时报红停。
+glexe = out / "runtime_test_gles"
+subprocess.run(base + ["-DS2A_TEST_GLES_LAYER"] + [str(test), str(runtime), str(guest)] + [str(p) for p in direct] + ["-o", str(glexe)], check=True)
+for fail in ("0", "1"):
+    for case in ("v2-source-gl", "v2-source-gl-direct", "v2-dir-gl"):
+        r = subprocess.run([str(glexe), case], capture_output=True, text=True, timeout=10, env={**os.environ, "S2A_TEST_GL_PREPARE_FAIL": fail})
+        name = f"{case}+gles{'-prepare-fail' if fail == '1' else ''}"
+        results.append(dict(case=name, returncode=r.returncode, stdout=r.stdout, stderr=r.stderr))
+        print(f"{name}: {'PASS' if r.returncode == 0 else 'FAIL'}")
 # 没有桩的构建：弱符号为空，行为与没有这段校正时相同。
 nostub = out / "runtime_test_nostub"
 subprocess.run(base + ["-DS2A_TEST_NO_CLOSURE_STUB"] + [str(test), str(runtime), str(guest)] + [str(p) for p in direct] + ["-o", str(nostub)], check=True)

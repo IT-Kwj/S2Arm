@@ -162,6 +162,44 @@ int32_t s2a_direct_select_generic(uint64_t session, const char *reason, struct s
     return S2A_DIRECT_RES_OK;
 }
 
+int32_t s2a_direct_select_gl(uint64_t session, const char *state_dir, const struct s2a_direct_provider *provider,
+                             struct s2a_direct_selection *out, char *why, size_t why_size) {
+    if (!out || !session || !state_dir || state_dir[0] != '/') return S2A_DIRECT_RES_ARGUMENT;
+    memset(out, 0, sizeof *out);
+    out->session = session;
+    out->decision = S2A_DIRECT_DECISION_PENDING;
+    out->kind = S2A_DIRECT_KIND_GL;
+    if (!provider || !provider->prepare_gl || (provider->available && !provider->available())) {
+        set_reason(why, why_size, "GL direct: this build / device has no direct Vulkan provider");
+        return S2A_DIRECT_RES_UNSUPPORTED;
+    }
+    struct s2a_direct_api_v1 table;
+    memset(&table, 0, sizeof table);
+    struct s2a_direct_counts counts;
+    memset(&counts, 0, sizeof counts);
+    char prepare_why[480] = "";
+    int32_t rc = provider->prepare_gl(session, state_dir, provider->user, &table, &counts, prepare_why, sizeof prepare_why);
+    if (rc != S2A_DIRECT_RES_OK) {
+        if (rollback(&table) != S2A_DIRECT_RES_OK) { set_reason(why, why_size, "GL direct: candidate cleanup failed after prepare error"); return S2A_DIRECT_RES_RETIREMENT; }
+        snprintf(why, why_size, "GL direct prepare: %s", prepare_why[0] ? prepare_why : "failed");
+        return rc < 0 ? rc : S2A_DIRECT_RES_INTERNAL;
+    }
+    rc = s2a_direct_table_check(&table);
+    if (rc != S2A_DIRECT_RES_OK || table.session != session) {
+        if (rollback(&table) != S2A_DIRECT_RES_OK) return S2A_DIRECT_RES_RETIREMENT;
+        set_reason(why, why_size, "GL direct prepare returned an invalid table");
+        return S2A_DIRECT_RES_IDENTITY;
+    }
+    out->decision = S2A_DIRECT_DECISION_DIRECT;
+    out->mode = 1;
+    out->table = table;
+    out->direct_abi = table.version;
+    out->counts = counts;
+    set_reason(out->reason, sizeof out->reason, "GL direct committed before relocation");
+    SEL_LOG("direct selection: GL direct, devices=%u queues=%u", counts.devices, counts.queues);
+    return S2A_DIRECT_RES_OK;
+}
+
 int32_t s2a_direct_select(const struct s2a_graphics_descriptor_v1 *descriptor,
                           uint32_t mode_preference, uint64_t session, const char *state_dir,
                           const struct s2a_direct_provider *provider,
