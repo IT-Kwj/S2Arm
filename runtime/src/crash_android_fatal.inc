@@ -323,7 +323,7 @@ static int s2a_android_fatal_restore(int sig, const siginfo_t *si) {
 //   线程在做「可能崩在别人代码里」的事之前记一句（后端建管线前记各阶段程序键），做完清掉；致命行若出自同一线程，行尾带 doing=。
 //   按线程占槽，信号处理里只读内存、不拿锁不分配；槽满就不记（只少一句注记，不影响别的）。线程退出不还槽：记注记的线程是固定的几条建管线线程。
 #define S2A_FATAL_NOTE_SLOTS 16
-#define S2A_FATAL_NOTE_LEN 160
+#define S2A_FATAL_NOTE_LEN 640   // 图形管线注记带管线状态摘要（android/native/nvn/nvn_vk_pipe_note.h，最坏 405 字节）+ 阶段键前缀约 120 字节
 static struct { _Atomic uintptr_t owner; char text[S2A_FATAL_NOTE_LEN]; const void *blob; size_t blob_n; } g_fatal_note[S2A_FATAL_NOTE_SLOTS];
 static uintptr_t s2a_fatal_note_self(void) { return (uintptr_t)pthread_self(); }
 void s2a_fatal_note(const char *text) {
