@@ -642,7 +642,7 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     const int robust_image2 = want_robust_image && has_rb2 && rb2.robustImageAccess2 == VK_TRUE;
     const int robust_image1 = want_robust_image && !robust_image2 && has_imr && imr.robustImageAccess == VK_TRUE;
     out->robust_image_access = robust_image2 ? 2 : robust_image1 ? 1 : 0;
-    const char *device_ext[46];
+    const char *device_ext[56];   // 追加点 41 处（含互斥分支），留余量
     uint32_t device_ext_count = 0;
     if (robust_image2) device_ext[device_ext_count++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
     if (robust_image1) device_ext[device_ext_count++] = VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME;
@@ -765,6 +765,24 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     }
     S2A_DLOG( "[s2a] ahb import: ext=%d qff=%d enabled=%d\n", out->has_ahb_import,
             out->has_queue_family_foreign, out->ahb_import_enabled);
+#if defined(__OHOS__)
+    out->has_ohos_native_import = has_device_extension(out->physical, "VK_OHOS_external_memory");
+    out->native_image_import_enabled = out->has_ohos_native_import && out->has_queue_family_foreign;
+#else
+    out->native_image_import_enabled = out->ahb_import_enabled;
+#endif
+    // 只有扩展名不够：要确认 SYNC_FD 这一种句柄既能导出又能导入（有的驱动只给 OPAQUE_FD），否则带 SYNC_FD 导出建信号量就违规。
+    //   这条查询是 1.1 核心；查不了 / 不支持就当没有，上屏走主机等（见 backend_vulkan_native_import.inc）。
+    out->external_semaphore_fd_enabled = 0;
+    if (out->properties.apiVersion >= VK_API_VERSION_1_1 && has_device_extension(out->physical, "VK_KHR_external_semaphore_fd")) {
+        VkPhysicalDeviceExternalSemaphoreInfo esi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+                                                     .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+        VkExternalSemaphoreProperties esp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+        vkGetPhysicalDeviceExternalSemaphoreProperties(out->physical, &esi, &esp);
+        const VkExternalSemaphoreFeatureFlags need = VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+        out->external_semaphore_fd_enabled = (esp.externalSemaphoreFeatures & need) == need;
+    }
+    S2A_DLOG( "[s2a] native image import=%d semaphore fd=%d\n", out->native_image_import_enabled, out->external_semaphore_fd_enabled);
 
     // host_import 仍默认关（本机驱动不支持）；AHB 默认开（第 ② 片接线，debug.s2a.mem_shared=0 可关）：
     // 设备不支持 AHB 时 has_ahb_import=0，等价于关闭，绘制层继续走正确的上传路径。
@@ -773,6 +791,13 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
         device_ext[device_ext_count++] = "VK_ANDROID_external_memory_android_hardware_buffer";
         device_ext[device_ext_count++] = "VK_EXT_queue_family_foreign";   // 与 AHB 成对（VUID-vkCreateDevice / spec 外部内存要求）
     }
+#if defined(__OHOS__)
+    if (out->native_image_import_enabled) {   // 鸿蒙原生缓冲导入（B′ GL 直通上屏），同样与 queue_family_foreign 成对
+        device_ext[device_ext_count++] = "VK_OHOS_external_memory";
+        device_ext[device_ext_count++] = "VK_EXT_queue_family_foreign";
+    }
+#endif
+    if (out->external_semaphore_fd_enabled) device_ext[device_ext_count++] = "VK_KHR_external_semaphore_fd";
     int indirect_count_ext = has_device_extension(out->physical, "VK_KHR_draw_indirect_count");
     if (indirect_count_ext) device_ext[device_ext_count++] = "VK_KHR_draw_indirect_count";
     // #977：KHR 和 EXT 的特性结构同型，属性结构不同。并存时取 KHR 的 firstInstance 限制。

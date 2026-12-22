@@ -37,7 +37,18 @@ struct nvn_gpu_surface_s {
     uint64_t fbp_t0, fbp_last[3]; uint32_t fbp_frames;   // 反馈快照池 5 秒读数（wsi_fbpool_report）：窗口起点、上次读到的累计值、窗口内帧数
     VkSurfaceTransformFlagBitsKHR built_transform;   // 建链时表面方向；有效尺寸在 extent（见 wsi_suboptimal_stale）
     uint32_t subopt_n;
+    // B′ GL 直通的外部同步（nvn_gpu_present_ext_sync，backend_vulkan_native_import.inc）：每张交换链图一把等待 / 一把完成信号量（建链后按需建）；
+    //   x_wait_fd / x_want_done 是挂给下一次 present 的，present 一进来就取走；x_done_fd 是上一次 present 导出的、还没被取走的完成 fd
+    VkSemaphore *xwait, *xdone;
+    int x_wait_fd, x_want_done, x_done_fd;
+    uint64_t x_done_seq;   // 要了完成 fd 却导不出（设备没有 sync fd 扩展 / 建信号量或导出失败）时，那一段的序号：取完成 fd 时主机上等它
 };
+static void wsi_xfd_close(struct nvn_gpu_surface_s *s) {   // 面拆掉前：挂着没用的等待 fd、没被取走的完成 fd 都关掉
+    if (s->x_wait_fd >= 0) close(s->x_wait_fd);
+    if (s->x_done_fd >= 0) close(s->x_done_fd);
+    s->x_wait_fd = s->x_done_fd = -1;
+    s->x_done_seq = 0;   // 拆面前已排空在途段（wsi_wait_drained）
+}
 
 // 反馈快照池读数（缺省常开、只计数）：跟「分时（实际上屏）」同一个 5 秒节拍，紧挨着打一行，正式包 logcat 也能直接看到每帧新建几张快照图。
 //   新建 = 每帧还在 vkAllocateMemory 建整图的快照数（池子起作用后稳态应接近 0）；命中 = 从池里取；淘汰 = 超上限销毁。只由上屏线程调用。
@@ -180,6 +191,11 @@ static void wsi_destroy_swapchain(struct nvn_gpu_surface_s *s) {
     if (s->swapchain) { vkDestroySwapchainKHR(g.d, s->swapchain, NULL); s->swapchain = VK_NULL_HANDLE; atomic_store(&g_swap_est, 0); atomic_store(&g_swap_n, 0); }
     for (uint32_t i = 0; i < s->nimages + 1; i++) if (s->acquire && s->acquire[i]) { vkDestroySemaphore(g.d, s->acquire[i], NULL); s->acquire[i] = VK_NULL_HANDLE; }
     for (uint32_t i = 0; i < s->nimages; i++) if (s->rendered && s->rendered[i]) { vkDestroySemaphore(g.d, s->rendered[i], NULL); s->rendered[i] = VK_NULL_HANDLE; }
+    for (uint32_t i = 0; i < s->nimages; i++) {   // 外部同步信号量（同 rendered：所有呈现段已排空）
+        if (s->xwait && s->xwait[i]) vkDestroySemaphore(g.d, s->xwait[i], NULL);
+        if (s->xdone && s->xdone[i]) vkDestroySemaphore(g.d, s->xdone[i], NULL);
+    }
+    free(s->xwait); free(s->xdone); s->xwait = s->xdone = NULL;
     free(s->images); free(s->acquire); free(s->rendered); free(s->acquire_pending); free(s->acquire_waiter);
     s->images = NULL; s->acquire = NULL; s->rendered = NULL; s->acquire_pending = NULL; s->acquire_waiter = NULL;
     s->nimages = 0; s->held = -1; s->acquire_next = 0;
@@ -226,6 +242,7 @@ static void wsi_close_locked(void) {   // nvn_gpu_close 在在途段清空后调
     struct nvn_gpu_surface_s *s = g_surface;
     if (!s) return;
     wsi_destroy_swapchain(s);
+    wsi_xfd_close(s);
     if (s->surface) vkDestroySurfaceKHR(g.dev->instance, s->surface, NULL);
     g_surface = NULL;
     free(s);
@@ -322,7 +339,7 @@ nvn_gpu_rc nvn_gpu_surface_attach(void *native, nvn_gpu_surface *out, nvn_gpu_er
     if (!native) return fail(err, NVN_GPU_E_ARG, "窗口为空");
     struct nvn_gpu_surface_s *s = calloc(1, sizeof *s);
     if (!s) return fail(err, NVN_GPU_E_OOM, "面结构分配失败");
-    s->native = native; s->held = -1;
+    s->native = native; s->held = -1; s->x_wait_fd = s->x_done_fd = -1;
     VkResult r = nvn_plat_vk_surface_create(g.dev->instance, native, &s->surface);
     if (r != VK_SUCCESS || !s->surface) { free(s); return fail(err, NVN_GPU_E_UNSUPPORTED, "平台建表面失败（%d）", (int)r); }
     VkBool32 can = VK_FALSE;
@@ -356,6 +373,7 @@ nvn_gpu_rc nvn_gpu_surface_detach(nvn_gpu_surface s, uint64_t timeout_ns, nvn_gp
     if (!s) return rc(NVN_GPU_OK);
     if (wsi_wait_drained(timeout_ns)) return fail(err, NVN_GPU_E_TIMEOUT, "最后一帧的呈现段没有完成证明");
     wsi_destroy_swapchain(s);
+    wsi_xfd_close(s);
     if (s->surface) vkDestroySurfaceKHR(g.dev->instance, s->surface, NULL);
     if (g_surface == s) g_surface = NULL;
     s->gen = 0;
@@ -960,6 +978,10 @@ static int wsi_compose_easu(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s
 nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const nvn_gpu_present_desc *d, uint64_t ticket,
                            nvn_gpu_presented_fn presented, void *user, nvn_gpu_err *err) {
     late_depth_present();
+    // B′ 外部同步：挂给这一次的等待 fd 与「要完成 fd」一进来就取走；等待 fd 在每条出口上要么交给驱动、要么在 done 处关掉
+    int xwfd = s ? s->x_wait_fd : -1; const int xwant = s ? s->x_want_done : 0;
+    if (s) { s->x_wait_fd = -1; s->x_want_done = 0; if (s->x_done_fd >= 0) { close(s->x_done_fd); s->x_done_fd = -1; } }
+    if (xwfd >= 0 && !g.dev->external_semaphore_fd_enabled) { ni_host_wait(xwfd); xwfd = -1; }   // 不能导入成信号量：主机上等它发出再合成
     nvn_gpu_err local; if (!err) err = &local;
     nvn_gpu_rc out = rc(NVN_GPU_OK);
     nvn_gpu_shown shown = {ticket, NVN_GPU_SHOWN_DROPPED, 0.0};
@@ -1118,6 +1140,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     out = nvn_gpu_cmd_begin(NULL, &ch, err);
     if (!nvn_gpu_ok(out)) { s->held = idx; s->held_sem = sem; goto done; }
     struct nvn_gpu_cmd_s *c = ch;
+    if (st->ext_native) ni_acquire(c, st);   // B′：GL 侧缓冲从外部队列族取得（段尾 ni_release 交还）
     struct isig_slot *isig = idle_sig_record(c, d, &fp);   // 只在已无输入 5 秒时录；录了要在下面填呈现段序号或退槽
     // 上屏放大：按玩家的「画质提升」选项（见 wsi_upscale_mode；缺省 = 缩放拷贝，更省电）；调试开关 nvk_upscale 可覆盖（A/B 用）
     int upscaled = 0, elig = 0, up = 0;
@@ -1167,6 +1190,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     if (ok && rotation_ok && upscaled) {
         image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
     }
+    if (ok && rotation_ok && st->ext_native) ni_release(c, st);
     // 内部段：摘出活动表，自己提交（等取图信号量、发呈现信号量），交给完成线程只做回收
     pthread_mutex_lock(&g_mu);
     { struct nvn_gpu_cmd_s **pp = &g.live; while (*pp && *pp != c) pp = &(*pp)->live_next; if (*pp) *pp = c->live_next; }
@@ -1180,6 +1204,15 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     }
     VkResult r = !ok ? VK_ERROR_UNKNOWN : !seg || !rotation_ok ? VK_ERROR_OUT_OF_HOST_MEMORY : vkEndCommandBuffer(c->cb);
     if (r == VK_SUCCESS) r = vkCreateFence(g.d, &fi, NULL, &fence);
+    // GL 侧交来的同步 fd：临时导入成这一张图的等待信号量。导入不了就在主机上等它发出再提交——不跳过等待，没同步就读会读到半帧。
+    //   放在拿提交锁之前：主机等最长 2 秒，不能让别的提交跟着等。
+    VkSemaphore xw = VK_NULL_HANDLE;
+    if (r == VK_SUCCESS && xwfd >= 0) {
+        VkSemaphore w = ni_sem(&s->xwait, s->nimages, idx, 0);
+        if (w && !ni_import_wait(w, xwfd)) xw = w;
+        else ni_host_wait(xwfd);
+        xwfd = -1;
+    }
     pthread_mutex_lock(&g_submit_mu);
     if (r == VK_SUCCESS) {
         VkPipelineStageFlags wait_stage = single ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT :
@@ -1188,8 +1221,15 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         VkSubmitInfo si; memset(&si, 0, sizeof si);
         VkCommandBuffer cbs[2];
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = submit_cbs(c, cbs); si.pCommandBuffers = cbs;
-        si.waitSemaphoreCount = 1; si.pWaitSemaphores = &s->acquire[sem]; si.pWaitDstStageMask = &wait_stage;
-        si.signalSemaphoreCount = 1; si.pSignalSemaphores = &s->rendered[idx];
+        VkSemaphore waits[2] = {s->acquire[sem], VK_NULL_HANDLE}, sigs[2] = {s->rendered[idx], VK_NULL_HANDLE};
+        VkPipelineStageFlags wstages[2] = {wait_stage, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT};
+        si.waitSemaphoreCount = 1; si.pWaitSemaphores = waits; si.pWaitDstStageMask = wstages;
+        si.signalSemaphoreCount = 1; si.pSignalSemaphores = sigs;
+        if (xw) waits[si.waitSemaphoreCount++] = xw;
+        if (xwant && g.dev->external_semaphore_fd_enabled) {
+            VkSemaphore dn = ni_sem(&s->xdone, s->nimages, idx, 1);
+            if (dn) sigs[si.signalSemaphoreCount++] = dn;
+        }
         if (c->adpf_session && g.gt_bits) c->gt_commit_ns = now_ns();
         r = si.commandBufferCount ? vkQueueSubmit(g.queue, 1, &si, fence) : VK_ERROR_OUT_OF_HOST_MEMORY;
     }
@@ -1205,8 +1245,13 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         goto done;
     }
     s->acquire_pending[sem] = 0;   // 这把信号量已交给呈现段去等
+    if (st->ext_native == 1) st->ext_native = 2;   // 首次取得已提交：之后按 GENERAL 取得
     seg->cmd = c; seg->cb = c->cb; seg->fence = fence; seg->submitted = 1; seg->executed = 1; seg->internal = 1; seg->hud_slot = hud_slot;
     seg->wsi_seq = s->acquire_waiter[sem] = ++g.wsi_seq;   // 持 g_submit_mu：序号与入队同序
+    if (xwant) {   // 合成段已提交：导出完成 fd 给 GL 侧；导不出就记下这一段，取完成 fd 时主机上等它做完（契约：-1 = 已读完）
+        s->x_done_fd = s->xdone && s->xdone[idx] ? ni_export_done(s->xdone[idx]) : -1;
+        s->x_done_seq = s->x_done_fd < 0 ? seg->wsi_seq : 0;
+    }
     if (isig) isig->seq = seg->wsi_seq;   // 完成线程等到这一段的栅栏（g.wsi_done ≥ 它）后签名可读
     enqueue_segment(&g, seg);
     VkPresentInfoKHR pi; memset(&pi, 0, sizeof pi);
@@ -1243,6 +1288,23 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     else if (r == VK_ERROR_SURFACE_LOST_KHR) { s->gen = 0; out = fail(err, NVN_GPU_E_REVOKED, "表面已丢失"); }
     else out = fail(err, r == VK_ERROR_DEVICE_LOST ? NVN_GPU_E_DEVICE : NVN_GPU_E_UNSUPPORTED, "vkQueuePresentKHR 失败（%d）", (int)r);
 done:
+    if (xwfd >= 0) close(xwfd);   // 没走到提交（参数错 / 取图失效 / 录制失败）：这帧不读源图，GL 侧的同步 fd 直接放掉
     if (presented) { g_in_callback++; presented(user, &shown); g_in_callback--; }
     return out;
+}
+
+void nvn_gpu_present_ext_sync(nvn_gpu_surface s, int wait_fd, int want_done) {
+    if (!s) { if (wait_fd >= 0) close(wait_fd); return; }
+    if (s->x_wait_fd >= 0) close(s->x_wait_fd);   // 上一次挂了没 present：旧的放掉，按新的算
+    s->x_wait_fd = wait_fd; s->x_want_done = want_done != 0;
+}
+int nvn_gpu_present_ext_done_fd(nvn_gpu_surface s) {
+    if (!s) return -1;
+    const int fd = s->x_done_fd; s->x_done_fd = -1;
+    const uint64_t seq = s->x_done_seq; s->x_done_seq = 0;
+    if (fd < 0 && seq) {   // 没有完成 fd：等合成段做完再回 -1，GL 侧拿到 -1 就能直接复用缓冲
+        const int w = wsi_wait_acquire_free(seq, 2000000000ull);
+        if (w == -1) { static int warned; if (!warned++) nvn_plat_log(NVN_PLAT_LOG_RED, "present", "合成段 2 秒没做完：GL 侧照常复用缓冲（只报第一次）"); }
+    }
+    return fd;
 }

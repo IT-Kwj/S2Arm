@@ -23,6 +23,7 @@
 #include "../replay/nvn_plat.h"
 #include "../replay/rp_pipe_memo.h"   // 回放私有管线备忘的键（t_pipe_memo ⑤）
 static int g_flag_pipe_memo;   // --pipe-memo 档设 1：回放私有管线备忘（产品缺省开）；其余档关，旧用例照旧从替身后端看每次取管线的描述
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -14111,6 +14112,46 @@ static void t_present_cpatch_aspect(void) {
     rp_present_set_surface(NULL, 0); nvn_be_tex_release(&t); pass_fresh(); rp_present_reset();
 }
 
+// B′ GL 直通的外部图入口（rp_present_external）：源换成调用方的视图，同步 fd 交给后端、完成 fd 从后端取回；
+//   没窗口 / 取图失败（这帧没读外部图）：等待 fd 关掉、不交给后端、完成 fd 回 -1；外部图的视图归调用方，上屏不放它。
+//   期望值按入口契约（rp_exec.h）手写：1920x1080 贴进 1280x720 同比例 = 0,0 1280x720。
+static int g_xs_calls, g_xs_fd = -2, g_xs_want = -1, g_xs_done = -1;   // 后端外部同步替身：收到的等待 fd、要不要完成 fd、要交回的完成 fd
+void nvn_gpu_present_ext_sync(nvn_gpu_surface s, int wait_fd, int want_done) { (void)s; g_xs_calls++; g_xs_fd = wait_fd; g_xs_want = want_done; if (wait_fd >= 0) close(wait_fd); }
+int nvn_gpu_present_ext_done_fd(nvn_gpu_surface s) { (void)s; const int fd = g_xs_done; g_xs_done = -1; return fd; }
+static int fd_open(int fd) { return fcntl(fd, F_GETFD) != -1; }
+static void t_present_external(void) {
+    pass_fresh(); rp_present_reset(); memset(g_acq_script, 0, sizeof g_acq_script); g_acq_i = 0;
+    struct nvn_gpu_view_s ext = {0}; int p[2], q[2], r[2], dn[2];
+    rp_present_set_surface(&g_fake_surf, 60); g_dr_w = 1280; g_dr_h = 720;
+    // ① 有窗口：等待 fd 原样交给后端、完成 fd 取回，源 = 调用方视图，铺满按外部图尺寸算
+    CHECK(!pipe(p) && !pipe(dn)); g_xs_done = dn[0]; g_xs_calls = 0;
+    const int pres0 = g_presents, rel0 = g_view_releases; int done = -7;
+    rp_present_external(&ext, 1920, 1080, p[0], &done, 0);
+    const int32_t want_dst[4] = {0, 0, 1280, 720};
+    printf("present external: presents+%d src=%s dst=%d,%d %dx%d expected +1 caller 0,0 1280x720; sync calls=%d fd=%s want=%d done=%s; view releases+%d expected 0\n",
+           g_presents - pres0, g_last_pd.src == &ext ? "caller" : "other", g_last_pd.dst[0], g_last_pd.dst[1], g_last_pd.dst[2], g_last_pd.dst[3],
+           g_xs_calls, g_xs_fd == p[0] ? "same" : "other", g_xs_want, done == dn[0] ? "backend" : "other", g_view_releases - rel0);
+    CHECK(g_presents - pres0 == 1 && g_last_pd.src == &ext && !memcmp(g_last_pd.dst, want_dst, sizeof want_dst));
+    CHECK(g_xs_calls == 1 && g_xs_fd == p[0] && g_xs_want == 1 && done == dn[0]);
+    CHECK(g_view_releases == rel0);   // 外部图的视图归调用方
+    close(p[1]); close(dn[0]); close(dn[1]);
+    // ② 取图超时：这帧没读外部图——等待 fd 关掉、不交给后端、完成 fd 回 -1、没有 present
+    CHECK(!pipe(q)); g_acq_script[0] = NVN_GPU_E_TIMEOUT; g_acq_i = 0; g_xs_calls = 0; done = -7;
+    const int pres1 = g_presents;
+    rp_present_external(&ext, 1920, 1080, q[0], &done, 0);
+    printf("present external acquire timeout: presents+%d sync calls=%d wait fd open=%d done=%d expected +0 0 0 -1\n", g_presents - pres1, g_xs_calls, fd_open(q[0]), done);
+    CHECK(g_presents == pres1 && g_xs_calls == 0 && !fd_open(q[0]) && done == -1);
+    close(q[1]); g_acq_script[0] = 0; g_acq_i = 0;
+    // ③ 没窗口：同②
+    rp_present_set_surface(NULL, 0);
+    CHECK(!pipe(r)); g_xs_calls = 0; done = -7;
+    rp_present_external(&ext, 1920, 1080, r[0], &done, 0);
+    printf("present external no window: sync calls=%d wait fd open=%d done=%d expected 0 0 -1\n", g_xs_calls, fd_open(r[0]), done);
+    CHECK(g_xs_calls == 0 && !fd_open(r[0]) && done == -1);
+    close(r[1]);
+    pass_fresh(); rp_present_reset();
+}
+
 // 上屏线程 CPU（rp_present_tc_note / _take）：只把同一线程相邻两次上屏配对；第一次没有起点不计；跨线程、时间倒退的记成不计样本；
 // 取走即清零、起点保留；会话 reset 清起点。修前（没有这项）：新层没有任何「墙钟 vs 线程 CPU」读数（#1501 差距 9）。
 static void *tc_other_thread(void *p) { (void)p; rp_present_tc_note(500, 7); return NULL; }
@@ -17268,6 +17309,7 @@ int main(int argc, char **argv) {
     CASE(t_present); CASE(t_present_adpf);
     { uint64_t tc[4]; rp_present_tc_take(tc); CHECK(tc[2] + tc[3] >= 1); }   // 真上屏路径接上了：t_present 里多次成功上屏至少配出一个样本
     CASE(t_present_cpatch_aspect);
+    CASE(t_present_external);
     CASE(t_framelog_fence);
     CASE(t_view_pin);
     CASE(t_view_storage_key);

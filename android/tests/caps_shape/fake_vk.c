@@ -317,6 +317,13 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
     if (!strcmp(name, "vkResetQueryPool")) return (PFN_vkVoidFunction)fake_reset_query_pool_core;
     return NULL;
 }
+// 外部信号量能力：档案带 VK_KHR_external_semaphore_fd 才报 SYNC_FD 可导出、可导入，否则全 0（= 不开 GL 侧 fd 同步）
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice p, const VkPhysicalDeviceExternalSemaphoreInfo *i, VkExternalSemaphoreProperties *out) {
+    (void)p; const int sync = i->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT && cs_has_ext(cs_shape(), "VK_KHR_external_semaphore_fd");
+    out->exportFromImportedHandleTypes = sync ? VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT : 0;
+    out->compatibleHandleTypes = out->exportFromImportedHandleTypes;
+    out->externalSemaphoreFeatures = sync ? VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT : 0;
+}
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance i, const char *name) {
     (void)i;
     if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) return (PFN_vkVoidFunction)vkGetPhysicalDeviceProperties2;
