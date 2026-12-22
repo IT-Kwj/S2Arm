@@ -772,3 +772,4 @@
 20261220-2254-bgra-storage-view.patch
 20261220-2202-hwopus-invalid-packet-result.patch
 20261220-2337-spirv-generator-pool-8.patch
+20261221-1833-nvdec-vp9-managed-timing.patch

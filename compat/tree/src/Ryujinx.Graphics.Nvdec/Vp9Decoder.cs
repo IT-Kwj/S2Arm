@@ -110,9 +110,10 @@ namespace Ryujinx.Graphics.Nvdec
 
                 decoder.TrackSegmentMap(info.IsKeyFrame || info.IntraOnly, pictureInfo.CurrentFrameSize.Width, pictureInfo.CurrentFrameSize.Height);
             }
-            else if (decoder.Decode(ref info, currentSurface, bitstream, mvsIn, mvsOut))
+            else if (S2aTimingStart() && decoder.Decode(ref info, currentSurface, bitstream, mvsIn, mvsOut))
             {
                 SurfaceWriter.Write(rm.MemoryManager, currentSurface, lumaOffset, chromaOffset);
+                S2aTimingStop(pictureInfo.CurrentFrameSize);
                 native?.NoteManagedDecoded();
 
                 if (!_s2aLogged)
@@ -128,6 +129,30 @@ namespace Ryujinx.Graphics.Nvdec
             rm.Cache.Put(goldenSurface);
             rm.Cache.Put(altSurface);
             rm.Cache.Put(currentSurface);
+        }
+
+        // S2Arm: managed VP9 cost per frame (decode + surface write-back), one summary line per 300 frames. Whether the
+        //   managed path keeps up with the video's frame rate decides if a platform must register a native VP9 backend.
+        //   Only the Nvdec device thread decodes, so plain static state is enough.
+        private const int S2aTimingWindow = 300;
+        private static readonly double[] _s2aMs = new double[S2aTimingWindow];
+        private static int _s2aMsCount;
+        private static long _s2aT0;
+
+        private static bool S2aTimingStart()
+        {
+            _s2aT0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            return true;
+        }
+
+        private static void S2aTimingStop(FrameSize size)
+        {
+            _s2aMs[_s2aMsCount++] = System.Diagnostics.Stopwatch.GetElapsedTime(_s2aT0).TotalMilliseconds;
+            if (_s2aMsCount < S2aTimingWindow) return;
+            _s2aMsCount = 0;
+            Array.Sort(_s2aMs);
+            Ryujinx.Common.Logging.Logger.Info?.Print(Ryujinx.Common.Logging.LogClass.Nvdec,
+                $"VP9 托管解码 {S2aTimingWindow} 帧（{size.Width}x{size.Height}）：中位 {_s2aMs[S2aTimingWindow / 2]:F1} ms，p90 {_s2aMs[S2aTimingWindow * 9 / 10]:F1} ms，最大 {_s2aMs[S2aTimingWindow - 1]:F1} ms");
         }
 
         private static ReadOnlySpan<Vp9MvRef> GetMvsInput(DeviceMemoryManager mm, FrameSize size, uint offset)
