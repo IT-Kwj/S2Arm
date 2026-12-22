@@ -4083,6 +4083,10 @@ static uint64_t g_alias_pool_drop_gen;
 static uint64_t g_alias_orph_wb_ok, g_alias_orph_wb_b;
 static int alias_wb_eligible(const alias_key *k, id o, int scaled_ok);
 static void lazy_pool_gone(const void *pool);
+static _Atomic int g_land_rd_inflight;   // 在途的 eager storage 读（gpu_land_eager 的 zn/wn 里 gpw_stale → span_hash memcpy）：读点在 g_smu 内确认 g_alias 的同一临界区自增、读完减一；nvn_be_alias_drop_pool 清 g_alias 后等它归零才返回，游戏（nvnMemoryPoolFinalize 返回后）才放 storage。屏障：v0.8.5 只接 0.8.4 新加的 zn/wn
+#if __INCLUDE_LEVEL__ > 0
+static _Atomic int g_land_barrier_test_off;    // 单测关屏障复现修前：清 g_alias 后不等 inflight、立即放行
+#endif
 void nvn_be_alias_drop_pool(const void *pool) {
     if (!pool) return;
     pthread_mutex_lock(&g_wb_mu);
@@ -4117,6 +4121,11 @@ void nvn_be_alias_drop_pool(const void *pool) {
     alias_usage_drop_pool_locked(pool);
     pthread_mutex_unlock(&g_smu);
     pthread_mutex_unlock(&g_wb_mu);
+    // 屏障：g_alias 已清，此刻起新的 eager zn/wn 读点确认查不到本 pool 即跳过；等已在途的 storage 读（gpw_stale → span_hash memcpy）读完，游戏（nvnMemoryPoolFinalize 返回后）才放 storage。等待在锁外做、inflight 的减一不取任何锁，不与 drop 持过的 g_smu/g_wb_mu 死锁。gpu_land_eager 一帧只跑一次，多数 Finalize 时 inflight 已为 0、不等
+#if __INCLUDE_LEVEL__ > 0
+    if (!atomic_load_explicit(&g_land_barrier_test_off, memory_order_acquire))   // 单测关屏障复现修前
+#endif
+    for (int spin = 0; atomic_load_explicit(&g_land_rd_inflight, memory_order_acquire); spin++) { if (spin < 1000) continue; struct timespec ts = {0, 20000}; nanosleep(&ts, NULL); }
     treg_drop_pool_views(pool);   // outside g_smu: the texture ID registry lock g_rmu is taken before g_smu
     bcal_drop_pool(pool);
     pool_gpuw_drop(pool);   // first-use storage rule (tex_cpu_content): the pool's GPU-written mark and its uncompressed textures taken from storage
@@ -7260,6 +7269,8 @@ static uint64_t g_land_async_n, g_land_async_ns, g_land_stale_skip;
 typedef void (*land_test_hook)(const alias_key *, uint64_t);
 static land_test_hook g_land_before_piece;
 static size_t g_land_test_bytes, g_land_test_seed;
+static void (*g_eager_test_collected)(void);   // gpu_land_eager 收集完 zs/ws/ks、尚未访问任何池前的固定交错点（单测在回调里 drop + free 池，验证后续循环不读悬垂页）
+static void (*g_eager_test_before_gpw)(void);  // zn 已在 g_smu 内确认别名并把 g_land_rd_inflight 自增、gpw_stale 读 storage 前的固定交错点（单测在此并发 drop：修前关屏障同步 drop+free → 读悬垂红；修后开屏障异步 drop 卡屏障 → 读安全绿）
 #endif
 static dispatch_queue_t land_queue(void) { static dispatch_queue_t q; static dispatch_once_t o; dispatch_once(&o, ^{ q = dispatch_queue_create("s2a.gpu_land", DISPATCH_QUEUE_SERIAL); }); return q; }
 static dispatch_group_t land_group(void) { static dispatch_group_t g; static dispatch_once_t o; dispatch_once(&o, ^{ g = dispatch_group_create(); }); return g; }
@@ -7777,13 +7788,20 @@ static void gpu_land_eager(void) {
     }
     pthread_mutex_unlock(&g_smu);
     lt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#if __INCLUDE_LEVEL__ > 0
+    if (g_eager_test_collected) g_eager_test_collected();   // 单测固定交错点：收集完、访问池前并发 drop + free 池
+#endif
     for (uint32_t i = 0; i < zn; i++) {
         pool_t *p = (pool_t *)(uintptr_t)zs[i].pool; nvn_texlayout TL; nvn_tex_layout(&zs[i].d, &TL);
-        if (!p || !p->mem || !TL.size || zs[i].off < 0 || (uint64_t)zs[i].off + TL.size > p->size || (p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) || nvn_sparse_pool(p)) continue;   // 主动落回本来也不管的
-        pthread_mutex_lock(&g_smu); void *o = nvn_hm_get(&g_alias, &zs[i]); int el = o && alias_wb_eligible(&zs[i], (__bridge id)o, 1); pthread_mutex_unlock(&g_smu); if (!el) continue;
+        if (!p || !TL.size || zs[i].off < 0) continue;
+        // 池对象是客体内存，释放后那页就没了（nvn_be_alias_drop_pool 持 g_smu 清 g_alias，之后游戏才放掉池）。对 p 的解引用一律放在 g_smu 内、且仅当该别名仍登记在 g_alias（= 池没被 drop、页还在）时做。gpw_stale 会 memcpy 读 pmem 指向的 storage（span_hash 算 hash），所以在 g_smu 内确认别名的同一临界区里把 g_land_rd_inflight 自增（与 drop 清 g_alias 互斥），drop_pool 清 g_alias 后等它归零才放 storage；解锁后只用 pmem 快照和池指针数值（作 key）
+        pthread_mutex_lock(&g_smu); void *o = nvn_hm_get(&g_alias, &zs[i]); int el = o && alias_wb_eligible(&zs[i], (__bridge id)o, 1) && p->mem && (uint64_t)zs[i].off + TL.size <= p->size && !(p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) && !nvn_sparse_pool(p); uint8_t *pmem = el ? p->mem : NULL; if (el) atomic_fetch_add_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); pthread_mutex_unlock(&g_smu); if (!el) continue;   // 主动落回本来也不管的
         pthread_mutex_lock(&g_lzw_mu); int in = 0; for (uint32_t q = 0; q < g_lzw_n && !in; q++) in = g_lzw[q].pool == p && !g_lzw[q].served && g_lzw[q].lo <= (uint64_t)zs[i].off && g_lzw[q].hi >= (uint64_t)zs[i].off + TL.size && nvn_dirty_lw_armed(g_lzw[q].id); pthread_mutex_unlock(&g_lzw_mu);
-        if (in) continue;   // 已经盖住：GPU 再写多少遍都不用管
-        uint64_t *r = NULL, b = 0; int ns = gpw_stale(p->mem + zs[i].off, TL.size, &r, &b); free(r); if (!ns) continue;
+        if (in) { atomic_fetch_sub_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); continue; }   // 已经盖住：GPU 再写多少遍都不用管
+#if __INCLUDE_LEVEL__ > 0
+        if (g_eager_test_before_gpw) g_eager_test_before_gpw();   // 单测：inflight 已自增、读 storage 前并发 drop（修前读悬垂、修后屏障挡住）
+#endif
+        uint64_t *r = NULL, b = 0; int ns = gpw_stale(pmem + zs[i].off, TL.size, &r, &b); free(r); atomic_fetch_sub_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); if (!ns) continue;
         if (!lazy_try(zs[i].pool, (uint64_t)zs[i].off, (uint64_t)zs[i].off + TL.size, 0, 0)) {   // 盖不住：这张照旧主动落，本帧就落
             if (n == cap) { uint32_t nc = cap ? 2 * cap : 64; alias_key *q = realloc(ks, nc * sizeof *q); if (!q) break; ks = q; cap = nc; }
             ks[n++] = zs[i]; pthread_mutex_lock(&g_smu); nvn_hm_put(&g_lazy_rd, &zs[i], (void *)1); nvn_hm_put(&g_eager_at, &zs[i], (void *)(uintptr_t)(f + 1)); pthread_mutex_unlock(&g_smu); }
@@ -7792,16 +7810,18 @@ static void gpu_land_eager(void) {
     for (uint32_t i = 0; i < wn; i++) {   // 读过的贴图：只拦写的陷阱。挂不上就照旧（按轮主动落）。写陷阱另有自己那一半槽（NVN_LW_WO_CAP，只数写陷阱）：没人读的贴图（上面）占的是读陷阱那一半，互不挤占
         if (live >= NVN_LW_WO_CAP) { g_wo_fail++; continue; }
         pool_t *p = (pool_t *)(uintptr_t)ws[i].pool; nvn_texlayout TL; nvn_tex_layout(&ws[i].d, &TL);
-        if (!p || !p->mem || !TL.size || ws[i].off < 0 || (uint64_t)ws[i].off + TL.size > p->size || (p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) || nvn_sparse_pool(p)) continue;
-        uint64_t *r = NULL, b = 0; int ns = gpw_stale(p->mem + ws[i].off, TL.size, &r, &b); free(r); if (!ns) continue;
+        if (!p || !TL.size || ws[i].off < 0) continue;
+        pthread_mutex_lock(&g_smu); void *o = nvn_hm_get(&g_alias, &ws[i]); int ok = o && p->mem && (uint64_t)ws[i].off + TL.size <= p->size && !(p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) && !nvn_sparse_pool(p); uint8_t *pmem = ok ? p->mem : NULL; if (ok) atomic_fetch_add_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); pthread_mutex_unlock(&g_smu); if (!ok) continue;   // 同 zn：池解引用在 g_smu 内、别名仍登记时做；inflight 在同一临界区自增，屏障保护随后 gpw_stale 的 storage 读
+        uint64_t *r = NULL, b = 0; int ns = gpw_stale(pmem + ws[i].off, TL.size, &r, &b); free(r); atomic_fetch_sub_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); if (!ns) continue;
         if (lazy_try(ws[i].pool, (uint64_t)ws[i].off, (uint64_t)ws[i].off + TL.size, 0, 1)) { g_wo_n++; live++; } else g_wo_fail++;
     }
     free(ws); free(zs); lt += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lt0; if (lazy) { g_lzt_ns += lt; g_lzt_max = MAX(g_lzt_max, lt); g_lzt_n++; }
     uint64_t b0 = g_land_b; g_land_why = "after its writes completed";
     for (uint32_t i = 0; i < n; i++) {
-        pool_t *p = (pool_t *)(uintptr_t)ks[i].pool; if (!p || !p->mem) continue;
-        tex_t t; memset(&t, 0, sizeof t); t.d = ks[i].d; t.pool = p; t.off = ks[i].off; nvn_tex_layout(&t.d, &t.L); t.mem = p->mem + ks[i].off;
-        if (!t.L.size || t.off < 0 || (uint64_t)t.off + t.L.size > p->size) continue;
+        pool_t *p = (pool_t *)(uintptr_t)ks[i].pool; if (!p) continue;
+        tex_t t; memset(&t, 0, sizeof t); t.d = ks[i].d; t.pool = p; t.off = ks[i].off; nvn_tex_layout(&t.d, &t.L);
+        pthread_mutex_lock(&g_smu); void *o = nvn_hm_get(&g_alias, &ks[i]); int ok = o && p->mem && t.L.size && t.off >= 0 && (uint64_t)t.off + t.L.size <= p->size; if (ok) t.mem = p->mem + ks[i].off; pthread_mutex_unlock(&g_smu);
+        if (!ok) continue;   // 同 zn：池解引用在 g_smu 内、别名仍登记时做
         gpu_land_x(&t, 1); g_eager_tex++;   // 主动回写异步：读回排进 GPU 队列、重排与写回在后台串行队列（#2583）
     }
     g_land_why = "before an upload"; free(ks);
