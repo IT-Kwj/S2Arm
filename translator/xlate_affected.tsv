@@ -35548,3 +35548,16 @@ release	0.8.4	579a14b5ebaf1673
 release	0.8.5	579a14b5ebaf1673
 step	579a14b5ebaf1673	75e958ddaddc918b	1	BGRA8 家族存储图像按 RGBA8 视图访问（#2662，#3359 接手）：翻译器新增 TextureFormat.Bgra8Unorm 与可选查询 QueryS2AStorageImageFormat（缺省 Unknown，只有安卓直连 DirectGpuAccessor 对 BGRA8 家族事实答 Bgra8Unorm），存储图像声明 Rgba8、imageLoad 后 / imageStore 前互换 R/B。苹果侧 1 款 11521 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal），安卓影响靠 DirectCompiler 用例、t_nvn_replay、Vulkan 层用例与作者 Adreno 730 真机字节序验证
 step	75e958ddaddc918b	360eb36b6caee56f	1	直连编译 SPIR-V 生成池扩至 8、复用反射 / 档案 / NativeAOT 输入缓冲（#3369 接手）：只改生成调度与缓冲复用，不改译出内容。苹果侧 1 款 11521 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal），安卓侧靠 DirectCompiler 用例
+step	360eb36b6caee56f	e3755ca325400dc5	7	计算着色器的浮点原子加（RED / ATOM .F32.ADD）在带本仓 spirv_msl.cpp 的 MSL 路（设备 libdsx、出包 libspvc_cli）发 OpAtomicFAddEXT → spvS2AFAddBits：Mac 设备内存走原生 atomic_float，iOS 与共享内存走单层 CAS 循环（#2436）。苹果侧 7 款 125304 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 12 键；Vulkan 段不给 fadd_native，安卓照旧 CAS
+key	e3755ca325400dc5	1bba09ec4bc8ff67	apple
+key	e3755ca325400dc5	21d9f83e6027c565	apple
+key	e3755ca325400dc5	278f48371bcf0d58	apple
+key	e3755ca325400dc5	2e8e7fa7789c52d1	apple
+key	e3755ca325400dc5	3f0d1672ff7d566a	apple
+key	e3755ca325400dc5	424b9852065ec581	apple
+key	e3755ca325400dc5	4bc3e649562b58e1	apple
+key	e3755ca325400dc5	6e28359aa3558f61	apple
+key	e3755ca325400dc5	7167e462572d94e7	apple
+key	e3755ca325400dc5	742e8b2475248d06	apple
+key	e3755ca325400dc5	77c4bfc0d562c310	apple
+key	e3755ca325400dc5	8cd9b76471805ba2	apple
