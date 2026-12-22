@@ -57,8 +57,12 @@ if [ -n "${S2A_SIM_SHARD:-}" ]; then
     [ -n "$list" ] || echo "分片 ${S2A_SIM_SHARD}：基线$([ "$run_baseline" -eq 1 ] && echo 跑 || echo 不跑)，档 ${want[*]:-（无）}"
 fi
 if [ -n "$list" ]; then
-    parts=$(S2A_VK_PART=$part bash "$repo/android/tests/vk/run.sh" --list) || exit 1
-    for t in $([ "$run_baseline" -eq 0 ] || echo 基线) ${want[@]+"${want[@]}"}; do for p in $parts; do echo "$t $p"; done; done
+    # 独立夹具装箱按条件选用时表的列（run.sh vk_fixture_shard）：基线不设 S2A_SIM_TIER，各档设，逐档列才与实跑一致
+    for t in $([ "$run_baseline" -eq 0 ] || echo 基线) ${want[@]+"${want[@]}"}; do
+        if [ "$t" = 基线 ]; then parts=$(env -u S2A_SIM_TIER S2A_VK_PART=$part bash "$repo/android/tests/vk/run.sh" --list) || exit 1
+        else parts=$(S2A_SIM_TIER=$t S2A_VK_PART=$part bash "$repo/android/tests/vk/run.sh" --list) || exit 1; fi
+        for p in $parts; do echo "$t $p"; done
+    done
     exit 0
 fi
 

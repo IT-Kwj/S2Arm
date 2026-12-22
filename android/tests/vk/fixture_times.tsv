@@ -1,112 +1,119 @@
-# 独立夹具每档平均用时（秒）：android/tests/vk/fixture_times.py 从 android-vk CI 日志生成，run.sh 按它给 fixtures 分片装箱
-adv-blend	4
-aniso-clamp	2
-array-query	1
-b2t-source	2
-bc-3d	17
-bc-batch	19
-bc-decoded-alt-view	3
-bc-desc-pool	17
-bc-gpu-deswizzle	7
-bc-shadow-sub	22
-bc-upload-layout	10
-bc1-astc	50
-bc1-astc-scratch	6
-bc1-fused-alpha	8
-bc1-rgb-alpha	1
-bcdec-prewarm	22
-bind-dq-headroom	7
-bind-dyn-fastpath	2
-bind-single-pass	3
-buf-pre	23
-buf-suballoc	63
-canon-plan	2
-clear-skip-zero	4
-cmdpool-release	21
-cold-guard	4
-cs-exit-barrier	1
-shuffle-guard	1
-dedicated-rt	4
-depth-replaced-latez	12
-desw-batch	31
-device-features	2
-device-lost-candidates	8
-dispatch-gpu-time	6
-dlss	1
-downsample-fmt-depth	4
-dq-async-submit	6
-dref-arr	1
-feedback-bar	19
-feedback-core	18
-feedback-dirty-mask	4
-feedback-image	6
-feedback-layers	1
-feedback-occlusion	9
-feedback-prepare	5
-feedback-read	24
-feedback-snap-pool	42
-float-blend-nan	3
-fp16-store-rebind	1
-fs-depth-nocontraction	1
-gather-bias	1
-gpl-dynrender	5
-gpl-eds	7
-gpl-stage-sets	4
-gpl-warm	70
-gpu-time	12
-hmma-gather	1
-host-query-reset	7
-image-tbuf-core	7
-imageless-fb	7
-libpack-c0	14
-libpack-dynset	14
-libpack-sbuf-slots	35
-libpack-ssbo-window	34
-libpack-vsdepth	29
-pass-mip-extent	18
-pass-overlap	10
-pass-storage	13
-pd-occl-defer	5
-pipe-cache-ctl	13
-plain-sampler	19
-playout-dedup	13
-point-size-drop	2
-pre-sched	1
-replay-1d	2
-replay-afbc-rt	3
-replay-bindless-refresh	8
-replay-clear-only	11
-replay-clear-transfer	40
-replay-cube-view	3
-replay-draw-caps	2
-replay-gs-topology	9
-replay-land-bound	14
-replay-mirror-cpu	9
-replay-mirror-hoist	11
-replay-pass-area	9
-replay-push-const	23
-replay-storage-alias	3
-replay-tess	3
-replay-tex-pre	3
-replay-ubo-range	2
-report-ts-no-flush	2
-rp-pre	6
-same-image-mip-blit	3
-seg-cmd-prereset	46
-seg-prewarm	3
-sg-inline	2
-split-cut	6
-stage-watchdog	9
-subgroup-stage	3
-submit-cbs-batch	4
-tensor-standin	11
-tex-upload-pool	59
-teximg-pre	7
-texsub-async	11
-vattr-scaled-probe	2
-vertex-binding-batch	2
-vertex-store-split	1
-wsi-extent	7
-xfb	2
-xfer-batch	25
-zero-mask-core	3
+# 独立夹具用时（秒）：android/tests/vk/fixture_times.py 从 android-vk CI 日志生成，run.sh 按它给 fixtures 分片装箱
+# 列：夹具名、模拟档平均（设 S2A_SIM_TIER 时用）、基线（门禁 / 单跑 / 基线档用，反证段照跑）
+adv-blend	6	42
+aniso-clamp	1	22
+array-query	2	2
+b2t-source	2	27
+bc-3d	4	18
+bc-batch	26	148
+bc-decoded-alt-view	4	42
+bc-desc-pool	20	34
+bc-gpu-deswizzle	12	106
+bc-shadow-sub	34	174
+bc-upload-layout	10	111
+bc1-astc	23	189
+bc1-astc-scratch	10	86
+bc1-fused-alpha	9	73
+bc1-rgb-alpha	2	6
+bcdec-prewarm	22	95
+bind-dq-headroom	10	131
+bind-dyn-fastpath	1	37
+bind-single-pass	5	161
+buf-pre	10	34
+buf-suballoc	5	72
+canon-plan	3	4
+clear-skip-zero	6	36
+cmdpool-release	17	180
+cold-guard	6	46
+cs-exit-barrier	2	2
+cs-publish-split	40	104
+dedicated-rt	6	34
+depth-replaced-latez	17	221
+desw-batch	12	85
+device-features	2	5
+device-lost-candidates	13	128
+dispatch-gpu-time	12	75
+dlss	2	2
+downsample-fmt-depth	6	52
+dq-async-submit	11	37
+dref-arr	2	10
+feedback-bar	15	61
+feedback-core	16	51
+feedback-dirty-mask	5	48
+feedback-image	8	92
+feedback-layers	1	19
+feedback-occlusion	17	50
+feedback-prepare	6	165
+feedback-read	32	34
+feedback-snap-pool	15	84
+fence-waiters	90	123
+float-blend-nan	4	13
+fp16-store-rebind	2	12
+fs-depth-nocontraction	2	2
+gather-bias	2	3
+gpl-dynrender	5	32
+gpl-eds	7	30
+gpl-stage-sets	4	32
+gpl-warm	20	97
+gpu-time	14	16
+hmma-gather	1	2
+host-query-reset	7	13
+idle-sig	1	14
+image-tbuf-core	7	45
+imageless-fb	10	67
+libpack-c0	18	41
+libpack-dynset	17	89
+libpack-sbuf-slots	18	45
+libpack-ssbo-window	29	248
+libpack-vsdepth	49	115
+pass-mip-extent	18	62
+pass-overlap	15	112
+pass-storage	26	129
+pd-occl-defer	4	5
+pd-reopen-exact	30	66
+pd-seg-inherit	34	81
+pipe-cache-ctl	12	11
+plain-sampler	4	30
+playout-dedup	11	84
+point-size-drop	2	2
+pre-sched	1	1
+present-ext-sync	7	54
+replay-1d	3	36
+replay-afbc-rt	5	15
+replay-bindless-refresh	11	52
+replay-clear-only	19	36
+replay-clear-transfer	11	59
+replay-cube-view	4	13
+replay-draw-caps	4	5
+replay-gs-topology	11	30
+replay-land-bound	26	96
+replay-mirror-cpu	13	39
+replay-mirror-hoist	11	50
+replay-pass-area	14	41
+replay-push-const	2	8
+replay-storage-alias	5	39
+replay-tess	4	12
+replay-tex-pre	5	15
+replay-ubo-range	3	3
+report-ts-no-flush	5	24
+rp-pre	6	24
+same-image-mip-blit	5	18
+seg-cmd-prereset	39	51
+seg-prewarm	4	28
+sg-inline	2	2
+shuffle-guard	2	2
+split-cut	9	50
+stage-watchdog	17	46
+subgroup-stage	4	5
+submit-cbs-batch	5	61
+tensor-standin	2	2
+tex-upload-pool	11	112
+teximg-pre	3	134
+texsub-async	11	44
+vattr-scaled-probe	1	3
+vertex-binding-batch	3	3
+vertex-store-split	2	2
+wsi-extent	11	92
+xfb	3	27
+xfer-batch	5	40
+zero-mask-core	4	6
