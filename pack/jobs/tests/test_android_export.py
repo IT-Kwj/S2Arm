@@ -296,8 +296,8 @@ class TwoPieceTests(unittest.TestCase):
         runs = []
         events = {}
 
-        def run(cmd, log, env=None, cwd=None, on_line=None):
-            runs.append(dict(cmd=[str(x) for x in cmd], env=dict(env or {}), on_line=on_line))
+        def run(cmd, log, env=None, cwd=None, on_line=None, ok_codes=(0,)):
+            runs.append(dict(cmd=[str(x) for x in cmd], env=dict(env or {}), on_line=on_line, ok_codes=tuple(ok_codes)))
             out = Path(str(cmd[cmd.index("--out") + 1]))
             delivery = out / self.package.DELIVERY
             made = self.base / "made"
@@ -353,6 +353,12 @@ class TwoPieceTests(unittest.TestCase):
         self.build(c, on_line=sink)
         self.assertIs(c.runs[-1]["on_line"], sink)
 
+    def test_tool_error_exit_counts_as_built(self):
+        """12-21：一键出包退 5 = 包已出好、直连库工具出错（内部按失败计）；作业层当出成，调一键出包放行 5（本机这一支；另一支同一行写法）"""
+        c = self.context()
+        self.build(c, self.adapter)
+        self.assertEqual(c.runs[-1]["ok_codes"], (0, 5))
+
     def test_negative_control_on_line_dropped_is_caught(self):
         print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
         self.addCleanup(print, '【负对照结束】', flush=True)
@@ -369,7 +375,7 @@ class TwoPieceTests(unittest.TestCase):
         """一键出包非 0 退出：替身照 core.run 的样子把输出写进日志、抛 tool_exit（原因原文 = 红行）"""
         c = self.context()
 
-        def run(cmd, log, env=None, cwd=None, on_line=None):
+        def run(cmd, log, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             Path(log).write_text("[13:55:02] 开始：安卓出包\n" + tail + "\n", encoding="utf-8")
             import core
             raise core.Failure("打安卓包失败（退出码 1）：" + tail.splitlines()[-1], code="tool_exit")
@@ -405,7 +411,7 @@ class TwoPieceTests(unittest.TestCase):
         self.red = "【红】编排中止：[WinError 1] Invalid function."
         self.stack = '  File "pack/orch/roots.py", line 120, in _junction\n'
 
-        def run(cmd, log, env=None, cwd=None, on_line=None):
+        def run(cmd, log, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             out = Path(str(cmd[cmd.index("--out") + 1]))
             (out / "roots" / ".failed").mkdir(parents=True)
             (out / "light.log").write_text(self.stack + self.red + "\n", encoding="utf-8")
@@ -499,12 +505,12 @@ class TwoPieceTests(unittest.TestCase):
             c = self.context()
             seen = {}
             inner = c.run
-            def run(cmd, log, env=None, cwd=None, on_line=None):
+            def run(cmd, log, env=None, cwd=None, on_line=None, ok_codes=(0,)):
                 stage = (env or {}).get("S2A_SUBPROGRAM_SOURCES")
                 if stage:
                     seen["stage"] = stage
                     seen["entries"] = sorted(os.readlink(Path(stage) / n) for n in os.listdir(stage))
-                inner(cmd, log, env=env, cwd=cwd, on_line=on_line)
+                inner(cmd, log, env=env, cwd=cwd, on_line=on_line, ok_codes=ok_codes)
             c.run = run
             with mock.patch.object(library, "source_path", side_effect=lambda _c, p: Path(p["path"])), \
                     mock.patch.object(module.sys, "platform", platform_name), \
@@ -527,7 +533,7 @@ class TwoPieceTests(unittest.TestCase):
         self.addCleanup(print, '【负对照结束】', flush=True)
         text = Path(self.adapter.__file__).read_text(encoding="utf-8")
         for old_line in ("                    env['S2A_SUBPROGRAM_SOURCES'] = str(source_stage)\n",
-                         "                           '--events', events, *(['--title-id', gid] if gid else []), *sources], log, env=env, cwd=c.engine, on_line=on_line)\n"):
+                         "                           '--events', events, *(['--title-id', gid] if gid else []), *sources], log, env=env, cwd=c.engine, ok_codes=ONECLICK_OK, on_line=on_line)\n"):
             self.assertEqual(text.count(old_line), 1)
         text = text.replace("                    env['S2A_SUBPROGRAM_SOURCES'] = str(source_stage)\n", "")
         text = text.replace("'--events', events, *(['--title-id', gid] if gid else []), *sources], log", "'--events', events], log")

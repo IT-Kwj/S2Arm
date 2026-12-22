@@ -37,6 +37,7 @@ EOF
 cat > $R/pack/refresh.sh <<EOF
 #!/bin/bash
 cur="\$S2A_ROOTS/\$(cat "\$S2A_ROOTS/\$1@现行")"; [ -z "\${FAKE_AOC_MISS:-}" ] || printf '追加内容缺\t%s\t假原因\n' "\$FAKE_AOC_MISS" > "\$cur/aoc.log"   # 追加内容阶段记下没解出的包（审计 P2-30）
+[ -z "\${FAKE_DEG:-}" ] || printf '# 阶段\t类别\t处数\t玩家提示\t说明\nextract\t%s\t1\t%s\t%s\n' "\$FAKE_DEG" "\$FAKE_DEG_HINT" "\$FAKE_DEG_NOTE" > "\$cur/degrade.extract.tsv"   # 抽取阶段的降级表（⑥d：tool_error = 直连库工具出错）
 mkdir -p "\$cur/shaders/direct"; printf 'keys.tsv\n' > "\$cur/shaders/direct/keys.tsv"; cp "\$cur/exefs/main.npdm" "\$cur/main.npdm"; cp "\$cur/exefs/main" "\$cur/main"
 echo "CP=\${S2A_CPATCH_DIRS:-无}" >> $T/cpatch.log; echo "PLAT=\${S2A_PACK_PLAT:-无} WPKG=\${S2A_WIDEN_PKG:-无} WAUTO=\${S2A_WIDEN_AUTO_RUN:-无}" >> $T/refresh.log; echo "LITE=\${S2A_PACK_LITE:-无}" >> $T/lite.log; echo "🟢 刷新桩"
 EOF
@@ -113,6 +114,16 @@ e6m=$(python3 -c 'import json,sys; print(" ".join(json.loads(open(sys.argv[1]).r
 ck "⑥c 有缺：rc=${r6m}、完成行带黄字、result aoc_missing=${e6m}" '[ $r6m = 0 ] && [[ "$(grep "🟢 完成：" <<< "$o6m")" == *"🟡 追加内容 dlc2.nsp 未能解出，包内不含"* ]] && [ "$e6m" = dlc2.nsp ]'
 o6k=$(OC --from-extract $R/x --target ios --out $T/o6k --events $T/k.events); e6k=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().splitlines()[-1])["aoc_missing"])' $T/k.events 2> /dev/null)
 ck "⑥c 没缺：完成行没有黄字、aoc_missing=${e6k}" '[[ "$o6k" != *"未能解出"* ]] && [ "$e6k" = "[]" ]'
+# ⑥d 直连库工具出错（产物根降级表 tool_error 行，12-21）：包照出、result ok=true 带 direct_tool_error / direct_tool_hint；完成行不打 🟢、打 🔴 带「直连库工具出错：原因」；整单退 5（出包道 / 普查按失败计）。
+#   合法缺口（offline_zero）照旧 🟢、退 0。期望按规则手写
+H1='包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断'
+o6t=$(FAKE_DEG=tool_error FAKE_DEG_HINT="$H1" FAKE_DEG_NOTE='直连库工具出错：桩原因' OC --from-extract $R/x --target ios --out $T/o6t --events $T/t.events); r6t=$?
+e6t=$(python3 -c 'import json,sys; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print(r["ok"], r.get("direct_tool_error"), r.get("direct_tool_hint"), sep="|")' $T/t.events 2> /dev/null)
+ck "⑥d 工具出错 iOS：rc=${r6t}（期望 5）、完成行 🔴 带原因、没有 🟢 完成行、result「${e6t}」" '[ $r6t = 5 ] && grep -q "🔴 完成：.*直连库工具出错：桩原因" <<< "$o6t" && ! grep -q "🟢 完成" <<< "$o6t" && [ "$e6t" = "True|直连库工具出错：桩原因|$H1" ]'
+o6u=$(FAKE_DEG=tool_error FAKE_DEG_HINT="$H1" FAKE_DEG_NOTE='直连库工具出错：桩原因' OC --from-extract $R/x --target mac --out $T/o6u); r6u=$?
+ck "⑥d 工具出错 Mac 产物根：rc=${r6u}（期望 5）、🔴 完成（Mac 产物根）带原因、logs/mac_root.txt 照写" '[ $r6u = 5 ] && grep -q "🔴 完成（Mac 产物根）.*直连库工具出错：桩原因" <<< "$o6u" && [ -s $T/o6u/logs/mac_root.txt ]'
+o6v=$(FAKE_DEG=offline_zero FAKE_DEG_HINT='这款的着色器没能提前编好，第一次进新场景会卡一下，遇到请反馈' FAKE_DEG_NOTE='直连库失败：桩缺口' OC --from-extract $R/x --target ios --out $T/o6v --events $T/v.events); r6v=$?
+ck "⑥d 合法缺口：rc=${r6v}（期望 0）、🟢 完成、result 没有 direct_tool_error" '[ $r6v = 0 ] && grep -q "🟢 完成：" <<< "$o6v" && ! grep -q direct_tool_error $T/v.events'
 rm -f $T/refresh.log $T/ipa.log
 for tg in ohos; do o7=$(OC --from-extract $R/x --target $tg --out $T/o7$tg); r7=$?
   ck "⑦ --target ${tg}：rc=${r7}（3）、报红开发中、没刷新没出包、没建输出目录" '[ $r7 = 3 ] && [[ "$o7" == *"🔴 目标 ${tg}：开发中"* ]] && [ ! -e $T/refresh.log ] && [ ! -e $T/ipa.log ] && [ ! -e $T/o7$tg ]'; done

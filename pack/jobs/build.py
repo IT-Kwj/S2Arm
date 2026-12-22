@@ -1039,6 +1039,18 @@ def collect_degrade(c, root):
     return list(dict.fromkeys(r["hint"] for r in rows if r["hint"]))
 
 
+def degrade_tool_error(c, root):
+    """降级表里的 tool_error 行（直连库工具出错，pack/stage_extract.sh 写）→ 「直连库工具出错：原因」，任务日志记一行；没有给 None。
+    内部按失败计（作业结果 directToolError），玩家完成卡只见同表那条普通提示（collect_degrade 已收进 notes，12-21）"""
+    for p in sorted(Path(root).glob("degrade.*.tsv")) if root else ():
+        rows, _ = degrade_rows(p.read_text(encoding="utf-8", errors="replace"))
+        te = next((r["note"] or "直连库工具出错" for r in rows if r["kind"] == "tool_error"), None)  # 非玩家句
+        if te:
+            c.emit("message", f"{te}（内部按失败计：直连库没离线编出、运行时首遇现编；完成卡只给普通提示）")  # 非玩家句
+            return te
+    return None
+
+
 def extract_nup(c, game, packages, extraction, env, logs):
     """Switch 2 NUP 容器（导入时 library.nup_inspect 记 format=nup）→ 共用解包目录：pack/ns2_nup.py --to-extract（展开 + pack/ns2_dump.py 整理，
     与一键出包 pack/oneclick/oneclick.sh / pack/orch/oneclick_win.py 同两步、同目录布局，共享解包阶段 pack/stages/unpack.sh 也走它）。
@@ -1431,6 +1443,7 @@ def prepare(c):
             shutil.rmtree(src, ignore_errors=True)
         warn_offline_empty(c, current)
         notes = collect_degrade(c, current)   # 降级继续的玩家提示：随结果交给完成卡（v0.3.1）
+        tool_error = degrade_tool_error(c, current)
         ms.enter(c, "host")
         host = compile_host(c, fingerprint, env, logs)
         ms.enter(c, "install")
@@ -1487,4 +1500,5 @@ def prepare(c):
         import sizes
         host_update.tidy(c, "刷新游戏占用大小", sizes.refresh, c, game["id"])   # 每款各部分大小写回 game.json（游戏库只读不量）
         return dict(gameId=game["id"], outputPath=str(image), outputBytes=_part_bytes([image]), target="macos-arm64", compatibility="unverified",
-                    boost=patches.boost(c, game, image, layout.game_info(c, game["id"]).get("sgradeResult", {}).get("mac")), **({"notes": notes} if notes else {}))
+                    boost=patches.boost(c, game, image, layout.game_info(c, game["id"]).get("sgradeResult", {}).get("mac")), **({"notes": notes} if notes else {}),
+                    **({"directToolError": tool_error} if tool_error else {}))

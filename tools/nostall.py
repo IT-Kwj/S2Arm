@@ -28,6 +28,11 @@
 #   （11-02 无主之地3 S2Arm 抽取 600 秒无进展被停、CPU 停在 17.2 秒，只剩一行红：看不出是哪个进程停在管道读、信号量还是锁上；
 #    抽取失败现场按 *.log 留进 .failed，这份栈跟着留下）。没有被盯目录就不抓
 #   命令自己退出就原样交它的退出码。收到 TERM / INT 转给整棵树。不另开进程组（外层按进程组 / 进程树停出包时连同命令一起停，不留孤儿）
+#   Windows（12-21）：命令经 pack/jobs/winproc.popen 起——先挂起、放进本进程私有的作业对象（KILL_ON_JOB_CLOSE）再放行。外层对本进程 TerminateProcess
+#     （Popen.terminate / 任务管理器 / 外层作业收尾）不走上面的信号转发，原先命令那棵树整棵变孤儿：graphics/tools/direct/extract.py 直连抽取失败后停后台 S2Arm 抽取，
+#     死的只有本进程，nxsh_extract + 7 个 gamedec 在出包已收尾后照跑、占着内存和工作盘（12-21 Windows 出包机一单留下 13.8 GB、把同机门禁挤停）。
+#     现在本进程一退（不论怎么退），系统关掉作业句柄、整棵树随之结束。代价：树里故意脱离出去的后台进程（direct_lib.py rm_bg 后台删目录）也随本进程结束，
+#     没删完的目录由下次出库清（启动器作业层的整任务作业对象本就如此）。Mac / Linux 不变
 #   <无进展秒> 由调用方给（缺省口径：S2A_NOSTALL_S，出包链各处统一 600）
 import atexit, ctypes, os, re, signal, stat, subprocess, sys, tempfile, time
 
@@ -38,6 +43,12 @@ OUT_X = 6   # 产出上限 = <无进展秒> × OUT_X（出包链缺省 600 → 3
 PEEK, DEPTH = 64, 3   # 被盯目录只看自身与前 PEEK 项里的子目录（至多 DEPTH 层），不列全目录（10-31 符文工房5：一层平铺 26.9 万个文件，全量列一次 36 秒以上、卡在 IO 等待）
 
 WIN = sys.platform == 'win32'
+
+def winproc():   # Windows 起命令用的作业对象封装（pack/jobs/winproc.py，同启动器作业层一份）：按文件路径装，不依赖 pack 包在 sys.path 上
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('s2a_winproc_nostall', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pack', 'jobs', 'winproc.py'))
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    return m
 
 def win_procs():   # Windows（#1100 W6）：没有 ps；Toolhelp 快照取 进程号 / 父进程号 / 映像名，GetProcessTimes 取 CPU（内核 + 用户）→ [(pid, ppid, 秒, 名)]
     import ctypes
@@ -295,7 +306,7 @@ def main():
                 if not WIN: watch.append(f'/dev/fd/{fd}')
                 elif (path := win_fd_path(fd)): watch.append(path)   # Windows 没有 /dev/fd：按句柄取日志文件的真实路径（#680）
         except OSError: pass
-    p = subprocess.Popen(cmd)
+    p = winproc().popen(cmd) if WIN else subprocess.Popen(cmd)
     def fwd(sig, _):
         for x in tree(p.pid):
             try: os.kill(x, sig)

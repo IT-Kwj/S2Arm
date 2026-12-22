@@ -28,6 +28,7 @@ S2A_DIRECT_TARGETS=android（#783，发布目标 S2A_DIRECT_PUBLISH=android）�
 import ctypes, ctypes.util, collections, errno, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, threading, time
 
 WIN = os.name == 'nt'
+TOOL_HINT = '包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断'   # 直连库工具出错的玩家提示（同 pack/stage_extract.sh tool_error 行；不叫失败、不用红，12-21）
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', '..', 'tools'))
 from progress import Ticker  # noqa: E402
@@ -750,7 +751,9 @@ class Lib:
                 if rc != 0: red('出运行时现编空直连库失败', cmd, rc, run.err + '\n' + o)
                 g = (lines_of(W + '/direct_gap.txt') or [''])[0].strip()
                 why = '直连抽取工具出错（不是合法缺口，见 extract.log），' if xrc == 4 else ''
-                if xrc == 4: say(f'🔴 {TID} 直连抽取工具出错（{g[:200]}）；照出运行时现编空直连库，不拦出包')   # 红行留着看得见，退出码照旧 0
+                if xrc == 4:   # 红行留着看得见，退出码照旧 0；降级表记 tool_error：玩家只见普通提示，出包入口（oneclick_win.py / oneclick.sh）见它整单退 5、内部按失败计（12-21）
+                    say(f'🔴 {TID} 直连抽取工具出错（{g[:200]}）；照出运行时现编空直连库，不拦出包')
+                    self.deg('tool_error', 1, TOOL_HINT, '直连库工具出错：' + re.sub(r'^直连库失败：', '', g)[:240])
                 done[0] = True; say(f'🟡 {TID} {why}离线 0 支、运行时首遇现编（{g[:200]}）'); raise Exit(0)
             if xrc != 0: red(f'抽取失败（{X}）', [self.PY, self.R + '/graphics/tools/direct/extract.py'], xrc, log_text(W + '/extract.log'), W + '/extract.log')
         # 翻译编译开工前复核盘（pack/jobs/space_rule.py，#265）：预估不够只打黄、照常开编（space_rule.py 恒退 0，不许堵门）；真写满时写盘报 ENOSPC，那才是物理停（disk_full）

@@ -30,8 +30,10 @@ ck "① 退 0（真 ${rc}）、🟡 运行时首遇现编带原因、空容器�
   '[ "$rc" = 0 ] && tail -1 $T/log | grep -q "🟡 0100AAAA00000000 离线 0 支、运行时首遇现编（直连库失败：直连抽取 0 支着色器" && [ "$hdr" = "48 True 1 0 0 v1" ] && grep -qx "game	0100AAAA00000000" $D/b-v1/inputs.tsv && grep -qE "^inputs	runtime-only-x[0-9a-f]{11}$" $D/b-v1/inputs.tsv && [ -f $D/shader_map.tsv ] && [ ! -s $D/shader_map.tsv ] && [ -f $D/keys.tsv ] && [ ! -s $D/keys.tsv ] && grep -q "直连抽取 0 支着色器" $D/runtime_only.txt && [ -f $D/game.tsv ] && [ -f $D/shader_facts.tsv ] && [ -f $D/shader_pairs.tsv ] && ! grep -qv "^#" $D/shader_facts.tsv $D/shader_pairs.tsv'
 ck "② 旧库文件被换走" '[ ! -e $D/b-old ]'
 rc=$(dl 4); ck "⑤ 工具出错出 iOS 库 → 退 0（真 ${rc}）、🟡 空库、旧文件换走" '[ "$rc" = 0 ] && tail -1 $T/log | grep -q "🟡.*离线 0 支" && [ -f $D/b-v1/lib.idx ] && [ ! -e $D/b-old ]'
+ck "⑤ 工具出错 → 产物根 degrade.direct.tsv 记 tool_error 1、玩家提示「包已出好，可以玩…」、说明「直连库工具出错：<原因>」（12-21：出包入口见它整单退 5；实得 $(grep -v '^#' $G/degrade.direct.tsv 2> /dev/null | cut -f2-5 | tr '\t' ' ' | cut -c1-140)）" '[ "$(grep -v "^#" $G/degrade.direct.tsv | cut -f2,3 | tr "\n\t" "; ")" = "tool_error 1;" ] && [ "$(grep -v "^#" $G/degrade.direct.tsv | cut -f4)" = "包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断" ] && grep -v "^#" $G/degrade.direct.tsv | cut -f5 | grep -q "^直连库工具出错：直连抽取 0 支着色器（缺口：桩）"'
 rc=$(dl 4 android); ck "⑥ 工具出错出安卓库 → 包照出：退 0（真 ${rc}）、红行在（🔴 直连抽取工具出错…不拦出包）、🟡 离线 0 支、出空库" '[ "$rc" = 0 ] && grep -q "🔴.*直连抽取工具出错.*不拦出包" $T/log && tail -1 $T/log | grep -q "🟡.*直连抽取工具出错.*离线 0 支" && [ -f $D/b-v1/lib.idx ]'
 rc=$(dl 3 android); ck "⑥ 合法缺口出安卓库 → 退 0（真 ${rc}）、🟡 离线 0 支、没有红行、不带「工具出错」" '[ "$rc" = 0 ] && tail -1 $T/log | grep -q "🟡.*离线 0 支" && ! grep -q "🔴" $T/log && ! grep -q "工具出错" $T/log'
+ck "⑥ 合法缺口不记 tool_error（保持黄，出包入口不退 5）" '! grep -qs "	tool_error	" $G/degrade.direct.tsv'
 rc=$(dl 1); ck "③ 反证：桩退 1 → 退 1（真 ${rc}）、🔴 抽取失败、旧文件还在" '[ "$rc" = 1 ] && grep -q "🔴 抽取失败" $T/log && [ -f $D/b-old/old.pak ]'
 # ④ 兜底不靠再起子进程（v0.3.0 Windows 8 GB 机：抽取 MemoryError 后兜底里 bash 起 rm 时 cygwin fork 失败 Win32 299，兜底一起倒）：
 #   runtime_only_lib.py 在 PATH 清空的环境里也做得完（不调任何外部命令）——清目录、出空库、换进位、拷日志；direct_lib.py 退 3 那段只起这一个 Python、不做别的文件操作

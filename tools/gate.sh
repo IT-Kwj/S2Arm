@@ -341,7 +341,10 @@ tok_get() {   # tok_get <持有者 pid> [级]：拿到一个令牌，回显「�
 tok_put() { local p=${1%%$'\t'*}; [ -n "$p" ] || return 0; ps -o command= -p "$p" 2> /dev/null | grep -q gate_tok && kill -TERM "$p" 2> /dev/null; return 0; }   # 只结束自己起的持锁进程
 # 步自己（跑步时）被信号杀也留退出码（11-05 不稳定清单第 1 项：oneclick_beat / public_repo_scan「没跑完（无退出码）」分不清被杀、挂死、没起来）。
 #   KILL 拦不住：show 见「有 .started、无 .rc」记「被强杀」
-_sigrc() { [ -f "$L/$1.rc" ] || { echo "$2 $((SECONDS - ${s0:-$SECONDS}))" > "$L/$1.rc"; echo "被信号 $3 停（步自己的进程被停，不是被测命令退出）" >> "$L/$1.log"; }; exit "$2"; }
+# 步时用单调钟（12-22）：WSL 的墙钟约每 33 秒被往前校 2 秒左右，SECONDS / date 量的步时凭空多 2–3 秒（门禁机 Linux 槽 gate_budget_test 12 秒上限、
+#   睡 10 秒的钩子被量成 13 秒——timeout 用单调钟没杀它，结论却报跑了 13 秒）。Linux 读 /proc/uptime；没有它（Mac）退回 SECONDS。GATE_MONO_FILE 供单测注入假时钟
+mono() { local u; if read -r u _ < "${GATE_MONO_FILE:-/proc/uptime}" 2> /dev/null; then echo "${u%%.*}"; else echo "$SECONDS"; fi; }
+_sigrc() { [ -f "$L/$1.rc" ] || { echo "$2 $(( $(mono) - ${s0:-$(mono)} ))" > "$L/$1.rc"; echo "被信号 $3 停（步自己的进程被停，不是被测命令退出）" >> "$L/$1.log"; }; exit "$2"; }
 LJ=(); LJN=(); TKS=(); job() {   # job <编号> <命令> <上限>：先排令牌（在调用者进程里排，排到才返回），再后台起这一步，写 $L/<编号>.log / .rc；.tp = 该步 timeout 进程号；.wait = 排令牌秒数（台账）
   local tk w0=$SECONDS rc=0 me=$BASHPID
   if [ -f "$L/stop" ]; then echo "143 0" > "$L/$1.rc"; return 0; fi
@@ -350,7 +353,7 @@ LJ=(); LJN=(); TKS=(); job() {   # job <编号> <命令> <上限>：先排令牌
   case $rc in 0) ;; 3) echo "143 0" > "$L/$1.rc"; return 0;;
     *) echo "75 0" > "$L/$1.rc"; echo "环境未就绪：拿不到门禁令牌（持锁进程起不来）" > "$L/$1.log"; return 0;; esac
   echo $((SECONDS - w0)) > "$L/$1.wait"; [ -n "$tk" ] && TKS+=("$tk")
-  ( printf '%s\n' "$2" > "$L/$1.started"; s0=$SECONDS   # .started 记本步命令（门禁被停时 term_dump 报「谁还在跑」用）
+  ( printf '%s\n' "$2" > "$L/$1.started"; s0=$(mono)   # .started 记本步命令（门禁被停时 term_dump 报「谁还在跑」用）
   export S2A_GATE_STEP=1   # 本进程树是某一步（不是门禁自己的规划 / 路由）：新门禁按它只采集步本身读的文件
   trap "_sigrc '$1' 143 TERM" TERM; trap "_sigrc '$1' 130 INT" INT; trap "_sigrc '$1' 129 HUP" HUP; trap 'tok_put "$tk"' EXIT
   # 末尾另起一行 exit $?：bash 5 对「-c 串的最后一条简单命令」直接 exec，组长会变成被测命令本身、命令行里没有 .pg 路径，
@@ -361,7 +364,7 @@ LJ=(); LJN=(); TKS=(); job() {   # job <编号> <命令> <上限>：先排令牌
   if [ "${GATE_NOSTALL_S:-300}" != 0 ] && [ -f tools/nostall.py ]; then echo "${GATE_NOSTALL_S:-300} $(( $3 * ${GATE_HARD_X:-4} ))" > "$L/$1.ns"
     set -- "$1" "$2" "$3" "${S2A_PY:-python3}" tools/nostall.py "${GATE_NOSTALL_S:-300}" -- timeout "$(( $3 * ${GATE_HARD_X:-4} ))"
   else set -- "$1" "$2" "$3" timeout "$3"; fi
-  export GATE_IN_STEP=1; "${@:4}" bash -c "echo \$\$ > '$L/$1.pg'; $2"$'\n''exit $?' > "$L/$1.log" 2>&1 & tp=$!; echo $tp > "$L/$1.tp"; wait $tp; rc=$?; rm -f "$L/$1.tp"; echo "$rc $((SECONDS - s0))" > "$L/$1.rc" ) & LJ+=($!); LJN+=("$1"); }   # LJ = 本机步的进程号（先等它们、还 CPU 账，再等 gate-host）
+  export GATE_IN_STEP=1; "${@:4}" bash -c "echo \$\$ > '$L/$1.pg'; $2"$'\n''exit $?' > "$L/$1.log" 2>&1 & tp=$!; echo $tp > "$L/$1.tp"; wait $tp; rc=$?; rm -f "$L/$1.tp"; echo "$rc $(( $(mono) - s0 ))" > "$L/$1.rc" ) & LJ+=($!); LJN+=("$1"); }   # LJ = 本机步的进程号（先等它们、还 CPU 账，再等 gate-host）
 tok_putall() { local t; for t in ${TKS[@]+"${TKS[@]}"}; do tok_put "$t"; done; TKS=(); }   # 收尾兜底：步被 kill -9 没放的令牌（持锁者是门禁主进程，不收要等门禁退出）
 # <<< step_par
 # 门禁被停（列车收到 TERM 转来）时各步一起停：每步的 timeout 自成进程组、不随门禁退出，逐个 TERM 它（timeout 转给整组）；gate-host 那份停本机的 维护方工具

@@ -86,7 +86,7 @@ def build(c, extra_env=None, on_line=None):
     → {target, s2arm, img, folder, outputBytes}；装到手机由作业层（pack/jobs/android_export.py build_job）接着做"""
     from core import Failure, contained
     from library import require_game, selected_packages
-    from ipa import dotnet_sdk, oneclick_result
+    from ipa import ONECLICK_OK, direct_tool_error, dotnet_sdk, oneclick_result
 
     with c.lock('execution'):
         c.begin('检查游戏输入')
@@ -143,7 +143,7 @@ def build(c, extra_env=None, on_line=None):
                     env.update(S2A_FONTS=str(fonts), S2A_KEYS=str(c.keys))
                     sources = list(dict.fromkeys(str(source_path(c, p)) for p in selected_packages(game)))
                     c.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--from-extract', extraction, '--target', 'android', '--out', out,
-                           '--events', events, *(['--title-id', gid] if gid else []), *sources], log, env=env, cwd=c.engine, on_line=on_line)
+                           '--events', events, *(['--title-id', gid] if gid else []), *sources], log, env=env, cwd=c.engine, ok_codes=ONECLICK_OK, on_line=on_line)
                 else:
                     import tempfile
                     from library import stage_sources
@@ -151,7 +151,7 @@ def build(c, extra_env=None, on_line=None):
                     stage_sources(c, selected_packages(game), source_stage)
                     env['S2A_SUBPROGRAM_SOURCES'] = str(source_stage)
                     c.run(['bash', c.engine / 'pack/oneclick/oneclick.sh', '--from-extract', extraction, '--target', 'android', '--keys', c.keys, '--fonts', fonts,
-                           '--out', out, '--events', events], log, env=env, on_line=on_line)
+                           '--out', out, '--events', events], log, env=env, ok_codes=ONECLICK_OK, on_line=on_line)
             except Failure as error:
                 # 一键出包各步日志（seed.log / light.log …，pack/orch/oneclick_win.py Run.sh）和阶段失败留的 roots/.failed/ 都写在 out（游戏库下），
                 #   诊断包只收私有日志目录：不拷过去，玩家报的只有「编排中止：[WinError 1]」一句、看不到出错的调用栈（D-H965）
@@ -179,7 +179,7 @@ def build(c, extra_env=None, on_line=None):
             c.begin('打包 .s2arm')   # 与 iPhone 导出同一阶段名（翻译表已有）
             s2arm, img = deliver(c, gid, game, out, program, pack)
             park(c, game, img, out / 'roots', extraction)
-            return dict(target='android', s2arm=str(s2arm), img=str(img), folder=str(out),
-                        outputBytes=s2arm.stat().st_size + img.stat().st_size)
+            return direct_tool_error(c, result, dict(target='android', s2arm=str(s2arm), img=str(img), folder=str(out),
+                                                     outputBytes=s2arm.stat().st_size + img.stat().st_size))
         except (OSError, KeyError, ValueError, ContractError) as error:
             raise Failure('安卓交付物校验失败，请查看任务日志。', code='artifact_invalid') from error

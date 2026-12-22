@@ -306,6 +306,12 @@ export S2A_ROOTS=$OUT/roots S2A_ROOTS_SHARED=$OUT/.no-shared-root S2A_SEED_AOC=1
 if [ -n "$SYSDATA" ]; then S2A_SYSDATA=$(cd "$SYSDATA" 2> /dev/null && pwd -P) || die "系统数据目录 $SYSDATA 不在（--sysdata）"; export S2A_SYSDATA; fi
 source "$P/roots.sh"
 # result 的 aoc_missing：没解出的追加内容原始包文件名（pack/stages/aoc.sh 记在产物根 aoc.log；审计 P2-30），启动器 / AI 代操作按它提示「包内不含」
+# 直连库工具出错（产物根降级表 tool_error 行，pack/stage_extract.sh / direct_lib.py 写）：包照出、玩家只见普通提示；本入口收尾不打 🟢、整单退 5，
+#   出包道 / 门禁 / 普查按失败计，作业层把 5 当出成（同 pack/orch/oneclick_win.py TOOL_EXIT，12-21）
+tool_err() { awk -F'\t' -v c="${1:-5}" 'NF == 5 && $2 == "tool_error" {print $c; exit}' "$(root_cur "$G")"/degrade.*.tsv 2> /dev/null; }   # 第 5 列说明；给 4 取玩家提示
+done_mark() { [ -n "$TE" ] && echo 🔴 || echo 🟢; }
+te_tail() { [ -z "$TE" ] || printf '；%s（包已出好、可以玩，内部按失败计，退 5）' "$TE"; }
+tej() { [ -z "$TE" ] || printf '"direct_tool_error":"%s","direct_tool_hint":"%s",' "$(jesc "$TE")" "$(jesc "$(tool_err 4)")"; }
 aocj() { local f s=; while IFS= read -r f; do s="$s${s:+,}\"$(jesc "$f")\""; done < <(root_aoc_missing "$(root_cur "$G")"); printf '"aoc_missing":[%s],' "$s"; }
 _root_identity_shared && die "产物根被判成共享根（${S2A_ROOTS}）：不出，免得冒充正式身份"
 lap 播种
@@ -343,6 +349,7 @@ cur=$(root_cur "$G"); beat 多程序合集 "$OUT/logs/sub_programs.log"
   > "$OUT/logs/sub_programs.log" 2>&1 || { unbeat; die "多程序合集构建失败：$(tail -1 "$OUT/logs/sub_programs.log" | s2a_clip 300)"; }
 unbeat; cur=$(root_cur "$G"); export S2A_REFRESHED=$(basename "$cur")
 [ ! -s "$OUT/logs/sub_programs.log" ] || t "   $(tail -1 "$OUT/logs/sub_programs.log" | s2a_clip 1200)"
+TE=$(tool_err)
 if [ "$TGT" = android ]; then
   # 刷新那行「🟢 … Android 共享资源已刷新：…；🟡 <n> 项：…」带的黄项（直连库段没出等，#783 合入线 11-03 答 ③）进出包汇总：这里打一行，完成行与 result 事件也带上
   AW=$(sed -n 's/^🟢 .*Android 共享资源已刷新：[^；]*；\(🟡 .*\)$/\1/p' "$OUT/logs/refresh.log" | tail -1)
@@ -360,15 +367,15 @@ if [ "$TGT" = android ]; then
   RES=$("$PY" -c 'import json,sys; print(json.load(sys.stdin)["pack"])' <<< "$delivery") || die "Android 出包没有资源包路径"
   IMG=$("$PY" -c 'import json,sys; print(json.load(sys.stdin)["img"])' <<< "$delivery") || die "Android 出包没有 game.img 路径"
   [ -f "$PROG/main.patched.bin" ] && [ -f "$IMG" ] && [ -f "$RES/manifest.json" ] || die "Android 交付不完整"
-  lap; t "🟢 完成：程序 ${PROG} + 资源包 ${RES}（game.img：${IMG}）$(root_aoc_note "$(root_cur "$G")")${AW:+；$AW}"
-  ev result ",\"ok\":true,\"program\":\"$(jesc "$PROG")\",\"pack\":\"$(jesc "$RES")\",\"img\":\"$(jesc "$IMG")\",\"name\":\"$(jesc "$GNAME")\",$(aocj)${AW:+\"warnings\":[\"$(jesc "$AW")\"],}\"elapsed\":$((SECONDS - T0))"; EVDONE=1
-  exit 0
+  lap; t "$(done_mark) 完成：程序 ${PROG} + 资源包 ${RES}（game.img：${IMG}）$(root_aoc_note "$(root_cur "$G")")${AW:+；$AW}$(te_tail)"
+  ev result ",\"ok\":true,\"program\":\"$(jesc "$PROG")\",\"pack\":\"$(jesc "$RES")\",\"img\":\"$(jesc "$IMG")\",\"name\":\"$(jesc "$GNAME")\",$(aocj)$(tej)${AW:+\"warnings\":[\"$(jesc "$AW")\"],}\"elapsed\":$((SECONDS - T0))"; EVDONE=1
+  [ -z "$TE" ] || exit 5; exit 0
 fi
 if [ "$MAC" = 1 ]; then   # --target mac：到此为止，不出 iOS 包 / 资源包
   lap; { printf '步骤\t秒\n%s' "$TL"; printf '合计\t%s\n' $((SECONDS - T0)); } > "$OUT/logs/timing.tsv"
   t "计时：$(tail -n +2 "$OUT/logs/timing.tsv" | awk -F'\t' '{printf "%s %s 秒；", $1, $2}')"
-  t "🟢 完成（Mac 产物根）：${GNAME}（${GVER}）→ $(root_cur "$G")（Mac 局 S2A_IN=<它>）$(root_aoc_note "$(root_cur "$G")")"; echo "$(root_cur "$G")" > "$OUT/logs/mac_root.txt"
-  ev result ",\"ok\":true,\"root\":\"$(jesc "$(root_cur "$G")")\",$(aocj)\"elapsed\":$((SECONDS - T0))"; EVDONE=1; exit 0
+  t "$(done_mark) 完成（Mac 产物根）：${GNAME}（${GVER}）→ $(root_cur "$G")（Mac 局 S2A_IN=<它>）$(root_aoc_note "$(root_cur "$G")")$(te_tail)"; echo "$(root_cur "$G")" > "$OUT/logs/mac_root.txt"
+  ev result ",\"ok\":true,\"root\":\"$(jesc "$(root_cur "$G")")\",$(aocj)$(tej)\"elapsed\":$((SECONDS - T0))"; EVDONE=1; [ -z "$TE" ] || exit 5; exit 0
 fi
 # E：出包第一步读设备窗口提示（只提示，不中止；读不到设备 / addr_need.tsv 缺失不报错）
 _IML_HINT=$(python3 "$P/iml_check.py" hint_device "${S2A_PSO_OS:-0}" "$(root_cur "$G" 2>/dev/null)/addr_need.tsv" 2>/dev/null) && [ -n "$_IML_HINT" ] && t "$_IML_HINT" || true
@@ -399,9 +406,10 @@ t "   缓存：${CH#*	}"
 #   包号 = 代码提交号-整串包键的哈希前 8 位（短、能对到具体产物）；完整包键写进 logs/package.txt
 PKF=$(root_cur "$G")/.stage_pkg; PKID=; . "$P/build_id.sh"; [ -s "$PKF" ] && PKID=$(s2a_build_id "$(cat "$PKF")")   # 与 IPA Info.plist 的 S2ABuildID 同一算法（pack/build_id.sh）
 { echo "包号 ${PKID:-未知}"; cat "$PKF" 2> /dev/null; } > "$OUT/logs/package.txt"
-t "🟢 完成：${GNAME}（${GVER}）→ $OUT/$G.ipa（$(du -h "$OUT/$G.ipa" | cut -f1)，${SIGN} 签名）+ ${D}（$NF 个文件，${SZ}）$(root_aoc_note "$(root_cur "$G")")"
+t "$(done_mark) 完成：${GNAME}（${GVER}）→ $OUT/$G.ipa（$(du -h "$OUT/$G.ipa" | cut -f1)，${SIGN} 签名）+ ${D}（$NF 个文件，${SZ}）$(root_aoc_note "$(root_cur "$G")")$(te_tail)"
 t "   包号 ${PKID:-未知}（回报问题时请填）"
 # 画面模式取交付 IPA 里写进去的那份（pack/ipa_tail.py 写 S2AGraphicsMode，iOS「关于本包」与 Mac 启动器读的同一份；pack/oneclick/ipa_mode.py）。
 #   11-01 #1104：原先读产物根中间目录 build/ios/S2Arm.app/Info.plist，那份不在就落 unknown，作业记录两单都是 unknown；读不到就报红，不猜
 GM=$("$PY" "$P/oneclick/ipa_mode.py" "$OUT/$G.ipa") || die "交付的 IPA 读不出画面模式（$OUT/$G.ipa）"
-ev result ",\"ok\":true,\"ipa\":\"$(jesc "$OUT/$G.ipa")\",\"pack\":\"$(jesc "$D")\",\"files\":${NF:-0},\"size\":\"$(jesc "$SZ")\",\"build_id\":\"$(jesc "${PKID:-}")\",\"graphics_mode\":\"$(jesc "$GM")\",$(aocj)\"elapsed\":$((SECONDS - T0))"; EVDONE=1
+ev result ",\"ok\":true,\"ipa\":\"$(jesc "$OUT/$G.ipa")\",\"pack\":\"$(jesc "$D")\",\"files\":${NF:-0},\"size\":\"$(jesc "$SZ")\",\"build_id\":\"$(jesc "${PKID:-}")\",\"graphics_mode\":\"$(jesc "$GM")\",$(aocj)$(tej)\"elapsed\":$((SECONDS - T0))"; EVDONE=1
+[ -z "$TE" ] || exit 5
