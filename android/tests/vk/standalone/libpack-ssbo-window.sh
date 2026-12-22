@@ -19,12 +19,14 @@ case "$mode" in ''|--negative-zremap-window|--negative-mask-double|--negative-ma
 stages="${S2A_SSBO_WINDOW_STAGES:-$repo/build/libpack-ssbo-window/stages}"
 [ -f "${stages}/window_vs.key" ] || { echo "【红】缺宿主出料 ${stages}（见本脚本文件头）" >&2; exit 2; }
 out="$repo/build/vk-libpack-ssbo-window"
-mkdir -p "$out/shaders"
+# 每次运行自己的用例目录：被测程序把各档库、缓存、标记写在 argv[1] 底下（case_dir），负对照同时跑时各用各的（12-22）
+shaders="$out/shaders"; [ -z "$mode" ] || shaders="$out/${mode#--}.src/shaders"
+mkdir -p "$shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
 glslc_bin=${GLSLC:-glslc}
 for shader in libpack_window.frag libpack_full.vert libpack_canon_unmatched.frag \
               libpack_canon_attrs.vert libpack_canon_mrt.frag libpack_canon_depth.frag; do
-    "$glslc_bin" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$shader" -o "$out/shaders/$shader.spv"
+    "$glslc_bin" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$shader" -o "$shaders/$shader.spv"
 done
 inc=()
 for d in android/tests/vkhost graphics/nvn/third_party/vulkan-headers/include graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/tex \
@@ -114,11 +116,11 @@ unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1
 validation_diagnostic='Validation (Error|Warning)|VUID-|SYNC-HAZARD-|UNASSIGNED-'
 # 注入夹具能力判定，实际设备仍须报告并启用 geometryShader；探测合同由 Vulkan 主套件验证。
-printf '%s\n' '{"source":"probe","gs_occlusion":"supported"}' > "$out/gs-probe-result.json"
-export S2A_CAPPROBE_RESULT="$out/gs-probe-result.json"
+printf '%s\n' '{"source":"probe","gs_occlusion":"supported"}' > "$shaders/../gs-probe-result.json"
+export S2A_CAPPROBE_RESULT="$shaders/../gs-probe-result.json"
 run_fixture() {
     rc=0
-    S2A_TEST_CANON_DCC="$1" S2A_TEST_DRIVER_MARKERS_ONLY="${2:-}" S2A_TEST_ZREMAP_WINDOW="${3:-}" timeout 600 "$binary" "$out/shaders" "$stages" \
+    S2A_TEST_CANON_DCC="$1" S2A_TEST_DRIVER_MARKERS_ONLY="${2:-}" S2A_TEST_ZREMAP_WINDOW="${3:-}" timeout 600 "$binary" "$shaders" "$stages" \
         "$repo/graphics/nvn/games/01006F8002326000/pso_manifest.tsv" > "$log" 2>&1 || rc=$?
 }
 if [ -n "$mode" ]; then
@@ -174,7 +176,7 @@ for dq in 0 1; do
             unset S2A_TEST_NVK_DQ
             if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; fi
             S2A_TEST_LP_PREP="$prep" S2A_TEST_CANON_DCC=1 \
-                timeout 60 "$binary" "$out/shaders" "$stages" \
+                timeout 60 "$binary" "$shaders" "$stages" \
                 "$repo/graphics/nvn/games/01006F8002326000/pso_manifest.tsv"
         ) > "$log" 2>&1 || rc=$?
         if [ "$rc" != 0 ] || ! grep -q 'device: llvmpipe' "$log" ||
@@ -221,14 +223,27 @@ echo '【绿】Canon 驱动缓存续签：两档 DCC 的 Warm2/Warm3 都命中�
 if [ "${S2A_TEST_DRIVER_MARKERS_ONLY:-}" = 1 ]; then exit 0; fi
 echo '【绿】LibPack 存储缓冲窗口：VS、FS、GS、CS 各 12 档，逐字节读回与手算一致，GS 覆盖点、线、三角，CS 覆盖原子加及旧值，旧库只支持对齐绑定，VVL + SyncVal 0 错 0 告警'
 if [ -z "${S2A_SIM_TIER:-}" ]; then   # 负对照只在基线跑，模拟档不重跑（理由见 sim_tiers.sh「负对照只在基线跑」）
+    # 16 个负对照彼此无关（各自的变异源、可执行文件、用例目录、日志、TMPDIR），按本步的核数同时跑（12-22）：
+    #   原先逐个串行，CI 基线这段约 222 秒，是所在分片的关键路径，门禁上 5–8.6 分钟，fixtures7 近 3 天 8 次被掐。
+    #   输出按固定顺序打，判定不变：全部跑完，哪个红都列出来
+    neg_jobs=${S2A_VK_JOBS:-${GATE2_PAR:-1}}; [[ "$neg_jobs" =~ ^[1-9][0-9]*$ ]] || neg_jobs=1
+    mutants=(mask-double mask-half window cs-gate zremap-window canon-generation canon-digest canon-epoch canon-clip canon-remap canon-nan canon-source canon-recipe-failed canon-drop marker-renew marker-continuity)
+    neg_out="$out/negatives"; rm -rf "$neg_out"; mkdir -p "$neg_out"
+    for mutant in "${mutants[@]}"; do
+        while [ "$(jobs -rp | wc -l)" -ge "$neg_jobs" ]; do sleep 0.2; done
+        ( mkdir -p "$neg_out/$mutant.tmp"; r=0
+          TMPDIR="$neg_out/$mutant.tmp" bash "$0" "--negative-$mutant" > "$neg_out/$mutant.log" 2>&1 || r=$?
+          echo "$r" > "$neg_out/$mutant.rc" ) &
+    done
+    wait
     echo '【负对照开始】'
-    for mutant in mask-double mask-half window cs-gate zremap-window canon-generation canon-digest canon-epoch canon-clip canon-remap canon-nan canon-source canon-recipe-failed canon-drop marker-renew marker-continuity; do
-        if ! bash "$0" "--negative-$mutant"; then
-            echo '【负对照结束】'
-            echo "【红】LibPack 存储缓冲窗口负对照失败：$mutant" >&2
-            exit 1
-        fi
+    neg_red=
+    for mutant in "${mutants[@]}"; do
+        cat "$neg_out/$mutant.log" 2> /dev/null || true
+        [ "$(cat "$neg_out/$mutant.rc" 2> /dev/null)" = 0 ] || neg_red="${neg_red} ${mutant}"
     done
     echo '【负对照结束】'
+    if [ -n "$neg_red" ]; then echo "【红】LibPack 存储缓冲窗口负对照失败：${neg_red# }" >&2; exit 1; fi
+    echo "负对照 ${#mutants[@]} 个：同时跑 ${neg_jobs} 个"
 else echo "负对照：模拟档 ${S2A_SIM_TIER} 不重跑（基线已跑）"
 fi
