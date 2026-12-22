@@ -38,6 +38,11 @@ struct PlayerAssignment: Equatable, Codable {
         case keyboard
     }
     private var disconnectedSlots: [SlotIdentity: Int] = [:]
+    /// 给断开的手柄留原位（使用者 12-21）：只在多人游戏进行中留——连线不稳、暂时断开再自动连上的手柄回到原来的玩家位。
+    ///   没在游戏里、分配画面开着、单人（断开前只有这一位）都不留：断开的那一格空着、不记是谁的，
+    ///   新接上（含接回）的照空位顺序放（方便换手柄）；其他玩家位（含手动选的）不动、不往前补。
+    ///   所有手柄种类同一套。不存偏好、不算在比对里
+    var holdSlots = false
     /// 分配完成时在线却没登记的手柄：保持连接、只是没有玩家位（下次分配直接按键加入，不用重连）；
     ///   它断开再连上时拿掉，照常自动排进来。系统手柄按名字 + 第几只、NS2 手柄按设备 id
     private(set) var dropped: [SystemKey] = []
@@ -114,6 +119,13 @@ struct PlayerAssignment: Equatable, Codable {
         guard slot >= 0, slot < Self.maxPlayers else { return }
         for id in Self.identities(of: unit) { disconnectedSlots[id] = slot }
     }
+    /// 断开的那一位：格子空着；多人游戏中再记下原位（接回的回这一格）
+    private mutating func vacate(_ unit: Unit, at slot: Int, hold: Bool) {
+        if hold { rememberDisconnected(unit, at: slot) }
+        slots[slot] = nil
+    }
+    /// 游戏结束 / 分配画面打开：不再留位——忘掉游戏里记的原位，空格照空位顺序给新接上的（格子不挪）
+    mutating func releaseHeldSlots() { disconnectedSlots.removeAll() }
     private mutating func forgetDisconnected(_ unit: Unit) {
         for id in Self.identities(of: unit) { disconnectedSlots[id] = nil }
     }
@@ -125,9 +137,9 @@ struct PlayerAssignment: Equatable, Codable {
         // 该槽已被新的在线单元占用：清掉占着同槽的旧断连记忆（其他槽不动）
         disconnectedSlots = disconnectedSlots.filter { $0.value != index }
     }
-    /// 放进玩家槽：同一身份优先回到断开前的原槽；新身份选最小空槽，全满不分配
+    /// 放进玩家槽：同一身份优先回到断开前的原槽（只在多人游戏中留，holdSlots）；新身份选最小空槽，全满不分配
     private mutating func place(_ unit: Unit) {
-        for id in Self.identities(of: unit) {
+        for id in Self.identities(of: unit) where holdSlots {
             if let preferred = disconnectedSlots[id], preferred >= 0, preferred < Self.maxPlayers,
                preferred >= slots.count || slots[preferred] == nil {
                 setSlot(preferred, unit)
@@ -146,11 +158,10 @@ struct PlayerAssignment: Equatable, Codable {
         }
         return (0..<Self.maxPlayers).first { $0 >= slots.count || slots[$0] == nil }
     }
-    /// 拆分一对 Joy-Con 时给另一只找空槽：优先用紧挨着的空槽，否则找最小空槽；绝不挤动其他玩家，8 槽全满返回 nil（不拆）
+    /// 拆分一对 Joy-Con 时给另一只找空槽：照空位顺序放最前面那一格（使用者 12-21：例 P1 空着、一对在 P2 → 另一只进 P1）；
+    ///   绝不挤动其他玩家，没有空位返回 nil（不拆）
     private func splitSlot(after index: Int) -> Int? {
-        let next = index + 1
-        if next < Self.maxPlayers, next >= slots.count || slots[next] == nil { return next }
-        return (0..<Self.maxPlayers).first { $0 != index && ($0 >= slots.count || slots[$0] == nil) }
+        (0..<Self.maxPlayers).first { $0 != index && ($0 >= slots.count || slots[$0] == nil) }
     }
 
     /// 两只 Joy-Con 要不要拆开：没登记成一对、又连着两只 Joy-Con（各一位，或一只没分配）
@@ -173,7 +184,8 @@ struct PlayerAssignment: Equatable, Codable {
     mutating func reconcile(devices: [Device], mergedGroups: Set<Int>, system: [SystemKey], gen1: [Gen1Device] = []) -> Bool {
         let before = self
         let ids = Set(devices.map(\.id)), keys = Set(system), g1 = Set(gen1.map(\.id))
-        followGen1(system: system, gen1: gen1)
+        let multiplayer = holdSlots && units.count > 1   // 断开前有两位以上在玩：留原位；单人不留
+        followGen1(system: system, gen1: gen1, hold: multiplayer)
         for unit in units { if case let .gen1Pair(l, r) = unit, g1.contains(l) != g1.contains(r) { gen1Partner[g1.contains(l) ? l : r] = g1.contains(l) ? r : l } }
         gen1Partner = gen1Partner.filter { g1.contains($0.key) }
         for unit in units { if case let .pair(l, r) = unit, ids.contains(l) != ids.contains(r) { ns2Partner[ids.contains(l) ? l : r] = ids.contains(l) ? r : l } }
@@ -183,8 +195,7 @@ struct PlayerAssignment: Equatable, Codable {
             if let kept = reconciled(unit, ids: ids, keys: keys, g1: g1) {
                 slots[i] = kept
             } else {
-                rememberDisconnected(unit, at: i)
-                slots[i] = nil
+                vacate(unit, at: i, hold: multiplayer)
             }
         }
         trimTrailingEmptySlots()
@@ -213,10 +224,22 @@ struct PlayerAssignment: Equatable, Codable {
         }
         return out
     }
+    /// 系统给的那一位里，哪几侧（0 左 / 1 右）已拆成单只玩家 = 横握；paired = 改问哪几侧已登记成按设备的一对 = 竖握
+    func gen1Sideways(_ key: SystemKey, system: [SystemKey], gen1: [Gen1Device], paired: Bool = false) -> Set<Int> {
+        let registered = Set(units.flatMap { unit -> [String] in
+            switch unit {
+            case let .gen1(id, _): return paired ? [] : [id]
+            case let .gen1Pair(l, r): return paired ? [l, r] : []
+            default: return []
+            }
+        })
+        guard !registered.isEmpty, Self.isGen1JoyCon(key.name) else { return [] }
+        return Set((gen1Owners(system: system, gen1: gen1)[key] ?? [:]).filter { registered.contains($0.value) }.keys)
+    }
     /// 系统给的一代那几位跟着里面的实体手柄走（号码挪了 / 名字从「(L/R)」变「(L)」也认得是同一套）：
     ///   玩家位、手动拿掉的（dropped）、学到的两只（combinedHalves）都照这次的对应表换成新号码；
     ///   里面的手柄都不在了 → 玩家位拿掉；对应表这一下对不上但手柄还连着（两张表一前一后更新）→ 先不动
-    private mutating func followGen1(system: [SystemKey], gen1: [Gen1Device]) {
+    private mutating func followGen1(system: [SystemKey], gen1: [Gen1Device], hold: Bool) {
         let pure = gen1Owners(system: system, gen1: gen1, learned: false)
         combinedHalves = combinedHalves.filter { key, v in pure[key].map { Set($0.values) == Set(v) } ?? system.contains(key) }   // 号码挪了：学到的不再可靠，以先后为准
         guard !gen1Last.isEmpty else { return }
@@ -234,8 +257,7 @@ struct PlayerAssignment: Equatable, Codable {
             switch follow(key) {
             case .none: taken.insert(key)
             case .some(.none):
-                rememberDisconnected(.system(name: name, index: index), at: i)
-                slots[i] = nil
+                vacate(.system(name: name, index: index), at: i, hold: hold)
             case .some(.some(let next)):
                 if taken.insert(next).inserted { slots[i] = .system(name: next.name, index: next.index) }
                 else { slots[i] = nil }
@@ -377,6 +399,20 @@ struct PlayerAssignment: Equatable, Codable {
             setSlot(free, unit)
         }
     }
+    /// 分配中点选了空槽：已经有位置的手柄再按分配手势 → 整位搬过去（一对整对搬），不用先 × 再加入；返回搬了没有
+    /// 点选的那一格还空着才算数
+    private func emptyTarget(_ t: Int?) -> Int? {
+        guard let t, t >= 0, t < Self.maxPlayers, t >= slots.count || slots[t] == nil else { return nil }
+        return t
+    }
+    private mutating func moveToTarget(_ targetSlot: Int?, where match: (Unit) -> Bool) -> Bool {
+        guard let t = emptyTarget(targetSlot),
+              let from = slots.firstIndex(where: { $0.map(match) ?? false }), let unit = slots[from] else { return false }
+        slots[from] = nil
+        setSlot(t, unit)
+        trimTrailingEmptySlots()
+        return true
+    }
     private mutating func markSideways(_ id: String) { if !sideways.contains(id) { sideways.append(id) } }
 
     /// 分配完成：在线却没登记的记成 dropped（保持连接、没有玩家位）；显式重分配清掉旧的断连原槽记忆
@@ -415,7 +451,12 @@ struct PlayerAssignment: Equatable, Codable {
     /// NS2 手柄的一次手势（连接程序 assign 行）
     mutating func ns2(id: String, kind: Int, gesture: Int, at time: TimeInterval, targetSlot: Int? = nil) {
         guard !id.isEmpty else { return }
-        if registeredIDs.contains(id) { regroup(id: id, kind: kind, gesture: gesture, at: time); return }
+        // 一对里的一只按 SL + SR = 只拆出这一只（下面 regroup 放进点选的空槽），不整对搬
+        let splitting = gesture == 2 && units.contains { if case let .pair(l, r) = $0 { return l == id || r == id }; return false }
+        // 单只按 L / R = 要跟另一只单只拼成一对（下面 regroup 拼好再放进点选的空槽），这一下不先搬
+        let merging = gesture == 3 && units.contains { if case let .single(sid, _) = $0 { return sid == id }; return false }
+        if !splitting, !merging, moveToTarget(targetSlot, where: { Self.identities(of: $0).contains(.ns2(id)) }) { return }
+        if registeredIDs.contains(id) { regroup(id: id, kind: kind, gesture: gesture, at: time, targetSlot: targetSlot); return }
         guard freeSlot(preferring: targetSlot) != nil else { return }
         switch gesture {
         case 1: register(.whole(id: id, kind: kind), preferredSlot: targetSlot)
@@ -434,7 +475,8 @@ struct PlayerAssignment: Equatable, Codable {
 
     /// 已经有玩家位的 Joy-Con 2 再按（#520 讨论：不用先 ×）：一对里的一只同按 SL + SR → 需要有空槽才拆开（这只留原位、另一只放空槽，不挤动其他玩家；满 8 位时不拆）；
     ///   两位单只左只按 L、右只按 R（0.5 秒内）→ 合成一对，占两位里前面那一位、空出后面那一位。其他手势照旧不动
-    private mutating func regroup(id: String, kind: Int, gesture: Int, at time: TimeInterval) {
+    ///   点选了空槽时拆开：按的这只进那一格，另一只留原位
+    private mutating func regroup(id: String, kind: Int, gesture: Int, at time: TimeInterval, targetSlot: Int? = nil) {
         switch gesture {
         case 2:
             ns2Partner[id] = nil   // 明确要横握单只：断开过的另一只接回来不再并
@@ -442,18 +484,23 @@ struct PlayerAssignment: Equatable, Codable {
             if units.contains(where: { if case let .single(sid, _) = $0 { return sid == id }; return false }) { markSideways(id); return }
             guard let i = slots.firstIndex(where: { if case let .pair(l, r) = $0 { return l == id || r == id }; return false }),
                   case let .pair(l, r) = slots[i] else { return }
+            let other = l == id ? r : l, otherKind = l == id ? 3 : 2
+            if let t = emptyTarget(targetSlot) {
+                setSlot(t, .single(id: id, kind: kind)); setSlot(i, .single(id: other, kind: otherKind)); markSideways(id); markSideways(other)
+                return
+            }
             guard let otherSlot = splitSlot(after: i) else { return }   // 无空槽不拆：需先 × 清除该对再单只按 SL + SR 加入
-            let other = l == id ? r : l
             // 两只都记成横握：明确拆开的一对，哪一只断开再接回都不自动拼回（11-20：只记按的那只时，按的那只断开重连会和另一只并回一组）
             setSlot(i, .single(id: id, kind: kind)); markSideways(id); markSideways(other)
-            setSlot(otherSlot, .single(id: other, kind: l == id ? 3 : 2))
+            setSlot(otherSlot, .single(id: other, kind: otherKind))
         case 3:
             func singleAt(_ x: String) -> Int? { slots.firstIndex { if case let .single(sid, _) = $0 { return sid == x }; return false } }
             if let half = pendingHalf, half.id != id, half.kind != kind, time - half.at <= Self.pairWindow,
                let a = singleAt(half.id), let b = singleAt(id) {
                 let (left, right) = kind == 2 ? (id, half.id) : (half.id, id)
-                setSlot(min(a, b), .pair(left: left, right: right))
-                slots[max(a, b)] = nil
+                // 两只原位都空出，拼好的放点选的空槽；没点选就照空位顺序放最前面那一格（例：P1 空着、两只在 P2 / P3 → 进 P1）
+                slots[a] = nil; slots[b] = nil
+                if let dest = emptyTarget(targetSlot) ?? freeSlot() { setSlot(dest, .pair(left: left, right: right)) }
                 trimTrailingEmptySlots()
                 sideways.removeAll { $0 == left || $0 == right }   // 又按 L + R 拼回一对
                 pendingHalf = nil
@@ -499,12 +546,20 @@ struct PlayerAssignment: Equatable, Codable {
     mutating func gen1(id: String, side: Int, gesture: Int, at time: TimeInterval, present: [Gen1Device], system: [SystemKey] = [], targetSlot: Int? = nil) {
         func pairAt(_ x: String) -> Int? { slots.firstIndex { if case let .gen1Pair(l, r) = $0 { return l == x || r == x }; return false } }
         func singleAt(_ x: String) -> Int? { slots.firstIndex { if case let .gen1(sid, _) = $0 { return sid == x }; return false } }
+        // 一对里的一只按 SL + SR = 只拆出这一只（下面放进点选的空槽），不整对搬
+        let splitting = gesture == 2 && pairAt(id) != nil
+        let merging = gesture == 3 && singleAt(id) != nil   // 单只按 L / R：拼成一对后再放进点选的空槽
+        if !splitting, !merging, moveToTarget(targetSlot, where: { Self.identities(of: $0).contains(.gen1(id)) }) {
+            if gesture == 3 { recentShoulder.append((id, side, time)); learnHalves(now: time) }
+            return
+        }
         switch gesture {
         case 2:
             gen1Partner[id] = nil   // 明确要横握单只：断开过的另一只接回来不再并
             if let i = pairAt(id), case let .gen1Pair(l, r) = slots[i] {
-                guard let otherSlot = splitSlot(after: i) else { return }   // 无空槽不拆
                 let other = l == id ? r : l
+                if let t = emptyTarget(targetSlot) { setSlot(t, .gen1(id: id, side: side)); setSlot(i, .gen1(id: other, side: 1 - side)); return }
+                guard let otherSlot = splitSlot(after: i) else { return }   // 无空槽不拆
                 setSlot(i, .gen1(id: id, side: side))
                 setSlot(otherSlot, .gen1(id: other, side: 1 - side))
                 return
@@ -519,7 +574,13 @@ struct PlayerAssignment: Equatable, Codable {
                 return
             }
             let partner = owners[k]?[1 - side]
-            if let i = slots.firstIndex(of: .system(name: k.name, index: k.index)) {
+            if let i = slots.firstIndex(of: .system(name: k.name, index: k.index)), let t = emptyTarget(targetSlot) {
+                // 点选了空槽：按的这只进那一格，同一套的另一只留在系统那一位原位（另一只已有位置就空出原位）
+                if !splitCombined.contains(k) { splitCombined.append(k) }
+                setSlot(t, .gen1(id: id, side: side))
+                if let partner, !registeredGen1.contains(partner) { setSlot(i, .gen1(id: partner, side: 1 - side)) }
+                else { slots[i] = nil; trimTrailingEmptySlots() }
+            } else if let i = slots.firstIndex(of: .system(name: k.name, index: k.index)) {
                 if let partner, !registeredGen1.contains(partner) {
                     guard let otherSlot = splitSlot(after: i) else { return }   // 无空槽不拆
                     if !splitCombined.contains(k) { splitCombined.append(k) }
@@ -551,8 +612,9 @@ struct PlayerAssignment: Equatable, Codable {
                 pendingGen1 = (id, side, time); return
             }
             let unit = side == 0 ? Unit.gen1Pair(left: id, right: half.id) : .gen1Pair(left: half.id, right: id)
-            setSlot(min(a.index, b.index), unit)
-            slots[max(a.index, b.index)] = nil
+            // 两只原位都空出，拼好的放点选的空槽；没点选就照空位顺序放最前面那一格（同 Joy-Con 2）
+            slots[a.index] = nil; slots[b.index] = nil
+            if let dest = emptyTarget(targetSlot) ?? freeSlot() { setSlot(dest, unit) }
             trimTrailingEmptySlots()
             for k in [a.key, b.key].compactMap({ $0 }) where !splitCombined.contains(k) { splitCombined.append(k) }   // 这两只改按设备读，系统那一位不再排进来
             pendingGen1 = nil
@@ -577,15 +639,27 @@ struct PlayerAssignment: Equatable, Codable {
     ///   只收单只 → 一对都拆开；人数不够 → 拆一对补人数；人数超过上限、或只收一对 → 一左一右的单只（Joy-Con 2 同一组 / 一代任意）拼成一位。
     ///   单只当一对也收（真机双手模式只接一侧、直握）。返回够不够——够就直接回游戏，不够才弹面板让玩家接手柄 / 按键。devices：NS2 手柄（同组才拼得起来）
     @discardableResult
-    mutating func autoFit(_ wants: GameWants, devices: [Device]) -> Bool {
+    ///   system / gen1：系统合成的一代那一对（「Joy-Con (L/R)」）照对应表（gen1Owners）拆成按设备的左只 + 右只，同手动拆；认不出是哪两只就不拆（弹面板）
+    mutating func autoFit(_ wants: GameWants, devices: [Device], system: [SystemKey] = [], gen1: [Gen1Device] = []) -> Bool {
         let minimum = Swift.max(wants.min, 1), maximum = wants.max > 0 ? wants.max : Self.maxPlayers
+        let owners = gen1Owners(system: system, gen1: gen1)
+        func combinedHalves(_ unit: Unit?) -> (key: SystemKey, left: String, right: String)? {
+            guard case let .system(name, index)? = unit, Self.gen1Sides(name) == [0, 1] else { return nil }
+            let key = SystemKey(name: name, index: index)
+            guard let l = owners[key]?[0], let r = owners[key]?[1] else { return nil }
+            return (key, l, r)
+        }
         func splitOne() -> Bool {
-            guard let i = slots.firstIndex(where: { if case .pair = $0 { return true }; if case .gen1Pair = $0 { return true }; return false }),
-                  let otherSlot = splitSlot(after: i) else { return false }
+            guard let i = slots.firstIndex(where: {
+                if case .pair = $0 { return true }; if case .gen1Pair = $0 { return true }; return combinedHalves($0) != nil
+            }), let otherSlot = splitSlot(after: i) else { return false }
             switch slots[i] {
             case let .pair(l, r): setSlot(i, .single(id: l, kind: 2)); setSlot(otherSlot, .single(id: r, kind: 3))
             case let .gen1Pair(l, r): setSlot(i, .gen1(id: l, side: 0)); setSlot(otherSlot, .gen1(id: r, side: 1))
-            default: return false
+            default:
+                guard let c = combinedHalves(slots[i]) else { return false }
+                if !splitCombined.contains(c.key) { splitCombined.append(c.key) }   // 两只改按设备读，系统那一位不再排进来
+                setSlot(i, .gen1(id: c.left, side: 0)); setSlot(otherSlot, .gen1(id: c.right, side: 1))
             }
             return true
         }
@@ -616,6 +690,7 @@ struct PlayerAssignment: Equatable, Codable {
 
     /// 键盘：分配中按任一键（#520 讨论，不用提示）
     mutating func keyboard(targetSlot: Int? = nil) {
+        if moveToTarget(targetSlot, where: { $0 == .keyboard }) { return }
         guard freeSlot(preferring: targetSlot) != nil, !units.contains(.keyboard) else { return }
         register(.keyboard, preferredSlot: targetSlot)
     }
@@ -623,6 +698,7 @@ struct PlayerAssignment: Equatable, Codable {
     /// 系统手柄同按 L1 + R1
     mutating func system(name: String, index: Int, at time: TimeInterval = 0, targetSlot: Int? = nil) {
         if Self.isGen1JoyCon(name) { recentCombined = (SystemKey(name: name, index: index), time); learnHalves(now: time) }   // 认它里面是哪几只
+        if moveToTarget(targetSlot, where: { $0 == .system(name: name, index: index) }) { return }
         // 拆开过的那一位不再登记：两只已按设备读，各按 L / R 时 HID 那一路自己合成一位（同原机），这里再登记就重复了
         guard freeSlot(preferring: targetSlot) != nil, !units.contains(.system(name: name, index: index)), !splitCombined.contains(SystemKey(name: name, index: index)) else { return }
         register(.system(name: name, index: index), preferredSlot: targetSlot)
@@ -661,6 +737,17 @@ struct PlayerAssignment: Equatable, Codable {
             case let .single(id, _), let .whole(id, _), let .gen1(id, _): out[id] = mask
             case .system, .keyboard: continue
             }
+        }
+        return out
+    }
+    /// 一代 Joy-Con 的玩家灯（设备 id → 灯型）：按设备登记的照 lightMasks；系统合成的那一位（「Joy-Con (L/R)」等）也照对应表写到里面的实体手柄——
+    ///   只设系统的 playerIndex 时，之前单只时直接写过的灯不会被改回（12-21 实机：拆开再合成后右只还亮 1 号灯）
+    func gen1LightMasks(system: [SystemKey], gen1: [Gen1Device]) -> [String: Int] {
+        var out = lightMasks()
+        let owners = gen1Owners(system: system, gen1: gen1)
+        for (i, unit) in slots.enumerated() {
+            guard case let .system(name, index) = unit, Self.isGen1JoyCon(name), let mine = owners[SystemKey(name: name, index: index)] else { continue }
+            for id in mine.values where out[id] == nil { out[id] = Self.lightMask(player: i + 1) }
         }
         return out
     }

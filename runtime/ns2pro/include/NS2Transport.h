@@ -189,6 +189,15 @@ void ns2_set_assign_mode(int on);
 typedef void (*ns2_press_callback)(int link, const char *identifier, uint64_t buttons, int side, void *context);
 void ns2_set_press_callback(ns2_press_callback callback);
 void ns2_set_press_watch(int on);
+// Joy-Con 2 的出厂颜色（出厂资料区 0x13000 起，机身 / 按键 / 重点色 / 握把各 3 字节 RGB）：设了回调才读，就绪后读一次、读到回调一次；
+//   没应答最多试 NS2_COLOR_TRIES 次就算了，不影响连接。不设（iOS）= 一条指令也不多发。回调在串行 BLE 队列上
+typedef struct { uint32_t body, buttons, highlight, grip; } ns2_colors;   // 0xRRGGBB
+typedef void (*ns2_color_callback)(const char *identifier, ns2_kind kind, const ns2_colors *colors, void *context);
+void ns2_set_color_callback(ns2_color_callback callback);
+enum { NS2_COLOR_TRIES = 3, NS2_COLOR_COMMAND_SIZE = 16 };
+void ns2_color_command(uint8_t out[NS2_COLOR_COMMAND_SIZE]);
+//   是这条读取的应答（指令号、地址都对得上）返回 1；字段没写（全 0 或全 0xff）时 *known = 0
+int ns2_color_reply(const uint8_t *reply, size_t length, ns2_colors *out, int *known);
 void ns2_set_player_order(int first_link);   // 两只拆开时哪条链路是玩家 1（缺省 0）
 typedef struct { int link; ns2_kind kind; char identifier[64]; } ns2_device;
 int ns2_get_devices(ns2_device out[2]);   // 已就绪的链路（最多 2），返回几条

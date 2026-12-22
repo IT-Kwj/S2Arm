@@ -36,6 +36,9 @@ typedef struct {
     uint64_t pad_us;
     uint8_t pad_raw[S2A_JC1_RAW];   // 最近一笔标准全报告的按键 / 摇杆原始字节（按设备读的一对拼成一份，s2a_joycon1_pair_decode）
     int pad_raw_known;
+    s2a_jc1_cal cal;          // 这一只的摇杆校准（按设备读按键时才问；s2a_joycon1_cal_*）
+    int cal_tries;
+    uint64_t cal_ask_us;
     int devinfo_wait;         // #2697：报 0x2009、还在等设备信息（子命令 0x02）认机身；认出左 / 右就按一代 Joy-Con 读（s2a_hidg_devinfo_pid）
 } jc_dev;
 
@@ -118,23 +121,50 @@ static void decode_imu(int slot, int product_id, const uint8_t *s, s2a_pad_motio
 }
 
 static void devinfo_reply(jc_dev *d, IOHIDDeviceRef source, const uint8_t *report, CFIndex len);
+// 问这只的摇杆校准：一次一段，0.3 秒没回再问，最多 12 次（没回就照原先的换算）。回复走 0x21；锁外发，同 send_attach_sub
+static void ask_stick_cal(jc_dev *d, IOHIDDeviceRef source) {
+    uint8_t report[0x40], size; uint32_t at; IOHIDDeviceRef target = NULL;
+    pthread_mutex_lock(&g_mu);
+    if (d->device == source && atomic_load(&g_pad_want) && d->cal_tries < 12 && now_us() - d->cal_ask_us > 300000 &&
+        s2a_joycon1_cal_next(d->product_id, &d->cal, &at, &size) && prepare_sub_locked(d, 0x10, (uint8_t)at, report)) {
+        for (int i = 1; i < 4; i++) report[11 + i] = (uint8_t)(at >> 8 * i);
+        report[15] = size; d->cal_tries++; d->cal_ask_us = now_us();
+        target = (IOHIDDeviceRef)CFRetain(source);
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (!target) return;
+    IOHIDDeviceSetReport(target, kIOHIDReportTypeOutput, 0x01, report, sizeof report);
+    CFRelease(target);
+}
 static void apply_report(jc_dev *d, IOHIDDeviceRef source, uint32_t report_id, const uint8_t *report, CFIndex len) {
-    if (d && report_id == 0x21) { devinfo_reply(d, source, report, len); return; }
+    if (d && report_id == 0x21) {
+        pthread_mutex_lock(&g_mu);
+        if (d->device == source && len > 0) s2a_joycon1_cal_reply(d->product_id, &d->cal, report, (size_t)len);
+        pthread_mutex_unlock(&g_mu);
+        devinfo_reply(d, source, report, len); return;
+    }
     if (!d || (report_id != 0x30 && report_id != 0x3f)) return;
     pthread_mutex_lock(&g_mu);
     int pid = d->device && d->device == source ? d->product_id : 0, slot = d->slot;
+    s2a_jc1_cal cal = d->cal;
     pthread_mutex_unlock(&g_mu);
     if (!pid) return;
+    // 摇杆先照这只自己的校准改写，之后（单只 / 拼一对）都读改写过的这份；报告缓冲不动
+    uint8_t head[1 + S2A_JC1_RAW] = {0x30}; const uint8_t *keys = report; size_t keys_len = (size_t)len;
+    if (report_id == 0x30) {
+        CFIndex at = len > 0 && report[0] == 0x30 ? 1 : 0;
+        if (len - at >= S2A_JC1_RAW) { memcpy(head + 1, report + at, S2A_JC1_RAW); s2a_joycon1_cal_apply(pid, &cal, head + 1); keys = head; keys_len = sizeof head; }
+    }
     // D2：按键 / 摇杆按设备存（0x30 全报告、0x3F 简单报告都认）
     uint32_t buttons; int32_t sticks[4]; int side;
-    if (s2a_joycon1_decode(pid, report, (size_t)len, &buttons, sticks, &side)) {
+    if (s2a_joycon1_decode(pid, keys, keys_len, &buttons, sticks, &side)) {
         pthread_mutex_lock(&g_mu);
         if (d->device != source) { pthread_mutex_unlock(&g_mu); return; }
         d->pad_buttons = buttons; memcpy(d->pad_sticks, sticks, sizeof sticks); d->pad_side = side; d->pad_known = 1; d->pad_us = now_us();
-        CFIndex at = (len > 0 && report[0] == report_id) ? 1 : 0;
-        if (report_id == 0x30 && len - at >= S2A_JC1_RAW) { memcpy(d->pad_raw, report + at, S2A_JC1_RAW); d->pad_raw_known = 1; }
+        if (keys == head) { memcpy(d->pad_raw, head + 1, S2A_JC1_RAW); d->pad_raw_known = 1; }
         pthread_mutex_unlock(&g_mu);
     }
+    ask_stick_cal(d, source);
     if (report_id != 0x30) return;
     int off = (len > 0 && report[0] == 0x30) ? 1 : 0;
     if (len - off < 48) return;

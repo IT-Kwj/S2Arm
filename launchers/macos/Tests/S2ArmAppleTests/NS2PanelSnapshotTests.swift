@@ -2,6 +2,7 @@
 // Copyright 2026 S2Arm contributors
 import AppKit
 import SwiftUI
+import GameController
 import XCTest
 @testable import NX2AppleUI
 
@@ -382,6 +383,23 @@ import XCTest
         fitF.gen1(id: "b", side: 1, gesture: 2, at: 1, present: [.init(id: "a", side: 0), .init(id: "b", side: 1)])
         XCTAssertTrue(fitF.autoFit(W(styles: 4, min: 1, max: 1), devices: []))
         XCTAssertEqual(fitF.units, [.gen1Pair(left: "a", right: "b")], "一代同一套：游戏要一对时自动拼（同 Joy-Con 2）")
+        // 系统合成的一代一对（「Joy-Con (L/R)」）：游戏要两人 → 照对应表拆成左只 + 右只；一人 → 不拆；认不出 / DualSense 不动
+        let autoCombined = PlayerAssignment.SystemKey(name: "Joy-Con (L/R)", index: 0), autoDS = PlayerAssignment.SystemKey(name: "DualSense Wireless Controller", index: 0)
+        let autoHalves: [PlayerAssignment.Gen1Device] = [.init(id: "a", side: 0), .init(id: "b", side: 1)]
+        var fitG = PlayerAssignment(); fitG.reconcile(devices: [], mergedPair: false, system: [autoCombined], gen1: autoHalves)
+        XCTAssertEqual(fitG.units, [.system(name: autoCombined.name, index: 0)])
+        var fitH = fitG
+        XCTAssertTrue(fitH.autoFit(W(styles: 2 | 4, min: 2, max: 2), devices: [], system: [autoCombined], gen1: autoHalves))
+        XCTAssertEqual(fitH.units, [.gen1(id: "a", side: 0), .gen1(id: "b", side: 1)], "只收一对、两人：同 Joy-Con 2（fitB），各拿一只当只接一侧的一对")
+        var fitJ = fitG
+        XCTAssertTrue(fitJ.autoFit(W(styles: 2 | 4, min: 1, max: 1), devices: [], system: [autoCombined], gen1: autoHalves))
+        XCTAssertEqual(fitJ.units, [.system(name: autoCombined.name, index: 0)], "负对照：一人、要一对 → 不拆")
+        XCTAssertTrue(fitG.autoFit(W(styles: 2 | 8 | 16, min: 2, max: 2), devices: [], system: [autoCombined], gen1: autoHalves))
+        XCTAssertEqual(fitG.units, [.gen1(id: "a", side: 0), .gen1(id: "b", side: 1)], "系统合成的一对：游戏要两人各一只 → 自动拆")
+        XCTAssertTrue(fitG.splitCombined.contains(autoCombined), "拆开后系统那一位不再排进来")
+        var fitI = PlayerAssignment(); fitI.reconcile(devices: [], mergedPair: false, system: [autoDS, autoCombined], gen1: [])
+        XCTAssertFalse(fitI.autoFit(W(styles: 2 | 8 | 16, min: 3, max: 3), devices: [], system: [autoDS, autoCombined], gen1: []), "负对照：认不出是哪两只（HID 没看到）→ 不拆")
+        XCTAssertEqual(fitI.units.count, 2, "DualSense 与认不出的那一对都不动")
 
         // D2 多套一代（同原机「更改握法 / 顺序」）：每只按设备 id 认（序列号 = 蓝牙地址）；系统合成的那一位按 L + R 时学到里面是哪两只，
         //   一只按 SL + SR 只拆它那一套、别的套照旧合成；两位单只各按 L / R 合成一位；认不出时只登记按的那只
@@ -422,8 +440,8 @@ import XCTest
         let saved = try JSONDecoder().decode(PlayerAssignment.self, from: JSONEncoder().encode(g1))
         XCTAssertEqual(saved, g1, "按设备的分配也存偏好、下次照用")
 
-        // 断连保槽 / 重连回原槽 / 指定空槽分配 / 满 8 槽时合体 Joy-Con 不强拆
-        var keep = PlayerAssignment()
+        // 断连保槽 / 重连回原槽（多人游戏中，holdSlots）/ 指定空槽分配 / 满 8 槽时合体 Joy-Con 不强拆
+        var keep = PlayerAssignment(); keep.holdSlots = true
         let k1 = PlayerAssignment.SystemKey(name: "DualSense", index: 0)
         let k2 = PlayerAssignment.SystemKey(name: "Xbox", index: 0)
         let k3 = PlayerAssignment.SystemKey(name: "Pro Controller", index: 0)
@@ -431,7 +449,7 @@ import XCTest
         XCTAssertEqual(keep.slots, [.system(name: "DualSense", index: 0), .system(name: "Xbox", index: 0)])
         // P1 断开：P2 留在槽 1（不往前递补），顺序表槽 0 写 empty，P2 灯号仍为 2
         keep.reconcile(devices: [], mergedPair: false, system: [k2])
-        XCTAssertEqual(keep.slots, [nil, .system(name: "Xbox", index: 0)], "P1 断开时 P2 保持在原槽 1")
+        XCTAssertEqual(keep.slots, [nil, PlayerAssignment.Unit.system(name: "Xbox", index: 0)], "P1 断开时 P2 保持在原槽 1")
         XCTAssertEqual(keep.systemPlayers()[k2], 2, "P2 玩家灯仍为 P2")
         XCTAssertEqual((keep.orderFile()["order"] as? [[String: Any]])?.map { $0["type"] as? String }, ["empty", "system"])
         // 新手柄接入：占最小空槽 0，单人游戏从 P1 读到它；旧手柄之后重连排到空槽 2
@@ -444,11 +462,39 @@ import XCTest
         XCTAssertEqual(keep.slots, [.system(name: "Pro Controller", index: 0), .system(name: "Xbox", index: 0), .system(name: "DualSense", index: 0)], "旧手柄重连不抢新手柄的 P1，排到空槽 P3")
 
         // 同一身份重连仍回原槽，不因本次修复退化成永远追加
-        var same = PlayerAssignment()
+        var same = PlayerAssignment(); same.holdSlots = true   // 多人游戏中
         same.reconcile(devices: [], mergedPair: false, system: [k1, k2])
         same.reconcile(devices: [], mergedPair: false, system: [k2])
         same.reconcile(devices: [], mergedPair: false, system: [k2, k1])
         XCTAssertEqual(same.slots, [.system(name: "DualSense", index: 0), .system(name: "Xbox", index: 0)], "同一手柄重连回原槽")
+        // 只在多人游戏中给断开的手柄留原位（holdSlots）：重连回原位；没在游戏 / 分配中 / 单人都不留，新接上的照空位顺序放；格子都不挪
+        var hold = PlayerAssignment(); hold.holdSlots = true
+        hold.reconcile(devices: [], mergedPair: false, system: [k1, k2], gen1: [])
+        hold.reconcile(devices: [], mergedPair: false, system: [k2], gen1: [])
+        XCTAssertEqual(hold.slots, [nil, PlayerAssignment.Unit.system(name: "Xbox", index: 0)], "多人游戏中：P1 断开，P1 留空")
+        hold.reconcile(devices: [], mergedPair: false, system: [k1, k2], gen1: [])
+        XCTAssertEqual(hold.slots, [PlayerAssignment.Unit.system(name: "DualSense", index: 0), PlayerAssignment.Unit.system(name: "Xbox", index: 0)], "多人游戏中：重连回 P1")
+        hold.reconcile(devices: [], mergedPair: false, system: [k2], gen1: [])
+        var ended = hold
+        ended.holdSlots = false; ended.releaseHeldSlots()
+        ended.reconcile(devices: [], mergedPair: false, system: [k2, k3], gen1: [])
+        XCTAssertEqual(ended.slots, [PlayerAssignment.Unit.system(name: "Pro Controller", index: 0), PlayerAssignment.Unit.system(name: "Xbox", index: 0)], "游戏结束：不再留位，新手柄进空着的 P1，P2 不动")
+        var free = PlayerAssignment()
+        free.reconcile(devices: [], mergedPair: false, system: [k1, k2], gen1: [])
+        free.reconcile(devices: [], mergedPair: false, system: [k2], gen1: [])
+        XCTAssertEqual(free.slots, [nil, PlayerAssignment.Unit.system(name: "Xbox", index: 0)], "没在游戏：P1 断开，P2 不挪")
+        free.reconcile(devices: [], mergedPair: false, system: [k2, k3], gen1: [])
+        XCTAssertEqual(free.slots, [PlayerAssignment.Unit.system(name: "Pro Controller", index: 0), PlayerAssignment.Unit.system(name: "Xbox", index: 0)], "没在游戏：新手柄照空位顺序进 P1")
+        var manual = PlayerAssignment()   // 手动选的空位不动：P1 空、P3 有人，接上的进 P1，P3 照旧
+        manual.reconcile(devices: [], mergedPair: false, system: [k1, k2, k3], gen1: [])
+        manual.reconcile(devices: [], mergedPair: false, system: [k3], gen1: [])
+        XCTAssertEqual(manual.slots, [nil, nil, PlayerAssignment.Unit.system(name: "Pro Controller", index: 0)])
+        manual.reconcile(devices: [], mergedPair: false, system: [k3, k2], gen1: [])
+        XCTAssertEqual(manual.slots, [PlayerAssignment.Unit.system(name: "Xbox", index: 0), nil, PlayerAssignment.Unit.system(name: "Pro Controller", index: 0)], "新接上的进最前面的空位 P1，P3 不动")
+        var solo = PlayerAssignment(); solo.holdSlots = true
+        solo.reconcile(devices: [], mergedPair: false, system: [k1], gen1: [])
+        solo.reconcile(devices: [], mergedPair: false, system: [k2], gen1: [])
+        XCTAssertEqual(solo.slots, [PlayerAssignment.Unit.system(name: "Xbox", index: 0)], "单人游戏：换手柄，新的进 P1")
 
         // 指定空槽分配（例如点选 P8，中间 P4 等为空时 slots.count 仍为 8，不隐藏 P8；P8 移除后尾部空槽自动省略）
         var target = PlayerAssignment()
@@ -458,14 +504,50 @@ import XCTest
         XCTAssertEqual(target.slots[0], .system(name: "DualSense", index: 0))
         XCTAssertNil(target.slots[3])
         XCTAssertEqual(target.slots[7], .system(name: "Xbox", index: 0))
-        // 已分配的手柄再按不换槽，必须先 × 才能换到其他槽
+        // 已分配的手柄、点选了空槽再按：直接搬过去，不用先 ×；原位空出，尾部空槽省略
         target.system(name: "Xbox", index: 0, targetSlot: 2)
-        XCTAssertNil(target.slots[2], "已分配手柄不直接换槽")
-        XCTAssertEqual(target.slots[7], .system(name: "Xbox", index: 0))
-        target.remove(at: 7, keepConnectedWithoutSlot: false)
+        XCTAssertEqual(target.slots, [.system(name: "DualSense", index: 0), nil, .system(name: "Xbox", index: 0)], "点选 P3 后再按：从 P8 搬到 P3")
+        target.system(name: "Xbox", index: 0)
+        XCTAssertEqual(target.slots[2], .system(name: "Xbox", index: 0), "没点选空槽：已分配的再按不动")
+        target.system(name: "Xbox", index: 0, targetSlot: 0)
+        XCTAssertEqual(target.slots[2], .system(name: "Xbox", index: 0), "点的是有人的槽：不搬")
+        target.remove(at: 2, keepConnectedWithoutSlot: false)
         XCTAssertEqual(target.slots.count, 1, "确认后面全空后尾部空槽省略")
-        target.system(name: "Xbox", index: 0, targetSlot: 2)
-        XCTAssertEqual(target.slots, [.system(name: "DualSense", index: 0), nil, .system(name: "Xbox", index: 0)], "× 清除后再分配可进指定槽 P3")
+        // Joy-Con 2 一对：按其中一只就整对搬；键盘一样
+        var move = PlayerAssignment()
+        move.keyboard()
+        move.ns2(id: "ML", kind: 2, gesture: 3, at: 0); move.ns2(id: "MR", kind: 3, gesture: 3, at: 0.1)
+        move.ns2(id: "MR", kind: 3, gesture: 3, at: 5, targetSlot: 3)
+        XCTAssertEqual(move.slots, [.keyboard, nil, nil, .pair(left: "ML", right: "MR")], "一对整对搬到 P4")
+        move.keyboard(targetSlot: 2)
+        XCTAssertEqual(move.slots, [nil, nil, .keyboard, .pair(left: "ML", right: "MR")], "键盘搬到 P3")
+        // 一对里的一只按 SL + SR、点选了空槽：只有这一只进那一格，另一只留原位（不整对搬）
+        move.ns2(id: "MR", kind: 3, gesture: 2, at: 9, targetSlot: 0)
+        XCTAssertEqual(move.slots, [PlayerAssignment.Unit.single(id: "MR", kind: 3), nil, .keyboard, .single(id: "ML", kind: 2)], "SL + SR：右只进 P1，左只留 P4")
+        // 两位单只、点选了空槽，各按 L / R：拼成一对放进那一格，两只原位空出（不是第一下就把单只搬走）
+        move.ns2(id: "ML", kind: 2, gesture: 3, at: 20, targetSlot: 1)
+        XCTAssertEqual(move.slots[3], .single(id: "ML", kind: 2), "只按了一只：先不动，等另一只")
+        move.ns2(id: "MR", kind: 3, gesture: 3, at: 20.1, targetSlot: 1)
+        XCTAssertEqual(move.slots, [nil, .pair(left: "ML", right: "MR"), .keyboard], "拼成一对进 P2")
+        // 没点选空槽拆一对：另一只照空位顺序进最前面的空位（P1 空着、一对在 P2 → 另一只进 P1）；没有空位不拆
+        var splitOrder = PlayerAssignment()
+        splitOrder.ns2(id: "SL", kind: 2, gesture: 3, at: 0); splitOrder.ns2(id: "SR", kind: 3, gesture: 3, at: 0.1)
+        splitOrder.ns2(id: "SL", kind: 2, gesture: 3, at: 5, targetSlot: 1)
+        XCTAssertEqual(splitOrder.slots, [nil, PlayerAssignment.Unit.pair(left: "SL", right: "SR")])
+        splitOrder.ns2(id: "SL", kind: 2, gesture: 2, at: 10)
+        XCTAssertEqual(splitOrder.slots, [PlayerAssignment.Unit.single(id: "SR", kind: 3), .single(id: "SL", kind: 2)], "按的那只留 P2，另一只进 P1")
+        var noRoom = PlayerAssignment()
+        noRoom.ns2(id: "FL", kind: 2, gesture: 3, at: 0); noRoom.ns2(id: "FR", kind: 3, gesture: 3, at: 0.1)
+        for n in 1..<PlayerAssignment.maxPlayers { noRoom.ns2(id: "W\(n)", kind: 1, gesture: 1, at: Double(n)) }
+        let before = noRoom.slots
+        noRoom.ns2(id: "FL", kind: 2, gesture: 2, at: 20)
+        XCTAssertEqual(noRoom.slots, before, "没有空位：不拆")
+        // 没点选空槽：两位单只（P2、P3，P1 空着）各按 L / R → 照空位顺序进 P1，不是留在两只里前面那一格
+        var order = PlayerAssignment()
+        order.ns2(id: "OL", kind: 2, gesture: 2, at: 0, targetSlot: 1); order.ns2(id: "OR", kind: 3, gesture: 2, at: 0, targetSlot: 2)
+        XCTAssertEqual(order.slots, [nil, .single(id: "OL", kind: 2), .single(id: "OR", kind: 3)])
+        order.ns2(id: "OL", kind: 2, gesture: 3, at: 5); order.ns2(id: "OR", kind: 3, gesture: 3, at: 5.1)
+        XCTAssertEqual(order.slots, [.pair(left: "OL", right: "OR")], "拼成一对进最前面的空位 P1")
 
         // Joy-Con 合 -> 分需要有空槽才可拆；满 8 槽时不拆，空出一槽后再拆不挤动其他玩家
         var full8 = PlayerAssignment()
@@ -562,6 +644,20 @@ import XCTest
         cross.gen1(id: "a-L", side: 0, gesture: 3, at: 10, present: halves, system: [sl, sr])
         cross.gen1(id: "b-R", side: 1, gesture: 3, at: 10.1, present: halves, system: [sl, sr])
         XCTAssertEqual(cross.units, [U.gen1Pair(left: "a-L", right: "b-R")])
+        // 点选了空槽、一对里的一只按 SL + SR：只有这一只进那一格，另一只留原位（不整对搬）
+        var crossSplit = cross
+        crossSplit.gen1(id: "a-L", side: 0, gesture: 2, at: 20, present: halves, system: [sl, sr], targetSlot: 2)
+        XCTAssertEqual(crossSplit.slots, [U.gen1(id: "b-R", side: 1), nil, U.gen1(id: "a-L", side: 0)], "左只进 P3，右只留 P1")
+        crossSplit.gen1(id: "a-L", side: 0, gesture: 3, at: 30, present: halves, system: [sl, sr], targetSlot: 1)
+        crossSplit.gen1(id: "b-R", side: 1, gesture: 3, at: 30.1, present: halves, system: [sl, sr], targetSlot: 1)
+        XCTAssertEqual(crossSplit.slots, [nil, U.gen1Pair(left: "a-L", right: "b-R")], "一代两位单只各按 L / R：拼成一对进 P2")
+        var crossOrder = cross   // 一代：两只在 P2 / P3、P1 空着，没点选 → 拼好进 P1
+        crossOrder.gen1(id: "a-L", side: 0, gesture: 2, at: 40, present: halves, system: [sl, sr], targetSlot: 1)   // 拆：左只进 P2，右只留 P1
+        crossOrder.gen1(id: "b-R", side: 1, gesture: 2, at: 41, present: halves, system: [sl, sr], targetSlot: 2)   // 右只单只搬到 P3
+        XCTAssertEqual(crossOrder.slots, [nil, U.gen1(id: "a-L", side: 0), U.gen1(id: "b-R", side: 1)])
+        crossOrder.gen1(id: "a-L", side: 0, gesture: 3, at: 50, present: halves, system: [sl, sr])
+        crossOrder.gen1(id: "b-R", side: 1, gesture: 3, at: 50.1, present: halves, system: [sl, sr])
+        XCTAssertEqual(crossOrder.slots, [U.gen1Pair(left: "a-L", right: "b-R")], "一代：拼成一对进最前面的空位 P1")
         cross.reconcile(devices: [], mergedPair: false, system: [sl, sr], gen1: halves)
         XCTAssertEqual(cross.units.count, 1, "合成后系统那两位不再排回来")
         // 两只单只左手一代（系统给「Joy-Con (L)」第 0、1 只）：第 2 只按 SL + SR 改按设备读，再拿掉第 1 只——
@@ -574,6 +670,15 @@ import XCTest
         XCTAssertTrue(g1TwoLeft.units.contains(U.gen1(id: "B", side: 0)))
         g1TwoLeft.reconcile(devices: [], mergedPair: false, system: [l0], gen1: [.init(id: "B", side: 0)])
         XCTAssertEqual(g1TwoLeft.units, [U.gen1(id: "B", side: 0)], "同一只只占一位")
+        // 系统合成的一代那一位：玩家灯也照对应表写到里面的两只（只设 playerIndex 时单只时写过的灯改不回来）
+        var comboLight = PlayerAssignment()
+        let lrKey = PlayerAssignment.SystemKey(name: "Joy-Con (L/R)", index: 0)
+        let lrPair: [PlayerAssignment.Gen1Device] = [.init(id: "cl", side: 0), .init(id: "cr", side: 1)]
+        comboLight.reconcile(devices: [], mergedPair: false, system: [lrKey], gen1: lrPair)
+        XCTAssertEqual(comboLight.slots, [PlayerAssignment.Unit.system(name: "Joy-Con (L/R)", index: 0)])
+        XCTAssertEqual(comboLight.lightMasks(), [:], "改前：系统那一位不写灯")
+        let m1 = PlayerAssignment.lightMask(player: 1)
+        XCTAssertEqual(comboLight.gen1LightMasks(system: [lrKey], gen1: lrPair), ["cl": m1, "cr": m1], "合成的那一位在 P1：两只都亮 1 号灯")
         // 左只单独连着、分配时按 SL + SR（横握单只），之后右只接上（系统合成「Joy-Con (L/R)」）：右只自己排一位，不消失、也不把左只算两次
         var lateRight = PlayerAssignment()
         let lOnly0 = PlayerAssignment.SystemKey(name: "Joy-Con (L)", index: 0), lr0 = PlayerAssignment.SystemKey(name: "Joy-Con (L/R)", index: 0)
@@ -609,6 +714,16 @@ import XCTest
         var reply = [UInt8](repeating: 0, count: 49); reply[0] = 0x21; reply[13] = 0x90; reply[14] = 0x10; reply[15] = 0x50; reply[16] = 0x60; reply[19] = 6
         reply.replaceSubrange(20..<26, with: [0x0a, 0xb9, 0xe6, 0x00, 0x1e, 0x1e])
         XCTAssertEqual(Gen1HIDWatcher.color(report: reply), ControllerTint(body: 0x0ab9e6, buttons: 0x001e1e))
+        // 没拆开的一代 Joy-Con（系统合成的一对 / 单只）也用里面那几只读到的颜色；没读到的那一侧用缺省色
+        let purple = ControllerTint(body: 0xb400e6, buttons: 0x140014), orange = ControllerTint(body: 0xfaa005, buttons: 0x0f0a00)
+        let pairKey = PlayerAssignment.SystemKey(name: "Joy-Con (L/R)", index: 0), rightKey = PlayerAssignment.SystemKey(name: "Joy-Con (R)", index: 0)
+        let tinted = [PlayerAssignment.Gen1Device(id: "r", side: 1), .init(id: "l", side: 0)]
+        let pairOwners = PlayerAssignment().gen1Owners(system: [pairKey], gen1: tinted)
+        XCTAssertEqual(SystemControllers.gen1Tint(pairKey, owners: pairOwners, tints: ["l": purple, "r": orange]), ControllerColors(left: purple, right: orange))
+        XCTAssertEqual(SystemControllers.gen1Tint(pairKey, owners: pairOwners, tints: ["r": orange]), ControllerColors(right: orange))
+        let rightOwners = PlayerAssignment().gen1Owners(system: [rightKey], gen1: [tinted[0]])
+        XCTAssertEqual(SystemControllers.gen1Tint(rightKey, owners: rightOwners, tints: ["r": orange]), ControllerColors(right: orange))
+        XCTAssertEqual(SystemControllers.gen1Tint(.init(name: "DualSense", index: 0), owners: pairOwners, tints: ["l": purple]), .none)
         reply.replaceSubrange(20..<26, with: Array(repeating: 0xff, count: 6))
         XCTAssertNil(Gen1HIDWatcher.color(report: reply), "全 FF = 没写过颜色，照缺省色")
         reply[15] = 0x3d
@@ -632,6 +747,11 @@ import XCTest
         let ps = SystemControllers.Pad(id: ObjectIdentifier(NSObject()), name: "DualSense", family: .playstation)
         try snapshot("assign_zh", Self.panel(ctl, SystemControllers(pads: [ps]), true))
         try snapshot("assign_en", Self.panel(ctl, SystemControllers(pads: [ps]), false))
+        // 其他语言：说明卡标题固定折行、「L + R」不折行（S2A_SNAPSHOT_OUT 设了才写图）
+        for lang in ["zh-Hant", "ja", "es", "fr"] {
+            ctl.updateSystem(SystemControllers(pads: [ps]).presentKeys)
+            try snapshot("assign_\(lang)", Switch2ProConnectionPopover(controller: ctl, systems: SystemControllers(pads: [ps]), lang: lang))
+        }
     }
 
     /// 模拟手柄面板（本地 / 自测构建的开发工具）：加两只一代（同一套）、一只 Joy-Con 2（断开）、一台 PS5，看排版
@@ -778,7 +898,7 @@ import XCTest
         }
         // O 11-20 日志重现：两套，拆第 2 套（左只 SL + SR）、按完成；第 2 套左只断开再接回 → 左只回来自己一位，不消失
         for systemFirst in [true, false] {
-            var o = PlayerAssignment(); var ko = [Kit(l: "1L", r: "1R"), Kit(l: "2L", r: "2R")]
+            var o = PlayerAssignment(); o.holdSlots = true; var ko = [Kit(l: "1L", r: "1R"), Kit(l: "2L", r: "2R")]   // 多人游戏中：接回原槽
             func lag(_ next: [Kit]) {
                 let (s0, g0) = feed(ko), (s1, g1) = feed(next)
                 if systemFirst { o.reconcile(devices: [], mergedPair: false, system: s1, gen1: g0) } else { o.reconcile(devices: [], mergedPair: false, system: s0, gen1: g1) }
@@ -877,5 +997,16 @@ import XCTest
         if let o = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] {
             try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: o).appendingPathComponent(name + ".png"))
         }
+    }
+
+    /// 系统不报的键由 HID 补上；系统会报的不补（不闪两次）；别的手柄一律不补（负对照）
+    func testGen1KeysOmittedBySystem() {
+        for key in ["Home", "Capture", "SL", "SR"] { XCTAssertTrue(SystemControllers.systemOmits(key, name: "Joy-Con (L/R)"), key) }
+        for key in ["−", "+", "A", "L", "ZL", "LS"] { XCTAssertFalse(SystemControllers.systemOmits(key, name: "Joy-Con (L/R)"), key) }
+        XCTAssertTrue(SystemControllers.systemOmits("Home", name: "Joy-Con (R)"))
+        XCTAssertFalse(SystemControllers.systemOmits("Capture", name: "Joy-Con (L)"))
+        for name in ["DualSense Wireless Controller", "Xbox Wireless Controller", "Joy-Con 2 (R)"] { XCTAssertFalse(SystemControllers.systemOmits("Home", name: name), name) }
+        XCTAssertEqual(SystemControllers.switchLabel(GCInputButtonHome, family: .gen1Left), "Capture")
+        XCTAssertEqual(SystemControllers.switchLabel(GCInputButtonHome, family: .gen1Pair), "Home")
     }
 }

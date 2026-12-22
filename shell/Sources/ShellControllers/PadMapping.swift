@@ -7,6 +7,25 @@ public enum PadButton: Hashable, Sendable {
     case a, b, x, y, menu, options, leftShoulder, rightShoulder
 }
 
+/// One Joy-Con on its own, held sideways: GameController names its face buttons by place (A bottom, B left, X right,
+/// Y top), not by label. Read them as a Nintendo controller held that way: the right button confirms, the bottom one
+/// goes back, as in the Mac launcher. A joined pair and every other controller keep their own names.
+public enum SingleJoyCon {
+    public static func isSingle(productCategory c: String) -> Bool {
+        c.hasPrefix("Nintendo Switch Joy-Con (L)") || c.hasPrefix("Nintendo Switch Joy-Con (R)")
+    }
+    /// The button to act as, for the one GameController reports.
+    public static func byPlace(_ button: PadButton) -> PadButton {
+        switch button {
+        case .a: .b
+        case .b: .y
+        case .x: .a
+        case .y: .x
+        default: button
+        }
+    }
+}
+
 /// One controller's state at a moment: the D-pad or left stick as x and y from -1 to 1, and the buttons held.
 public struct PadState: Equatable, Sendable {
     public var x: Float

@@ -1,4 +1,5 @@
 using Ryujinx.HLE.HOS.Services.Hid;
+using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Npad;
 using Ryujinx.HLE.HOS.Services.Hid.Types;
 using System;
 using System.Text;
@@ -164,6 +165,21 @@ namespace S2A.Services.Tests
             npads.SetJoycon2(false);
             Check("NpadJcms ⑥f Joy-Con 2 连着：只声明一代样式的游戏看到一代原样；声明了 bit 12 才带上",
                 "样式 0x4 → 0x1004", $"样式 0x{oldGame:X} → 0x{newGame:X}");
+            npads.SupportedStyleSets = supportedBefore;
+            npads.Configure();
+
+            // ⑥h 双 Joy-Con 样式只接了一侧（两人各拿一只、游戏只收双 Joy-Con）：属性同真机只报接着的那侧——左只 1 | 4、右只 1 | 16；合回一对 1 | 4 | 16
+            npads.SupportedStyleSets = ControllerType.Handheld | ControllerType.JoyconPair;
+            string sides = "";
+            foreach (ControllerType side in new[] { ControllerType.JoyconLeft, ControllerType.JoyconRight, ControllerType.None })
+            {
+                npads.SetJoyDualSide(PlayerIndex.Player1, side);
+                npads.Configure(new ControllerConfig { Player = PlayerIndex.Player1, Type = ControllerType.JoyconPair });
+                npads.Update(new System.Collections.Generic.List<GamepadInput> { new() { PlayerId = PlayerIndex.Player1 } });
+                ref var pad = ref Host.Device.Hid.SharedMemory.Npads[0].InternalState;
+                sides += $"{(uint)pad.JoyDual.GetCurrentEntryRef().Attributes}/{(uint)pad.DeviceType} ";
+            }
+            Check("NpadJcms ⑥h 双 Joy-Con 只接一侧：属性 / 设备类型只报那一侧", $"5/{(uint)DeviceType.JoyLeft} 17/{(uint)DeviceType.JoyRight} 21/{(uint)(DeviceType.JoyLeft | DeviceType.JoyRight)}", sides.Trim());
             npads.SupportedStyleSets = supportedBefore;
             npads.Configure();
 

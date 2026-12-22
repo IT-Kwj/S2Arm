@@ -115,6 +115,19 @@ int main(void) {
        "㉚ 挂着直连的 Pro 只被 Pro 的配对广播接管；链路已建 / 已就绪 / 唤醒别的主机 / Joy-Con 都不接管");
     CK(ns2_pro_rescan_after_drop(NS2_KIND_PRO, 0, 0) && !ns2_pro_rescan_after_drop(NS2_KIND_PRO, 1, 0) && !ns2_pro_rescan_after_drop(NS2_KIND_PRO, 0, 1) && !ns2_pro_rescan_after_drop(NS2_KIND_JOYCON_R, 0, 0),
        "㉛ Pro 从没就绪就断了：转扫描；用过的断开（重挂等它回来）/ 已重挂 / Joy-Con 不转");
+    // 出厂颜色：读 0x13000 起 0x40 字节；期望照资料页的示例手算（+0x19 机身 23 23 23、按键 a0 a0 a0、重点色 e6 e6 e6、握把 32 32 32）
+    uint8_t cc[NS2_COLOR_COMMAND_SIZE]; ns2_color_command(cc);
+    const uint8_t want[16] = {2, 0x91, 1, 4, 0, 8, 0, 0, 0x40, 0x7e, 0, 0, 0x00, 0x30, 0x01, 0};
+    CK(!memcmp(cc, want, sizeof want), "㉜ 读颜色的指令 = 02/04、长度 0x40、地址 0x13000");
+    uint8_t cr[80] = {2, 1, 1, 4, 0x10, 0x78, 0, 0, 0x40, 0, 0, 0, 0x00, 0x30, 0x01, 0};
+    const uint8_t rgb[12] = {0x23, 0x23, 0x23, 0xa0, 0xa0, 0xa0, 0xe6, 0x12, 0x34, 0x32, 0x32, 0x32};
+    memcpy(cr + 16 + 0x19, rgb, sizeof rgb);
+    ns2_colors co = {0}; int known = 0;
+    CK(ns2_color_reply(cr, sizeof cr, &co, &known) && known && co.body == 0x232323 && co.buttons == 0xa0a0a0 && co.highlight == 0xe61234 && co.grip == 0x323232, "㉝ 应答解出四种颜色（RGB 顺序）");
+    cr[12] = 0x80;
+    CK(!ns2_color_reply(cr, sizeof cr, &co, &known), "㉞ 地址是摇杆校准（0x13080）的应答不当成颜色");
+    cr[12] = 0; memset(cr + 16 + 0x19, 0xff, 12);
+    CK(ns2_color_reply(cr, sizeof cr, &co, &known) && !known && !ns2_color_reply(cr, 40, &co, &known), "㉟ 全 ff = 没写；应答太短不认");
     printf("%s test_joycon：%d 项不符\n", bad ? "✗" : "✓", bad);
     return bad ? 1 : 0;
 }

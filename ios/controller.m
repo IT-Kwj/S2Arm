@@ -458,7 +458,7 @@ static _Atomic int g_slot_phys[S2A_IOS_MAX_PADS], g_slot_game[S2A_IOS_MAX_PADS];
 static void slot_single_physical(int slot, uint32_t *buttons, int32_t axes[4]) {
     if (slot < 0 || slot >= S2A_IOS_MAX_PADS) return;
     int phys = atomic_load(&g_slot_phys[slot]);
-    if (phys && atomic_load(&g_slot_game[slot]) == phys) s2a_pad_single_physical(phys, buttons, axes);
+    if (s2a_pad_single_wants_physical(phys, atomic_load(&g_slot_game[slot]))) s2a_pad_single_physical(phys, buttons, axes);
 }
 // 分配玩家的顺序表（同 Mac front_mac.m pad_order_refresh；iOS 由游戏内「分配玩家」写 App 容器 Library/Application Support/S2Arm/pad-order.json）。
 //   只在 inputQueue 上读写（planSlots 里）。没有表 / 读不懂 = 照连接顺序（同改前）；generation 变了才清槽位重排，接上 / 断开手柄已在玩的留原位

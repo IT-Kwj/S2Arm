@@ -78,8 +78,15 @@ final class SystemControllers: ObservableObject {
 
     func refresh(connected: GCController? = nil, disconnected: GCController? = nil) {
         realPads = Self.snapshot(GCController.controllers(), connected: connected, disconnected: disconnected)
+        for controller in GCController.controllers() + [connected].compactMap({ $0 }) { Self.releaseGestures(controller) }
         mergeSimulated()
         applySystemLights(connected: connected)
+    }
+    /// 一代 Joy-Con 的「−」与 Home：系统默认先跑自己的手势，等判定不是手势才转给 App，短按会晚半拍。关掉后直接给 App（同 ios/controller.m prepare_pad）。
+    ///   只动一代 Joy-Con，别的手柄照系统原样
+    static func releaseGestures(_ controller: GCController) {
+        guard PlayerAssignment.isGen1JoyCon(controller.productCategory) else { return }
+        for name in [GCInputButtonOptions, GCInputButtonHome] { controller.physicalInputProfile.buttons[name]?.preferredSystemGestureState = .disabled }
     }
     // 真的手柄（GameController / HID 看到的）；pads / gen1 / gen1Colors = 真的 + 模拟的
     private var realPads: [Pad] = []
@@ -104,7 +111,7 @@ final class SystemControllers: ObservableObject {
     /// 手柄上的玩家灯跟着分配（同原机）：一代 Joy-Con 按设备写子命令 0x30；系统手柄（GameController：一代 Pro、合成的一代 Joy-Con、
     ///   PlayStation 等）设 playerIndex，系统自己点灯。GameController 只有 1–4 号，第 5 位起不设（灯照系统原样）
     func applyPlayerLights(_ assignment: PlayerAssignment) {
-        lightMasks = assignment.lightMasks()
+        lightMasks = assignment.gen1LightMasks(system: presentKeys, gen1: gen1)
         systemPlayers = assignment.systemPlayers()
         gen1Watcher?.setLights(lightMasks)
         applySystemLights()
@@ -225,7 +232,7 @@ final class SystemControllers: ObservableObject {
         if lower.hasSuffix(".down") || lower.hasSuffix(" down") { return NS2LauncherController.keyDown }
         if lower.hasSuffix(".left") || lower.hasSuffix(" left") { return NS2LauncherController.keyLeft }
         if lower.hasSuffix(".right") || lower.hasSuffix(" right") { return NS2LauncherController.keyRight }
-        return ownLabel(input, family: family) ?? switchLabel(input)
+        return ownLabel(input, family: family) ?? switchLabel(input, family: family)
     }
     /// 这只手柄自己印的字（只有 PlayStation、Xbox 有；其余 nil → 用 Switch 的）
     nonisolated static func ownLabel(_ input: String, family: Family) -> String? {
@@ -273,30 +280,48 @@ final class SystemControllers: ObservableObject {
         default: return nil
         }
     }
-    /// 照位置写成 Switch 手柄上那颗的名字（GameController 的 A / B / X / Y 是下 / 右 / 左 / 上，Switch 的下 / 右 / 左 / 上是 B / A / Y / X）；
-    ///   连这里也认不出的键不显示
-    nonisolated static func switchLabel(_ input: String) -> String? {
+    /// 照位置写成任天堂手柄上那颗的名字（任天堂手柄的下 / 右 / 左 / 上是 B / A / Y / X）；连这里也认不出的键不显示。
+    ///   GameController 的 A / B / X / Y 在哪个位置分三种：一般手柄是下 / 右 / 左 / 上；一代 Pro、合成一对的一代 Joy-Con 照键面字母报
+    ///   （右 / 下 / 上 / 左，同 runtime/src/pad.c s2a_pad_abxy_order）；单只一代 Joy-Con 横握是下 / 左 / 右 / 上（同 SDL_mfijoystick.m is_switch_joycon）
+    nonisolated static func switchLabel(_ input: String, family: Family) -> String? {
+        let face: [String]   // GameController 的 A / B / X / Y 各写成什么
+        switch family {
+        case .nintendoPro, .gen1Pair: face = ["A", "B", "X", "Y"]
+        case .gen1Left, .gen1Right: face = ["B", "Y", "A", "X"]
+        default: face = ["B", "A", "Y", "X"]
+        }
         switch input {
-        case GCInputButtonA: return "B"
-        case GCInputButtonB: return "A"
-        case GCInputButtonX: return "Y"
-        case GCInputButtonY: return "X"
-        case GCInputLeftShoulder: return "L"
-        case GCInputRightShoulder: return "R"
+        case GCInputButtonA: return face[0]
+        case GCInputButtonB: return face[1]
+        case GCInputButtonX: return face[2]
+        case GCInputButtonY: return face[3]
+        // 单只一代 Joy-Con 横握：系统把侧边的 SL / SR 报成左右肩键，照键上印的写（同拆成单只后 HID 直读那一路）
+        case GCInputLeftShoulder: return family == .gen1Left || family == .gen1Right ? "SL" : "L"
+        case GCInputRightShoulder: return family == .gen1Left || family == .gen1Right ? "SR" : "R"
         case GCInputLeftTrigger: return "ZL"
         case GCInputRightTrigger: return "ZR"
         case GCInputLeftThumbstickButton: return "LS"
         case GCInputRightThumbstickButton: return "RS"
         case GCInputButtonMenu: return "+"
         case GCInputButtonOptions: return "−"
-        case GCInputButtonHome: return "Home"
+        case GCInputButtonHome: return family == .gen1Left ? "Capture" : "Home"   // 单只左只没有 Home，系统把截图键报成它（真机录制 left.gc）
         case GCInputButtonShare: return "Capture"
         default: return nil
         }
     }
-    /// 认手柄：一代 Joy-Con 按设备有新按下的键就报（设备 id）；nil 停
-    func watchGen1Press(_ onPress: ((String, String?) -> Void)?) {
-        gen1Watcher?.watchPresses(onPress.map { handler in { id, key in Task { @MainActor in handler(id, key) } } })
+    /// 一代 Joy-Con 哪些键 GameController 不报、只有 HID 读得到（纯函数，单测）。照真机录制 runtime/tests/fixtures/joycon1 的 .gc；key 是竖着拿的键名
+    nonisolated static func systemOmits(_ key: String?, name: String) -> Bool {
+        guard let key else { return false }
+        switch PlayerAssignment.gen1Sides(name) {
+        case [0, 1]: return ["Home", "Capture", "SL", "SR"].contains(key)
+        case [0]: return ["L", "ZL", "LS"].contains(key)
+        case [1]: return ["R", "ZR", "RS", "Home"].contains(key)
+        default: return false
+        }
+    }
+    /// 认手柄：一代 Joy-Con 按设备有新按下的键就报（设备 id、竖着拿的键名、横握的键名）；nil 停
+    func watchGen1Press(_ onPress: ((String, String?, String?) -> Void)?) {
+        gen1Watcher?.watchPresses(onPress.map { handler in { id, key, sideways in Task { @MainActor in handler(id, key, sideways) } } })
     }
 
     /// 现在在线的系统手柄（名字 + 同名第几只）：分配完成时算「在线却没登记」的那些
@@ -304,6 +329,13 @@ final class SystemControllers: ObservableObject {
     nonisolated static func keys(for pads: [Pad]) -> [PlayerAssignment.SystemKey] {
         var seen: [String: Int] = [:]
         return pads.map { pad in let i = seen[pad.name, default: 0]; seen[pad.name] = i + 1; return PlayerAssignment.SystemKey(name: pad.name, index: i) }
+    }
+    /// 系统给的一代 Joy-Con（合成的一对、没拆开的单只）里各是哪几只（PlayerAssignment.gen1Owners）→ 那几只读到的出厂颜色（纯函数，单测）；
+    ///   对不上、还没读到的那一侧是 nil = 缺省色
+    nonisolated static func gen1Tint(_ key: PlayerAssignment.SystemKey, owners: [PlayerAssignment.SystemKey: [Int: String]],
+                                     tints: [String: ControllerTint]) -> ControllerColors {
+        let ids = owners[key] ?? [:]
+        return ControllerColors(left: ids[0].flatMap { tints[$0] }, right: ids[1].flatMap { tints[$0] })
     }
     /// 分配玩家认的「系统手柄」（纯函数，单测）：GameController 的手柄 + HID 兜底手柄（#1151：PowerA 这类 GameController 认不出、
     ///   宿主 macos/hid_pad.m 按 HID 读的）。兜底手柄同样按「名字 + 同名第几只」认——宿主排顺序表时对兜底手柄也是这一套（front_mac.m

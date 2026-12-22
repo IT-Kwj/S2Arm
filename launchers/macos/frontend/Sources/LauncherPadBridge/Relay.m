@@ -4,6 +4,7 @@
 #include "../../../../../macos/ns2_relay.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -18,6 +19,7 @@ struct s2a_launcher_pad_client {
     int fd;
     size_t used;
     unsigned char bytes[sizeof(ns2_relay_packet)];
+    s2a_launcher_pad_sample players[2];   // 这个连接程序的两位玩家（两只 Joy-Con 2 拆开时各一位），合起来导航
 };
 
 int s2a_launcher_pad_decode(const void *bytes, size_t length, s2a_launcher_pad_sample *out) {
@@ -27,7 +29,9 @@ int s2a_launcher_pad_decode(const void *bytes, size_t length, s2a_launcher_pad_s
     ns2_relay_packet p;
     memcpy(&p, bytes, sizeof p);
     if (p.magic != NS2_RELAY_MAGIC || p.version != NS2_RELAY_VERSION || p.type != NS2_RELAY_INPUT) return -1;
-    if (p.player != 0) return 0; // The launcher's navigation belongs to player 1.
+    // 导航收这个连接程序的两位玩家（1 / 2）：两只 Joy-Con 2 拆开时第二只是玩家 2，只收玩家 1 它就按不动（同系统手柄每只都能导航）
+    if (p.player > 1) return 0;
+    out->player = p.player;
     out->epoch = p.epoch;
     if (!p.ready) return 1;
     ns2_joycon_raw_to_sideways((ns2_kind)p.kind, &p.state);
@@ -58,7 +62,7 @@ int s2a_launcher_pad_poll(s2a_launcher_pad_client *c, s2a_launcher_pad_sample *s
     for (unsigned count = 0; count < 32; count++) {
         ssize_t n = read(c->fd, c->bytes + c->used, sizeof c->bytes - c->used);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return found;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (n <= 0) return -1;
         c->used += (size_t)n;
         if (c->used == sizeof c->bytes) {
@@ -66,8 +70,23 @@ int s2a_launcher_pad_poll(s2a_launcher_pad_client *c, s2a_launcher_pad_sample *s
             int result = s2a_launcher_pad_decode(c->bytes, c->used, &next);
             c->used = 0;
             if (result < 0) return -1;
-            if (result > 0) { *sample = next; found = 1; }
+            if (result > 0) { c->players[next.player] = next; found = 1; }
         }
+    }
+    if (found) {   // 两位合成一份：键取并集，摇杆取推得远的
+        const s2a_launcher_pad_sample *a = &c->players[0], *b = &c->players[1];
+        s2a_launcher_pad_sample merged = *a;
+        if (b->ready) {
+            if (!a->ready) merged = *b, merged.epoch = a->epoch ? a->epoch : b->epoch;
+            else {
+                merged.buttons |= b->buttons;
+                if (fabsf(b->x) > fabsf(merged.x)) merged.x = b->x;
+                if (fabsf(b->y) > fabsf(merged.y)) merged.y = b->y;
+                if (fabsf(b->right_y) > fabsf(merged.right_y)) merged.right_y = b->right_y;
+            }
+        }
+        merged.player = 0;
+        *sample = merged;
     }
     return found;
 }

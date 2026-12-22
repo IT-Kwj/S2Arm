@@ -129,6 +129,7 @@ static ns2_assign_gesture lastGesture[2];
 static _Atomic int pressWatch;
 static _Atomic int pressReset[2];
 static ns2_press_callback pressCallback;
+static ns2_color_callback colorCallback;   // Joy-Con 2 出厂颜色（ns2_set_color_callback）；没设就不读
 static uint64_t lastPressButtons[2];
 static int lastPressSide[2];
 static ns2_accept_filter acceptFilter;   // 可选：收不收这台（Mac 第二个连接程序用，见 ns2_set_accept_filter）；不设 = 同改前
@@ -326,6 +327,8 @@ static NS2Bridge *bridge;
     BOOL bondWanted, waitsForWake;
     BOOL ledDirty;   // 玩家灯改了、还没写到手柄（下一拍写，不等保活间隔）
     uint8_t bondKeys[32];
+    unsigned colorTries;   // 出厂颜色已读几次；colorDue = 下次读的时刻（0 = 不用读：读到了 / 不是 Joy-Con 2 / 没人要）
+    uint64_t colorDue;
 }
 - (NSUInteger)initializationSteps;
 - (void)tick;
@@ -395,7 +398,7 @@ static NS2Bridge *bridge;
     softState = NS2SoftRunning; pauseWanted = pauseStopPending = resumeCounterKnown = powerSubscribePending = NO;
     pauseStarted = resumeStarted = 0;
     deadline = linkStarted = lastRumble = reports = reports09 = rumblePackets = effectivePackets = stopPackets = 0; waitingFor = NULL; step = 0; sequence = 0;
-    lastWrite = oddLengths = 0; rumbleOff = NO;
+    lastWrite = oddLengths = 0; rumbleOff = NO; colorTries = 0; colorDue = 0;
     memset(calibration, 0, sizeof calibration);
     if (affected) emit_state((ns2_state){0});
 }
@@ -606,6 +609,7 @@ static NS2Bridge *bridge;
     if (ch == response) { LOG("NS2 Pro BLE 命令响应订阅完成，开始握手"); subscribedResponse = YES; deadline = 0; [self tick]; }
     if (ch == input) {
         streamReady = YES; deadline = 0;
+        if (colorCallback && [self joycon]) colorDue = now_ns() + 300 * NSEC_PER_MSEC;   // 就绪之后才读，读不到不影响连接
         // 不发送初始零包，避免截断刚确认的连接反馈；游戏的停止请求仍走 mailbox。
         // Avoid an initial zero packet truncating the acknowledged connection feedback.
         pthread_mutex_lock(&stateMu);
@@ -637,7 +641,20 @@ static NS2Bridge *bridge;
         [self tick];
     }
 }
+// 出厂颜色的应答：不占指令通道（发的时候不置 awaitingAck），按指令号 + 地址认；是它的应答返回 YES
+- (BOOL)receiveColor:(NSData *)data {
+    if (!streamReady || !colorTries) return NO;
+    ns2_colors colors; int known;
+    if (!ns2_color_reply(data.bytes, data.length, &colors, &known)) return NO;
+    if (!colorDue) return YES;   // 重发的那条迟到的应答
+    colorDue = 0;
+    LOG("NS2 Joy-Con 2 %s出厂颜色：机身 %06x 按键 %06x 重点色 %06x 握把 %06x%s", kind == NS2_KIND_JOYCON_L ? "左只" : "右只",
+        colors.body, colors.buttons, colors.highlight, colors.grip, known ? "" : "（没写，用缺省色）");
+    if (known && colorCallback) colorCallback(device.identifier.UUIDString.UTF8String, kind, &colors, callbackContext);
+    return YES;
+}
 - (void)receiveAck:(NSData *)data {
+    if ([self receiveColor:data]) return;
     if (!awaitingAck || data.length < 8) return;
     const uint8_t *p = data.bytes, *request = pendingCommand.bytes;
     if (!motionCommand && [self bondStep]) {
@@ -889,7 +906,8 @@ static NS2Bridge *bridge;
 - (void)rumbleDueLocked:(uint64_t *)next now:(uint64_t)now {
     if (!streamReady || sessionFailed) return;
     // 保活到点（条件同 processEvents，不可写 / 指令在途时不排，免得过期的到点时刻让计时器空转；可写回调与应答会再 tick）
-    if (softState == NS2SoftRunning && !terminal && !awaitingAck && !pendingCommand && device.canSendWriteWithoutResponse) { uint64_t keep = lastWrite + NS2_KEEPALIVE_NS; if (!*next || keep < *next) *next = keep; }
+    if (softState == NS2SoftRunning && !terminal && !awaitingAck && !pendingCommand && device.canSendWriteWithoutResponse) { uint64_t keep = lastWrite + NS2_KEEPALIVE_NS; if (!*next || keep < *next) *next = keep;
+        if (colorDue && (!*next || colorDue < *next)) *next = colorDue; }
     unsigned owned = owned_sides_locked(slot);
     BOOL repeating = (wantedMask & owned) != 0;
     for (unsigned side = 0; side < 2; side++)
@@ -947,6 +965,14 @@ static NS2Bridge *bridge;
     if (!stopped && softState == NS2SoftRunning && !awaitingAck && !pendingCommand && device.canSendWriteWithoutResponse && (ledDirty || ns2_keepalive_due(lastWrite, now))) {
         [device writeValue:led_command(device) forCharacteristic:command type:CBCharacteristicWriteWithoutResponse];
         lastWrite = now; ledDirty = NO;
+    }
+    if (!stopped && softState == NS2SoftRunning && !awaitingAck && !pendingCommand && colorDue && now >= colorDue && device.canSendWriteWithoutResponse) {
+        if (colorTries >= NS2_COLOR_TRIES) { colorDue = 0; LOG("NS2 Joy-Con 2 出厂颜色读了 %u 次没有应答，用缺省色", colorTries); }
+        else {
+            uint8_t bytes[NS2_COLOR_COMMAND_SIZE]; ns2_color_command(bytes);
+            [device writeValue:[NSData dataWithBytes:bytes length:sizeof bytes] forCharacteristic:command type:CBCharacteristicWriteWithoutResponse];
+            lastWrite = now; colorTries++; colorDue = now + 2 * NSEC_PER_SEC;
+        }
     }
     pthread_mutex_lock(&stateMu);
     // 本链路只处理自己负责的侧（Pro / 单只是两侧，与改前相同）。
@@ -1513,6 +1539,7 @@ void ns2_set_assign_mode(int on) {
     if (on) LOG("NS2 Pro BLE：分配玩家开始（L + R / SL + SR 登记）");
 }
 void ns2_set_press_callback(ns2_press_callback callback) { pressCallback = callback; }
+void ns2_set_color_callback(ns2_color_callback callback) { colorCallback = callback; }
 void ns2_set_press_watch(int on) {
     // 开的那一刻已经按着的键不算新按下（不会一打开面板就亮）：叫回调线程把下一笔当基准，数组只由它写
     if (on) { atomic_store(&pressReset[0], 1); atomic_store(&pressReset[1], 1); }

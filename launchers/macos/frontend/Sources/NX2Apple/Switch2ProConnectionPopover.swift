@@ -97,14 +97,20 @@ struct Switch2ProConnectionPopover: View {
         switch unit {
         case let .gen1(id, side): return side == 0 ? ControllerColors(left: systems.gen1Colors[id]) : ControllerColors(right: systems.gen1Colors[id])
         case let .gen1Pair(l, r): return ControllerColors(left: systems.gen1Colors[l], right: systems.gen1Colors[r])
-        // Joy-Con 2 的颜色还没从手柄读（出厂资料区的位置待真机确认）：现在只有模拟手柄有
-        case let .pair(l, r): return ControllerColors(left: colorSim.ns2Tint(l), right: colorSim.ns2Tint(r))
-        case let .single(id, kind): return kind == 2 ? ControllerColors(left: colorSim.ns2Tint(id)) : ControllerColors(right: colorSim.ns2Tint(id))
-        case let .system(name, index):   // 系统合成的一代 Joy-Con：模拟的那几套有颜色
-            let same = systems.pads.filter { $0.name == name }
-            return same.indices.contains(index) ? colorSim.systemColors(same[index].id) ?? .none : .none
+        case let .pair(l, r): return ControllerColors(left: ns2Tint(l), right: ns2Tint(r))
+        case let .single(id, kind): return kind == 2 ? ControllerColors(left: ns2Tint(id)) : ControllerColors(right: ns2Tint(id))
+        case let .system(name, index): return systemColors(.init(name: name, index: index))
         default: return .none
         }
+    }
+    /// Joy-Con 2：连接程序从手柄读到的颜色，模拟手柄用选的颜色
+    private func ns2Tint(_ id: String) -> ControllerTint? { controller.deviceTints[id] ?? colorSim.ns2Tint(id) }
+    /// 系统给的手柄的颜色：一代 Joy-Con（合成的一对 / 没拆开的单只）照里面那几只读到的出厂颜色；模拟的那几套照选的颜色
+    private func systemColors(_ key: PlayerAssignment.SystemKey) -> ControllerColors {
+        let same = systems.pads.filter { $0.name == key.name }
+        if same.indices.contains(key.index), let simulated = colorSim.systemColors(same[key.index].id) { return simulated }
+        let owners = controller.assignment.gen1Owners(system: systems.presentKeys, gen1: systems.gen1)
+        return SystemControllers.gen1Tint(key, owners: owners, tints: systems.gen1Colors)
     }
 
     // 照 #520 UI 稿：区块由上到下 Switch 2 → 蓝牙 → 玩家，每块一个小标头，细线分隔（间距一律 4 的倍数）
@@ -119,7 +125,9 @@ struct Switch2ProConnectionPopover: View {
                 SectionHeader(text: "Switch 2")
                 let title = controller.switch2Title(lang: lang)   // 只讲 Switch 2 手柄（#1151），不借系统手柄名
                 HStack(spacing: 12) {
-                    ControllerIcon(glyph: ControllerIcon.header(kind: controller.kind, players: controller.players) ?? .unknown)
+                    ControllerIcon(glyph: ControllerIcon.header(kind: controller.kind, players: controller.players) ?? .unknown,
+                                   colors: ControllerColors(left: controller.allDevices.first { $0.kind == 2 }.flatMap { ns2Tint($0.id) },
+                                                            right: controller.allDevices.first { $0.kind == 3 }.flatMap { ns2Tint($0.id) }))
                         .frame(width: 48, height: 36)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(title).font(.manrope(20, .bold)).lineLimit(1).truncationMode(.tail).help(title)   // 太长一行截断（同蓝牙那块），悬停看全名
@@ -158,11 +166,12 @@ struct Switch2ProConnectionPopover: View {
                     : names.count == 1 ? names[0] : t("bluetoothCount").replacingOccurrences(of: "{0}", with: "\(names.count)")
                 let glyph: ControllerIcon.Glyph = names.isEmpty ? .unknown
                     : ControllerIcon.system(Set(families).count == 1 ? families[0] : .other)   // 多只同一类用那一类的图，混着用通用手柄图
+                let colors = names.count == 1 ? systems.presentKeys.first.map(systemColors) ?? .none : .none   // 只有一只时照它的颜色画（同玩家那一行）；多只用缺省色
                 let state: NS2LauncherController.Status = names.isEmpty ? .notConnected : .connected
                 PanelSection {
                     SectionHeader(text: t("bluetooth"))
                     HStack(spacing: 12) {
-                        ControllerIcon(glyph: glyph).frame(width: 48, height: 36)
+                        ControllerIcon(glyph: glyph, colors: colors).frame(width: 48, height: 36)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(title).font(.manrope(20, .bold)).lineLimit(1).truncationMode(.tail)   // 蓝牙手柄名字太长照截断（缩字太小），悬停看全名
                                 .help(names.isEmpty ? title : names.joined(separator: "\n"))
@@ -192,6 +201,7 @@ struct Switch2ProConnectionPopover: View {
                         HowToTile(title: t("howSingle"), keys: t("howSingleKeys"))
                         HowToTile(title: t("howOther"), keys: t("howOtherKeys"))   // #1151：其他手柄（含 HID 兜底）接上即加入，不用按 L + R
                     }
+                    .fixedSize(horizontal: false, vertical: true)   // 高度取最高那张，三张拉齐
                     VStack(spacing: 8) {
                         let slots = controller.assignment.slots
                         // 至少 4 行（同稿），有更高槽位玩家（如 P8）时一直显示到该槽位（未满 8 时多露一行「等待中」）；确认后面全空才省略 P5–P8
@@ -203,6 +213,7 @@ struct Switch2ProConnectionPopover: View {
                                     WaitingRow(number: i + 1, label: t("waiting"), selected: controller.assignTargetSlot == i)
                                 }
                                 .controllerButtonStyle(.plain)
+                                .handCursor()   // 整行可点：游标变手指
                                 .controllerID("controller.assign.slot.\(i)")
                                 .controllerRingRadius(LauncherTheme.Metrics.controlRadius)
                             }
@@ -255,6 +266,7 @@ struct Switch2ProConnectionPopover: View {
                                                   reserve: faceMappable ? 32 : 0)
                                     }
                                     .controllerButtonStyle(.plain)
+                                    .handCursor()
                                     .controllerID("controller.player.\(index)")
                                     .controllerRingRadius(LauncherTheme.Metrics.controlRadius)   // 玩家行圆角同主题控件
                                     // 面板一开手柄焦点先落在第一个在线玩家，不落在主按钮：连着时主按钮是「断开」，按 A 认手柄会把手柄断掉
@@ -386,14 +398,20 @@ extension Switch2ProConnectionPopover {
         let navigation = padControls as? LauncherPadNavigation
         controller.onAssignNavigate = { navigation?.handle($0) }
         systems.watchPress { name, index, key in controller.flashPlayer(key: key) { $0 == .system(name: name, index: index) } }
-        systems.watchGen1Press { id, key in
+        systems.watchGen1Press { id, key, sidewaysKey in
             if controller.assigning, let key, let navigation,
                let action = Self.gen1AssignAction(id: id, key: key, units: controller.assignment.units, gen1: systems.gen1,
-                   systemPads: GCController.controllers().map { (name: $0.vendorName ?? $0.productCategory, extended: $0.extendedGamepad != nil) }) {
+                   systemPads: GCController.controllers().map { (name: $0.vendorName ?? $0.productCategory, extended: $0.extendedGamepad != nil || LauncherPadInput.isSingleGen1($0)) }) {
                 navigation.handle(action)
             }
-            controller.flashPlayer(key: key) { unit in
+            // 单只当一位 = 横握（图示也横着画），键名照横握写；一对照竖着拿的写
+            let single = controller.assignment.units.contains { if case .gen1(id, _) = $0 { return true }; return false }
+            // 系统合成的一对 / 没登记的单只走 GameController 那一路，系统不报的键（Home、截图键…）由这里补上
+            let owners = controller.assignment.gen1Owners(system: systems.presentKeys, gen1: systems.gen1)
+            controller.flashPlayer(key: single ? sidewaysKey : key) { unit in
                 switch unit {
+                case let .system(name, index):
+                    return owners[.init(name: name, index: index)]?.values.contains(id) == true && SystemControllers.systemOmits(key, name: name)
                 case let .gen1(unitID, _): return unitID == id
                 case let .gen1Pair(left, right): return left == id || right == id
                 default: return false
@@ -421,7 +439,7 @@ extension Switch2ProConnectionPopover {
         guard !gen1ReadBySystem(side: side, systemPads: systemPads) else { return nil }
         return NS2LauncherController.padAction(gen1Key: key, side: side, sideways: sideways)
     }
-    /// 一代 Joy-Con 这一侧（0 左只 / 1 右只）是否已被系统当整只手柄读（GameController 有 extendedGamepad 的「Joy-Con (L/R)」「Joy-Con (L)」等）：
+    /// 一代 Joy-Con 这一侧（0 左只 / 1 右只）是否已被系统当整只手柄读（LauncherPadInput 读得到：单只的通用物理描述，或 GameController 有 extendedGamepad 的「Joy-Con (L/R)」「Joy-Con (L)」等）：
     ///   是 = 分配中的导航交给系统手柄那一路，HID 直读只认手、亮行，不再换算导航
     nonisolated static func gen1ReadBySystem(side: Int, systemPads: [(name: String, extended: Bool)]) -> Bool {
         systemPads.contains { $0.extended && PlayerAssignment.gen1Sides($0.name).contains(side) }
@@ -530,11 +548,13 @@ private struct HowToTile: View {
     let keys: String
     var body: some View {
         VStack(spacing: 2) {   // 两行字间距 2（使用者 11-15 指定保留，不套 4 倍数）
-            Text(title).font(.manrope(13, .semibold)).foregroundStyle(.primary)
-            Text(keys).font(.manrope(12)).foregroundStyle(.secondary)
+            // 标题照文案里的换行固定两行（l10n 写死折在哪里）；长的语言（法 / 西）放不下就缩小字，不再多折一行
+            Text(title).font(.manrope(13, .semibold)).foregroundStyle(.primary).lineLimit(2).minimumScaleFactor(0.7)
+            // 「L + R」「SL + SR」是一组键，不能折成两行：加号两边换成不换行空格（各语言文案都照这样写，不用改 l10n）
+            Text(keys.replacingOccurrences(of: " + ", with: "\u{00A0}+\u{00A0}")).font(.manrope(12)).foregroundStyle(.secondary)
         }
         .multilineTextAlignment(.center)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)   // 三张一样高（外层 HStack 定高）
         .padding(8)
         // 主题的半透明控件底 + 边框（同按钮），不用不透明深灰：面板的材质与背景色透得出来
         .background(LauncherTheme.Colors.control, in: RoundedRectangle(cornerRadius: LauncherTheme.Metrics.controlRadius, style: .continuous))
@@ -543,6 +563,14 @@ private struct HowToTile: View {
 }
 
 // 稿里的 .prow.empty：还没人登记的那一位——虚线框、玩家灯、「等待中」
+private extension View {
+    /// 可点的整行：游标变手指（macOS 15 起用系统的 pointerStyle，旧系统滑进 / 滑出时推 / 退手指游标，同 LauncherCard）
+    @ViewBuilder func handCursor() -> some View {
+        if #available(macOS 15.0, *) { pointerStyle(.link) }
+        else { onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } } }
+    }
+}
+
 private struct WaitingRow: View {
     let number: Int
     let label: String
@@ -557,11 +585,14 @@ private struct WaitingRow: View {
                         .frame(width: 8, height: 8)
                 }
             }
+            Color.clear.frame(width: 40, height: 28).accessibilityHidden(true)   // 手柄图示的位置（同 PlayerRow）：「等待中」对齐名字那一栏，行高也一样
             Text(label).font(.manrope(13, .semibold)).foregroundStyle(selected ? .primary : .secondary)
             Spacer(minLength: 0)
         }
         .padding(.vertical, 8)
         .padding(.horizontal, 12)
+        // 没有底色：不设点击形状时只有字和灯点得到，整行（含右边空白）都要能点来指定槽位
+        .contentShape(RoundedRectangle(cornerRadius: LauncherTheme.Metrics.controlRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: LauncherTheme.Metrics.controlRadius, style: .continuous)
                 .strokeBorder(selected ? LauncherPalette.cream.opacity(0.7) : LauncherTheme.Colors.border,

@@ -17,17 +17,51 @@ struct LauncherPadInput: Equatable {
     var rightY: Float = 0
     var neutral: Bool { buttons == 0 && abs(x) < 0.55 && abs(y) < 0.55 && abs(rightY) < 0.55 }
 
-    static func system(_ pad: GCExtendedGamepad, mapping: ControllerFaceMapping = .identity) -> Self {
+    /// sideways：系统合成的一对一代 Joy-Con 里，拆成单只玩家（横握）的那几侧（0 左 / 1 右）。系统照竖着拿的一对报，这里转成横握；
+    ///   转法同 NS2LauncherController.padAction，拆成单只后唯一的摇杆当左摇杆
+    static func system(_ pad: GCExtendedGamepad, mapping: ControllerFaceMapping = .identity, sideways: Set<Int> = []) -> Self {
         var input = Self(x: pad.leftThumbstick.xAxis.value, y: pad.leftThumbstick.yAxis.value, rightY: pad.rightThumbstick.yAxis.value)
-        let buttons: [(GCControllerButtonInput?, Int)] = [(pad.buttonA, 0), (pad.buttonB, 1), (pad.buttonX, 2), (pad.buttonY, 3),
+        if sideways.contains(0) { (input.x, input.y) = (-input.y, input.x) }
+        if sideways.contains(1) {
+            let x = pad.rightThumbstick.yAxis.value, y = -pad.rightThumbstick.xAxis.value
+            if abs(x) > abs(input.x) { input.x = x }
+            if abs(y) > abs(input.y) { input.y = y }
+            input.rightY = 0
+        }
+        let face = sideways.contains(1) ? [1, 3, 0, 2] : [0, 1, 2, 3]   // 右只横握：印着 A B X Y 的四颗在 下 左 右 上 = B Y A X
+        let buttons: [(GCControllerButtonInput?, Int)] = [(pad.buttonA, face[0]), (pad.buttonB, face[1]), (pad.buttonX, face[2]), (pad.buttonY, face[3]),
             (pad.leftShoulder, 6), (pad.rightShoulder, 7), (pad.leftTrigger, 8), (pad.rightTrigger, 9),
             (pad.buttonMenu, 10), (pad.buttonOptions, 11)]
         for (button, bit) in buttons where button?.isPressed == true { input.buttons |= 1 << bit }
+        if sideways.contains(0) {   // 左只横握：方向键当四颗面键，下 左 右 上 = A B X Y
+            let x = pad.dpad.xAxis.value, y = pad.dpad.yAxis.value
+            for (pressed, bit) in [(y < -0.5, 0), (x < -0.5, 1), (x > 0.5, 2), (y > 0.5, 3)] where pressed { input.buttons |= 1 << bit }
+        }
         input.buttons = mapping.apply(input.buttons)
+        if sideways.contains(0) { return input }
         if pad.dpad.xAxis.value < -0.5 { input.buttons |= 1 << 12 }
         if pad.dpad.xAxis.value > 0.5 { input.buttons |= 1 << 14 }
         if pad.dpad.yAxis.value > 0.5 { input.buttons |= 1 << 13 }
         if pad.dpad.yAxis.value < -0.5 { input.buttons |= 1 << 15 }
+        return input
+    }
+
+    /// 只有通用物理描述的单只一代 Joy-Con（没有 extendedGamepad：系统只连着一只时就这样给）。系统已照横握报：A / B / X / Y 在下 / 左 / 右 / 上
+    ///   （同 SystemControllers.switchLabel），唯一的摇杆是「Direction Pad」；upright = 和另一只登记成一对（竖握），转回竖着拿
+    static func isSingleGen1(_ controller: GCController) -> Bool {
+        controller.extendedGamepad == nil && PlayerAssignment.gen1Sides(controller.vendorName ?? controller.productCategory).count == 1
+            && controller.physicalInputProfile.buttons[GCInputButtonA] != nil
+    }
+    static func single(_ profile: GCPhysicalInputProfile, side: Int, mapping: ControllerFaceMapping = .identity, upright: Bool = false) -> Self {
+        let stick = profile.dpads[GCInputDirectionPad] ?? profile.dpads[GCInputLeftThumbstick]
+        let x = stick?.xAxis.value ?? 0, y = stick?.yAxis.value ?? 0
+        let face = !upright ? [1, 3, 0, 2] : side == 1 ? [0, 1, 2, 3] : [12, 13, 15, 14]
+        var input = !upright ? Self(x: x, y: y) : side == 1 ? Self(rightY: x) : Self(x: y, y: -x)
+        for (name, bit) in [(GCInputButtonA, face[0]), (GCInputButtonB, face[1]), (GCInputButtonX, face[2]), (GCInputButtonY, face[3]),
+                            (GCInputLeftShoulder, 6), (GCInputRightShoulder, 7), (GCInputButtonMenu, 10)] where profile.buttons[name]?.isPressed == true {
+            input.buttons |= 1 << UInt64(bit)
+        }
+        input.buttons = mapping.apply(input.buttons)
         return input
     }
 
@@ -100,6 +134,10 @@ struct LauncherPadRepeater {
     var relayConnected: () -> Bool = { false }
     var assignment: () -> PlayerAssignment = { PlayerAssignment() }
     var faceMapping: (ControllerFaceFamily) -> ControllerFaceMapping = { _ in .identity }
+    /// 系统合成的那只一代 Joy-Con 里哪几侧已拆成单只玩家（横握）
+    var gen1Sideways: (PlayerAssignment.SystemKey) -> Set<Int> = { _ in [] }
+    /// 系统分开给的单只一代 Joy-Con 里哪几侧已登记成一对（竖握）
+    var gen1Paired: (PlayerAssignment.SystemKey) -> Set<Int> = { _ in [] }
     var isActive: () -> Bool = { NSApp.isActive }
     var updatePresentation: (Bool, [PadShortcut: String]) -> Void = { _, _ in }
     var refresh: () -> Void = {}
@@ -218,12 +256,22 @@ struct LauncherPadRepeater {
         refresh()
         var input = LauncherPadInput()
         var controllerTokens: [String] = []
+        var sameName: [String: Int] = [:]
         for controller in pads {
-            guard let pad = controller.extendedGamepad else { continue }
-            let family = ControllerFaceFamily.of(controller)
-            let mapping = faceMapping(family)
-            controllerTokens.append("\(ObjectIdentifier(controller)):\(mapping.code)")
-            let state = LauncherPadInput.system(pad, mapping: mapping)
+            let name = controller.vendorName ?? controller.productCategory
+            let index = sameName[name, default: 0]; sameName[name] = index + 1   // 同名第几只：没有扩展档的也数，同 SystemControllers.keys
+            let key = PlayerAssignment.SystemKey(name: name, index: index)
+            let mapping = faceMapping(ControllerFaceFamily.of(controller))
+            let state: LauncherPadInput
+            if let pad = controller.extendedGamepad {
+                let sideways = gen1Sideways(key)
+                controllerTokens.append("\(ObjectIdentifier(controller)):\(mapping.code):\(sideways.sorted())")
+                state = .system(pad, mapping: mapping, sideways: sideways)
+            } else if LauncherPadInput.isSingleGen1(controller) {
+                let upright = !gen1Paired(key).isEmpty
+                controllerTokens.append("\(ObjectIdentifier(controller)):\(mapping.code):\(upright)")
+                state = .single(controller.physicalInputProfile, side: PlayerAssignment.gen1Sides(name)[0], mapping: mapping, upright: upright)
+            } else { continue }
             input.buttons |= state.buttons
             if abs(state.x) > abs(input.x) { input.x = state.x }
             if abs(state.y) > abs(input.y) { input.y = state.y }

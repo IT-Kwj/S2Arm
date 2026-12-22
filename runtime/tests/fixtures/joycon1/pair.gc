@@ -1,0 +1,78 @@
+# joycon1-gamecontroller 1
+category Nintendo Switch Joy-Con (L/R)
+extended 1
+motion 0
+buttons Button A|Button B|Button Home|Button Menu|Button Options|Button X|Button Y|Direction Pad Down|Direction Pad Left|Direction Pad Right|Direction Pad Up|Left Shoulder|Left Thumbstick Button|Left Thumbstick Down|Left Thumbstick Left|Left Thumbstick Right|Left Thumbstick Up|Left Trigger|Right Shoulder|Right Thumbstick Button|Right Thumbstick Down|Right Thumbstick Left|Right Thumbstick Right|Right Thumbstick Up|Right Trigger
+dpads Direction Pad|Left Thumbstick|Right Thumbstick
+step up
+pressed Direction Pad Up
+axis Direction Pad|0.00|1.00
+step down
+pressed Direction Pad Down
+axis Direction Pad|0.00|-1.00
+step left
+pressed Direction Pad Left
+axis Direction Pad|-1.00|0.00
+step right
+pressed Direction Pad Right
+axis Direction Pad|1.00|0.00
+step minus
+pressed Button Options
+step capture
+none
+step l_stick_press
+pressed Left Thumbstick Button|Left Thumbstick Left|Left Thumbstick Right|Left Thumbstick Up
+step l
+pressed Left Shoulder
+step zl
+pressed Left Trigger
+step l_sl
+none
+step l_sr
+none
+step l_stick_up
+pressed Left Thumbstick Left|Left Thumbstick Up
+axis Left Thumbstick|-0.47|1.00
+step l_stick_down
+pressed Left Thumbstick Down|Left Thumbstick Left|Left Thumbstick Right
+axis Left Thumbstick|0.04|-1.00
+step l_stick_left
+pressed Left Thumbstick Down|Left Thumbstick Left|Left Thumbstick Up
+axis Left Thumbstick|-1.00|-0.08
+step l_stick_right
+pressed Left Thumbstick Down|Left Thumbstick Right
+axis Left Thumbstick|1.00|-0.09
+step a
+pressed Button A
+step b
+pressed Button B
+step x
+pressed Button X
+step y
+pressed Button Y
+step plus
+pressed Button Menu
+step home
+none
+step r_stick_press
+pressed Right Thumbstick Button
+step r
+pressed Right Shoulder
+step zr
+pressed Right Trigger
+step r_sl
+none
+step r_sr
+none
+step r_stick_up
+pressed Right Thumbstick Left|Right Thumbstick Up
+axis Right Thumbstick|-0.03|1.00
+step r_stick_down
+pressed Right Thumbstick Down|Right Thumbstick Right
+axis Right Thumbstick|0.02|-1.00
+step r_stick_left
+pressed Right Thumbstick Down|Right Thumbstick Left
+axis Right Thumbstick|-1.00|-0.15
+step r_stick_right
+pressed Right Thumbstick Down|Right Thumbstick Left|Right Thumbstick Right
+axis Right Thumbstick|1.00|-0.12

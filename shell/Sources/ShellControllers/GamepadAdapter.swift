@@ -88,11 +88,11 @@ public struct ConnectedController: Equatable, Sendable {
         for pad in GCController.controllers() {
             let id = Self.id(of: pad)
             let family = ControllerFamily(productCategory: pad.productCategory)
-            let name = Self.name(of: pad)
+            let name = Self.name(of: pad), single = SingleJoyCon.isSingle(productCategory: pad.productCategory)
             // The handler runs on the controller's handlerQueue, which is not always main: the game side (ios/controller.m prepare_pad)
             //   puts it on its input queue, and assumeIsolated then traps (D-KDJX). Read the profile here, on the delivery queue, then hop to main in order.
             pad.physicalInputProfile.valueDidChangeHandler = { [weak self] profile, _ in
-                let state = Self.state(of: profile)
+                let state = Self.state(of: profile, singleJoyCon: single)
                 let snapshot = Self.snapshot(of: profile, name: name)
                 let deliver = {
                     MainActor.assumeIsolated {
@@ -107,7 +107,7 @@ public struct ConnectedController: Equatable, Sendable {
         reportFirstSnapshot()
     }
 
-    private nonisolated static func state(of pad: GCPhysicalInputProfile) -> PadState {
+    private nonisolated static func state(of pad: GCPhysicalInputProfile, singleJoyCon: Bool) -> PadState {
         func pressed(_ name: String) -> Bool { pad.buttons[name]?.isPressed ?? false }
         let dpad = pad.dpads[GCInputDirectionPad], stick = pad.dpads[GCInputLeftThumbstick]
         let dx = dpad?.xAxis.value ?? 0, dy = dpad?.yAxis.value ?? 0
@@ -124,7 +124,7 @@ public struct ConnectedController: Equatable, Sendable {
                                             (GCInputButtonMenu, .menu), (GCInputButtonOptions, .options),
                                             (GCInputLeftShoulder, .leftShoulder), (GCInputRightShoulder, .rightShoulder)]
         #endif
-        for (name, button) in names where pressed(name) { buttons.insert(button) }
+        for (name, button) in names where pressed(name) { buttons.insert(singleJoyCon ? SingleJoyCon.byPlace(button) : button) }
         return PadState(x: x, y: y, buttons: buttons)
     }
 

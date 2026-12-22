@@ -1,0 +1,41 @@
+# joycon1-gamecontroller 1
+system_gestures disabled
+category Nintendo Switch Joy-Con (L)
+extended 0
+motion 0
+buttons Button A|Button B|Button Home|Button Menu|Button X|Button Y|Direction Pad Down|Direction Pad Left|Direction Pad Right|Direction Pad Up|Left Shoulder|Right Shoulder
+dpads Direction Pad
+step up
+pressed Button B
+step down
+pressed Button X
+step left
+pressed Button A
+step right
+pressed Button Y
+step minus
+pressed Button Menu
+step capture
+pressed Button Home
+step l_stick_press
+none
+step l
+none
+step zl
+none
+step l_sl
+pressed Left Shoulder
+step l_sr
+pressed Right Shoulder
+step l_stick_up
+pressed Direction Pad Left
+axis Direction Pad|-1.00|0.00
+step l_stick_down
+pressed Direction Pad Right
+axis Direction Pad|1.00|0.00
+step l_stick_left
+pressed Direction Pad Down
+axis Direction Pad|0.00|-1.00
+step l_stick_right
+pressed Direction Pad Up
+axis Direction Pad|0.00|1.00

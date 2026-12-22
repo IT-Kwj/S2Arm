@@ -12,7 +12,7 @@ final class Gen1HIDWatcher {
     private var onGesture: ((String, Int, Int) -> Void)?
     private var onDevices: (([PlayerAssignment.Gen1Device]) -> Void)?
     private var held: [String: Int] = [:]   // 设备 id → 上一笔的手势（只在变成新手势时报）
-    private var onPress: ((String, String?) -> Void)?   // 认手柄：有新按下的键（设备 id、按的哪个键）
+    private var onPress: ((String, String?, String?) -> Void)?   // 认手柄：有新按下的键（设备 id、按的哪个键）
     private var heldButtons: [String: UInt64] = [:]
     private var present: [IOHIDDevice] = []
     private var reading = false
@@ -21,6 +21,8 @@ final class Gen1HIDWatcher {
     private var sentLights: [String: Int] = [:]     // 已经写过的（连上 / 改了才再写）
     private var colors: [String: ControllerTint] = [:]
     private var colorWait: [String: Int] = [:]      // 还在等颜色应答的设备 id → 已发几次
+    private var colorAnswered: Set<String> = []     // 颜色应答到过的（没写颜色的第三方也算）：不再问
+    private var colorRetryAt: [String: Date] = [:]  // 连上那三次都没应答的：之后读报告时隔一阵再问
     private var onColors: (([String: ControllerTint]) -> Void)?
     private var packet: UInt8 = 0
     // #2697：报 Pro 产品号 0x2009 的分体手柄半只——设备信息（子命令 0x02）认机身：设备 id → 0 左只 / 1 右只 / 2 Pro（真 Pro 不在一代里）
@@ -46,8 +48,8 @@ final class Gen1HIDWatcher {
 
     /// 一笔报告里按着的键（纯函数）。位：全报告 0x30 第 3–5 字节放 0–23 位（右只键 / 共用键 / 左只键）；
     ///   简单报告 0x3F 第 1–2 字节放 24–39 位——两种报告分开放，keyName 才分得出。
-    ///   摇杆方向放 40–43 位（上 / 下 / 左 / 右）：全报告读第 6–11 字节的 12 位摇杆值（偏中心 700 以上算推），简单报告读第 3 字节的 8 方向（8 = 没推）。
-    ///   方向照 Joy-Con 自己竖着拿的朝向，不转横握
+    ///   摇杆方向（上 / 下 / 左 / 右）：全报告放 40–43 位，读第 6–11 字节的 12 位摇杆值（偏中心 700 以上算推），照 Joy-Con 自己竖着拿的朝向；
+    ///   简单报告放 44–47 位，读第 3 字节的 8 方向（8 = 没推），手柄给的就是横握朝向
     static func buttons(report: [UInt8]) -> UInt64 {
         guard let first = report.first else { return 0 }
         let off = first == 0x30 || first == 0x3f ? 1 : 0
@@ -66,6 +68,7 @@ final class Gen1HIDWatcher {
         guard report.count >= off + 2 else { return 0 }
         var bits = UInt64(report[off]) << 24 | UInt64(report[off + 1]) << 32
         if report.count > off + 2 {
+            let up = up << 4, down = down << 4, left = left << 4, right = right << 4
             // 8 方向：0 上、1 右上、2 右、3 右下、4 下、5 左下、6 左、7 左上；8 = 没推
             switch report[off + 2] {
             case 0: bits |= up
@@ -81,14 +84,18 @@ final class Gen1HIDWatcher {
         }
         return bits
     }
-    /// 一下新按下的键里第一个 → 显示的字（纯函数）；side 0 左只、1 右只（简单报告同一位左右只意思不同）
-    static func keyName(_ pressed: UInt64, side: Int) -> String? {
+    /// 一下新按下的键里第一个 → 显示的字（纯函数）；side 0 左只、1 右只（简单报告同一位左右只意思不同）。
+    ///   sideways = 单只横握当一位玩家：四颗面键与摇杆照横着拿的位置写（右边那颗 = A），转法同 NS2LauncherController.padAction
+    static func keyName(_ pressed: UInt64, side: Int, sideways: Bool = false) -> String? {
         let (u, d, l, r) = (NS2LauncherController.keyUp, NS2LauncherController.keyDown, NS2LauncherController.keyLeft, NS2LauncherController.keyRight)
-        let full = ["Y", "X", "B", "A", "SR", "SL", "R", "ZR", "−", "+", "RS", "LS", "Home", "Capture", "", "", d, u, r, l, "SR", "SL", "L", "ZL"]
-        let simple1 = side == 0 ? [l, d, u, r, "SL", "SR", "", ""] : ["A", "X", "B", "Y", "SL", "SR", "", ""]   // 第 1 字节只用到 6 位
+        let rightFace = sideways ? ["X", "A", "Y", "B"] : ["Y", "X", "B", "A"]   // 右只印着 Y X B A 的四颗
+        let leftFace = sideways ? ["A", "Y", "X", "B"] : [d, u, r, l]            // 左只的下 上 右 左
+        let full = rightFace + ["SR", "SL", "R", "ZR", "−", "+", "RS", "LS", "Home", "Capture", "", ""] + leftFace + ["SR", "SL", "L", "ZL"]
+        let simple1 = (sideways ? ["B", "A", "Y", "X"] : side == 0 ? [l, d, u, r] : ["A", "X", "B", "Y"]) + ["SL", "SR", "", ""]   // 第 1 字节只用到 6 位
         let simple2 = ["−", "+", "LS", "RS", "Home", "Capture", side == 0 ? "L" : "R", side == 0 ? "ZL" : "ZR"]
-        let stick = [u, d, l, r]
-        for bit in 0..<44 where pressed & (1 << UInt64(bit)) != 0 {
+        // 全报告的摇杆转成横握：左只 (x, y) → (−y, x)，右只 (x, y) → (y, −x)
+        let stick = (!sideways ? [u, d, l, r] : side == 0 ? [l, r, d, u] : [r, l, u, d]) + [u, d, l, r]
+        for bit in 0..<48 where pressed & (1 << UInt64(bit)) != 0 {
             let name: String? = bit < 24 ? full[bit] : bit < 32 ? simple1[bit - 24] : bit < 40 ? simple2[bit - 32] : stick[bit - 40]
             if let name, !name.isEmpty { return name }
         }
@@ -135,8 +142,8 @@ final class Gen1HIDWatcher {
         onGesture = handler; held = [:]
         updateReading()
     }
-    /// 认手柄：有新按下的键就报（设备 id）；nil 停。打开那一刻已按着的键不算（第一笔只记下来）
-    func watchPresses(_ handler: ((String, String?) -> Void)?) {
+    /// 认手柄：有新按下的键就报（设备 id、竖着拿的键名、横握的键名）；nil 停。打开那一刻已按着的键不算（第一笔只记下来）
+    func watchPresses(_ handler: ((String, String?, String?) -> Void)?) {
         onPress = handler; heldButtons = [:]
         updateReading()
     }
@@ -266,13 +273,21 @@ final class Gen1HIDWatcher {
         guard side >= 0, let id = Self.deviceID(device) else { return }
         if colorWait[id] != nil, report.first == 0x21 {
             if let tint = Self.color(report: report) { colors[id] = tint; onColors?(colors) }
-            if report.count > 14, report[14] == 0x10 { colorWait[id] = nil; updateReading() }   // 应答到了（没颜色也算），不再问
+            if report.count > 14, report[14] == 0x10 { colorWait[id] = nil; colorAnswered.insert(id); updateReading() }   // 应答到了（没颜色也算），不再问
+        }
+        // 连上那三次都没等到应答（12-21 实机：S2Arm 开着时手柄早已连上，三次都落空，之后一直是缺省色；手柄本身照常应答）：
+        //   面板开着读报告时隔 5 秒再问，问到为止；应答过的不再问
+        if colors[id] == nil, colorWait[id] == nil, !colorAnswered.contains(id), Date() >= colorRetryAt[id, default: .distantPast] {
+            colorRetryAt[id] = Date().addingTimeInterval(5)
+            askColor(device)
         }
         let g = Self.gesture(pid: side == 0 ? 0x2006 : 0x2007, report: report)
         if g != held[id] { held[id] = g; if g != 0 { onGesture?(id, side, g) } }
         if let onPress {
             let now = Self.buttons(report: report)
-            if let before = heldButtons[id], now & ~before != 0 { onPress(id, Self.keyName(now & ~before, side: side)) }
+            if let before = heldButtons[id], now & ~before != 0 {
+                onPress(id, Self.keyName(now & ~before, side: side), Self.keyName(now & ~before, side: side, sideways: true))
+            }
             heldButtons[id] = now
         }
     }

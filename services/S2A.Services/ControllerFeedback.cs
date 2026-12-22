@@ -51,6 +51,7 @@ namespace S2A.Services
         //   逐笔写进游戏，对齐真机 200 Hz。平台装配没登记批量源（Native.MotionBurst = 0）时照旧走单笔接口，行为不变。
         private readonly delegate* unmanaged<int, int, MotionSample*, int, int> _readMotionBurst;
         private const int MotionBurstMax = 12;
+        private SixAxisInput? _burstLeft, _burstRight;   // 一对的补满采样：左 / 右上一份六轴（这一笔没新样本的那一路照带）
         private sealed class SlotMotion { public MotionInput Left, Right; public readonly GyroZeroDrift DriftLeft = new(), DriftRight = new(); public readonly float[] Orientation = new float[9], OrientationRight = new float[9]; public ulong Timestamp; public readonly List<SixAxisInput> Last = new(2); }
         private readonly Dictionary<int, SlotMotion> _slotMotion = new();
         private readonly List<SixAxisInput> _p1States = new(2);   // P1 最近一次的六轴（P1 没新样本、别人有时照样带上）
@@ -261,7 +262,7 @@ namespace S2A.Services
             {
                 _motionPlayer = player;
                 _motionSession = session;
-                _motion = _motionRight = null;
+                _motion = _motionRight = null; _burstLeft = _burstRight = null;
                 _motionTimestamp = 0;
                 _motionLogged = false;
                 _driftLeft = new(); _driftRight = new();
@@ -295,7 +296,7 @@ namespace S2A.Services
             }
             if (!enabled)
             {
-                _motion = _motionRight = null;
+                _motion = _motionRight = null; _burstLeft = _burstRight = null;
                 _motionTimestamp = 0;
                 _slotMotion.Clear(); _p1States.Clear();
                 if (_motionPublished)
@@ -310,7 +311,7 @@ namespace S2A.Services
             if (_readMotionBurst != null && TickMotionBurst(player)) return;
             // P1：有新样本才重算（同改前），没新样本但别的玩家有时照带上一份
             bool fresh = false;
-            if (known == 0) { _motion = _motionRight = null; _motionTimestamp = 0; _p1States.Clear(); }
+            if (known == 0) { _motion = _motionRight = null; _burstLeft = _burstRight = null; _motionTimestamp = 0; _p1States.Clear(); }
             else if (sample.TimestampUs != _motionTimestamp || nPair >= 2)
             {
                 _motionTimestamp = sample.TimestampUs;
@@ -338,6 +339,11 @@ namespace S2A.Services
             _motionPublished = true;
         }
 
+        // 左右两只的单元（一代 Joy-Con 一对）一拍里第 i 笔：左 / 右各写自己这一拍的第几份，-1 = 这一路这笔没有新样本。
+        //   两只各自走蓝牙、包到得不齐，一拍里常只有一只有新样本。改前这时把有样本的那只当单路写进左右两支传感器
+        //   （或干脆挪进左路）：另一只的传感器突然收到方向相反那只的读数，游戏当成猛挥（实机：双手项目只是闪躲就判定成出手）
+        internal static (int Left, int Right) PairBurstStep(int i, int nLeft, int nRight) => (i < nLeft ? i : -1, i < nRight ? i : -1);
+
         // 补满采样：宿主一次把 0x30 一包里的 3 组 IMU（相隔 5 ms）给全，逐笔写进游戏。
         //   单笔路径每帧（约 16 ms）只写一条，而游戏每条六轴记录的 DeltaTime 固定 5 ms —— 时间轴被压成 1/3；
         //   逐笔写既补回样本密度，也让那条 5 ms 名副其实（真机 200 Hz）。
@@ -349,8 +355,9 @@ namespace S2A.Services
             int nl = _readMotionBurst(0, 0, left, MotionBurstMax);
             int nr = _readMotionBurst(0, 1, right, MotionBurstMax);
             if (nl < 0 && nr < 0) return false;
+            bool pairSource = nl >= 0 && nr >= 0;   // 宿主只对左右两只的单元给副路（单只、Pro 的副路回 -1）
             int nLeft = Math.Max(nl, 0), nRight = Math.Max(nr, 0);
-            if (nLeft == 0 && nRight > 0)   // 只有副路有样本时当单路用（正常情况宿主已把主路放在 side 0）
+            if (!pairSource && nLeft == 0 && nRight > 0)   // 单路来源只在副路给了样本：当主路用
             {
                 for (int i = 0; i < nRight; i++) left[i] = right[i];
                 nLeft = nRight; nRight = 0;
@@ -378,17 +385,43 @@ namespace S2A.Services
             _motionStates.Clear();
             AddSlotMotion();
             SixAxisInput[] slotStates = _motionStates.ToArray();
-            bool paired = nRight > 0;
-            for (int i = 0; i < count; i++)
+            if (pairSource)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var (li, ri) = PairBurstStep(i, nLeft, nRight);
+                    _motionStates.Clear();
+                    if (li >= 0)
+                    {
+                        AddMotionState(player, left[li], ref _motion, _orientation, _driftLeft, imuSensor: 0);
+                        _burstLeft = _motionStates[^1];
+                        _motionTimestamp = left[li].TimestampUs;
+                    }
+                    if (ri >= 0)
+                    {
+                        AddMotionState(player, right[ri], ref _motionRight, _orientationRight, _driftRight, imuSensor: 1);
+                        _burstRight = _motionStates[^1];
+                    }
+                    _motionStates.Clear();
+                    if (_burstLeft is { } ls)   // 六轴一对要左右连着两份（左在前）：这一笔没新样本的那一路带它上一份
+                    {
+                        _motionStates.Add(ls);
+                        if (_burstRight is { } rs) _motionStates.Add(rs);
+                    }
+                    _p1States.Clear();
+                    _p1States.AddRange(_motionStates);
+                    _motionStates.AddRange(slotStates);
+                    _npads.UpdateSixAxis(_motionStates);
+                    _motionPublished = true;
+                }
+                return true;
+            }
+            // 单路来源（单只 / Pro）：上面已把样本放在主路，左右两支传感器写同一份（imuSensor -1）
+            for (int i = 0; i < nLeft; i++)
             {
                 _motionStates.Clear();
-                MotionSample l = left[Math.Min(i, nLeft - 1)];
-                AddMotionState(player, l, ref _motion, _orientation, _driftLeft, imuSensor: paired ? 0 : -1);
-                if (paired)
-                {
-                    MotionSample r = right[Math.Min(i, nRight - 1)];
-                    AddMotionState(player, r, ref _motionRight, _orientationRight, _driftRight, imuSensor: 1);
-                }
+                MotionSample l = left[i];
+                AddMotionState(player, l, ref _motion, _orientation, _driftLeft, imuSensor: -1);
                 _p1States.Clear();
                 _p1States.AddRange(_motionStates);
                 _motionTimestamp = l.TimestampUs;
@@ -536,7 +569,7 @@ namespace S2A.Services
             //   游戏失焦片刻就以为 Joy-Con 2 拔了、拉起手柄设置（11-12 实机：之后小程序认不了 Joy-Con 2 位、游戏反复重开卡住）
             _mouseConnected = false;
             if (_setMotionEnabled != null) _setMotionEnabled(0);
-            _motion = _motionRight = null;
+            _motion = _motionRight = null; _burstLeft = _burstRight = null;
             _motionTimestamp = 0;
             _motionEnabled = false;
             if (_motionPublished)

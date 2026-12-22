@@ -9,6 +9,7 @@
 //     SDL 二代没转面键，不照它）；SL / SR 当 L / R；摇杆左只 (x, y) → (−y, x)、右只 → (y, −x)；
 //     六轴左只 (x, z) → (z, −x)、右只 → (−z, x)（SDL_hidapi_switch2.c）。
 #include "NS2Transport.h"
+#include <string.h>
 
 ns2_kind ns2_kind_from_manufacturer(const uint8_t *m, size_t length) {
     if (!m || length < 9 || m[0] != 0x53 || m[1] != 0x05 || m[5] != 0x7e || m[6] != 0x05) return NS2_KIND_NONE;
@@ -133,3 +134,24 @@ ns2_assign_gesture ns2_assign_gesture_of(ns2_kind kind, uint64_t buttons, int si
     }
 }
 
+
+// 出厂颜色：同校准用的内存读取指令（02/04，一次 0x40 字节），地址 0x13000；颜色在 +0x19 起四组 RGB
+//   https://github.com/ndeadly/switch2_controller_research/blob/master/memory_layout.md#0x13000-0x14fff
+enum { NS2_COLOR_ADDRESS = 0x13000, NS2_COLOR_OFFSET = 0x19, NS2_COLOR_BYTES = 12 };
+void ns2_color_command(uint8_t out[NS2_COLOR_COMMAND_SIZE]) {
+    static const uint8_t command[NS2_COLOR_COMMAND_SIZE] = {2, 0x91, 1, 4, 0, 8, 0, 0, 0x40, 0x7e, 0, 0,
+        NS2_COLOR_ADDRESS & 0xff, NS2_COLOR_ADDRESS >> 8 & 0xff, NS2_COLOR_ADDRESS >> 16, 0};
+    memcpy(out, command, sizeof command);
+}
+static uint32_t color_rgb(const uint8_t *p) { return (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2]; }
+int ns2_color_reply(const uint8_t *reply, size_t length, ns2_colors *out, int *known) {
+    if (!reply || !out || !known || length < 16 + NS2_COLOR_OFFSET + NS2_COLOR_BYTES || reply[0] != 2 || reply[3] != 4) return 0;
+    const uint32_t address = (uint32_t)reply[12] | (uint32_t)reply[13] << 8 | (uint32_t)reply[14] << 16 | (uint32_t)reply[15] << 24;
+    if (address != NS2_COLOR_ADDRESS) return 0;
+    const uint8_t *p = reply + 16 + NS2_COLOR_OFFSET;
+    int zero = 1, blank = 1;
+    for (int i = 0; i < NS2_COLOR_BYTES; i++) { zero &= p[i] == 0; blank &= p[i] == 0xff; }
+    *known = !zero && !blank;
+    *out = (ns2_colors){color_rgb(p), color_rgb(p + 3), color_rgb(p + 6), color_rgb(p + 9)};
+    return 1;
+}
