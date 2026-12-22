@@ -8,6 +8,7 @@
 //   ⑤ R8 / RG8 小图更新不算视频帧，16:9 整幅才算；⑥ 游戏给定行距、放不下放大宽的线性面还原 1920
 // 反证：上屏裁剪 / 视频帧标记改回只看视频面、不看宽屏开没开（原 PR 写法）→ ① 红
 #include <stdio.h>
+#include <string.h>
 #include "nvn_wide.h"
 
 static int n, bad;
@@ -61,6 +62,16 @@ int main(void) {
         CHECK(nvn_wide_store_width(ww, &grown) == 1920, "③ 放大过的视频面存储宽没还原 1920");
     }
     CHECK(nvn_wide_store_width(ww, &big) == 2608, "③ 普通放大面被还原成 1920");
+    {   // ⑥ 视频帧只还原放宽过的裁剪：没设（0）→ 1920x1080；宽 = 屏幕宽 → 1920x1080；游戏自己的 1280x720（掌机模式）原样
+        static const struct { int in[4], want[4]; } c6[] = {
+            {{0, 0, 0, 0}, {0, 0, 1920, 1080}}, {{0, 0, 2608, 1080}, {0, 0, 1920, 1080}},
+            {{0, 0, 1280, 720}, {0, 0, 1280, 720}}, {{8, 4, 1600, 900}, {8, 4, 1600, 900}}};
+        for (unsigned i = 0; i < sizeof c6 / sizeof *c6; i++) {
+            int c[4]; memcpy(c, c6[i].in, sizeof c); nvn_wide_present_crop(ww, 1, c);
+            CHECK(!memcmp(c, c6[i].want, sizeof c), "⑥ 视频帧裁剪 %d,%d %dx%d → %d,%d %dx%d，期望 %d,%d %dx%d", c6[i].in[0], c6[i].in[1], c6[i].in[2],
+                  c6[i].in[3], c[0], c[1], c[2], c[3], c6[i].want[0], c6[i].want[1], c6[i].want[2], c6[i].want[3]);
+        }
+    }
     CHECK(nvn_wide_mark_video(ww, 1, &rgba) == 1, "③ 本帧已是视频帧，再写普通面被清掉");
     {   // ⑤ R8 / RG8 小图（字库、遮罩）更新不是视频帧；整幅视频面（含 1088 行补齐、半尺寸色度、720p）仍是
         static const struct { int fmt, w, h, want; } c[] = {
