@@ -415,6 +415,9 @@
     <string name="dguard_copy">診断情報をコピー</string>
     <string name="dguard_go">それでも起動</string>
     <string name="save_atomic_notice">セーブに関する注意：このストレージは安全に保存できません。保存中に強制終了すると、書きかけのセーブデータが残ることがあります。ゲームの保存が終わってから終了してください。</string>
+    <string name="pad_wait_title">コントローラーを接続</string>
+    <string name="pad_wait_body">ゲームには %1$d 台のコントローラーが必要ですが、接続中は %2$d 台です。切断されたコントローラーを再接続すると、ゲームが再開します。</string>
+    <string name="pad_wait_cancel">キャンセル</string>
     <string name="keyboard_title">テキスト入力</string>
     <string name="keyboard_ok">OK</string>
     <string name="keyboard_cancel">キャンセル</string>

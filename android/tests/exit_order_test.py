@@ -121,6 +121,9 @@ public class ExitOrderFixture extends ParentActivity {
     android.os.Handler saveAtomicProbe=new android.os.Handler(android.os.Looper.getMainLooper());
     Runnable saveAtomicSample=() -> {};   // 存档原子提交判定：onStop 前 removeCallbacks（#473 补桩）
     DguardNotice dguardNotice=null;       // #473 onDestroy 新加 dguardNotice.pause()（安全网提示桩）
+    android.os.Handler padWaitProbe=new android.os.Handler(android.os.Looper.getMainLooper());
+    Runnable padWaitSample=() -> {};      // #3180 等手柄接回提示：onResume 起 0.5 秒轮询、onPause 停轮询并收起提示（桩）
+    void dismissPadWait() { }
     Library library=new Library();
     static class Surface { void setKeepScreenOn(boolean value) { } void setVisibility(int value) { } }
     static class Probe { void removeCallbacks(Runnable r) { } }
@@ -158,6 +161,7 @@ public class ExitOrderFixture extends ParentActivity {
     void consoleModeFromIntent(android.content.Intent intent,boolean cold) { }
     int vulkanChoice(android.content.Intent intent,int fallback) { return fallback; }
     void updateFrameRate(android.content.Intent intent) { }
+    void diagPad(android.content.Intent intent) { }   // #3180 诊断手柄（onNewIntent 新加，本夹具不测它）
     boolean gameMode=true, gameStopping;
     long host=7;
     Session gameSession;

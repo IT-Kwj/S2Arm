@@ -443,6 +443,9 @@
     <string name="dguard_copy">复制诊断</string>
     <string name="dguard_go">仍然启动</string>
     <string name="save_atomic_notice">存档提醒：当前存储不能安全保存：保存过程中强退，可能留下写了一半的存档。请等游戏存完再退出。</string>
+    <string name="pad_wait_title">连接手柄</string>
+    <string name="pad_wait_body">游戏需要 %1$d 只手柄，现在连着 %2$d 只。把断开的手柄重新连上，游戏就会继续。</string>
+    <string name="pad_wait_cancel">取消</string>
     <string name="keyboard_title">输入文字</string>
     <string name="keyboard_ok">确定</string>
     <string name="keyboard_cancel">取消</string>

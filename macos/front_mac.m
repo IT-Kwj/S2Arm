@@ -1039,6 +1039,24 @@ static int gen1_ids(const void *owner, char left[64], char right[64]) {
 // 槽位镜像（g_compose_mu 下）：主线程整表重建后照 pad_owner 抄一份（含强引用），手柄快速路径按它认「这只手柄占哪个槽」；
 //   NS2 那路没有 GCController 对象，留空。快速路径的其余共享状态（键鼠快照 / 静音标记 / 合成锁）在前面的前置段
 static GCController *pad_slot_owner[S2A_MAX_PADS];
+// 诊断手柄（#3180 验收：模拟「2P 手柄断开 / 接回」，不靠实体手柄）：诊断开关 S2A_DIAG_PAD_FILE=<文件> 开着时，游戏窗口每秒读一次文件里的数字 N，
+//   本局就当多接着 N 只不按键的手柄（sample_input 排在真手柄后面）；改成 N-1 = 断开最后一只，改回 N = 接回。没设开关这条路径整段不生效
+//   数字后跟 c（如「1 c」）= 替玩家点一次「连接手柄」横幅的「取消」：只在 c 新出现时回 1（每秒轮询不重复点），调用方按真按钮的动作点
+#define S2A_DIAG_PAD (-100)
+static char diag_pad_id[S2A_MAX_PADS];
+static _Atomic int g_diag_pads;
+static int g_diag_cancel_seen;
+static int diag_pad_poll(void) {
+    const char *path = getenv("S2A_DIAG_PAD_FILE");
+    if (!path || !*path) { g_diag_cancel_seen = 0; return 0; }
+    int want = 0; char tok[8] = ""; FILE *f = fopen(path, "r");
+    if (f) { if (fscanf(f, "%d", &want) != 1) want = 0; else if (fscanf(f, "%7s", tok) != 1) tok[0] = 0; fclose(f); }
+    want = want < 0 ? 0 : want > S2A_MAX_PADS ? S2A_MAX_PADS : want;
+    if (atomic_exchange(&g_diag_pads, want) != want) fprintf(stderr, "[s2a] 诊断手柄：%d 只（S2A_DIAG_PAD_FILE）\n", want);
+    const int cancel = !strcmp(tok, "c"), fire = cancel && !g_diag_cancel_seen;
+    g_diag_cancel_seen = cancel;
+    return fire;
+}
 // 玩家 2–4 自己的键位映射（S2A_INPUT_CONFIG_P2..P4，启动器按玩家保存的 input-pN.json；没给 / 读不懂回 NULL → 照玩家 1 的那份）
 static NSDictionary *player_config_maps[3];
 // 槽位 i 的键位映射：槽 i = 玩家 i+1（服务层 InputPump.PlayerAt 同一口径），各手柄照自己玩家的键位映射采样；
@@ -1733,6 +1751,11 @@ static void sample_input(void) {
         for (int k = m; k < n; k++) live_ctrls[k] = nil;
         n = m;
     }
+    // 诊断手柄（#3180 验收；只在设了 S2A_DIAG_PAD_FILE 时有，见 diag_pad_poll）：排在真手柄后面，不按键，走同一张槽位表 / 玩家位图——
+    //   个数从 2 降到 1 = 本轮列表里少了二号，同实体手柄断开后的下一轮采样；再升回 2 = 接回
+    for (int k = 0, want = atomic_load(&g_diag_pads); k < want && k < S2A_MAX_PADS && n < S2A_LIVE_MAX; k++) {
+        live_ids[n] = &diag_pad_id[k]; live_pads[n] = nil; live_ctrls[n] = nil; live_ble[n] = S2A_DIAG_PAD; live_hid[n] = NULL; n++;
+    }
     static int logged_mix;   // 诊断：NS2 手柄与系统手柄同时在线时列一次（实机定去重规则用）
     int mix = bleCount && n > bleCount;
     if (mix && !logged_mix) {
@@ -1766,6 +1789,7 @@ static void sample_input(void) {
             atomic_store(&u->style, atomic_load(&g_slot_style[s]));   // 下一拍照这一格的样式定原始方向 / 横握
         }
         else if (live_ble[j] == S2A_PAD_ORDER_KEYBOARD) { slot_buttons[s] = kbd_buttons; for (int i = 0; i < 4; i++) slot_sticks[s][i] = kbd_sticks[i]; }
+        else if (live_ble[j] == S2A_DIAG_PAD) continue;   // 诊断手柄：占槽、不按键
         else if (live_ble[j] >= 0) { int p = live_ble[j]; sample_ns2_state(&ble[p], pad_cfg, &slot_buttons[s], slot_sticks[s]); slot_buttons[s] |= bleSide[p]; }
         else if (live_hid[j]) { const s2a_hid_pad *h = live_hid[j]; sample_coded_state(h->buttons, h->lx, h->ly, h->rx, h->ry, pad_cfg, &slot_buttons[s], slot_sticks[s]); }
         else if (live_pads[j]) { pad_owner[s] = live_ctrls[j]; pad_slot_owner[s] = live_ctrls[j]; sample_pad_state(live_pads[j], pad_cfg, &slot_buttons[s], slot_sticks[s]); }
@@ -2154,6 +2178,7 @@ static void esc_hold_start(NSWindow *window) {
 @interface S2APromptBanner : NSVisualEffectView
 @property(copy) void (^onAnswer)(BOOL accept);
 - (void)acceptTapped;
+- (void)showBody:(NSString *)body;   // 只换正文（显示中的条，按钮与超时不动）
 @end
 @implementation S2APromptBanner {
     NSTextField *_title, *_body; NSButton *_accept, *_decline; NSInteger _gen;
@@ -2200,11 +2225,12 @@ static NSString *lan_warning(void) {
 // accept 为 nil = 只有「知道了」的确认条
 - (void)showTitle:(NSString *)title body:(NSString *)body accept:(NSString *)accept decline:(NSString *)decline seconds:(double)seconds {
     _title.stringValue = title; _title.hidden = title.length == 0; _body.stringValue = body;
-    _accept.title = accept ?: @(S2A_DPROMPT_OK); _decline.title = decline ?: @""; _decline.hidden = accept == nil;
+    _accept.title = accept ?: @(S2A_DPROMPT_OK); _decline.title = decline ?: @""; _decline.hidden = accept == nil || decline == nil;   // 只给 accept：单按钮条（#3180 等手柄接回）
     self.hidden = NO; NSInteger gen = ++_gen;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (gen == self->_gen && !self.hidden) { if (accept) [self declineTapped]; else self.hidden = YES; } });
 }
+- (void)showBody:(NSString *)body { _body.stringValue = body; }
 - (void)answer:(BOOL)accept { void (^cb)(BOOL) = self.onAnswer; self.onAnswer = nil; self.hidden = YES; if (cb) cb(accept); [self.window makeFirstResponder:self.superview]; }
 - (void)acceptTapped { [self answer:YES]; }
 - (void)declineTapped { [self answer:NO]; }
@@ -2328,7 +2354,36 @@ static void mouse_capture_hint(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), ^{ s2a_pad_stop_rumble(session); });
 }
+// 等手柄接回（#3180；判定 runtime/src/direct_prompt.c s2a_pad_wait_poll，服务层 PadWait.cs；iOS 同款 ios/dprompt.m pad_wait_poll）：
+//   多人局里断开一只手柄、游戏拉起手柄设置小程序时，服务层照真机等接回。在等就出单按钮条「取消」（不超时收起、盖过别的提示），
+//   人数变了改正文；接回够数服务层自己醒、下次问到 0 就收起；点按钮按代号取消这一次等待
+static int g_pad_wait_gen;
+- (void)pollPadWait {
+    S2APromptBanner *b = self.banner; if (!b) return;
+    int need = 0, have = 0;
+    const int gen = s2a_pad_wait_poll(&need, &have);
+    if (!gen) {
+        if (g_pad_wait_gen && !b.hidden) { b.onAnswer = nil; b.hidden = YES; fprintf(stderr, "[s2a] 等手柄提示：收起（第 %d 次等待结束）\n", g_pad_wait_gen); }
+        g_pad_wait_gen = 0; return;
+    }
+    int zh = s2a_ui_zh();   // 按界面语言取中英文（同本文件菜单的取法）
+    NSString *body = [NSString stringWithFormat:zh ? @S2A_DPROMPT_PAD_WAIT_BODY : @S2A_DPROMPT_PAD_WAIT_BODY_EN, need, have];
+    if (gen == g_pad_wait_gen && !b.hidden) { [b showBody:body]; return; }
+    g_pad_wait_gen = gen;
+    // 玩家报「卡住」时诊断包里要能看出提示弹没弹：弹出、收起各记一行（同一次等待只记一次）
+    fprintf(stderr, "[s2a] 等手柄提示：弹出（第 %d 次等待，游戏要 %d 只、连着 %d 只）\n", gen, need, have);
+    b.onAnswer = ^(BOOL accept) { if (accept) s2a_pad_wait_cancel(gen); };
+    [b showTitle:zh ? @S2A_DPROMPT_PAD_WAIT_TITLE : @S2A_DPROMPT_PAD_WAIT_TITLE_EN body:body
+          accept:zh ? @S2A_DPROMPT_PAD_WAIT_CANCEL : @S2A_DPROMPT_PAD_WAIT_CANCEL_EN decline:nil seconds:365.0 * 86400];
+}
 - (void)pollPrompt {
+    const int diag_cancel = diag_pad_poll();
+    [self pollPadWait];
+    if (diag_cancel) {   // 诊断手柄文件写了 c：横幅正为等手柄亮着就按真按钮的动作点「取消」，没在等只记一行
+        const BOOL waiting = g_pad_wait_gen && !self.banner.hidden;
+        fprintf(stderr, "[s2a] 诊断手柄：替玩家点「取消」（%s）\n", waiting ? "等手柄横幅亮着" : "没在等手柄，不点");
+        if (waiting) [self.banner acceptTapped];
+    }
     ns2_status controller = s2a_mac_ns2_status();
     if (controller == NS2_STATUS_READY) {
         self.ns2ReconnectPending = YES;

@@ -127,6 +127,8 @@ class WeakServiceReferenceTest(unittest.TestCase):
         # thread.c 的弱声明是原生 s2a_capacity_*，不是托管服务出口
         self.assertEqual(audit_module.weak_service_references(sources),
                          {"S2A_SaveAtomicState": [sources[0]["path"]],
+                          "S2A_PadWaitState": [sources[0]["path"]],    # #3180 等手柄接回提示（direct_prompt.c 轮询 / 取消）
+                          "S2A_PadWaitCancel": [sources[0]["path"]],
                           "S2A_NvMapFromGuest": [sources[1]["path"]]})
 
     def test_only_weak_declarations_of_service_exports_count(self):

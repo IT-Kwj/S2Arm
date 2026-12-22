@@ -101,10 +101,15 @@ public class MainActivity extends Activity
     // Vulkan 款直连的冷启动选择（VulkanDirectChoice：通用 / 直连 / AUTO，#274）；与上面 NVN 的 graphicsModePreference 编号不同
     private int coldVulkanChoice = VulkanDirectChoice.DEFAULT;
     private static final String VULKAN_DIRECT_EXTRA = "s2arm.experimental_vulkan_direct";
+    // 诊断手柄（#3180 验收：模拟「2P 手柄断开 / 接回」，不靠实体手柄）：局内控制 intent --es s2arm.diag_pad connect2|drop2，
+    //   s2arm.diag_ 前缀归 DebugGate 管，诊断开关没开时在入口就被剥掉。connect2 照真手柄第一次按键占 2P 槽（padSlots + morePads + publishPadSlots），
+    //   drop2 调真手柄断开的同一个入口 onInputDeviceRemoved；假设备号取不会和系统设备号撞的 Integer.MIN_VALUE
+    private static final String DIAG_PAD_EXTRA = "s2arm.diag_pad";
+    private static final int DIAG_PAD_DEVICE = Integer.MIN_VALUE;
     /** Extras a running Activity handles in onNewIntent (requestOrientation / requestDebugLifecycle / updateFrameRate). */
     private static final java.util.Set<String> CONTROL_EXTRAS = new java.util.HashSet<>(java.util.Arrays.asList(
         "s2arm.finish", "s2arm.fps", "s2arm.fps_pos", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
-        DebugEnvironment.EXTRA, "s2arm.experimental_touch", "s2arm.release_stall_ms", "s2arm.stop_stall_ms", "s2arm.request_stop",
+        DebugEnvironment.EXTRA, DIAG_PAD_EXTRA, "s2arm.experimental_touch", "s2arm.release_stall_ms", "s2arm.stop_stall_ms", "s2arm.request_stop",
         GameActivity.ICON_RESUME_EXTRA));
     /** NativeBridge.load succeeded; otherwise the Activity only shows why, and nothing native runs. */
     private boolean runtimeLoaded;
@@ -157,6 +162,41 @@ public class MainActivity extends Activity
             saveAtomicProbe.postDelayed(this, 1000);
         }
     };
+    // 等手柄接回（#3180，共用 direct_prompt.c s2a_pad_wait_poll；文案同 S2A_DPROMPT_PAD_WAIT_*）：多人局里断开一只手柄、游戏拉起手柄设置小程序时，
+    //   服务层照真机在小程序线程上等接回。这里每 0.5 秒问一次：在等就出「连接手柄」对话框（不能点外面关掉），人数变了改正文；
+    //   接回够数服务层自己醒、下次问到 0 就收起；玩家点「取消」按代号取消这一次等待
+    private final android.os.Handler padWaitProbe = new android.os.Handler(android.os.Looper.getMainLooper());
+    private android.app.AlertDialog padWaitDialog;
+    private int padWaitShown;
+    private final int[] padWaitCounts = new int[2];
+    private final Runnable padWaitSample = new Runnable() {
+        @Override public void run() {
+            if (!gameMode || gameStopping || !runtimeLoaded) { dismissPadWait(); return; }
+            int generation = NativeBridge.pollPadWait(padWaitCounts);
+            if (generation == 0) dismissPadWait();
+            else showPadWait(generation, padWaitCounts[0], padWaitCounts[1]);
+            padWaitProbe.postDelayed(this, 500);
+        }
+    };
+    private void showPadWait(int generation, int need, int have) {
+        String body = getString(R.string.pad_wait_body, need, have);
+        if (padWaitDialog != null && padWaitDialog.isShowing() && padWaitShown == generation) { padWaitDialog.setMessage(body); return; }
+        dismissPadWait();
+        padWaitShown = generation;
+        padWaitDialog = new android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.pad_wait_title)
+            .setMessage(body)
+            .setCancelable(false)
+            .setPositiveButton(R.string.pad_wait_cancel, (dialog, which) -> NativeBridge.cancelPadWait(generation))
+            .create();
+        padWaitDialog.setCanceledOnTouchOutside(false);
+        padWaitDialog.show();
+    }
+    private void dismissPadWait() {
+        if (padWaitDialog != null) padWaitDialog.dismiss();
+        padWaitDialog = null;
+        padWaitShown = 0;
+    }
     private SystemPowerSampler powerSampler;   // #48 A5：应用内电池净放电读数（仅游戏局）
     private PowerStateSampler powerState;      // #48 P8：热状态 / 省电模式进共用降档接缝（仅游戏局）
     private android.window.OnBackInvokedCallback gameBackCallback;
@@ -747,6 +787,7 @@ public class MainActivity extends Activity
             GameSessionService.begin(this);
             gameLifecycle("started");
             saveAtomicProbe.postDelayed(saveAtomicSample, 1000);   // 存档原子提交判定（共用 direct_prompt.c）
+            padWaitProbe.postDelayed(padWaitSample, 500);           // 等手柄接回提示（#3180，共用 direct_prompt.c）
             panel.setVisibility(android.view.View.GONE);
             if (loadPage != null) loadPage.setVisibility(android.view.View.GONE);   // 起局已受理：收起加载页，接着出游戏画面
             startWarmNotice();
@@ -856,6 +897,8 @@ public class MainActivity extends Activity
         if (cleanEnd && host != 0) sessionMark(LastSession.ENDING);
         if (frameRate != null) frameRate.setResumed(false);
         saveAtomicProbe.removeCallbacks(saveAtomicSample);
+        padWaitProbe.removeCallbacks(padWaitSample);
+        dismissPadWait();
         if (gameAudioFocus != null) gameAudioFocus.pause();
         try { GameResume.clear(getCacheDir()); }
         catch (java.io.IOException error) { Log.e("S2Arm", "Cannot retire active session receipt", error); }
@@ -1199,6 +1242,25 @@ public class MainActivity extends Activity
         }
         requestOrientation(intent); requestDebugLifecycle(intent);
         updateFrameRate(intent);
+        diagPad(intent);
+    }
+    private void diagPad(android.content.Intent intent) {
+        String what = intent == null ? null : intent.getStringExtra(DIAG_PAD_EXTRA);
+        if (what == null || !gameMode || gameStopping) return;
+        if ("connect2".equals(what)) {
+            if (padSlots.find(DIAG_PAD_DEVICE) == PadSlots.NONE) {
+                padSlots.bind(1, DIAG_PAD_DEVICE);
+                morePads[1] = new GamepadState();
+                publishPadSlots();
+                updateTouchPad();
+            }
+        } else if ("drop2".equals(what)) {
+            onInputDeviceRemoved(DIAG_PAD_DEVICE);
+        } else {
+            Log.w("S2Arm", "diag_pad: unknown request " + what + " (connect2 / drop2)");
+            return;
+        }
+        Log.i("S2Arm", "diag_pad " + what + ": player slots " + Integer.toBinaryString(padSlots.occupied()));
     }
 
     private void updateFrameRate(android.content.Intent intent) {

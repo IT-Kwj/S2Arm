@@ -106,6 +106,7 @@ namespace Ryujinx.HLE.HOS.Applets
 
             int configuredCount;
             PlayerIndex primaryIndex;
+            bool validated = true;
             while (!_system.Device.Hid.Npads.Validate(playerMin, playerMax, acceptedStyles, out configuredCount, out primaryIndex))
             {
                 ControllerAppletUIArgs uiArgs = new()
@@ -119,17 +120,21 @@ namespace Ryujinx.HLE.HOS.Applets
 
                 if (!_system.Device.UIHandler.DisplayMessageDialog(uiArgs))
                 {
+                    validated = false;
                     break;
                 }
             }
 
+            // 真机上人数不够游戏下限时小程序只能以「取消」结束（ControllerSupportResult：Success = 0、Cancel = 2），游戏据此退回上一步；
+            //   原先一律回 Success，要求人数下限的游戏收到「成功但人不够」立即重开小程序
             ControllerSupportResultInfo result = new()
             {
                 PlayerCount = (sbyte)configuredCount,
                 SelectedId = (uint)GetNpadIdTypeFromIndex(primaryIndex),
+                Result = !validated && configuredCount < playerMin ? ControllerSupportResultCancel : 0u,
             };
 
-            Logger.Stub?.PrintStub(LogClass.ServiceHid, $"ControllerApplet ReturnResult {result.PlayerCount} {result.SelectedId}");
+            Logger.Stub?.PrintStub(LogClass.ServiceHid, $"ControllerApplet ReturnResult {result.PlayerCount} {result.SelectedId} result {result.Result}");
 
             (s_lastSystem, s_lastPrivate, s_lastArg, s_lastPrimary) = (_system, controllerSupportArgPrivate, controllerSupportArg, primaryIndex);
 
@@ -140,6 +145,8 @@ namespace Ryujinx.HLE.HOS.Applets
 
             return ResultCode.Success;
         }
+
+        internal const uint ControllerSupportResultCancel = 2;
 
         private static byte[] BuildResponse(ControllerSupportResultInfo result)
         {

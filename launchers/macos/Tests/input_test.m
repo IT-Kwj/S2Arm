@@ -61,6 +61,10 @@ void s2a_hud_brief_set(int on) { (void)on; }
 // 存档原子提交判定（runtime/src/direct_prompt.c s2a_save_atomic_poll，判定本身由 runtime/tests/t_direct_prompt.c 测）：这里只给读数，测 Mac 横幅接线
 static int fake_atomic;
 int s2a_save_atomic_poll(void) { int bits = fake_atomic; fake_atomic = 0; return bits; }
+// 等手柄接回（runtime/src/direct_prompt.c s2a_pad_wait_poll / cancel，判定由 runtime/tests/t_direct_prompt.c 测）：这里给读数、记取消，测 Mac 横幅接线
+static int fake_wait_gen, fake_wait_need, fake_wait_have, fake_wait_cancelled;
+int s2a_pad_wait_poll(int *need, int *have) { if (need) *need = fake_wait_need; if (have) *have = fake_wait_have; return fake_wait_gen; }
+void s2a_pad_wait_cancel(int generation) { fake_wait_cancelled = generation; }
 
 // 鼠标左键当触屏的画面矩形（front_mac.m touch_picture）：渲染层这一帧 / 宽屏状态由单测给
 static int fake_frame_w, fake_frame_h, fake_widen_game, fake_widen_full, fake_screen_w = 1920, fake_screen_h = 1080;
@@ -276,6 +280,56 @@ static void test_key_repeat(void) {
     puts("Mac keyboard: four arrows x 1200 repeats and polls, lost keyUp, chords and focus passed");
 }
 // 审计 P2-13 界面半边：判定（只提示一次）挪到 runtime/src/direct_prompt.c 与 iOS 共用（P2-45）；这里测生产 pollPrompt 拿到非 0 就亮横幅、为 0 不亮。期望手算
+// #3180 等手柄接回的 Mac 横幅（期望手算）：服务层在等 → 单按钮条（没有「否」）、正文带「要 2 只、连着 1 只」；人数变了只改正文；
+//   点「取消」→ 按这次的代号取消；服务层不等了（接回）→ 横幅收起
+static void test_pad_wait_banner(void) {
+    S2AMacDelegate *delegate = [S2AMacDelegate new]; S2APromptBanner *banner = [S2APromptBanner new]; delegate.banner = banner; banner.hidden = YES;
+    NSString *(^body)(void) = ^{ return [(NSTextField *)[banner valueForKey:@"_body"] stringValue]; };
+    fake_wait_gen = 7; fake_wait_need = 2; fake_wait_have = 1; fake_wait_cancelled = 0;
+    [delegate pollPrompt];
+    expect(!banner.hidden, "pad wait shows banner");
+    expect(((NSButton *)[banner valueForKey:@"_decline"]).hidden, "pad wait banner has one button");
+    expect([body() containsString:@"2"] && [body() containsString:@"1"], "pad wait banner names need and have");
+    fake_wait_have = 0; [delegate pollPrompt];
+    expect(!banner.hidden && [body() containsString:@"0"], "pad wait banner updates count in place");
+    [banner acceptTapped];
+    expect(fake_wait_cancelled == 7, "cancel cancels this wait");
+    fake_wait_gen = 9; fake_wait_have = 1; [delegate pollPrompt]; expect(!banner.hidden, "next wait shows banner again");
+    fake_wait_gen = 0; [delegate pollPrompt]; expect(banner.hidden, "reconnect hides banner");
+    puts("Mac pad wait: banner shows, cancels by generation, hides on reconnect passed");
+}
+// #3180 诊断手柄（S2A_DIAG_PAD_FILE，期望手算）：没开开关不生效；文件写 2 → 玩家位图 0b11、写 1 → 0b01（二号断开）、写回 2 → 0b11（接回）
+static void test_diag_pads(void) {
+    char tmpl[] = "/tmp/s2a_diag_pad_XXXXXX"; int fd = mkstemp(tmpl); expect(fd >= 0, "diag pad temp file"); close(fd);
+    const char *path = tmpl;
+    void (^put)(const char *) = ^(const char *v) { FILE *f = fopen(path, "w"); fputs(v, f); fclose(f); diag_pad_poll(); sample_input(); };
+    unsetenv("S2A_DIAG_PAD_FILE"); put("2"); expect(s2a_vpad_player_mask() == 1, "diag pads off without the switch");
+    setenv("S2A_DIAG_PAD_FILE", path, 1);
+    put("2"); expect(s2a_vpad_player_mask() == 3, "two diag pads fill players 1 and 2");
+    put("1"); expect(s2a_vpad_player_mask() == 1, "drop player 2");
+    put("2"); expect(s2a_vpad_player_mask() == 3, "player 2 back");
+    put("0"); unsetenv("S2A_DIAG_PAD_FILE"); unlink(path); sample_input();
+    expect(s2a_vpad_player_mask() == 1, "diag pads cleared");
+    puts("Mac diag pads: drop / reconnect player 2 through the slot table passed");
+}
+// #3180 诊断手柄文件写「1 c」= 替玩家点一次横幅「取消」（期望手算）：没开开关不点；开着、横幅为第 11 次等待亮着 → 按代号 11 取消，
+//   文件不变再轮询不再点；c 去掉再写回 → 第 12 次等待又点一次；没在等手柄时写 c 不点
+static void test_diag_pad_cancel(void) {
+    char tmpl[] = "/tmp/s2a_diag_cancel_XXXXXX"; int fd = mkstemp(tmpl); expect(fd >= 0, "diag cancel temp file"); close(fd);
+    const char *path = tmpl;
+    S2AMacDelegate *delegate = [S2AMacDelegate new]; S2APromptBanner *banner = [S2APromptBanner new]; delegate.banner = banner; banner.hidden = YES;
+    void (^put)(const char *) = ^(const char *v) { FILE *f = fopen(path, "w"); fputs(v, f); fclose(f); [delegate pollPrompt]; };
+    fake_wait_gen = 11; fake_wait_need = 2; fake_wait_have = 1; fake_wait_cancelled = 0;
+    unsetenv("S2A_DIAG_PAD_FILE"); put("1 c"); expect(fake_wait_cancelled == 0, "diag cancel off without the switch");
+    setenv("S2A_DIAG_PAD_FILE", path, 1);
+    put("1"); expect(!banner.hidden && fake_wait_cancelled == 0, "wait banner up, nothing clicked");
+    put("1 c"); expect(fake_wait_cancelled == 11, "diag c clicks cancel for this wait");
+    fake_wait_cancelled = 0; put("1 c"); expect(fake_wait_cancelled == 0, "unchanged c does not click again");
+    fake_wait_gen = 12; put("1"); put("1 c"); expect(fake_wait_cancelled == 12, "c written again clicks the next wait");
+    fake_wait_gen = 0; fake_wait_cancelled = 0; put("1"); put("1 c"); expect(fake_wait_cancelled == 0, "no wait, c does not click");
+    put("0"); unsetenv("S2A_DIAG_PAD_FILE"); unlink(path); [delegate pollPrompt]; sample_input();
+    puts("Mac diag pads: c clicks the wait banner cancel once per write passed");
+}
 static void test_save_atomic_warning(void) {
     S2AMacDelegate *delegate = [S2AMacDelegate new]; S2APromptBanner *banner = [S2APromptBanner new]; delegate.banner = banner;
     fake_atomic = 0; [delegate pollPrompt]; expect(banner.hidden, "atomic saves do not warn");
@@ -2182,6 +2236,9 @@ int main(int argc, const char **argv) {
     test_controller_face_overlay();
         test_per_player_config();
         test_save_atomic_warning();
+        test_pad_wait_banner();
+        test_diag_pads();
+    test_diag_pad_cancel();
         test_lan_warning();
         test_focus_suspend();
         test_untrusted_key_state();

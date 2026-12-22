@@ -1586,6 +1586,19 @@ extern "C" JNIEXPORT jint JNICALL
 Java_org_s2arm_android_NativeBridge_pollSaveAtomic(JNIEnv *, jclass) {
     return s2a_save_atomic_poll();
 }
+// 等手柄接回（#3180，共用 direct_prompt.c s2a_pad_wait_poll / s2a_pad_wait_cancel）：Java 侧游戏局里每 0.5 秒问一次，
+//   返回等待代号（0 = 没在等），out[0] / out[1] = 游戏要几只、现在连着几只；玩家点「取消」时按代号取消
+extern "C" JNIEXPORT jint JNICALL
+Java_org_s2arm_android_NativeBridge_pollPadWait(JNIEnv *env, jclass, jintArray out) {
+    int need = 0, have = 0;
+    const int generation = s2a_pad_wait_poll(&need, &have);
+    if (out && env->GetArrayLength(out) >= 2) { const jint v[2] = {need, have}; env->SetIntArrayRegion(out, 0, 2, v); }
+    return generation;
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_cancelPadWait(JNIEnv *, jclass, jint generation) {
+    s2a_pad_wait_cancel(generation);
+}
 // 游玩时间落盘（共用 runtime/src/playtime.c，口径同 iOS app.m 的 10 秒心跳与进后台）：Java 侧游戏在前台时每 10 秒、
 //   onPause 与收局前各调一次；攒着不满 1 秒时内部空转。诊断目标不链 playtime.c，弱引用取不到就跳过。
 extern "C" int s2a_playtime_flush(void) __attribute__((weak));

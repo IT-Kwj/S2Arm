@@ -96,7 +96,19 @@ int s2a_no_picture_poll(void);
 int s2a_no_picture_poll_at(double now);
 // 包里没带本宿主口径的直连着色器库（#3030：Windows 出包时没装 Metal 工具就不带库照出包，玩家只觉得卡）：会话跑起来、图形模式落定是直连、
 //   s2a_direct_packaged() 为 0 时返回 1，一局只一次；开发用 S2A_GFX=direct 强制直连的局不提示。安卓 / 鸿蒙恒 0（另有口径）
-int s2a_no_direct_lib_poll(void);   // 同上，时刻由调用方给（单调时钟秒；单测用）
+int s2a_no_direct_lib_poll(void);
+// 等手柄接回（#3180，服务层 services/S2A.Services/PadWait.cs）：多人局里断开一只实体手柄、游戏拉起手柄设置小程序要回原人数时，小程序线程照真机停下等接回。
+//   前端每秒问一次（主线程、不阻塞）：正在等返回这次等待的代号（> 0），need / have = 游戏要几只、现在连着几只；没在等返回 0（提示收起）。
+//   代号变了是新的一次等待。玩家点「取消」调 s2a_pad_wait_cancel(代号)；接回够数时服务层自己醒，下一次问到 0 就收起提示。
+//   会话没跑起来或没有这两条导出（未链服务层）返回 0、取消什么也不做
+int s2a_pad_wait_poll(int *need, int *have);
+void s2a_pad_wait_cancel(int generation);
+#define S2A_DPROMPT_PAD_WAIT_TITLE     "连接手柄"
+#define S2A_DPROMPT_PAD_WAIT_TITLE_EN  "Connect controllers"
+#define S2A_DPROMPT_PAD_WAIT_BODY      "游戏需要 %d 只手柄，现在连着 %d 只。把断开的手柄重新连上，游戏就会继续。"
+#define S2A_DPROMPT_PAD_WAIT_BODY_EN   "The game needs %d controllers and %d are connected. Reconnect the controller that dropped and the game will continue."
+#define S2A_DPROMPT_PAD_WAIT_CANCEL    "取消"
+#define S2A_DPROMPT_PAD_WAIT_CANCEL_EN "Cancel"   // 同上，时刻由调用方给（单调时钟秒；单测用）
 #ifdef __cplusplus
 }
 #endif

@@ -446,6 +446,9 @@
     <string name="dguard_copy">Copy diagnostics</string>
     <string name="dguard_go">Start anyway</string>
     <string name="save_atomic_notice">Save warning: This storage can\'t save safely: force-quitting while saving may leave a half-written save. Wait for the game to finish saving before you quit.</string>
+    <string name="pad_wait_title">Connect controllers</string>
+    <string name="pad_wait_body">The game needs %1$d controllers and %2$d are connected. Reconnect the controller that dropped and the game will continue.</string>
+    <string name="pad_wait_cancel">Cancel</string>
     <string name="keyboard_title">Enter text</string>
     <string name="keyboard_ok">OK</string>
     <string name="keyboard_cancel">Cancel</string>
