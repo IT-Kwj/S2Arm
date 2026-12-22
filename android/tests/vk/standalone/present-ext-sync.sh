@@ -63,7 +63,7 @@ if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-|fixture failure' "$log"; then c
 summary=$(grep -E '^present-ext-sync semaphore_fd=[01] cases=[0-9]+ failures=[0-9]+$' "$log" || true)
 [ -n "$summary" ] || { cat "$log"; exit 1; }
 fdcap=$(sed -E 's/.*semaphore_fd=([01]).*/\1/' <<<"$summary")
-want_cases=$((3 + 2 * fdcap))   # 无扩展两例 + 导入失败一例；设备真能导出 SYNC_FD 时多「导出成功对照」「导出失败」两例
+want_cases=$((3 + 3 * fdcap))   # 无扩展两例 + 导入失败一例；设备真能导出 SYNC_FD 时多「导出成功对照」「导出成功但回 -1」「导出失败」三例
 grep -q " cases=$want_cases " <<<"$summary" || { cat "$log"; exit 1; }
 if [ -z "$mode" ]; then
     cat "$log"
@@ -74,7 +74,9 @@ if [ -z "$mode" ]; then
     echo '【负对照结束】'
     exit 0
 fi
-if [ "$mode" = --negative-done-nowait ]; then reds=(done-no-extension); [ "$fdcap" = 1 ] && reds+=(done-export-fails)
+if [ "$mode" = --negative-done-nowait ]; then reds=(done-no-extension); [ "$fdcap" = 1 ] && reds+=(done-export-minus1 done-export-fails)
+    # 对照例：驱动自己回 -1（规范允许的「已发出」，部分 Mesa 版本如此）时走的也是这条主机等，去掉它同样红
+    grep -q "^present-ext-sync case=done-exported .*export_fd=-1 " "$log" && reds+=(done-exported)
 else reds=(wait-import-fails); fi
 [ "$rc" = 1 ] && grep -q " failures=${#reds[@]}$" <<<"$summary" || { cat "$log"; exit 1; }
 for name in "${reds[@]}"; do grep -q "^present-ext-sync case=$name ok=0 " "$log" || { cat "$log"; exit 1; }; done
