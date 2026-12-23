@@ -1046,6 +1046,33 @@ static int mismatch_pair_new(int want, int have, const tex_t *t) {
     res_unlock();
     return fresh;
 }
+// 立方体声明对立方体贴图、但视图层数 / 范围凑不成整立方体的组合：每种首次打一行，最多记 16 种；持 g_rmu；换局清零。
+static struct { int want, have, set_layers; uint32_t w, h, d, min_layer, nlayers; } g_cl_seen[16]; static int g_cl_n;
+static int cube_layers_new(int want, int have, const tex_t *t, int set_layers, uint32_t min_layer, uint32_t nlayers) {
+    int fresh = 0, found = 0;
+    res_mu_lock();
+    for (int i = 0; i < g_cl_n && !found; i++)
+        found = g_cl_seen[i].want == want && g_cl_seen[i].have == have && g_cl_seen[i].set_layers == set_layers &&
+            g_cl_seen[i].w == t->d.width && g_cl_seen[i].h == t->d.height && g_cl_seen[i].d == t->d.depth &&
+            g_cl_seen[i].min_layer == min_layer && g_cl_seen[i].nlayers == nlayers;
+    if (!found && g_cl_n < 16) {
+        g_cl_seen[g_cl_n].want = want; g_cl_seen[g_cl_n].have = have; g_cl_seen[g_cl_n].set_layers = set_layers;
+        g_cl_seen[g_cl_n].w = t->d.width; g_cl_seen[g_cl_n].h = t->d.height; g_cl_seen[g_cl_n].d = t->d.depth;
+        g_cl_seen[g_cl_n].min_layer = min_layer; g_cl_seen[g_cl_n].nlayers = nlayers;
+        g_cl_n++; fresh = 1;
+    }
+    res_unlock();
+    return fresh;
+}
+// 诊断位置（rp_decl_where 设的阶段 / 贴图槽 / 着色器键）写成一段字；没设写「位置不明」
+static void decl_where_text(char *at, size_t n) {
+    static const char *const sn[6] = {"vs", "fs", "gs", "tcs", "tes", "cs"};   // NVN 阶段序
+    const int stage = ~g_rtls.decl_stage_not;
+    const uint8_t *k = g_rtls.decl_key;
+    if (stage < 0) { snprintf(at, n, "位置不明"); return; }
+    snprintf(at, n, "%s 贴图槽 %d、着色器键 %02x%02x%02x%02x%02x%02x%02x%02x", stage < 6 ? sn[stage] : "?", ~g_rtls.decl_slot_not,
+             k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
+}
 
 // 显存账的持有者普查（后端 backend_vulkan.c ma_holders_report_locked）：每个后端视图记下是核心哪个调用点建的。
 // 后端在 nvn_gpu_view_create 里回调 nvn_be_view_tag 取当前线程的标记（弱符号，没链进来的后端不受影响）。
@@ -3925,6 +3952,16 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
         int cube = want == NVN_TEXTURE_TARGET_CUBEMAP || want == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
         if (cube && want == have) {
             nvn_unimpl("tex", "cube_view_layers", NULL);
+            const int sl = has_v && v.set_layers;
+            const uint32_t ml = sl ? v.min_layer : 0, nl = sl ? v.nlayers : 0;
+            if (cube_layers_new(want, have, &t, sl, ml, nl)) {   // 只有计数时，玩家诊断里看不到是哪种层数、哪个贴图槽（#3395）
+                char m[400], at[96], lr[64] = "视图没设层范围";
+                decl_where_text(at, sizeof at);
+                if (sl) snprintf(lr, sizeof lr, "视图起始层 %u、层数 %u", (unsigned)ml, (unsigned)nl);
+                snprintf(m, sizeof m, "立方体视图层数不符：着色器声明目标 %d，贴图是 %d（%ux%ux%u、共 %u 层，贴图号 %d）；%s；%s：绑声明类型的零贴图", want, have,
+                         (unsigned)t.d.width, (unsigned)t.d.height, (unsigned)t.d.depth, (unsigned)rp_tex_layer_count(&t), id, lr, at);
+                nvn_plat_log(NVN_PLAT_LOG_RED, "tex", m);   // 红行：玩家包只有红行进宿主日志
+            }
             return decl_zero(dtt, dcls, c);
         }
         uint32_t layers = rp_tex_layer_count(&t);
@@ -3942,14 +3979,8 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
         }
         const int new_pair = mismatch_pair_new(want, have, &t);   // 每种组合首次各打一行：修后还剩哪几种一眼看得出
         if (nvn_unimpl("tex", "decl_type_mismatch", NULL) == 1 || new_pair) {
-            char m[320], at[96] = "位置不明";
-            const int stage = ~g_rtls.decl_stage_not;
-            if (stage >= 0) {
-                static const char *const sn[6] = {"vs", "fs", "gs", "tcs", "tes", "cs"};   // NVN 阶段序
-                const uint8_t *k = g_rtls.decl_key;
-                snprintf(at, sizeof at, "%s 贴图槽 %d、着色器键 %02x%02x%02x%02x%02x%02x%02x%02x", stage < 6 ? sn[stage] : "?", ~g_rtls.decl_slot_not,
-                         k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
-            }
+            char m[320], at[96];
+            decl_where_text(at, sizeof at);
             snprintf(m, sizeof m, "贴图类型不符：着色器声明目标 %d，贴图是 %d（%ux%ux%u，贴图号 %d；%s）：按 iOS / Ryujinx 绑声明类型的零贴图", want, have,
                      (unsigned)t.d.width, (unsigned)t.d.height, (unsigned)t.d.depth, id, at);
             // 红行：玩家包只有红行进宿主日志（plat_nvn.c nvn_plat_log），这行原是黄行，玩家诊断里只剩计数、看不到是哪种组合（D-GGPT 4 局都缺）。
@@ -5128,7 +5159,7 @@ void rp_res_reset(void) {
         if (g_zero[target][cls].view) nvn_gpu_view_release(g_zero[target][cls].view);
         if (g_zero[target][cls].tex) nvn_gpu_tex_release(g_zero[target][cls].tex);
     }
-    memset(g_zero, 0, sizeof g_zero); g_zero_cube_logged = 0; g_mm_n = 0; atomic_store(&g_cs_default, 0); atomic_store(&g_samp_default, 0); atomic_store(&g_ubo_zero, 0);
+    memset(g_zero, 0, sizeof g_zero); g_zero_cube_logged = 0; g_mm_n = 0; g_cl_n = 0; atomic_store(&g_cs_default, 0); atomic_store(&g_samp_default, 0); atomic_store(&g_ubo_zero, 0);
     for (int i = 0; i < g_nsreg; i++) { if (g_sreg[i].s) nvn_gpu_samp_release(g_sreg[i].s); if (g_sreg[i].sn) nvn_gpu_samp_release(g_sreg[i].sn); }
     memset(g_fmt_caps, 0, sizeof g_fmt_caps);
     if (g_query_sampler) nvn_gpu_samp_release(g_query_sampler);
