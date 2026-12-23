@@ -118,8 +118,35 @@ class UpgradeMac(unittest.TestCase):
                     self.assertTrue(sgrade_bf.upgrade_mac(c, "G", rt))
                     m = json.loads((rt / "manifest.json").read_text())
                     self.assertEqual((m["libGen"], m["builtBy"]["version"]), (host_update.LIB_GEN, "0.6.3"))
-                    self.assertFalse(sgrade_bf.mac_due(c, "G", m), "更新完：Mac 那份不再要更新")
+                    self.assertFalse(sgrade_bf.mac_due(c, "G", m, rt), "更新完：Mac 那份不再要更新")
                     self.assertFalse(sgrade_bf.upgrade_mac(c, "G", rt), "再点：不再重出")
+
+    def test_translator_fix_for_mac_rebuilds_and_records_xfp(self):
+        """翻译器修复清单 mac 那一档：期望手写——清单 release 0.6.3 X0 → step X0→X1（键 k）。Mac 运行版本是 0.6.3 出的、库里有 k：
+        标 mac 的 → 判要重出，重出后清单记新库的翻译器指纹 X1，不再判要更新（点完消掉）；同一个键只标 ios → Mac 那份不判。
+        反证：mac_due 去掉 xlateFix 那一项，第一条红；_upgrade_mac 不记 xlateFp，「重出后不再要」红"""
+        import host_update
+        k = "00000000000000a1"
+        for plat, due in (("mac", True), ("ios", False), ("mac,ios", True)):
+            with self.subTest(plat), tempfile.TemporaryDirectory() as t:
+                t = Path(t); rt = t / "runtime"; (rt / "romfs").mkdir(parents=True); (rt / "shaders/direct").mkdir(parents=True)
+                (rt / "shaders/direct/keys.tsv").write_text(k + "\n")
+                (rt / "manifest.json").write_text(json.dumps({"files": {"shaders/direct/keys.tsv": [17, ""]}, "bfGen": sgrade_bf.BF_GEN,
+                                                              "libGen": host_update.LIB_GEN, "builtBy": {"version": "0.6.3"}}))
+                (t / "engine.json").write_text(json.dumps({"version": "0.6.3"}))
+                (t / "translator").mkdir(); (t / "translator/xlate_affected.tsv").write_text(f"release\t0.6.3\tX0\nstep\tX0\tX1\t1\t修复\nkey\tX1\t{k}\t{plat}\n")
+                new = t / "new"; (new / "b-c").mkdir(parents=True); (new / "keys.tsv").write_text(k + "\n"); (new / "b-c/lib.idx").write_bytes(b"1")
+                (new / "b-c/inputs.tsv").write_text("xfp\tX1\n")
+                c = types.SimpleNamespace(emit=lambda *a, **k: None, private=t, engine=t, library=t)
+                m0 = json.loads((rt / "manifest.json").read_text())
+                self.assertEqual(sgrade_bf.mac_due(c, "G", m0, rt), due)
+                self.assertEqual(host_update.mac_xlate_fix(c, "G", m0, rt), due, "「建议更新」与「更新这款」同一判据")
+                with patch.object(sgrade_bf, "rebuild", return_value=new):
+                    self.assertEqual(sgrade_bf.upgrade_mac(c, "G", rt), due)
+                if due:
+                    m = json.loads((rt / "manifest.json").read_text())
+                    self.assertEqual(m.get("xlateFp"), "X1", "记新库的翻译器指纹")
+                    self.assertFalse(sgrade_bf.mac_due(c, "G", m, rt), "重出后：不再要更新")
 
     def test_vulkan_gl_game_records_without_rebuild(self):
         """D-RAKK（mac/0.6.5，0100CD801CE5E000）：Vulkan / OpenGL 款的 Mac 运行版本只有空的直连目录、库代数没记 → 原先判要重出，
@@ -137,11 +164,11 @@ class UpgradeMac(unittest.TestCase):
                 calls = []
                 with patch.object(sgrade_bf, "gfx_api", return_value=api), \
                         patch.object(sgrade_bf, "rebuild", side_effect=lambda *a, **k: calls.append(1) or new):
-                    self.assertTrue(sgrade_bf.mac_due(c, "G", json.loads((rt / "manifest.json").read_text())), "库代数没记：判要更新")
+                    self.assertTrue(sgrade_bf.mac_due(c, "G", json.loads((rt / "manifest.json").read_text()), rt), "库代数没记：判要更新")
                     self.assertEqual(sgrade_bf.upgrade_mac(c, "G", rt), rebuilt)
                     m = json.loads((rt / "manifest.json").read_text())
                     self.assertEqual((bool(calls), m.get("libGen"), m.get("bfGen")), (rebuilt, host_update.LIB_GEN, sgrade_bf.BF_GEN))
-                    self.assertFalse(sgrade_bf.mac_due(c, "G", m), "做完：不再判要更新")
+                    self.assertFalse(sgrade_bf.mac_due(c, "G", m, rt), "做完：不再判要更新")
                     if not rebuilt:
                         self.assertEqual(sorted(p.name for p in (rt / "shaders/direct").iterdir()), ["keys.tsv"], "库目录不动")
 

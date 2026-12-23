@@ -1466,7 +1466,8 @@ def prepare(c):
                             engine="S2Arm", gameId=game["id"], gameName=game["name"], compatibility="unverified",
                             files=snapshot(c, temporary), **(host_update.engine_compat(c) or {}),   # 只换宿主的判据（host_update.py）
                             **rewrite_marks(c, game["id"], current),
-                            bfGen=__import__("sgrade_bf").BF_GEN, libGen=host_update.LIB_GEN, builtBy=host_update.built_by(c))   # 直连库的可读瓦片版代数（S 级升级按它判要不要补 _bf，pack/jobs/sgrade_bf.py）   # 改写产物出自哪版改写器：改写器修了，起局前只核记号不同的（rewrite_refresh.refresh_mac）
+                            bfGen=__import__("sgrade_bf").BF_GEN, libGen=host_update.LIB_GEN, builtBy=host_update.built_by(c),
+                            **host_update.xfp_mark(temporary / "shaders/direct"))   # 出这份库的翻译器指纹：翻译器修复清单 mac 那一档按它定位置   # 直连库的可读瓦片版代数（S 级升级按它判要不要补 _bf，pack/jobs/sgrade_bf.py）   # 改写产物出自哪版改写器：改写器修了，起局前只核记号不同的（rewrite_refresh.refresh_mac）
             atomic(temporary / "manifest.json", manifest)   # v0.2.3 清理：不再紧接着全量复验——清单就是同一进程刚从这些文件量出来的
             sha = host_update.install_host(c, host)
             c.check()

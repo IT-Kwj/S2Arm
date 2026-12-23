@@ -167,7 +167,21 @@ def game_reasons(c, gid, rid=None, want=None):
     mac = layout.image_mac(c, gid, create=False) / "manifest.json"
     if "libGen" not in why and mac.is_file() and lib_stale(read(mac, {}).get("libGen")):
         why.append("libGen")   # Mac 运行版本的库是旧代数（iPhone 那份在 _game_hint 判）
+    if "xlateFix" not in why and mac.is_file() and mac_xlate_fix(c, gid, read(mac, {}), mac.parent):
+        why.append("xlateFix")   # Mac 运行版本的库缺翻译器修复（清单 mac 那一档；iPhone 那份在 ios_lib_reasons 判 ios 档）
     return why
+
+
+def mac_xlate_fix(c, gid, manifest, runtime):
+    """Mac 运行版本（runtime 目录，清单 manifest）的直连库有没有之后的翻译器修复要补：翻译器修复清单 mac 那一档（xlate_affected.affected）。
+    「建议更新」（game_reasons）与「更新这款」要不要重出 Mac 那份（sgrade_bf.mac_due）用这同一处，判出来的更新一定会做"""
+    return xlate_affected.affected(getattr(c, "engine", None), manifest, Path(runtime) / "shaders/direct", "mac", gid=gid) > 0
+
+
+def xfp_mark(direct):
+    """出这份直连库的翻译器指纹 → {xlateFp: …}，记进兼容记录 / 运行版本清单，翻译器修复清单按它定位置；读不到 → {}（调用方不留旧值）"""
+    fp = xlate_affected.lib_xfp(direct)
+    return dict(xlateFp=fp) if fp else {}
 
 
 SIGN_LIFETIME = dict(free=7 * 86400, paid=365 * 86400)   # 读不到真实到期时按苹果规则估：免费账号描述文件 7 天、付费 / 证书一年（手机上 App 自己读描述文件给准数）
@@ -226,7 +240,7 @@ def ios_lib_reasons(c, gid, ios=None, want=None):
     if (ios_runtime_only(c, gid) or ios_extract_lost(c, gid, ios.get("builtBy"))) and built_older(c, ios.get("builtBy")):
         why.append("shaderGap")
     # 翻译器修复（链号不变、已出的包不会因链号被提示）：维护者清单 translator/xlate_affected.tsv 里这款包之后的修复步有它的键（xlate_affected.affected）
-    if not kept and xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct", gid=gid) > 0:
+    if not kept and xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct", "ios", gid=gid) > 0:
         why.append("xlateFix")
     if pipelines_lost(c, gid, ios):
         why.append("basePipelines")

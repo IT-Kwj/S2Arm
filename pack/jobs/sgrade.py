@@ -117,7 +117,7 @@ def scan(c):
         mac_dir = layout.image_mac(c, gid, create=False)
         bf = dict(iphone=iphone and sgrade_bf.due(c, gid),
                   mac=mac and (mac_dir / "shaders/direct/keys.tsv").is_file()
-                      and sgrade_bf.mac_due(c, gid, read(mac_dir / "manifest.json", {})))
+                      and sgrade_bf.mac_due(c, gid, read(mac_dir / "manifest.json", {}), mac_dir))
         games.append(dict(id=gid, name=g.get("name") or gid, bfPending=bf, program=where, build=bid, patches=pats, total=sum(pats.values()) + (1 if own else 0),
                           ownWiden=bool(own), iphone=iphone, mac=mac, off=info.get("sgradeOff") is True,
                           versions={"mine": _p.display_version(c, g) or "",
