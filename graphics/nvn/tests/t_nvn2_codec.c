@@ -1034,22 +1034,35 @@ int main(int argc, char **argv) {
         {
             setenv("S2A_VIDEO_CATCHUP", "1", 1);
             atomic_store(&g_vclk, 0); atomic_store(&g_vclk, now_ns());
-            rig r; rig_up(&r, &AV1, 96, 64); uint64_t id;
+            rig r; rig_up(&r, &AV1, 96, 64); uint64_t id; const unsigned vf0 = atomic_load(&g_vframes);
             atomic_fetch_add(&g_vclk, 300000000);   // 开局卡 300 ms：游戏时钟比 Start 晚 300 ms 起
             const uint64_t t0 = atomic_load(&g_vclk);
             enum { N = 32, B = 8 }; const int64_t P = 20000000;
-            int sent = 0, got = 0, mono = 1, eos_seen = 0; int64_t last = -1;
+            int sent = 0, got = 0, mono = 1, eos_seen = 0, empty = 0, pend = 0; int64_t last = -1; uint32_t idx = 0; sync_h h;
+            // 游戏每格轮询、不死等：取一个缓冲、请求它的事件，之后每格看一眼，到了就取，没到就留着下一格再看（同 subsdk2 按格 TryWait）。
+            //   原先每格 take() 死等一帧：第一批到时追帧最多丢 2 帧（下面判据允许），丢了一帧这一批就只剩 7 帧，第 8 格等的帧永远不来，
+            //   下一批包又要等这一格取完才送——自己等自己，兜底 30 秒后 :252 判红（12-20 起门禁 5 次先红后绿：解码快于出帧时才丢，看负载）
             for (int k = 0; k < N + 8 && !eos_seen; k++) {
                 atomic_store(&g_vclk, t0 + (uint64_t)k * (uint64_t)P);   // 游戏按自己的时钟走到第 k 格
                 if (k % B == 0) for (int b = 0; b < B && sent < N; b++, sent++)
                     CHECK(((f_sub)E(AV1.sub))(&id, r.obj, ts_av1[sent % 6], ts_av1_n[sent % 6], (int64_t)sent * P, sent == N - 1) == 0);
-                sync_h h; uint32_t idx = take(&r, &AV1, &spev, &h);
+                if (!pend) { CHECK(((f_acq)E(AV1.acq))(&idx, &h, r.obj) == 0 && idx < 2 && h.mode == 1); ((f_spr)E(SP_REQUEST))(&spev, &h); pend = 1; }
+                // 这一格有没有帧：事件到了 = 有；送出的包都已了结（交出或追帧丢掉都报出图节奏）后再等 200 ms 还没到 = 这一格没有帧。
+                //   报出图节奏在同步点 +1 之前（nvn2_codec.c cv_emit_now），200 ms 只盖这两句之间的空隙；万一负载高盖不住，这一格当空、帧留到下一格取，不判红
+                int ready = 0;
+                for (int t = 0, idle = 0; t < 30000 && !(ready = g_trywait(g_sp_sev)); t++) {
+                    if (atomic_load(&g_vframes) - vf0 >= (unsigned)sent && ++idle > 200) break;
+                    usleep(1000);
+                }
+                if (!ready) { empty++; continue; }
+                CHECK(((f_gstw)E(GS_TRYWAIT))(&h));
+                pend = 0;
                 uint16_t w, hh, w2, h2; int64_t pts; uint8_t eos;
                 CHECK(((f_props)E(AV1.props))(&w, &hh, &w2, &h2, &pts, &eos, r.obj, idx) == 0);
                 if (eos) eos_seen = 1; else { got++; mono &= pts > last; last = pts; }
                 ((f_rel)E(AV1.rel))(r.obj, idx, 0, 0);
             }
-            printf("AV1 追帧·片源晚到（开局卡 300 ms、游戏按自己的时钟每 8 帧送一批包、每 20 ms 取一格）：交出 %d 帧（片源 %d 帧），时间戳递增 %d，结束标记 %d\n", got, N, mono, eos_seen);
+            printf("AV1 追帧·片源晚到（开局卡 300 ms、游戏按自己的时钟每 8 帧送一批包、每 20 ms 取一格）：交出 %d 帧（片源 %d 帧），时间戳递增 %d，结束标记 %d，空格 %d\n", got, N, mono, eos_seen, empty);
             CHECK(eos_seen && mono && got >= N - 2);   // 第一批到时最多丢 2 帧；之后不丢
             rig_down(&r, &AV1);
             setenv("S2A_VIDEO_CATCHUP", "0", 1);
