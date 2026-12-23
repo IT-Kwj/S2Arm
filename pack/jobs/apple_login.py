@@ -120,71 +120,6 @@ def _account_result(c, W):
     return dict(got, enabled=True) if got else dict(account=None, team=None, teamName="", enabled=True)
 
 
-# 第三方 anisette v3 源（与 omnisette 常量一致，补丁 0001）。默认源 client_info 的系统名若是 macOS;，会被苹果 GSA 边缘层在
-# 核账号之前一律回 503（11-20 起；#3374：默认 mac-ani.jkcoxson.com 升到 macOS 27 beta 宿主后 client_info 报 macOS;，所有玩家登录都 503）。
-# plumesign 自己只在 SRP -23782（补丁 0001 switch_to_fallback_v3）时换备用源，而 503 出在那之前，所以换源要启动器来做：
-# 登录前探测生效源，系统名是 macOS; 就写数据目录下的 anisette-v3-url 文件（omnisette effective_anisette_url_v3 读它），换到报 Mac OS X; 的源。
-V3_DEFAULT = "https://mac-ani.jkcoxson.com"
-V3_FALLBACK = "https://ani.sidestore.io"
-# 按顺序逐个探测，选第一个 client_info 报 Mac OS X; 的源（别写死一家；日后加源往这里加）。默认源优先——它一旦恢复就自动换回去。
-V3_CANDIDATES = (V3_DEFAULT, V3_FALLBACK)
-V3_URL_FILE = "anisette-v3-url"
-V3_PROBE_TIMEOUT = 3   # 短超时：探测失败不挡登录（只记日志、照默认源往下走）
-SRC_MARK = "S2A_ANISETTE_SRC"   # host.log 里的换源可见行锚点（ASCII，便于排查时一眼定位用的哪个源）
-
-
-def _anisette_dir(W):
-    return Path(W.impactor.data_base()) / "PlumeImpactor"
-
-
-def _source_clean(url):
-    """探 anisette 源 <url>/v3/client_info 的系统名：Mac OS X; → True（干净）、macOS; → False（会被苹果 503）、读不到 / 认不出 → None。"""
-    import urllib.request
-    try:
-        with urllib.request.urlopen(url.rstrip("/") + "/v3/client_info", timeout=V3_PROBE_TIMEOUT) as r:
-            ci = json.loads(r.read().decode("utf-8", "replace")).get("client_info", "")
-    except Exception:
-        return None
-    if "<Mac OS X;" in ci:
-        return True
-    if "<macOS;" in ci:
-        return False
-    return None
-
-
-def _effective_source(W):
-    """这个数据目录当前用的 anisette 源（anisette-v3-url 覆盖默认），与 omnisette effective_anisette_url_v3 同口径。"""
-    try:
-        s = (_anisette_dir(W) / V3_URL_FILE).read_text(encoding="utf-8").strip()
-        if s:
-            return s
-    except OSError:
-        pass
-    return V3_DEFAULT
-
-
-def _avoid_poisoned_source(W, after_503=False):
-    """生效源报 macOS;（会被苹果 503）就按 V3_CANDIDATES 逐个探测、换到第一个报 Mac OS X; 的源，写进 anisette-v3-url。
-    返回 (新源 url, host.log 可见行) 或 None（没换）。登录前（after_503=False）探不到源就不猜、照常登录；核账号前 GSA 503 后
-    （after_503=True）源确认干净时不换（503 另有原因，换也没用）。只去系统名，不碰机型 / 版本。"""
-    cur = _effective_source(W).rstrip("/")
-    ok = _source_clean(cur)
-    if ok is True:
-        return None                       # 源干净，不动（不给已登录账号添乱）
-    if ok is None and not after_503:
-        return None                       # 登录前探不到：不猜，照常登录（失败如实报）
-    why = "核账号前 GSA 503" if after_503 else f"默认源 {cur} 报 macOS;（会被苹果 503）"   # 非玩家句（只进 host.log 诊断）
-    for cand in V3_CANDIDATES:            # 逐个探测，选第一个报 Mac OS X; 的
-        if cand.rstrip("/") == cur:
-            continue
-        if _source_clean(cand) is True:
-            d = _anisette_dir(W)
-            make_dirs(d, mode=0o700)
-            (d / V3_URL_FILE).write_text(cand, encoding="utf-8")   # omnisette 下次登录改用这个源
-            return cand, f"{SRC_MARK} anisette 源：{cand}（原因：{why}）"   # 非玩家句（只进 host.log 诊断）
-    return None                           # 当前源有问题但没有更干净的候选：照常登录、如实失败
-
-
 def _run_login(c, exe, account, password, W):
     """起一次 plumesign account login，驱动验证码交互。返回 (returncode, 已抹密码的输出, repeat, sms_sent, 最近一次验证码提示原文)。"""
     c.begin(SAY_SIGN_IN, 1, 1, key="appleLogin")
@@ -261,26 +196,13 @@ def login(c):
         raise Failure("这个 S2Arm 安装包里缺登录要用的组件，请重新下载安装 S2Arm。", code="job_failed", internal="plumesign 不在随包目录 / S2A_PLUMESIGN / PATH")  # 非玩家句（internal 只进诊断）
     _cool_wait(c)
     c.check()   # 等冷却时取消了：照作业取消收尾，不连苹果
-    marks = []   # host.log 可见的换源行（#3374：换了哪个源、为什么）
-    sw = _avoid_poisoned_source(W)   # 登录前：生效源报 macOS; 就先换到干净源（#3374）
-    if sw:
-        marks.append(sw[1])
     try:
         rc, text, repeat, sms_sent, prompt = _run_login(c, exe, account, password, W)
         c.check()   # 取消（再发一次 / 关掉登录框）：照作业取消收尾
-        done = rc == 0 and LOGIN_OK in text
-        twofa = repeat or REPEAT in text
-        # 核账号前 GSA 503（apple_login_refused）且不是验证码环节：换到干净源再试一次（plumesign 的 -23782 换源在 503 之后，够不着）
-        if not done and not twofa and _classify(text) == "apple_login_refused":
-            sw = _avoid_poisoned_source(W, after_503=True)
-            if sw:
-                marks.append(sw[1])
-                rc, text, repeat, sms_sent, prompt = _run_login(c, exe, account, password, W)
-                c.check()
     finally:
         password = None
     log = c.logs / (c.task + "-login.log")
-    log.write_text("".join(m + "\n" for m in marks) + text, encoding="utf-8")   # 换源可见行在前；plumesign 不回显密码，正文只有它的提示与报错
+    log.write_text(text, encoding="utf-8")   # plumesign 不回显密码，正文只有它的提示与报错
     if rc == 0 and LOGIN_OK in text:
         _cool_after(c, None)
         return _account_result(c, W)
