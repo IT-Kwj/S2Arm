@@ -10,6 +10,9 @@
 #   ⑨ 8 核、另 1 道在跑 → 核数 ÷ 道数 4
 # 门禁输入：tools/cores.sh tests/cores_lanes_test.sh pack/refresh.sh
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); D=$(mktemp -d "${TMPDIR:-/tmp}/s2a-lanes-XXXXXX"); trap 'kill $P1 $P2 2> /dev/null; rm -rf "$D"' EXIT
+# 期望按 getconf 核数算，被测 cores.sh 却先读 S2A_NCPU：调用方导出的（重活锁按申报核数导出 S2A_NCPU，12-20）一律清掉；要钉核数的用例自己显式给
+#   （12-23 在维护者 Mac 实机的重活锁里跑 ①②③⑩ 误红：期望 12 核、读到锁给的 4）
+unset S2A_NCPU
 nc=$(getconf _NPROCESSORS_ONLN); bad=0
 ck() { if [ "$1" = "$2" ]; then echo "通 $3：期望 $2 → 真结果 $1"; else echo "不通 $3：期望 $2 → 真结果 $1"; bad=$((bad + 1)); fi; }
 run() { env -u S2A_JOBS -u S2A_CPU_BAKE -u S2A_LANES S2A_LANE_DIR="$D" S2A_MEM_TOTAL_GB=1024 S2A_CORES_QUIET=1 "$@" bash -c "source '$H/tools/cores.sh'; s2a_cores; echo \$S2A_JOBS"; }

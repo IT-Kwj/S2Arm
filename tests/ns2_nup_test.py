@@ -153,8 +153,8 @@ def build(path, pkgs, corrupt=False):
         f.write(body)
 
 
-def run(*a):
-    return subprocess.run([PY, *a], capture_output=True, text=True)
+def run(*a):   # ①–⑩ 按目录形态写期望：S2A_ROMFS_IMAGE=0 在这里钉死，不靠调用方给（12-23 直接 python3 跑本文件时继承缺省镜像形态，①② 误红）
+    return subprocess.run([PY, *a], capture_output=True, text=True, env=dict(os.environ, S2A_ROMFS_IMAGE='0'))
 
 
 ok = bad = 0
