@@ -24037,7 +24037,7 @@ static int dispatch_own(void) {
     return v;
 }
 // 派发的读写范围（按绑定算得出时）：存储缓冲槽读 + 写，统一缓冲槽只读。只有程序的每个绑定都属于「范围就是绑定本身」的种类才算得出：
-//   碰到图像、全局内存、追不到槽的句柄、贴图缓冲等任何一种就算不出（返回 0），照旧当成「全部写过」。间接派发也不算（它在同一编码器里另有一次拷贝）。
+//   只读的全局内存（原始内存池表）按读全部内存记。碰到图像、能写的全局内存、追不到槽的句柄、贴图缓冲等任何一种就算不出（返回 0），照旧当成「全部写过」。间接派发也不算（它在同一编码器里另有一次拷贝）。
 //   算得出的派发与拷贝同一条规则（blit_buf）：读范围碰到此前的写、写范围碰到此前的写或读才放屏障，否则与前面的派发之间没有先后依赖，不需要屏障。
 //   原先每次派发前都放屏障：按帧推进特效的游戏一帧有上百次互不相干的小派发（每个发射器一次），屏障的固定开销占了计算段的大头。
 //   DM_NVN_DISPATCH_RANGE=0 关（回到每次都放）；alt:<N> = 每 N 次出图在关 / 开之间换一次（偶数段关、奇数段开），同局成对比较用
@@ -24071,6 +24071,9 @@ static int disp_ranges(NvShader *cs, int indirect, disp_rng *o) {
                 o->rlo[o->nr] = u->addr; o->rhi[o->nr++] = u->addr + u->size;
                 if (b->kind == NVN_RB_SBUFP) { if (o->nw == DR_MAX) return 0; o->wlo[o->nw] = u->addr; o->whi[o->nw++] = u->addr + u->size; }
                 break; }
+            case NVN_RB_GMEM:                              // 原始内存池表：只读的当成读全部内存（写范围是别的绑定的，照算）；能写的算不出
+                if (b->rw || o->nr == DR_MAX) return 0;
+                o->rlo[o->nr] = 0; o->rhi[o->nr++] = ~0ull; break;
             default: return 0;
         } }
     return 1;

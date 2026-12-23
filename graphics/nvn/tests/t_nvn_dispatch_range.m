@@ -34,6 +34,18 @@ static int game_mode(void) {   // 缺省：按游戏屏障
     S.ssbo[5][0] = (p_bind_buf){5, 0, 0x1000, 0x100}; S.ubo[5][1] = (p_bind_buf){5, 1, 0x9000, 0x40};
     disp_ranges(A, 0, &r); disp_note(&r); expect("己同一段再记：派发写表仍 1 条", 1, g_dw_n); expect("派发读表仍 2 条", 2, g_dr_n);
     g_dw_n = DW_MAX; expect("庚派发写表已满：要屏障", 1, disp_hits(&r));
+    // 只读全局内存：读全部内存，写只有存储槽那一段
+    nvn_rbind bgr[2] = {{.kind = NVN_RB_SBUFP, .reg = 0}, {.kind = NVN_RB_GMEM}}, bgw[2] = {{.kind = NVN_RB_SBUFP, .reg = 0}, {.kind = NVN_RB_GMEM, .rw = 1}};
+    NvShader *G = prog(2, bgr);
+    reset(); S.ssbo[5][0] = (p_bind_buf){5, 0, 0x1000, 0x100};
+    expect("辛只读全局内存：算得出", 1, disp_ranges(G, 0, &r)); expect("写范围只有存储槽", 1, r.nw); expect("读范围：存储槽 + 全部内存", 2, r.nr);
+    disp_note(&r); disp_ranges(G, 0, &r); expect("只读全局内存的派发之间、游戏没发屏障：不要屏障", 0, disp_hits(&r));
+    g_dsp_game_bar = 1; expect("游戏发过屏障：要屏障", 1, disp_hits(&r)); g_dsp_game_bar = 0;
+    expect("之后的拷贝写任意一段（可能是它读的）：要屏障", 1, blit_conflict(0x700000, 0x700010, 0x800000, 0x800010));
+    reset(); S.ssbo[5][0] = (p_bind_buf){5, 0, 0x1000, 0x100}; g_bw_lo[0] = 0x700000; g_bw_hi[0] = 0x700010; g_bw_n = 1; g_blit_ops = 1;
+    disp_ranges(G, 0, &r); expect("之前的拷贝写过任意一段：要屏障", 1, disp_hits(&r));
+    g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; expect("之前有写范围算不出的派发（记成全部写过）：要屏障", 1, disp_hits(&r));
+    expect("能写的全局内存：算不出", 0, disp_ranges(prog(2, bgw), 0, &r));
     if (fails) printf("✗ t_nvn_dispatch_range（按游戏屏障）：%d 项不符\n", fails); else printf("✓ t_nvn_dispatch_range（按游戏屏障）：派发之间看游戏屏障、与拷贝之间看范围、去重、表满\n");
     return fails != 0;
 }
@@ -70,8 +82,11 @@ int main(void) { @autoreleasepool {
     expect("存储槽没绑：算得出、没有写范围", 1, disp_ranges(A, 0, &r) && r.nw == 0);
     nvn_rbind bi[2] = {{.kind = NVN_RB_SBUFP, .reg = 0}, {.kind = NVN_RB_IMG, .reg = 0}};
     expect("带图像绑定：算不出", 0, disp_ranges(prog(2, bi), 0, &r));
-    nvn_rbind bg[1] = {{.kind = NVN_RB_GMEM}};
-    expect("带全局内存绑定：算不出", 0, disp_ranges(prog(1, bg), 0, &r));
+    nvn_rbind bg[1] = {{.kind = NVN_RB_GMEM, .rw = 1}};
+    expect("带能写的全局内存绑定：算不出", 0, disp_ranges(prog(1, bg), 0, &r));
+    nvn_rbind bgr[1] = {{.kind = NVN_RB_GMEM}};
+    reset(); g_bw_lo[0] = 0x700000; g_bw_hi[0] = 0x700010; g_bw_n = 1;
+    expect("只读全局内存：算得出", 1, disp_ranges(prog(1, bgr), 0, &r)); expect("碰到此前任意一段写：要屏障", 1, disp_hits(&r)); reset();
     nvn_rbind bu[1] = {{.kind = NVN_RB_SBUFU}};
     expect("带追不到槽的存储缓冲：算不出", 0, disp_ranges(prog(1, bu), 0, &r));
     nvn_rbind bt[1] = {{.kind = NVN_RB_TBUF}};
