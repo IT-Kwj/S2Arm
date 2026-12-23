@@ -10,14 +10,16 @@
 清单一行一条、按时间顺序（# 开头是注释）：
   release <发版号> <翻译器指纹>     这一版启动器出包用的翻译器
   step    <改前指纹> <改后指纹> <扫了几款> <说明>   一次翻译器改动
-  key     <改后指纹> <着色器键> [apple|android]   这一步改动让产物变了的键（16 位十六进制）。第四列 = 只有这个平台的产物变了，别的平台不算受影响
-                                     （一端扫出来的键不能拿去叫另一端的玩家重编：大款重编一次要一小时）；不写 = 两端都变。
+  key     <改后指纹> <着色器键> [平台,…]   这一步改动让产物变了的键（16 位十六进制）。第四列 = 只有这几端的产物变了（mac / ios / android，逗号分隔），
+                                     别的端不算受影响（一端扫出来的键不能拿去叫另一端的玩家重编：大款重编一次要一小时；产物变了但行为不变、没有收益的那端也不写，
+                                     例 #2436：iOS 仍走 CAS 只是写法变了，只标 mac）；不写 = 各端都变。
                                      键写 写 * = 这一步改了每个库里几乎所有片元（例：#1369 混合状态改函数常量，
                                      两款实测 98% 的片元产物都变），在它之前出的直连库一律算受影响，不再逐键列（手上没有客体输入的款也能提示更新）
-  title   <发版号> <程序号> [apple|android]   这一版启动器和更早的出的包，这一款要重编（出库工具改了、翻译器指纹没变，产物差别不在翻译键上的修复，
+  title   <发版号> <程序号> [平台,…]   这一版启动器和更早的出的包，这一款要重编（出库工具改了、翻译器指纹没变，产物差别不在翻译键上的修复，
                                      例：粗线多一个顶点入口，只有真用到粗线的款才值得叫玩家更新）。不看键，按款号对；别的款不提示，重出包时自然带上
-包的位置：兼容记录里出库时的翻译器指纹（ios.xlateFp，本模块之后出的包才有）出现在哪一行，就在哪一行之后；
-没有指纹的旧包按出它的启动器发版号（ios.builtBy.version）对 release 行。认不出（清单开始之前的发版 0.6.7 及更早、开发版、两样都没记）→ 标：
+各端读自己那一档：iPhone 包 ios（host_update.ios_lib_reasons），Mac 运行版本 mac（sgrade_bf.mac_due / host_update.game_reasons），安卓 android。
+包的位置：兼容记录里出库时的翻译器指纹（iPhone 包 ios.xlateFp、Mac 运行版本 manifest.json xlateFp；本模块之后出的库才有）出现在哪一行，就在哪一行之后；
+没有指纹的旧包按出它的启动器发版号（兼容记录的 builtBy.version）对 release 行。认不出（清单开始之前的发版 0.6.7 及更早、开发版、两样都没记）→ 标：
 只是提示、不强制（玩家想要才点「更新这款」）；原先「宁可漏标」让 0.6.7 及更早出的包永远收不到任何翻译器修复（#2513：0.6.10 / 0.6.11 的计算核线程数声明）
 包在某一步之前，就把这一步和之后每一步的受影响键算到它头上（修的缺陷在更早的翻译器里同样有）。
 """
@@ -28,12 +30,18 @@ LIST = "translator/xlate_affected.tsv"
 ALL = "*"   # key 行写 *：这一步之前出的库全算受影响
 
 
-PLATFORMS = ("apple", "android")
+PLATFORMS = ("mac", "ios", "android")
+
+
+def _plats(col):
+    """第四列（逗号分隔的平台）→ 集合；有认不出的平台名 / 空 → None"""
+    got = {p.strip() for p in col.split(",")}
+    return got if got and got <= set(PLATFORMS) else None
 
 
 def parse(text, platform=None):
     """清单文本 → (rows, keys)：rows = 按序的 (种类, a, b)（release：发版号、指纹；step：改前、改后），keys = 改后指纹 → 键集合。
-    platform 给了就只留这个平台受影响的键（没标平台的两端都算）；不给 = 全部"""
+    platform 给了就只留这一端受影响的键（没标平台的各端都算）；不给 = 全部"""
     rows, keys = [], {}
     for line in text.splitlines():
         if not line.strip() or line.startswith("#"):
@@ -43,8 +51,8 @@ def parse(text, platform=None):
             rows.append(("release", f[1], f[2]))
         elif f[0] == "step" and len(f) >= 3:
             rows.append(("step", f[1], f[2]))
-        elif f[0] == "key" and len(f) >= 3 and (len(f) == 3 or f[3].strip() in PLATFORMS):
-            if platform and len(f) > 3 and f[3].strip() != platform:
+        elif f[0] == "key" and len(f) in (3, 4) and (len(f) == 3 or _plats(f[3])):
+            if platform and len(f) > 3 and platform not in _plats(f[3]):
                 continue
             keys.setdefault(f[1], set()).add(f[2].strip().lower())
         elif f[0] == "title" and _title(f):
@@ -62,18 +70,18 @@ def _version(v):
 
 
 def _title(f):
-    """title 行拆好的各列 → (发版号, 程序号小写, 平台或 None)；写错 → None"""
-    if len(f) not in (3, 4) or not _version(f[1]) or not re.fullmatch(r"[0-9a-fA-F]{16}", f[2].strip()) or (len(f) == 4 and f[3].strip() not in PLATFORMS):
+    """title 行拆好的各列 → (发版号, 程序号小写, 平台集合或 None = 各端)；写错 → None"""
+    if len(f) not in (3, 4) or not _version(f[1]) or not re.fullmatch(r"[0-9a-fA-F]{16}", f[2].strip()) or (len(f) == 4 and not _plats(f[3])):
         return None
-    return _version(f[1]), f[2].strip().lower(), f[3].strip() if len(f) == 4 else None
+    return _version(f[1]), f[2].strip().lower(), _plats(f[3]) if len(f) == 4 else None
 
 
-def title_affected(text, gid, version, platform="apple"):
+def title_affected(text, gid, version, platform):
     """这款、这一版出的包是不是被 title 行点名。出包版本认不出（没记 / 开发版）→ 点了名就算，同 affected 的口径"""
     got = _version(version) if version else None
     for line in text.splitlines():
         t = _title(line.split("\t")) if line.startswith("title\t") else None
-        if t and t[1] == str(gid).lower() and t[2] in (None, platform) and (got is None or got <= t[0]):
+        if t and t[1] == str(gid).lower() and (t[2] is None or platform in t[2]) and (got is None or got <= t[0]):
             return True
     return False
 
@@ -127,17 +135,18 @@ def lib_xfp(direct):
     return None
 
 
-def affected(engine, ios, direct, platform="apple", gid=None):
-    """这款 iPhone 包里被翻译器修复影响的键数（0 = 不受影响 / 判不了；有「全受影响」步时只回 0 / 1，不读包里的键）。
+def affected(engine, rec, direct, platform, gid=None):
+    """这款这一端的库（rec = 兼容记录：iPhone 包 game.json ios / Mac 运行版本 manifest.json；direct = 它的 shaders/direct）里
+    被翻译器修复影响的键数（0 = 不受影响 / 判不了；有「全受影响」步时只回 0 / 1，不读包里的键）。
     先只看兼容记录（几 KB）定位置：位置认不出、或之后没有带键的修复步 → 0，不打开资源包；有才读这款的 keys.tsv（一行一个键的文本）"""
     rows, keys = load(engine, platform)
     if not rows:
         return 0
-    built = (ios or {}).get("builtBy") or {}
+    built = (rec or {}).get("builtBy") or {}
     version = built.get("version") if isinstance(built, dict) else None
     if gid and title_affected((Path(engine) / LIST).read_text(encoding="utf-8"), gid, version, platform):
         return 1
-    after = keys_after(rows, keys, xfp=(ios or {}).get("xlateFp"))
+    after = keys_after(rows, keys, xfp=(rec or {}).get("xlateFp"))
     if after is None:   # 没记指纹（之前出的包），或指纹清单里没有（开发版出的）：按出包的启动器发版号
         after = keys_after(rows, keys, version=version)
     if after is None:   # 位置还是认不出（清单开始之前的发版、开发版、两样都没记）：按受影响标（12-04 #2513，见文件头）

@@ -3810,7 +3810,7 @@ def update_mac_lib(c, gid):
         return False
     runtime = layout.image_mac(c, gid, create=False)
     import sgrade, sgrade_bf
-    if not (runtime / "manifest.json").is_file() or not sgrade_bf.mac_due(c, gid, read(runtime / "manifest.json", {})):
+    if not (runtime / "manifest.json").is_file() or not sgrade_bf.mac_due(c, gid, read(runtime / "manifest.json", {}), runtime):
         return False
     with c.idle(sgrade.game_lock(gid)) as free:
         if not free:

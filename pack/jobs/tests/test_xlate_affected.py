@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
-"""翻译器修复的受影响键清单（pack/jobs/xlate_affected.py）与「建议更新」原因 xlateFix（host_update.ios_lib_reasons）。
+"""翻译器修复的受影响键清单（pack/jobs/xlate_affected.py）与「建议更新」原因 xlateFix（iPhone 包 host_update.ios_lib_reasons 读 ios 档、Mac 运行版本 game_reasons 读 mac 档）。
 期望按清单规则手写，不跑被测实现推：清单 = release 0.6.10 X0 → step X1→X2（键 k1）→ step X2→X3（键 k2）。
   · 包在某一步之前：这一步和之后各步的键都算；包已是某步改后的翻译器出的：这一步和之前的不算；位置认不出：keys_after 回 None，affected 按受影响标（包里的键全算）
   · 反证：清单里放一个包里没有的键 → 不标；放一个包里有的键 → 必须标
   · 接进「建议更新」：只有包里有清单键的那款带 xlateFix，链号 / 代数都对的别的款不受影响"""
+import json
 import sys
 import tempfile
 import unittest
@@ -74,7 +75,7 @@ class Affected(unittest.TestCase):
 
     def count(self, keys, ios):
         (self.direct / "keys.tsv").write_text("".join(k + "\n" for k in keys), encoding="utf-8")
-        return xa.affected(self.root / "engine", ios, self.direct)
+        return xa.affected(self.root / "engine", ios, self.direct, "ios")
 
     def test_negative_and_positive(self):
         old = dict(builtBy=dict(version="0.6.10"))
@@ -108,33 +109,35 @@ class Affected(unittest.TestCase):
         self.assertEqual(self.count([K3], dict(old, xlateFp="X2")), 0, "反证：没有 * 步时照旧取交集")
 
     def test_platform_column(self):
-        """第四列标平台：期望手写——只安卓的键苹果不算、安卓算；只苹果的反过来；没标的两端都算；认不出的平台名报错。
-        反证：去掉 parse 里的平台过滤，前两条红"""
-        (self.root / "engine" / xa.LIST).write_text(f"release\t0.6.10\tX0\nstep\tX0\tX1\t3\t分平台\nkey\tX1\t{K1}\tandroid\nkey\tX1\t{K2}\tapple\nkey\tX1\t{K3}\n", encoding="utf-8")
+        """第四列标平台（mac / ios / android，逗号分隔）：期望手写——键只在标了的那几端算，没标的各端都算；认不出的平台名（含旧写法 apple）、
+        空项、多一列报错。反证：去掉 parse 里的平台过滤，「只标 mac 的 iPhone 不提示」等三条红"""
+        K4 = "00000000000000d4"
+        (self.root / "engine" / xa.LIST).write_text(f"release\t0.6.10\tX0\nstep\tX0\tX1\t3\t分平台\nkey\tX1\t{K1}\tandroid\nkey\tX1\t{K2}\tmac\n"
+                                                    f"key\tX1\t{K3}\nkey\tX1\t{K4}\tmac,ios\n", encoding="utf-8")
         old = dict(builtBy=dict(version="0.6.10")); eng = self.root / "engine"
-        self.assertEqual(self.count([K1], old), 0, "只安卓变了的键：iPhone 不提示")
-        self.assertEqual(xa.affected(eng, old, self.direct, "android"), 1, "同一个包按安卓判：提示")
-        self.assertEqual(self.count([K2], old), 1, "只苹果变了的键：iPhone 提示")
-        self.assertEqual(xa.affected(eng, old, self.direct, "android"), 0, "按安卓判：不提示")
-        self.assertEqual(self.count([K3], old), 1, "没标平台：iPhone 提示")
-        self.assertEqual(xa.affected(eng, old, self.direct, "android"), 1, "没标平台：安卓也提示")
-        with self.assertRaises(ValueError):
-            xa.parse(f"key\tX1\t{K1}\tiphone\n")
+        want = {K1: {"android"}, K2: {"mac"}, K3: {"mac", "ios", "android"}, K4: {"mac", "ios"}}
+        for k, ends in want.items():
+            (self.direct / "keys.tsv").write_text(k + "\n", encoding="utf-8")
+            got = {p for p in xa.PLATFORMS if xa.affected(eng, old, self.direct, p) == 1}
+            self.assertEqual(got, ends, f"{k} 只在 {sorted(ends)} 提示")
+        for bad in ("apple", "iphone", "mac,", "mac,ios\textra"):
+            with self.assertRaises(ValueError, msg=bad):
+                xa.parse(f"key\tX1\t{K1}\t{bad}\n")
 
     def test_title_row(self):
         """title 行按款点名：期望手写——点名的款、这一版及更早（或版本认不出）的包提示；更新的包、别的款、别的平台不提示；不影响指纹链的最后一行；写错报错。
         反证：title_affected 去掉款号比较，「别的款」红；去掉版本比较，「新一版」红"""
         g, other = "01000000000000a0", "01000000000000B0"
-        text = LIST + f"title\t0.6.11\t{g}\tapple\n"; eng = self.root / "engine"
+        text = LIST + f"title\t0.6.11\t{g}\tmac,ios\n"; eng = self.root / "engine"
         (eng / xa.LIST).write_text(text, encoding="utf-8"); (self.direct / "keys.tsv").write_text(K3 + "\n", encoding="utf-8")
-        hit = lambda ver, gid=g.upper(), plat="apple": xa.affected(eng, dict(builtBy=dict(version=ver), xlateFp="X3"), self.direct, plat, gid)
+        hit = lambda ver, gid=g.upper(), plat="ios": xa.affected(eng, dict(builtBy=dict(version=ver), xlateFp="X3"), self.direct, plat, gid)
         self.assertEqual([hit("0.6.10"), hit("0.6.11")], [1, 1], "点名的款，0.6.11 和更早出的 → 提示（款号大小写不分）")
         self.assertEqual(hit("0.6.12"), 0, "新一版出的 → 不提示")
         self.assertEqual(hit("0.6.10", other), 0, "别的款 → 不提示")
-        self.assertEqual(hit("0.6.10", plat="android"), 0, "只标了苹果：按安卓判不提示")
-        self.assertEqual(xa.affected(eng, dict(xlateFp="X3"), self.direct, gid=g), 1, "出包版本没记 → 按点名算")
+        self.assertEqual([hit("0.6.10", plat="mac"), hit("0.6.10", plat="android")], [1, 0], "标了 mac,ios：Mac 提示、安卓不提示")
+        self.assertEqual(xa.affected(eng, dict(xlateFp="X3"), self.direct, "ios", gid=g), 1, "出包版本没记 → 按点名算")
         self.assertEqual(xa.parse(text), xa.parse(LIST), "title 行不进指纹链，也不进键表")
-        for bad in (f"title\tmain\t{g}", "title\t0.6.11\t0100", f"title\t0.6.11\t{g}\tiphone"):
+        for bad in (f"title\tmain\t{g}", "title\t0.6.11\t0100", f"title\t0.6.11\t{g}\tiphone", f"title\t0.6.11\t{g}\tapple"):
             with self.assertRaises(ValueError):
                 xa.parse(bad + "\n")
 
@@ -167,6 +170,29 @@ class UpdateHintReason(unittest.TestCase):
                 patch.object(host_update, "built_older", lambda c, b: False), patch.object(xa, "load", lambda engine, platform=None: rows):
             got = host_update.update_hints(self.c)
         self.assertEqual(got, dict(games=[dict(gameId=self.A, reasons=["xlateFix"])]), "A 包里有 k1 → 标；B 只有清单外的键 → 不标")
+
+    def test_mac_only_key_does_not_flag_the_iphone_pack(self):
+        """#2436：键只标 mac（iOS 产物变了但没有收益）→ iPhone 包不标；同一款的 Mac 运行版本库里有这个键 → 标 xlateFix（Mac 那份）。期望手写。
+        反证：ios_lib_reasons 按 mac 档读（或不分档），第一条红；game_reasons 去掉 Mac 那份的 xlateFix，第二条红"""
+        ok = dict(rewriterId="RIDNOW", hostAbi=2, dmshChain="chainNOW", libGen=host_update.LIB_GEN, builtBy=dict(version="0.6.10"))
+        ios_fixture(self.c, self.A, compat=ok)
+        direct = layout.image_ios(self.c, self.A) / ".pack/shaders/direct"
+        (direct / "b-chain").mkdir(parents=True, exist_ok=True); (direct / "b-chain/lib.idx").write_bytes(b"")
+        (direct / "keys.tsv").write_text(K1 + "\n")
+        self.c.catalog = lambda: {"games": [{"id": self.A, "name": self.A}]}
+        text = f"release\t0.6.10\tX0\nstep\tX0\tX1\t1\t只 Mac\nkey\tX1\t{K1}\tmac\n"
+        patches = lambda: (patch.object(rewrite_refresh, "rewriter_id", lambda c: "RIDNOW"), patch.object(host_update, "engine_compat", lambda c: self.NOW),
+                           patch.object(host_update, "built_older", lambda c, b: False),
+                           patch.object(xa, "load", lambda engine, platform=None: xa.parse(text, platform)))
+        p1, p2, p3, p4 = patches()
+        with p1, p2, p3, p4:
+            self.assertEqual(host_update.update_hints(self.c), dict(games=[]), "只有 iPhone 包：只标 mac 的键不提示")
+        mac = layout.image_mac(self.c, self.A); (mac / "shaders/direct").mkdir(parents=True, exist_ok=True)
+        (mac / "shaders/direct/keys.tsv").write_text(K1 + "\n")
+        (mac / "manifest.json").write_text(json.dumps(dict(libGen=host_update.LIB_GEN, builtBy=dict(version="0.6.10"))))
+        p1, p2, p3, p4 = patches()
+        with p1, p2, p3, p4:
+            self.assertEqual(host_update.update_hints(self.c), dict(games=[dict(gameId=self.A, reasons=["xlateFix"])]), "Mac 运行版本库里有这个键：标")
 
 
 if __name__ == "__main__":

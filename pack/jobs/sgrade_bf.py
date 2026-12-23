@@ -251,12 +251,14 @@ def _rebuild_win(c, gid, src_root, work):
 
 # ---- Mac ----
 
-def mac_due(c, gid, manifest):
-    """Mac 运行版本的直连库要不要重出（「建议更新」里 Mac 那份的原因都要能被它消掉，同 rechain_ios 对 iPhone 那份）：
-    _bf 代数旧 / 库内容代数（host_update.LIB_GEN）旧 / 现场翻译过库里没有的着色器且库是旧版启动器出的（shaderMiss）"""
+def mac_due(c, gid, manifest, runtime):
+    """Mac 运行版本（runtime 目录、清单 manifest）的直连库要不要重出（「建议更新」里 Mac 那份的原因都要能被它消掉，同 rechain_ios 对 iPhone 那份）：
+    _bf 代数旧 / 库内容代数（host_update.LIB_GEN）旧 / 现场翻译过库里没有的着色器且库是旧版启动器出的（shaderMiss）/
+    有之后的翻译器修复要补（xlateFix，清单 mac 那一档）"""
     import host_update
     return stale(manifest.get("bfGen")) or host_update.lib_stale(manifest.get("libGen")) \
-        or (host_update.built_older(c, manifest.get("builtBy")) and host_update.shader_misses(c, gid)["mac"] > 0)
+        or (host_update.built_older(c, manifest.get("builtBy")) and host_update.shader_misses(c, gid)["mac"] > 0) \
+        or host_update.mac_xlate_fix(c, gid, manifest, runtime)
 
 
 def gfx_api(c, root):
@@ -279,7 +281,7 @@ def upgrade_mac(c, gid, runtime, hold=None):
     from core import read
     runtime = Path(runtime)
     manifest = read(runtime / "manifest.json", {})
-    if not isinstance(manifest.get("files"), dict) or not mac_due(c, gid, manifest):
+    if not isinstance(manifest.get("files"), dict) or not mac_due(c, gid, manifest, runtime):
         return False
     if not (runtime / "shaders/direct/keys.tsv").is_file() or not _has_romfs(runtime):
         return False   # 不是直连包 / 没有 RomFS：没有可补的
@@ -332,7 +334,9 @@ def _upgrade_mac(c, gid, runtime, hold, tmp):
         for rel, size in _lib_files(runtime):
             files[rel] = [size, ""]   # 同 build.snapshot：只记大小
         import host_update
-        atomic(runtime / "manifest.json", dict(manifest, files=files, bfGen=BF_GEN, libGen=host_update.LIB_GEN, builtBy=host_update.built_by(c)))
+        manifest = {k: v for k, v in manifest.items() if k != "xlateFp"}   # 出这份新库的翻译器指纹：读得到才记，旧值不留（同 iPhone 那份）
+        atomic(runtime / "manifest.json", dict(manifest, files=files, bfGen=BF_GEN, libGen=host_update.LIB_GEN, builtBy=host_update.built_by(c),
+                                               **host_update.xfp_mark(runtime / "shaders/direct")))
     shutil.rmtree(old, ignore_errors=True)
     return True
 
@@ -687,9 +691,7 @@ def _install_lib(c, gid, side, want, new):
     pid = add_to_pack(pack, "shaders/direct/", rels)
     rec = {**side, "dmshChain": want["dmshChain"], "bfGen": BF_GEN, "libGen": host_update.LIB_GEN, "pack": pid, "builtBy": host_update.built_by(c)}
     rec.pop("xlateFp", None)   # 出这份新库的翻译器指纹（翻译器修复清单按它定位置）：读得到才记，旧值不留
-    fp = __import__("xlate_affected").lib_xfp(direct)
-    if fp:
-        rec["xlateFp"] = fp
+    rec.update(host_update.xfp_mark(direct))
     layout.update_info(c, gid, ios=rec)
 
 
