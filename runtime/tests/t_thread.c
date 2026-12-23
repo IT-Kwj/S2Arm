@@ -249,6 +249,7 @@ static void kw_waiter(uint64_t arg) { (void)arg;
     atomic_store(&g_kw_done, 1); uint64_t e[31] = {0}; svc_thread(0x0A, e); }
 // ㉜ 夹具（定义在文件末尾：离开上面 module_of 替身按函数 ±0x400 认作「游戏代码」的范围，否则宿主函数会被当成游戏帧）
 #include <pthread.h>
+#include "../include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 static pthread_mutex_t g_hc_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_hc_cv = PTHREAD_COND_INITIALIZER; static _Atomic int g_hc_in, g_hc_go, g_hc_exit;
 static void hc_caller(uint64_t arg);
 static void sv_spinner(uint64_t arg) { (void)arg;   // ㉙：3 次 SignalToAddress 后在游戏代码里空转（不进系统调用 → 线程表里是「在跑」）
@@ -435,8 +436,8 @@ static void bk_waiter(uint64_t arg) { (void)arg;
     void s2a_core_block_begin(void), s2a_core_block_end(void);
     s2a_core_block_begin(); s2a_core_block_begin();   // 嵌套：只有最外层放 / 取
     pthread_mutex_lock(&g_bk_mu); atomic_store(&g_bk_in, 1);
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 3;
-    while (!atomic_load(&g_bk_go)) if (pthread_cond_timedwait(&g_bk_cv, &g_bk_mu, &dl)) break;
+    struct timespec dl = s2a_mono_after_ns(3000000000ull);
+    while (!atomic_load(&g_bk_go)) if (s2a_cond_wait_mono(&g_bk_cv, &g_bk_mu, &dl)) break;
     pthread_mutex_unlock(&g_bk_mu);
     s2a_core_block_end(); s2a_core_block_end();
     if (atomic_load(&g_bk_go)) atomic_store(&g_bk_done, 1);

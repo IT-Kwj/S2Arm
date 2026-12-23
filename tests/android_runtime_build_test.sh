@@ -15,7 +15,8 @@
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd -P); cd "$R"
 . android/tools/ndk_toolchain.sh
-t0=$(date +%s)
+mono() { local u; if read -r u _ < /proc/uptime 2> /dev/null; then echo "${u%%.*}"; else echo "$SECONDS"; fi; }   # 单调钟整秒（同 tools/gate.sh，12-22：WSL 墙钟约每 33 秒被校快 2 秒，date / SECONDS 量的时长凭空多出来）；没有 /proc/uptime（Mac）退回 SECONDS
+t0=$(mono)
 
 NDK=$(s2a_ndk_resolve) || {
   echo "android_runtime_build：没找到 Android NDK ${S2A_ANDROID_NDK}（ANDROID_NDK_HOME / ANDROID_NDK / ANDROID_NDK_ROOT 都没设，"
@@ -102,4 +103,4 @@ if bad:
 print(f'{len(srcs)} {len(cmds)} {len(game)}', file=open(os.path.join(objdir, 'count'), 'w'))
 PY
 read -r n all game < "$T/obj/count"
-echo "android_runtime_build 单测全过：${n} 个文件（CMake 全部 ${all} 条编译命令减链接探针，含 Runtime.cmake 游戏源 ${game} 个）用 NDK ${S2A_ANDROID_NDK} 编过，用时 $(( $(date +%s) - t0 )) 秒"
+echo "android_runtime_build 单测全过：${n} 个文件（CMake 全部 ${all} 条编译命令减链接探针，含 Runtime.cmake 游戏源 ${game} 个）用 NDK ${S2A_ANDROID_NDK} 编过，用时 $(( $(mono) - t0 )) 秒"

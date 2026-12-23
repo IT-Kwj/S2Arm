@@ -21,8 +21,8 @@ with tempfile.TemporaryDirectory() as t:
     mk = W + '/pkg.read'
     stop, th = direct_lib.pkg_dropper(mk, dirs, period=0.05)
     threading.Timer(0.3, lambda: open(mk, 'w').close()).start()
-    end = time.time() + 1.5
-    while time.time() < end and any(os.path.exists(d) for d in dirs): time.sleep(0.05)
+    end = time.monotonic() + 1.5
+    while time.monotonic() < end and any(os.path.exists(d) for d in dirs): time.sleep(0.05)
     stop.set(); th.join(2)
     check(not any(os.path.exists(d) for d in dirs), f'① marker 写了 → 5 处抽取输入全删（还在 {[d for d in dirs if os.path.exists(d)]}）')
     check(os.path.isfile(W + '/merged/shader_map.tsv'), '① 名单外的 merged/shader_map.tsv 留着')

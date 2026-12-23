@@ -13,8 +13,8 @@ class SyncpointCheck {
   var list=(IList)point.GetType().GetField("_waiters",BindingFlags.NonPublic|BindingFlags.Instance)!.GetValue(point)!;
   using var entered=new ManualResetEventSlim(); using var release=new ManualResetEventSlim();
   Task<bool> waiting=Task.Run(()=>manager.WaitOnSyncpoint(0,1,TimeSpan.FromSeconds(2)));
-  var limit=DateTime.UtcNow.AddSeconds(1); bool installed=false;
-  while(DateTime.UtcNow<limit && !installed) {
+  var limit=System.Diagnostics.Stopwatch.StartNew(); bool installed=false;   // 单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒校快 2 秒）
+  while(limit.Elapsed<TimeSpan.FromSeconds(1) && !installed) {
    lock(list) { if(list.Count>0) {
       var item=(SyncpointWaiterHandle)list[0]!;
       var f=typeof(SyncpointWaiterHandle).GetField("Callback",BindingFlags.NonPublic|BindingFlags.Instance)!;

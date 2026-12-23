@@ -27,8 +27,8 @@ def vgate():
     try: pid = open(os.path.join(R, 'app.pid')).read().strip(); clk = open(os.path.join(R, 'app.clk')).read().strip()
     except OSError: return
     if clk != CLK: return   # 当前 App 是上一局起的（别的时钟）：它的回执不在本局时钟名下，不等（alt 组第 2 局 T0 判红没结束 App，第 3 局开局探针因此干等 60 秒）
-    t0 = time.time()
-    while time.time() - t0 < 120:   # 上限只防异常；正确性靠锁步：App 活着就等它追上（全套 8 组并行时假 App 被饿住，原先 5 秒上限放行后执行器读到过时状态，pso / livef 红）
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 120:   # 上限只防异常；正确性靠锁步：App 活着就等它追上（全套 8 组并行时假 App 被饿住，原先 5 秒上限放行后执行器读到过时状态，pso / livef 红）
         try: a = float(open(f'{CLK}.ack.{pid}').read().strip())
         except (OSError, ValueError): a = None
         if a is not None and a > vnow(): return

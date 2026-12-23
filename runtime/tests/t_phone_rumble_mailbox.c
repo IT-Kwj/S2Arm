@@ -6,6 +6,7 @@
 //   「提交不等一帧」不量墙钟（12-17 墙钟上限普查：原判 < 2 ms）：提交时 apply 被挂住，提交里只要等 apply / 反馈线程就回不来（外层超时红）；返回了且 apply 0 次即证
 #include "phone_rumble_mailbox.h"
 #include <pthread.h>
+#include "../include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -37,15 +38,11 @@ static void hold(int on) { pthread_mutex_lock(&g_mu); g_hold = on; pthread_cond_
 static int calls(void) { pthread_mutex_lock(&g_mu); int c = g_calls; pthread_mutex_unlock(&g_mu); return c; }
 static int seen(int kind) { pthread_mutex_lock(&g_mu); int c = g_seen[kind]; pthread_mutex_unlock(&g_mu); return c; }
 
-static void ms_abs(struct timespec *ts, int ms) {
-    clock_gettime(CLOCK_REALTIME, ts);
-    ts->tv_sec += ms / 1000; ts->tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
-}
+static void ms_abs(struct timespec *ts, int ms) { *ts = s2a_mono_after_ns((uint64_t)ms * 1000000ull); }
 static int wait_last_low(float want, int ms) {   // 等到 apply 收到的左侧低频值等于 want（合并后「最后一帧」到达）
     struct timespec ts; ms_abs(&ts, ms);
     pthread_mutex_lock(&g_mu);
-    while (g_last[0].low_amp != want) if (pthread_cond_timedwait(&g_cv, &g_mu, &ts) != 0) break;
+    while (g_last[0].low_amp != want) if (s2a_cond_wait_mono(&g_cv, &g_mu, &ts) != 0) break;
     int ok = g_last[0].low_amp == want;
     pthread_mutex_unlock(&g_mu);
     return ok;
@@ -53,7 +50,7 @@ static int wait_last_low(float want, int ms) {   // 等到 apply 收到的左侧
 static int wait_seen(int kind, int want, int ms) {   // 等到某类 apply 出现够 want 次
     struct timespec ts; ms_abs(&ts, ms);
     pthread_mutex_lock(&g_mu);
-    while (g_seen[kind] < want) if (pthread_cond_timedwait(&g_cv, &g_mu, &ts) != 0) break;
+    while (g_seen[kind] < want) if (s2a_cond_wait_mono(&g_cv, &g_mu, &ts) != 0) break;
     int ok = g_seen[kind] >= want;
     pthread_mutex_unlock(&g_mu);
     return ok;

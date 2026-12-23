@@ -36,12 +36,12 @@ def main():
     env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1",
                DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1")
     def run(name, command):
-        start = time.time()
+        start = time.monotonic()
         result = subprocess.run(command, cwd=here, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         (output / (name + ".stdout.txt")).write_bytes(result.stdout)
         (output / (name + ".stderr.txt")).write_bytes(result.stderr)
         manifest["commands"].append({"name": name, "argv": command, "cwd": str(here),
-                                     "exit_code": result.returncode, "seconds": round(time.time() - start, 3)})
+                                     "exit_code": result.returncode, "seconds": round(time.monotonic() - start, 3)})
         print(name, "rc=", result.returncode, flush=True)
         print(result.stdout.decode("utf-8", errors="replace"), end="", flush=True)
         print(result.stderr.decode("utf-8", errors="replace"), end="", file=sys.stderr, flush=True)

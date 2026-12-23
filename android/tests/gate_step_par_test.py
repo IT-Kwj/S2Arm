@@ -40,7 +40,7 @@ def spans(d):
     return out
 
 
-SLEEPER = 'import sys, time; a = time.time(); time.sleep(float(sys.argv[2])); b = time.time(); open(sys.argv[1] + ".span", "w").write(f"{a} {b}")'
+SLEEPER = 'import sys, time; a = time.monotonic(); time.sleep(float(sys.argv[2])); b = time.monotonic(); open(sys.argv[1] + ".span", "w").write(f"{a} {b}")'
 # 到齐子步：写 <名>.up，等 D 下 <前缀>*.up 到齐 <数> 个（最多 120 秒，到齐即走），把看到的个数写进 <名>.saw
 BARRIER = ('import sys, time, glob, os; n, pre, k = sys.argv[1], sys.argv[2], int(sys.argv[3]); open(n + ".up", "w").close()\n'
            'end = time.monotonic() + 120\n'

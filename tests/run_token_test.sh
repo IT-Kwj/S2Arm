@@ -33,8 +33,8 @@ sleep 120 & hp=$!; PIDS="$PIDS $hp"; mkdir -p $T/steptok; python3 "$GATE_FLOCK_P
 for i in $(seq 1 150); do [ -n "$(ls $T/steptok/want.* 2> /dev/null)" ] && break; sleep 0.1; done; sleep 2
 np=$(tree $gp | wc -l | tr -d ' '); nw=$(ls $T/steptok/want.* 2> /dev/null | wc -l | tr -d ' ')
 ck "② 排队时门禁进程树 ${np} 个 ≤ 6、排队登记 ${nw} 条 = 1、没有步起来（g.out 无步结论）" '[ "$np" -le 6 ] && [ "$nw" = 1 ] && ! grep -q "单测 s" $T/g.out'
-TR=$(tree $gp | tr '\n' ' '); t0=$(python3 -c 'import time; print(time.time())'); kill -TERM $gp
-for i in $(seq 1 300); do kill -0 $gp 2> /dev/null || break; sleep 0.1; done; dt=$(python3 -c "import time; print(round(time.time() - $t0, 1))")
+TR=$(tree $gp | tr '\n' ' '); t0=$(python3 -c 'import time; print(time.monotonic())'); kill -TERM $gp
+for i in $(seq 1 300); do kill -0 $gp 2> /dev/null || break; sleep 0.1; done; dt=$(python3 -c "import time; print(round(time.monotonic() - $t0, 1))")
 gone=$(kill -0 $gp 2> /dev/null && echo 没停 || echo 停了)
 lefts() { left=0; for q in $TR; do kill -0 $q 2> /dev/null && left=$((left + 1)); done; live=0; for f in $T/steptok/want.*; do [ -e "$f" ] || continue; kill -0 "${f##*.}" 2> /dev/null && live=$((live + 1)); done; }
 for i in $(seq 1 300); do lefts; [ $left = 0 ] && [ $live = 0 ] && break; sleep 0.1; done   # 步都睡 60 秒、占令牌者睡 120 秒：收不掉就一直在

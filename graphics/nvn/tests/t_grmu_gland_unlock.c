@@ -15,6 +15,7 @@
 #undef nvn_plat_flag
 #include <errno.h>
 #include <pthread.h>
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <stdatomic.h>
 #include <time.h>
 
@@ -64,14 +65,10 @@ static void hook_arm(void) {
     pthread_mutex_unlock(&g_hook_mu);
 }
 static int hook_wait_paused_ms(int ms) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += ms / 1000;
-    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    struct timespec ts = s2a_mono_after_ns((uint64_t)ms * 1000000ull);
     pthread_mutex_lock(&g_hook_mu);
     while (!g_hook_paused) {
-        if (pthread_cond_timedwait(&g_hook_cv, &g_hook_mu, &ts) == ETIMEDOUT) break;
+        if (s2a_cond_wait_mono(&g_hook_cv, &g_hook_mu, &ts) == ETIMEDOUT) break;
     }
     int ok = g_hook_paused;
     pthread_mutex_unlock(&g_hook_mu);

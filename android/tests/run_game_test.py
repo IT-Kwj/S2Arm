@@ -1927,8 +1927,8 @@ class RunGameTest(unittest.TestCase):
              "--adb", f"{sys.executable} {fake} {state}",
              "--lock-root", str(self.lock_root), "--ready-timeout", "5"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        deadline = time.time() + 30
-        while time.time() < deadline and not (
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not (
                 (out / "run.log").exists() and "READY" in (out / "run.log").read_text()):
             time.sleep(0.2)
         self.assertTrue((out / "run.log").exists() and "READY" in (out / "run.log").read_text(),

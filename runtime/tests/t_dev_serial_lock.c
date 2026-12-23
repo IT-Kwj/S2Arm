@@ -18,6 +18,7 @@ static int t_exiting(pid_t pid) {
 #include "s2a_t_result.h"
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <poll.h>
@@ -32,7 +33,7 @@ static int t_probe_wait(int fd) {
 }
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("不通 "); printf(__VA_ARGS__); printf("\n"); } else { printf("通 "); printf(__VA_ARGS__); printf("\n"); } } while (0)
-static double now(void) { struct timeval t; gettimeofday(&t, NULL); return t.tv_sec + t.tv_usec / 1e6; }
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }   // 单调钟（12-22 去墙钟）
 int main(void) {
     char home[] = "/tmp/t_dsl_XXXXXX";
     if (!mkdtemp(home)) return 2;

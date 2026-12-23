@@ -18,6 +18,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <pthread.h>
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -168,14 +169,10 @@ static void on_done_log(void *user, const nvn_gpu_done *d) {
 }
 
 static int wait_done_count(struct done_log *l, uint32_t want, uint64_t timeout_ms) {
-    struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
-    dl.tv_sec += (time_t)(timeout_ms / 1000);
-    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+    struct timespec dl = s2a_mono_after_ns(timeout_ms * 1000000ull);
     pthread_mutex_lock(&l->mu);
     while (l->count < want) {
-        if (pthread_cond_timedwait(&l->cv, &l->mu, &dl) != 0) break;
+        if (s2a_cond_wait_mono(&l->cv, &l->mu, &dl) != 0) break;
     }
     uint32_t got = l->count;
     pthread_mutex_unlock(&l->mu);

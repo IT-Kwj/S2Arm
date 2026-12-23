@@ -20,6 +20,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <time.h>
 
 enum { PAGE = 4096, OUT = 256 };
@@ -87,11 +88,9 @@ static void *query_thread(void *unused) {
 
 // Called with race_mu held. Let the blocked actors finish before asserting a red.
 static int race_wait(const int *ready) {
-    struct timespec deadline;
-    REQUIRE(!clock_gettime(CLOCK_REALTIME, &deadline));
-    deadline.tv_sec++;
+    const struct timespec deadline = s2a_mono_after_ns(1000000000ull);
     while (!*ready) {
-        const int rc = pthread_cond_timedwait(&race_cv, &race_mu, &deadline);
+        const int rc = s2a_cond_wait_mono(&race_cv, &race_mu, &deadline);
         if (rc == ETIMEDOUT) break;
         REQUIRE(rc == 0);
     }
