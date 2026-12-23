@@ -984,6 +984,7 @@ struct facts {
     uint32_t ubo_use[6];
     uint32_t ubo_bytes[RP_PROG_STAGES][16];   // 用户常量缓冲绑定字节数（0 = 没绑）；QueryTextureArrayLengthFromBuffer 的按阶段长度来源
     struct img_miss img[RP_PROG_STAGES][8];   // [阶段][高槽]：why = IMGF_*（0 = 事实给了）
+    struct img_miss sep[RP_PROG_STAGES][128];   // [阶段][c2 分离槽 0..127，字 90 + 2×槽]：同上，供 sep_fact_reject 说清缺事实是哪一种
     struct s2a_compile_texture_src tex[S2A_COMPILE_TEXTURE_MAX];
     char tfmt[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_FORMAT_MAX], tsmp[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_SAMPLER_MAX];
 };
@@ -1453,7 +1454,11 @@ static void fill_facts(const struct rp_state *S, const struct rp_shader_req *q, 
         uint64_t h = S->tex[st][128 + slot];
         long id = h ? (long)(h & 0xFFFFF) : (long)S->tex_base;
         const struct gfx_slot_fact *m = gfx_slot_fact(S, &cache, st, 40 + slot, (int)id, memo, registry, &tmp);
-        if (!m->valid) continue;
+        struct img_miss *miss = &f->sep[st][slot];
+        *miss = (struct img_miss){IMGF_GIVEN, (int32_t)id, (uint32_t)h, 0, 0, 0};
+        if (!m->snap.present) { miss->why = h ? IMGF_NO_TEXTURE : IMGF_UNBOUND; continue; }
+        miss->fmt = m->snap.format; miss->target = m->snap.target; miss->layers = m->snap.layers;
+        if (!m->valid) { miss->why = (uint8_t)IMGF_NO_FACT; continue; }
         const struct s2a_nvn_texture_fact *nf = &m->fact;
         int n = f->ntex++;
         memcpy(f->tfmt[n], nf->format, sizeof f->tfmt[n]); memcpy(f->tsmp[n], nf->sampler_type, sizeof f->tsmp[n]);
@@ -3272,6 +3277,35 @@ void nvk_shader_test_alias_probe(uint64_t out[3]) {
 //    image_fact_cbuf_other      其它常量缓冲槽的 image 句柄；行里 cbuf=<槽号>、slot=-1
 // 所有 image_fact_reject 行都带 cbuf=<槽号>。计数的含义是「被拒的编译次数」：同一份程序身份被拒后按身份缓存（fe->failed），只记第一次的原因，
 // 不是逐绘制的分布。
+// 采样贴图事实缺在 c2 分离表（#3457 真机：一款大型 3D 游戏 fs 常量句柄 handle=126 cbufSlot=-1，两臂都有、每局 100+ 次）：
+//   编译器按 (字, -1) 与 (字, 2) 都查不到事实才报 MISSING_FACT。分离槽循环对「槽没登记 / 登记号查不到贴图 / 查到了出不了事实」三种都静默跳过，
+//   这里按这份请求当时记下的原因说清是哪一种（同 image_fact_reject）：sep_fact_reject reason=<unbound|no_texture|no_fact|given> 带字、句柄、贴图号。
+//   只记录，不改行为；只认 c2 分离字（90..344 偶数，cbufSlot -1 或 2），别的坐标不在这张表里。
+static void sep_reject_context(const struct work_snap *s, const char *reason, const char *message, const char *key) {
+    if (strncmp(reason, "MISSING_FACT.Query", 18)) return;
+    const char *p = strstr(message, "(stage=");
+    if (!p) return;
+    char sn[8] = ""; long word = 0, cbuf = 0;
+    if (sscanf(p, "(stage=%7[a-z],handle=%ld,cbufSlot=%ld)", sn, &word, &cbuf) != 3) return;
+    if ((cbuf != -1 && cbuf != 2) || word < 90 || word > 344 || (word & 1)) return;
+    int st = -1; for (int k = 0; k < RP_PROG_STAGES; k++) if (!strcmp(sn, ubo_st_name(k))) { st = k; break; }
+    const int slot = (int)((word - 90) / 2);
+    const struct img_miss *m = st >= 0 && st < RP_PROG_STAGES && (s->stages & (1u << st)) ? &s->f.sep[st][slot] : NULL;
+    const char *name = !m ? "sep_fact_stage_unexpected" : m->why == IMGF_UNBOUND ? "sep_fact_unbound" : m->why == IMGF_NO_TEXTURE ? "sep_fact_no_texture" :
+                       m->why == IMGF_NO_FACT ? "sep_fact_no_fact" : "sep_fact_given";
+    nvn_unimpl("shader", name, NULL);
+    static int lines;
+    if (lines >= REJECT_LINES_MAX) return;
+    lines++;
+    char line[400];
+    int n = snprintf(line, sizeof line, "sep_fact_reject reason=%s stage=%s word=%ld cbuf=%ld slot=%d key=%s", name + strlen("sep_fact_"), sn, word, cbuf, slot, key);
+    if (m && n > 0 && (size_t)n < sizeof line) {
+        n += snprintf(line + n, sizeof line - (size_t)n, " handle=0x%x texture=%d", m->handle, (int)m->id);
+        if ((m->why == IMGF_NO_FACT || m->why == IMGF_GIVEN) && n > 0 && (size_t)n < sizeof line)
+            snprintf(line + n, sizeof line - (size_t)n, " format=0x%x target=%u layers=%u", m->fmt, m->target, m->layers);
+    }
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
+}
 static void reject_context(const struct work_snap *s, const char *reason, const char *message) {
     char key[RP_PROG_STAGES * 16 + 1] = "", line[400];
     int o = 0;
@@ -3283,6 +3317,7 @@ static void reject_context(const struct work_snap *s, const char *reason, const 
         snprintf(line, sizeof line, "texture_pool_reject_program reason=%.79s stages=%d key=%s", reason, s->nst, key);
         nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
     }
+    sep_reject_context(s, reason, message, key);
     const char *img = strstr(message, "[kind=image ");
     if (!img || strcmp(reason, "cbuf_handle_unsupported")) return;
     const int st = !strncmp(message, "vs:", 3) ? 0 : !strncmp(message, "fs:", 3) ? 1 : !strncmp(message, "gs:", 3) ? 2 : -1;   // 消息以阶段名开头
