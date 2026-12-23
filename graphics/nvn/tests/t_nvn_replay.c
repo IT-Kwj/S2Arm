@@ -3253,9 +3253,9 @@ static void t_linear_rt_upload(void) {
     nvn_be_sub_begin();   // 上传录进本次提交的前置段
     int n0 = g_nup;
     nvn_gpu_tex ga = rp_tex_resolve(&a, &g_fake_cmd);
-    CHECK(ga != NULL && g_nup == n0 + 1 && g_up[n0].pitch == 8 && g_up[n0].img == 32 && nvn_unimpl_kinds() == 0);
-    { int same = g_nup == n0 + 1; for (int y = 0; y < 4 && same; y++) for (int x = 0; x < 8; x++) same &= g_up[n0].first[y * 8 + x] == (uint8_t)(0x10 + y * 8 + x);
-      CHECK(same); }   // 逐行拷、填充不进缓冲
+    CHECK(ga != NULL && g_nup == n0 + 1 && g_up[n0].pitch == 16 && g_up[n0].img == 64 && nvn_unimpl_kinds() == 0);
+    { int same = g_nup == n0 + 1; for (int y = 0; y < 4 && same; y++) for (int x = 0; x < 8; x++) same &= g_up[n0].first[y * 16 + x] == (uint8_t)(0x10 + y * 8 + x);
+      CHECK(same); }   // 按游戏行距 16 原样交后端：第 y 行在 16y，填充由行距跳过、不进图
     // 同存储同描述的另一个对象：共用同一张后端图，不另建、不重传
     n0 = g_nup;
     CHECK(rp_tex_resolve(&b, &g_fake_cmd) == ga && rp_tex_backend_by_serial(9322) == rp_tex_backend_by_serial(9321) && g_nup == n0);
@@ -3285,18 +3285,29 @@ static void t_linear_rt_linear_video_upload(void) {
     v.d.stride = 16; nvn_tex_layout(&v.d, &v.L); v.mem = g_tmem + v.off; lup_fill(&v);
     nvn_be_sub_begin();
     int n0 = g_nup;
-    CHECK(rp_tex_resolve(&v, &g_fake_cmd) != NULL && g_nup == n0 + 1 && g_up[n0].pitch == 8 && g_up[n0].img == 32 && nvn_unimpl_kinds() == 0);
-    { int same = g_nup == n0 + 1; for (int y = 0; y < 4 && same; y++) for (int x = 0; x < 8; x++) same &= g_up[n0].first[y * 8 + x] == (uint8_t)(0x10 + y * 8 + x);
+    // 线性单级二维直接按游戏行距交后端（不经紧排中间缓冲）：行距 16、4 行 → 上传行距 16、整块 64 字节，第 y 行在源偏移 16y
+    CHECK(rp_tex_resolve(&v, &g_fake_cmd) != NULL && g_nup == n0 + 1 && g_up[n0].pitch == 16 && g_up[n0].img == 64 && nvn_unimpl_kinds() == 0);
+    { int same = g_nup == n0 + 1; for (int y = 0; y < 4 && same; y++) for (int x = 0; x < 8; x++) same &= g_up[n0].first[y * 16 + x] == (uint8_t)(0x10 + y * 8 + x);
       CHECK(same); }
     CHECK(rp_tex_debug_state(9341) & 1);   // 当 CPU 贴图跟踪（逐笔日志的态位 0）
     for (int y = 0; y < 4; y++) for (int x = 0; x < 8; x++) v.mem[y * 16 + x] = (uint8_t)(0x80 + y * 8 + x);
     g_dirty_written = g_dirty_now + 1; g_dirty_now += 2;
     n0 = g_nup;
     CHECK(rp_tex_resolve(&v, &g_fake_cmd) != NULL && g_nup == n0 + 1);
-    { int same = g_nup == n0 + 1; for (int y = 0; y < 4 && same; y++) for (int x = 0; x < 8; x++) same &= g_up[n0].first[y * 8 + x] == (uint8_t)(0x80 + y * 8 + x);
+    { int same = g_nup == n0 + 1; for (int y = 0; y < 4 && same; y++) for (int x = 0; x < 8; x++) same &= g_up[n0].pitch == 16 && g_up[n0].first[y * 16 + x] == (uint8_t)(0x80 + y * 8 + x);
       CHECK(same); }
     rp_tex_mark_gpu_written(&v); g_dirty_written = g_dirty_now + 1; g_dirty_now += 2;
     n0 = g_nup; CHECK(rp_tex_resolve(&v, &g_fake_cmd) != NULL && g_nup == n0);
+    // 行距不是纹素字节的整数倍（RGBA8、宽 2、行距 10）：后端的 bufferRowLength 以纹素计表达不了，照旧逐行紧排（行距 8、整块 32）
+    { tex_t w = mk_tex(9342, 0x6000, NVN_FORMAT_RGBA8, 2, 4, 1, NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
+      w.d.stride = 10; nvn_tex_layout(&w.d, &w.L); w.mem = g_tmem + w.off;
+      for (int y = 0; y < 4; y++) { for (int x = 0; x < 8; x++) w.mem[y * 10 + x] = (uint8_t)(0x30 + y * 8 + x); w.mem[y * 10 + 8] = w.mem[y * 10 + 9] = 0xEE; }
+      nvn_be_tex_cpu_written(&w);
+      n0 = g_nup;
+      CHECK(w.L.size == 40 && rp_tex_resolve(&w, &g_fake_cmd) != NULL && g_nup == n0 + 1 && g_up[n0].pitch == 8 && g_up[n0].img == 32);
+      { int same = g_nup == n0 + 1; for (int y = 0; y < 4 && same; y++) for (int x = 0; x < 8; x++) same &= g_up[n0].first[y * 8 + x] == (uint8_t)(0x30 + y * 8 + x);
+        CHECK(same); }
+      nvn_be_tex_release(&w); }
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     nvn_be_tex_release(&v); res_fresh();
 }
@@ -4422,15 +4433,15 @@ static void t_linear_upload(void) {
     int n0 = g_nup, p0 = g_protects; uint64_t u0 = rp_res_uploads();
     CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
     CHECK(g_nup == n0 + 1 && rp_res_uploads() - u0 == 1 && g_protects - p0 == 1 && g_up[n0].pre == 1);
-    CHECK(g_up[n0].level == 0 && g_up[n0].layer == 0 && g_up[n0].pitch == 3 && g_up[n0].img == 6 && g_up[n0].w == 3 && g_up[n0].h == 2);
-    { static const uint8_t zero[6]; CHECK(!memcmp(g_up[n0].first, zero, 6)); }      // 初始全零：也要有一次定义内容的上传
+    CHECK(g_up[n0].level == 0 && g_up[n0].layer == 0 && g_up[n0].pitch == 8 && g_up[n0].img == 16 && g_up[n0].w == 3 && g_up[n0].h == 2);
+    { static const uint8_t zero[16]; CHECK(!memcmp(g_up[n0].first, zero, 16)); }      // 初始全零：也要有一次定义内容的上传
     CHECK(g_last_usage & NVN_GPU_TEX_CPU_UPLOAD);
-    // 填字形：行距 8、padding 是毒值，上传缓冲只能是 3x2 的紧凑行宽
+    // 填字形：行距 8、padding 是毒值。上传按游戏行距 8 交后端（后端按行距折 bufferRowLength），每行前 3 字节进图、padding 跳过
     for (int y = 0; y < 2; y++) { t.mem[y * 8 + 0] = (uint8_t)(0x11 + y); t.mem[y * 8 + 1] = 0x22; t.mem[y * 8 + 2] = 0x33; memset(t.mem + y * 8 + 3, 0xEE, 5); }
     g_dirty_written = g_dirty_now + 1; g_dirty_now += 2;
-    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL && g_nup == n0 + 2 && g_up[n0 + 1].pitch == 3 && g_up[n0 + 1].img == 6);
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL && g_nup == n0 + 2 && g_up[n0 + 1].pitch == 8 && g_up[n0 + 1].img == 16 && g_up[n0 + 1].w == 3);
     CHECK(g_up[n0 + 1].first[0] == 0x11 && g_up[n0 + 1].first[1] == 0x22 && g_up[n0 + 1].first[2] == 0x33 &&
-          g_up[n0 + 1].first[3] == 0x12 && g_up[n0 + 1].first[4] == 0x22 && g_up[n0 + 1].first[5] == 0x33);   // 逐行拷：padding 不进缓冲
+          g_up[n0 + 1].first[8] == 0x12 && g_up[n0 + 1].first[9] == 0x22 && g_up[n0 + 1].first[10] == 0x33);   // 第二行在行距 8 处；宽 3 决定每行进图的字节
     CHECK(g_up[n0 + 1].pre == 0);                                                   // 同一提交里的第二次同步：排在主段
     CHECK(g_protects - p0 == 2);                                                    // 每次重传前都重新保护
     { int p1 = g_protects; uint64_t u1 = rp_res_uploads(); int ok = 1;
@@ -4458,20 +4469,20 @@ static void t_linear_reject(void) {
     { tex_t b = mk_tex(52, 0, NVN_FORMAT_R8, 4, 4, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);   // 只有 LINEAR_RT：内容归 GPU（可能由 copy_b2t 写入），不按 CPU 内容传、不报红
       int n0 = g_nup, u0 = g_nup; (void)u0;
       CHECK(rp_tex_resolve(&b, &g_fake_cmd) != NULL && nvn_unimpl_count("tex", "linear_render_target_unsupported") == 0);
-      CHECK(g_nup == n0 + 1 && g_up[n0].img == 4 * 4 * 1 && g_up[n0].first[0] == 0);   // 新建存储清零一次
+      CHECK(g_nup == n0 + 1 && g_up[n0].pitch == b.L.size / 4 && g_up[n0].img == b.L.size && g_up[n0].first[0] == 0);   // 新建存储清零一次（按布局行距：4 行占满整张）
       nvn_be_tex_release(&b); }
     res_fresh();
     { // 只有 LINEAR_RT、游戏用 WriteTexels 写了它（CPU 贴图）：按线性排布逐行拷进来，不报红——同苹果端 nvn_mtl.m 上传口径。
       //   原先 upload_all 里拒掉、报 linear_render_target_unsupported，内容一次都传不上去（11-21 真机每帧约 2 张、整屏黑）。
-      //   行距 8、每行只有 4 字节有效，padding 填毒值：上传缓冲只能是 4x4 的紧凑行
+      //   行距 8、每行只有 4 字节有效，padding 填毒值：按行距 8 交后端，每行前 4 字节进图
       tex_t b2 = mk_tex(54, 0x1000, NVN_FORMAT_R8, 4, 4, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
       b2.d.stride = 8; nvn_tex_layout(&b2.d, &b2.L); b2.mem = g_tmem + b2.off;
       for (int y = 0; y < 4; y++) { for (int x = 0; x < 4; x++) b2.mem[y * 8 + x] = (uint8_t)(0x40 + y * 4 + x); memset(b2.mem + y * 8 + 4, 0xEE, 4); }
       nvn_be_tex_cpu_written(&b2);
       int n0 = g_nup;
       CHECK(rp_tex_resolve(&b2, &g_fake_cmd) != NULL && nvn_unimpl_count("tex", "linear_render_target_unsupported") == 0);
-      CHECK(g_nup == n0 + 1 && g_up[n0].pitch == 4 && g_up[n0].img == 16);
-      CHECK(g_up[n0].first[0] == 0x40 && g_up[n0].first[3] == 0x43 && g_up[n0].first[4] == 0x44 && g_up[n0].first[15] == 0x4F);   // 逐行拷、padding 不进缓冲
+      CHECK(g_nup == n0 + 1 && g_up[n0].pitch == 8 && g_up[n0].img == 32 && g_up[n0].w == 4);
+      CHECK(g_up[n0].first[0] == 0x40 && g_up[n0].first[3] == 0x43 && g_up[n0].first[8] == 0x44 && g_up[n0].first[27] == 0x4F);   // 第 y 行在 8y
       nvn_be_tex_release(&b2); }
     res_fresh();
     { // 线性渲染目标再带 SPARSE（普通池，不是虚拟池）：SPARSE 只说驻留、不改排布，照线性逐行拷，不报「线性加稀疏」——同苹果端 lin 口径
@@ -4481,8 +4492,8 @@ static void t_linear_reject(void) {
       nvn_be_tex_cpu_written(&b3);
       int n0 = g_nup;
       CHECK(rp_tex_resolve(&b3, &g_fake_cmd) != NULL && nvn_unimpl_count("tex", "linear_sparse_unsupported") == 0);
-      CHECK(g_nup == n0 + 1 && g_up[n0].pitch == 4 && g_up[n0].img == 16);
-      CHECK(g_up[n0].first[0] == 0x60 && g_up[n0].first[4] == 0x64 && g_up[n0].first[15] == 0x6F);
+      CHECK(g_nup == n0 + 1 && g_up[n0].pitch == 8 && g_up[n0].img == 32 && g_up[n0].w == 4);
+      CHECK(g_up[n0].first[0] == 0x60 && g_up[n0].first[8] == 0x64 && g_up[n0].first[27] == 0x6F);
       nvn_be_tex_release(&b3); }
     res_fresh();
     { tex_t c = mk_tex(53, (int64_t)sizeof g_tmem - 0x10, NVN_FORMAT_R8, 64, 64, 1, NVN_TEXTURE_FLAGS_LINEAR);   // 源范围出池（池大小跟着 g_tmem 走）
@@ -6293,7 +6304,8 @@ static void t_copy_b2t_linear(void) {   // 缓冲 → 线性贴图（#734）：�
     nvn_be_sub_begin(); nvn_be_exec(a.b);
     CHECK(nvn_unimpl_count("tex", "b2t_linear") == 0 && nvn_unimpl_kinds() == 0);
     CHECK(g_nup == 4);   // 每张新建存储先清零一次（线性的不从存储取初始内容），各一条拷贝
-    CHECK(g_nup == 4 && g_up[0].img == 8 * 4 * 4 && g_up[0].first[0] == 0 && g_up[2].img == 4 * 4 * 4 && g_up[2].first[0] == 0);
+    CHECK(g_nup == 4 && g_up[0].pitch == t.L.size / 4 && g_up[0].img == t.L.size && g_up[0].first[0] == 0 &&
+          g_up[2].pitch == u.L.size / 4 && g_up[2].img == u.L.size && g_up[2].first[0] == 0);   // 清零那一次按布局行距（4 行占满整张）
     CHECK(g_nup == 4 && g_up[1].level == 0 && g_up[1].layer == 0 && g_up[1].w == 3 && g_up[1].h == 2 && g_up[1].pitch == 12 && g_up[1].img == 24 && g_up[1].first[0] == 1);
     CHECK(g_nup == 4 && g_up[3].level == 0 && g_up[3].layer == 0 && g_up[3].w == 4 && g_up[3].h == 4 && g_up[3].pitch == 64 && g_up[3].img == 256 && g_up[3].first[0] == 17);
     CHECK(nvn_be_tex_gpu_owned(61) == 1 && nvn_be_tex_gpu_owned(62) == 1);

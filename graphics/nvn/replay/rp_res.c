@@ -2028,6 +2028,20 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
         if (nvn_gpu_ok(grc)) { up_bytes_add(t->L.size); goto done; }   // 各级各层合起来 = 整张一次 L.size（逐级逐层记整张会乘上级数 × 层数）
         nvn_unimpl("tex", "gpu_deswizzle_backend_fail", t);
     }
+    // 线性单级二维（字体图集 / 视频面，#3457）：游戏内存里本来就是按行距 sp 排好的行，直接交后端按行距拷进暂存
+    //   （后端 bufferRowLength 按行距折纹素），不经中间缓冲。旧路每次 realloc 一整张再逐行拷一遍、用完 free：
+    //   视频面每帧 3 张共 1.3 MB，单块过分配器大块门槛走 mmap / munmap（拿进程地址空间写锁、全核刷 TLB），白多一遍拷贝。
+    //   条件同 move_linear（单级、0 层、二维、单采样）；行距不是块字节整数倍的照旧走下面的逐行拷。
+    if (!x->sparse && (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) && levels == 1 && layers == 1 &&
+        t->d.target == NVN_TEXTURE_TARGET_2D && t->d.samples <= 1) {
+        const uint64_t row = (uint64_t)((t->d.width + (uint32_t)bw - 1) / (uint32_t)bw) * (uint64_t)bpb, rows = (t->d.height + (uint32_t)bh - 1) / (uint32_t)bh;
+        const uint64_t sp = rows ? t->L.size / rows : 0;
+        if (rows && sp >= row && !(sp % (uint64_t)bpb)) {
+            NVNcopyRegion r = {0, 0, 0, (int)t->d.width, (int)t->d.height, 1};
+            nvn_gpu_tex_upload(c, x->g, 0, 0, &r, src, sp, sp * rows); up_bytes_add(sp * rows);
+            goto done;
+        }
+    }
     for (uint32_t l = 0; l < levels && !rc; l++) {
         uint32_t w = t->d.width >> l, h = one_d ? 1 : t->d.height >> l, dp = is3d ? t->d.depth >> l : 1;
         if (!w) w = 1;
