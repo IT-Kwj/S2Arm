@@ -315,6 +315,8 @@ namespace S2A.DirectCompiler
         public bool QueryHostHasVectorIndexingBug() => Record("QueryHostHasVectorIndexingBug", "", _profile.Caps.HasVectorIndexingBug, ProfileSource);
         public int QueryHostStorageBufferOffsetAlignment() => Record("QueryHostStorageBufferOffsetAlignment", "", _profile.Caps.StorageBufferOffsetAlignment, ProfileSource);
         public int QueryHostSubgroupSize() => Record("QueryHostSubgroupSize", "", _profile.Caps.ShaderSubgroupSize, ProfileSource);
+        // #2436 Metal 端的浮点原子加（OpAtomicFAddEXT 经 uint 指针，只有本树 SPIRV-Cross MSL 后端吃）：Vulkan 消费方不认这种写法，安卓恒答否、保留比较交换循环
+        public bool QueryHostSupportsFloatAtomicAdd() => Record("QueryHostSupportsFloatAtomicAdd", "", false, "direct-v1:Vulkan consumer has no float add through a uint word pointer");
         public bool QueryHostSupportsBgraFormat() => Record("QueryHostSupportsBgraFormat", "", _profile.Caps.SupportsBgraFormat, ProfileSource);
         public bool QueryHostSupportsFragmentShaderInterlock() => Record("QueryHostSupportsFragmentShaderInterlock", "", _profile.Caps.SupportsFragmentShaderInterlock, ProfileSource);
         public bool QueryHostSupportsFragmentShaderOrderingIntel() => Record("QueryHostSupportsFragmentShaderOrderingIntel", "", _profile.Caps.SupportsFragmentShaderOrderingIntel, ProfileSource);

@@ -488,6 +488,15 @@ namespace Ryujinx.Graphics.Shader
         /// Queries host GPU support for 64-bit floating point (double precision) operations on the shader.
         /// </summary>
         /// <returns>True if the GPU and driver supports double operations, false otherwise</returns>
+        /// <summary>
+        /// S2Arm: the consumer of the generated SPIR-V takes a float add on a 32-bit integer word (OpAtomicFAddEXT through a uint pointer; this tree's
+        /// SPIRV-Cross MSL backend). False keeps the compare-and-swap loop.
+        /// </summary>
+        bool QueryHostSupportsFloatAtomicAdd()
+        {
+            return false;
+        }
+
         bool QueryHostSupportsShaderFloat64()
         {
             return true;

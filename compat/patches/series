@@ -775,3 +775,4 @@
 20261221-1833-nvdec-vp9-managed-timing.patch
 20261222-0936-ctl-applet-cancel-result.patch
 20261221-1459-hid-joydual-one-side.patch
+20261202-0228-shader-float-atomic-add.patch

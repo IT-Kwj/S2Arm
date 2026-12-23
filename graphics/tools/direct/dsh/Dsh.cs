@@ -166,6 +166,9 @@ namespace S2A.Dsh
             // 出库目标档案的 shaderStorageImageReadWithoutFormat（job imgload_raw）：false = 最低档案，只读非缓冲图像声明具体格式，
             //   在任何设备上都是合法 SPIR-V；真档案有这能力才写 true 声明 Unknown（dmsh_xlate Accessor 答问，#1774 ②）
             public bool ImageLoadRaw;
+            // 这份 SPIR-V 交 Vulkan（DshVk 出包 Vulkan 库），不交 MSL 后端：不给 fadd_native（OpAtomicFAddEXT 指向 uint 不是合法 Vulkan SPIR-V）
+            public bool VulkanSpv;
+            bool FAddNative => !VulkanSpv && Xc is { FAddBits: true };
             public readonly List<string> Written = new();
             string Spv => Path.Combine(W, Key + ".spv");
 
@@ -196,6 +199,7 @@ namespace S2A.Dsh
                 if (stage == "hs") j["tess_mode"] = T.TessModes.Count > 0 ? (long)T.TessModes.First().Value : 1L;
                 // 早期深度（片元 layout(early_fragment_tests)）：控制段 +0x718 位 0，驱动按它写 3D 寄存器 EarlyZForce（同通用档 shbake EarlyZOf）；原先翻译器写死 false
                 if (stage == "ps" && ctl.Length > 0x718) j["early_z"] = (ctl[0x718] & 1) != 0;
+                if (FAddNative) j["fadd_native"] = true;   // 12-02 浮点原子加走原生（翻译器 QueryHostSupportsFloatAtomicAdd → OpAtomicFAddEXT）：只给带本仓 spirv_msl.cpp（spvS2AFAddBits）的 MSL 后端——设备 libdsx、出包 libspvc_cli；Vulkan 段、命令行版（上游原样）不给
                 j["debug"] = stage is "gs" or "cs"; j["reduced"] = true;   // 11-07 计算着色器同几何保留 DebugMode：first_store 等只对计算着色器的 MSL 文本改写按开着时的写法认（ampere_isa_test first_store 例），计算着色器每款一两百支、降分配收益在顶点 / 片元。XLATE_DEBUG / XLATE_REDUCED 的缺省（非缺省出的是另一个链版本，载入端不认）。11-07 起 DebugMode 只留给几何阶段（dmsh_chain.py options 同改）：
                 //   开着时 AST 表达式传播整段跳过、输出满是临时量；关掉后异度3 真机转存 553 支翻译分配 5527 → 2941 MB、顶点耗时合计 -38%，像素中位 +5 ms。
                 //   几何关掉后翻译慢 2.4 倍（9 支 2.9 → 7.6 s：CanPropagate 遍历约 3.1 s，其余是传播后表达式树变大），首遇现编会更卡，先保留；传播的正确性问题 #1166 / #1414 已修
@@ -243,6 +247,7 @@ namespace S2A.Dsh
                 if (stage == "ds") j["tess_mode"] = (long)Nvn2.TessMode(ctl);
                 if (stage == "hs") j["tess_mode"] = T.TessModes.Count > 0 ? (long)T.TessModes.First().Value : 1L;
                 j["debug"] = stage is "gs" or "cs"; j["reduced"] = true;
+                if (FAddNative) j["fadd_native"] = true;   // 12-02 浮点原子加走原生（翻译器 QueryHostSupportsFloatAtomicAdd → OpAtomicFAddEXT）：只给带本仓 spirv_msl.cpp（spvS2AFAddBits）的 MSL 后端——设备 libdsx、出包 libspvc_cli；Vulkan 段、命令行版（上游原样）不给
                 if (!T.Facts.TryGetValue(Key, out var f))
                 {
                     j["no_facts"] = true;
