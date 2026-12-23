@@ -44,6 +44,7 @@ enum {
     GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6, GL_READ_FRAMEBUFFER_BINDING = 0x8CAA, GL_COLOR_ATTACHMENT0 = 0x8CE0,
     GL_FRAMEBUFFER_COMPLETE = 0x8CD5, GL_COLOR_BUFFER_BIT = 0x4000, GL_NEAREST = 0x2600, GL_NO_ERROR = 0,
     GL_SAMPLE_BUFFERS = 0x80A8, GL_RENDERBUFFER = 0x8D41, GL_RENDERBUFFER_BINDING = 0x8CA7, GL_RGBA8 = 0x8058,
+    GL_RGB8 = 0x8051, GL_RGB565 = 0x8D62, GL_RGB10_A2 = 0x8059, GL_BACK = 0x0405, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE = 0x8212,
 };
 #define EGL_DEFAULT_DISPLAY ((void *)0)
 #define WIN_W 1920u
@@ -76,6 +77,7 @@ static struct {
     void (*GenRenderbuffers)(GLsizei, GLuint *); void (*DeleteRenderbuffers)(GLsizei, const GLuint *); void (*BindRenderbuffer)(GLenum, GLuint);
     void (*RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei); void (*FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
     EGLBoolean (*QuerySurface)(EGLDisplay, EGLSurface, EGLint, EGLint *);
+    void (*GetFramebufferAttachmentParameteriv)(GLenum, GLenum, GLenum, GLint *);
     void (*DrawArrays)(GLenum, GLint, GLsizei); void (*DrawElements)(GLenum, GLsizei, GLenum, const void *);
     void (*DrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei); void (*DrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei);
     void (*DrawRangeElements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const void *);
@@ -115,6 +117,7 @@ static int load(void) {
     PROC(EGLImageTargetTexture2DOES, "glEGLImageTargetTexture2DOES"); SYM(Flush, "glFlush"); SYM(Finish, "glFinish"); SYM(GetError, "glGetError");
     SYM(GenRenderbuffers, "glGenRenderbuffers"); SYM(DeleteRenderbuffers, "glDeleteRenderbuffers"); SYM(BindRenderbuffer, "glBindRenderbuffer");
     SYM(RenderbufferStorage, "glRenderbufferStorage"); SYM(FramebufferRenderbuffer, "glFramebufferRenderbuffer"); SYM(QuerySurface, "eglQuerySurface");
+    SYM(GetFramebufferAttachmentParameteriv, "glGetFramebufferAttachmentParameteriv");
     // 画到 0 号帧缓冲的 draw 入口（GLES 3.2 核心；系统没有的那几个本层也不交，游戏取不到）
     SYM(DrawArrays, "glDrawArrays"); SYM(DrawElements, "glDrawElements"); SYM(DrawArraysInstanced, "glDrawArraysInstanced");
     SYM(DrawElementsInstanced, "glDrawElementsInstanced"); SYM(DrawRangeElements, "glDrawRangeElements"); SYM(DrawElementsBaseVertex, "glDrawElementsBaseVertex");
@@ -127,13 +130,15 @@ static int load(void) {
         (void **)&H.GenFramebuffers, (void **)&H.DeleteFramebuffers, (void **)&H.GenTextures, (void **)&H.DeleteTextures, (void **)&H.BindTexture,
         (void **)&H.FramebufferTexture2D, (void **)&H.CheckFramebufferStatus, (void **)&H.BlitFramebuffer, (void **)&H.EGLImageTargetTexture2DOES,
         (void **)&H.Flush, (void **)&H.Finish, (void **)&H.GetError, (void **)&H.GenRenderbuffers, (void **)&H.DeleteRenderbuffers,
-        (void **)&H.BindRenderbuffer, (void **)&H.RenderbufferStorage, (void **)&H.FramebufferRenderbuffer, (void **)&H.QuerySurface};
+        (void **)&H.BindRenderbuffer, (void **)&H.RenderbufferStorage, (void **)&H.FramebufferRenderbuffer, (void **)&H.QuerySurface,
+        (void **)&H.GetFramebufferAttachmentParameteriv};
     static const char *const need_name[] = {"eglGetDisplay", "eglInitialize", "eglTerminate", "eglReleaseThread", "eglBindAPI", "eglChooseConfig",
         "eglCreateContext", "eglDestroyContext", "eglMakeCurrent", "eglCreatePbufferSurface", "eglDestroySurface", "eglSwapBuffers",
         "eglGetCurrentContext", "eglCreateImageKHR", "eglDestroyImageKHR", "glViewport", "glBindFramebuffer", "glGetIntegerv", "glIsEnabled",
         "glEnable", "glDisable", "glGenFramebuffers", "glDeleteFramebuffers", "glGenTextures", "glDeleteTextures", "glBindTexture",
         "glFramebufferTexture2D", "glCheckFramebufferStatus", "glBlitFramebuffer", "glEGLImageTargetTexture2DOES", "glFlush", "glFinish", "glGetError",
-        "glGenRenderbuffers", "glDeleteRenderbuffers", "glBindRenderbuffer", "glRenderbufferStorage", "glFramebufferRenderbuffer", "eglQuerySurface"};
+        "glGenRenderbuffers", "glDeleteRenderbuffers", "glBindRenderbuffer", "glRenderbufferStorage", "glFramebufferRenderbuffer", "eglQuerySurface",
+        "glGetFramebufferAttachmentParameteriv"};
     for (size_t i = 0; i < sizeof need / sizeof need[0]; i++)
         if (!*need[i]) { say("【红】 系统 EGL / GLES 缺 %s：EGL 层不可用", need_name[i]); return 0; }
     g_fence = H.CreateSyncKHR && H.DestroySyncKHR && H.WaitSyncKHR && H.DupNativeFenceFDANDROID;
@@ -144,7 +149,7 @@ static int load(void) {
 
 // ---------- 上下文 / 窗口面记录 ----------
 // 上下文：当前视口、绘制目标是不是 0 号帧缓冲；多重采样窗口面的解析中转（帧缓冲对象不跨上下文共享，按上下文建）
-struct ctx { EGLContext h; GLint vp[4]; int fb0; GLuint rfbo, rrb; uint32_t rw, rh; };
+struct ctx { EGLContext h; GLint vp[4]; int fb0; GLuint rfbo, rrb; uint32_t rw, rh; GLenum rfmt; };
 struct slot { void *native, *client; EGLImageKHR img; nvn_gpu_tex tex; nvn_gpu_view view; int done_fd; EGLContext ctx; GLuint fbo, gltex; uint32_t w, h; };
 // 窗口面：ext_*：本帧画到它 0 号帧缓冲的范围（draw 时的视口右上角取最大；同苹果记在当前画面上，不记在上下文上）；last_*：上一帧上屏的范围
 struct win { EGLSurface h; EGLDisplay dpy; uint32_t interval, cur, ext_w, ext_h, last_w, last_h; double next_swap; struct slot s[NSLOT]; };
@@ -215,16 +220,29 @@ static double mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t)
 static struct { double t_prev, frame, blit, sync, present, pace; uint64_t n; } g_acct;
 
 // 多重采样 0 号帧缓冲 → 本上下文的单采样中转（同尺寸同矩形，合规的解析）；之后读帧缓冲留在中转上。没跟踪到的上下文没法建中转：报红、这帧不上屏
+//   同一节另一条：读多重采样时读、画两边颜色格式也必须一致——中转格式按窗口面各分量位数取（读帧缓冲是 0 号，附件是 GL_BACK），对不上已知格式的报红、这帧不上屏
+static GLenum ms_format(GLint *bits) {
+    for (int i = 0; i < 4; i++) H.GetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE + (GLenum)i, &bits[i]);
+    static const struct { GLint r, g, b, a; GLenum f; } map[] = {{8, 8, 8, 8, GL_RGBA8}, {8, 8, 8, 0, GL_RGB8}, {5, 6, 5, 0, GL_RGB565}, {10, 10, 10, 2, GL_RGB10_A2}};
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (bits[0] == map[i].r && bits[1] == map[i].g && bits[2] == map[i].b && bits[3] == map[i].a) return map[i].f;
+    return 0;
+}
 static int resolve_ms(struct ctx *c, uint32_t cw, uint32_t ch) {
     if (!c) { static int n; if (!n++) say("【红】 交换：多重采样窗口面，但当前上下文不在本层记录里（超过 %d 个），没法解析", NCTX); return -1; }
-    if (!c->rfbo || c->rw != cw || c->rh != ch) {
+    GLint bits[4] = {0};
+    const GLenum fmt = ms_format(bits);
+    if (!fmt) { static int n; if (!n++) say("【红】 交换：多重采样窗口面颜色格式 R%dG%dB%dA%d 没有对应的单采样中转格式，这帧不上屏", bits[0], bits[1], bits[2], bits[3]); return -1; }
+    if (!c->rfbo || c->rw != cw || c->rh != ch || c->rfmt != fmt) {
         GLint rb0 = 0; H.GetIntegerv(GL_RENDERBUFFER_BINDING, &rb0);
         if (!c->rfbo) { H.GenFramebuffers(1, &c->rfbo); H.GenRenderbuffers(1, &c->rrb); }
-        H.BindRenderbuffer(GL_RENDERBUFFER, c->rrb); H.RenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, (GLsizei)cw, (GLsizei)ch);
+        H.BindRenderbuffer(GL_RENDERBUFFER, c->rrb); H.RenderbufferStorage(GL_RENDERBUFFER, fmt, (GLsizei)cw, (GLsizei)ch);
         H.BindRenderbuffer(GL_RENDERBUFFER, (GLuint)rb0);
         H.BindFramebuffer(GL_DRAW_FRAMEBUFFER, c->rfbo); H.FramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, c->rrb);
-        c->rw = cw; c->rh = ch;
-        say("交换：窗口面是多重采样，先解析到 %ux%u 单采样中转再交上屏", cw, ch);
+        const GLenum st = H.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+        if (st != GL_FRAMEBUFFER_COMPLETE) { c->rw = c->rh = 0; say("【红】 交换：多重采样解析中转不完整（0x%x，格式 0x%x），这帧不上屏", st, fmt); return -1; }
+        c->rw = cw; c->rh = ch; c->rfmt = fmt;
+        say("交换：窗口面是多重采样，先解析到 %ux%u 单采样中转（格式 0x%x，同窗口面 R%dG%dB%dA%d）再交上屏", cw, ch, fmt, bits[0], bits[1], bits[2], bits[3]);
     }
     H.BindFramebuffer(GL_DRAW_FRAMEBUFFER, c->rfbo);
     H.BlitFramebuffer(0, 0, (GLint)cw, (GLint)ch, 0, 0, (GLint)cw, (GLint)ch, GL_COLOR_BUFFER_BIT, GL_NEAREST);

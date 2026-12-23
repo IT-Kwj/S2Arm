@@ -61,7 +61,9 @@ static void f_BindTexture(uint32_t t, uint32_t n) { (void)t; (void)n; }
 static void f_FbTex(uint32_t a, uint32_t b, uint32_t c, uint32_t d, int e) { (void)a; (void)b; (void)c; (void)d; (void)e; }
 static int fb_bad; static uint32_t f_CheckFb(uint32_t t) { (void)t; return fb_bad ? 0x8CD6 : 0x8CD5; }
 static uint32_t rb_name; static int rb_w, rb_h; static void f_BindRb(uint32_t t, uint32_t n) { (void)t; rb_name = n; }
-static void f_RbStorage(uint32_t t, uint32_t f, int w, int h) { (void)t; (void)f; rb_w = w; rb_h = h; }
+static uint32_t rb_fmt; static void f_RbStorage(uint32_t t, uint32_t f, int w, int h) { (void)t; rb_fmt = f; rb_w = w; rb_h = h; }
+static int win_bits[4] = {8, 8, 8, 8};   // 窗口面各分量位数（GL_BACK 附件），单测按场景改
+static void f_FbAttParam(uint32_t t, uint32_t a, uint32_t p, int *v) { *v = t == RFB && a == 0x0405 && rfb == 0 && p >= 0x8212 && p <= 0x8215 ? win_bits[p - 0x8212] : -1; }
 static void f_FbRb(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)a; (void)b; (void)c; (void)d; }
 static int hist[16][10];   // 每次 blit：8 个坐标 + 读 / 画帧缓冲
 static void f_Blit(int a, int b, int c, int d, int e, int f, int g, int h, uint32_t m, uint32_t fl) {
@@ -88,7 +90,7 @@ static void *fake_sym(const char *n) {
         {"glDeleteTextures", (void *)f_Del}, {"glBindTexture", (void *)f_BindTexture}, {"glFramebufferTexture2D", (void *)f_FbTex},
         {"glCheckFramebufferStatus", (void *)f_CheckFb}, {"glBlitFramebuffer", (void *)f_Blit}, {"glFlush", (void *)f_Flush},
         {"eglQuerySurface", (void *)f_QuerySurface}, {"glGenRenderbuffers", (void *)f_Gen}, {"glDeleteRenderbuffers", (void *)f_Del},
-        {"glBindRenderbuffer", (void *)f_BindRb}, {"glRenderbufferStorage", (void *)f_RbStorage}, {"glFramebufferRenderbuffer", (void *)f_FbRb},
+        {"glGetFramebufferAttachmentParameteriv", (void *)f_FbAttParam}, {"glBindRenderbuffer", (void *)f_BindRb}, {"glRenderbufferStorage", (void *)f_RbStorage}, {"glFramebufferRenderbuffer", (void *)f_FbRb},
         {"glFinish", (void *)f_Finish}, {"glGetError", (void *)f_GetError}, {"glClear", (void *)f_Clear}, {"glDrawArrays", (void *)f_DrawArrays},
     };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (!strcmp(n, t[i].n)) return t[i].f;
@@ -246,8 +248,16 @@ int main(int argc, char **argv) {
       CHECK(x[0] == 0 && x[1] == 0 && x[2] == 640 && x[3] == 480 && x[4] == 0 && x[5] == 0 && x[6] == 640 && x[7] == 480 && x[8] == 0 && x[9] != 0,
             "第一次：读 0 号、同矩形解析到中转");
       CHECK(y[4] == 0 && y[5] == 480 && y[6] == 640 && y[7] == 0 && y[8] == x[9] && y[9] != x[9], "第二次：读中转、上下翻进原生缓冲");
-      CHECK(rb_w == 640 && rb_h == 480, "中转按上屏范围建（%dx%d）", rb_w, rb_h); }
+      CHECK(rb_w == 640 && rb_h == 480 && rb_fmt == 0x8058, "中转按上屏范围、窗口面格式建（%dx%d，0x%x）", rb_w, rb_h, rb_fmt); }
     CHECK(dfb == d_before && rfb == r_before, "多重采样交换后帧缓冲绑定还回（画 %d→%d、读 %d→%d）", d_before, dfb, r_before, rfb);
+    //   复审 #rvgles2：配置不带 alpha（ALPHA_SIZE=0）→ 中转 RGB8（读、画格式一致才能解析）；RGB565 → RGB565；对不上已知格式 → 不上屏、回 1
+    win_bits[3] = 0; msaa = 1; Swap(&DPY, surf);
+    CHECK(rb_fmt == 0x8051, "R8G8B8A0 多重采样窗口面 → 中转 RGB8（读到 0x%x）", rb_fmt);
+    win_bits[0] = 5; win_bits[1] = 6; win_bits[2] = 5; Swap(&DPY, surf);
+    CHECK(rb_fmt == 0x8D62, "R5G6B5 → 中转 RGB565（读到 0x%x）", rb_fmt);
+    win_bits[0] = 4; win_bits[1] = 4; win_bits[2] = 4; win_bits[3] = 4; { int p1 = n_present, bb = n_blit;
+      CHECK(Swap(&DPY, surf) == 1 && n_present == p1 && n_blit == bb, "R4G4B4A4 没有对应格式：不 blit、不上屏、交换回 1"); }
+    win_bits[0] = win_bits[1] = win_bits[2] = win_bits[3] = 8; msaa = 0;
 
     // 提示③：带损伤区的交换同样上屏，不交宿主
     uint32_t (*SwapDmg)(void *, void *, const EGLint *, EGLint) = (uint32_t (*)(void *, void *, const EGLint *, EGLint))s2a_gles_entry("eglSwapBuffersWithDamageKHR");
