@@ -552,16 +552,24 @@ static _Atomic uint64_t g_par_kept_hits, g_par_kept_late, g_par_kept_reuse;
 static uint64_t g_par_w_t0, g_par_w_n0;
 static void par_pool_init(void) { static dispatch_once_t once; dispatch_once(&once, ^{ for (int i = 0; i < PAR_POOL; i++) pthread_mutex_init(&g_par_pool[i].mu, NULL); }); }
 // 取出这一批（持 b->mu 时调）：换上空批，返回要写的条目与归档
+// 取出了、还没写完的批数（g_par_flight_mu）：par_seal_all 要等它们写完才算「全部落盘」。取出到写完之间这批既不在池里、也不在归档里——
+//   12-23 门禁定因：补随包时一批装进第一条起 PAR_SEAL_MS 的定时落盘在负载高时先把它取走、在后台优先级上慢慢写，补编线程的 par_seal_all 见池空就返回，
+//   报「补完」时三支的键还一支都没进归档
+static pthread_mutex_t g_par_flight_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_par_flight_cv = PTHREAD_COND_INITIALIZER;
+static long g_par_flight;
 static NSArray<NSArray *> *par_batch_take(ParBatch *b, id<MTLBinaryArchive> *a) {
     NSArray *items = b->items; *a = b->a; b->a = nil; b->items = nil; b->gen++; b->ga_ok = 0;
-    if (items.count) atomic_fetch_sub(&g_par_pending, (long)items.count);
+    if (items.count) { atomic_fetch_sub(&g_par_pending, (long)items.count); pthread_mutex_lock(&g_par_flight_mu); g_par_flight++; pthread_mutex_unlock(&g_par_flight_mu); }
     return items;
 }
+// 写 par_batch_take 取出的那一批（取出的每一批都要经这里写，计数才归零）
 static void par_batch_write(id<MTLBinaryArchive> a, NSArray<NSArray *> *items, int wait) {   // 不持 b->mu 调；wait = 0 时调用方已持 g_par_wmu
     if (!items.count) { if (!wait) pthread_mutex_unlock(&g_par_wmu); return; }
     if (wait) pthread_mutex_lock(&g_par_wmu);
     par_write_archive(a, items);
     pthread_mutex_unlock(&g_par_wmu);
+    pthread_mutex_lock(&g_par_flight_mu); g_par_flight--; pthread_cond_broadcast(&g_par_flight_cv); pthread_mutex_unlock(&g_par_flight_mu);
 }
 // 这一批若还是 gen 那一批、有条目，落盘（定时器与非预热线程装满时用，在后台队列上）
 static void par_batch_seal_gen(ParBatch *b, uint64_t gen) {
@@ -692,7 +700,7 @@ static id par_compile_kept(NSString *key, id d, NSError **e) {
     }
     return ps;
 }
-// 全部批落盘。deadline = 0 不限时；限时的按最近每条写盘耗时（g_par_item_ns）跳过剩下时间写不完的批
+// 全部批落盘（含别的线程已取走、还在写的）。deadline = 0 不限时；限时的按最近每条写盘耗时（g_par_item_ns）跳过剩下时间写不完的批，等在写的也只等到点
 static _Atomic uint64_t g_par_item_ns;
 static void par_seal_all(uint64_t deadline) {
     par_pool_init();
@@ -707,6 +715,15 @@ static void par_seal_all(uint64_t deadline) {
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); par_batch_write(a, items, 1);
         atomic_store(&g_par_item_ns, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / items.count);
     }
+    // 别的线程（定时落盘、装满它的线程）已取走、还在写的批也写完才返回；限时的到点就走
+    pthread_mutex_lock(&g_par_flight_mu);
+    while (g_par_flight) {
+        if (!deadline) { pthread_cond_wait(&g_par_flight_cv, &g_par_flight_mu); continue; }
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (now >= deadline) break;
+        struct timespec rel = {(time_t)((deadline - now) / 1000000000ull), (long)((deadline - now) % 1000000000ull)};
+        pthread_cond_timedwait_relative_np(&g_par_flight_cv, &g_par_flight_mu, &rel);
+    }
+    pthread_mutex_unlock(&g_par_flight_mu);
 }
 // #618：进程正常收局（runtime/src/lifecycle.c s2a_host_shutdown 一开头经 dlsym 调，两个 _exit(0) 出口之前）：不再起新的一批写。
 //   还在内存批里的先限时落盘（PAR_EXIT_MS；收局兜底 1.5 s、其余收尾实测 0.1 s 上下），到点就走，剩下的下一局再来；不留任何标记，下一局照常写
