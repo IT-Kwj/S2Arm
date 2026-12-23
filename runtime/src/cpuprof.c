@@ -6,6 +6,7 @@
 //   S2A_CPUPROF_THREAD=<名字子串> 只采名字含它的线程（如 nx-89）。开销：每样本挂起 / 放行一次，约几微秒；只用于诊断局
 #include "native.h"
 #include <dlfcn.h>
+#include "s2a_funcstart.h"
 #include <mach/mach.h>
 #include <mach/thread_act.h>
 #include <pthread.h>
@@ -32,8 +33,12 @@ static int thr_slot(uint64_t tid, const char *name) {   // 采样线程自己调
 static uint64_t fkey(uint64_t a, char *out, size_t n) {
     module_t *m = module_of((void *)a);
     if (m) { uint64_t off = (a - (uint64_t)m->base) & ~0xffull; snprintf(out, n, "%s+%#llx", m->name, (unsigned long long)off); return (uint64_t)m->base + off; }
-    Dl_info di;
-    if (dladdr((void *)a, &di) && di.dli_sname) { snprintf(out, n, "%s", di.dli_sname); return (uint64_t)di.dli_saddr; }
+    Dl_info di; uintptr_t fs;
+    int ok = dladdr((void *)a, &di) != 0;
+    if (ok && s2a_func_unnamed(&di, (uintptr_t)a, &fs)) {   // 越过最近有名符号：按真正所在的无符号函数归键（不然它的样本全算到前面那个有名函数头上）
+        s2a_func_unnamed_text(&di, fs, fs, NULL, out, n); return fs;
+    }
+    if (ok && di.dli_sname) { snprintf(out, n, "%s", di.dli_sname); return (uint64_t)di.dli_saddr; }
     if (di.dli_fname) { const char *f = strrchr(di.dli_fname, '/'); snprintf(out, n, "?(%s)", f ? f + 1 : di.dli_fname); return (uint64_t)di.dli_fbase; }
     snprintf(out, n, "%#llx", (unsigned long long)a); return a;
 }

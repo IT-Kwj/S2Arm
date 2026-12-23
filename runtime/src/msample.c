@@ -4,6 +4,7 @@
 //   钩子里不分配：固定表、os_unfair_lock、backtrace（Darwin 走 thread_stack_pcs，不 malloc）；全局原子计数（不用 __thread：首次取 TLS 会 malloc）。
 //   收局 / 低区全列时 s2a_msample_note 打一行：符号在打印时才用 dladdr 解析
 #include <dlfcn.h>
+#include "s2a_funcstart.h"
 #include <execinfo.h>
 #include <os/lock.h>
 #include <pthread.h>
@@ -78,6 +79,9 @@ __attribute__((constructor(200))) static void ms_init(void) {
 static int pc_name(void *pc, char *o, size_t cap) {
     Dl_info d; if (!pc || !dladdr(pc, &d) || !d.dli_fname) return snprintf(o, cap, "%p", pc);
     const char *im = strrchr(d.dli_fname, '/'); im = im ? im + 1 : d.dli_fname;
+    uintptr_t fs;   // 越过最近有名符号：标真正所在的无符号函数（同 crash.c）
+    if (s2a_func_unnamed(&d, (uintptr_t)pc, &fs))
+        return s2a_func_unnamed_text(&d, (uintptr_t)pc, fs, NULL, o, cap);
     if (d.dli_sname) return snprintf(o, cap, "%s!%s+%#lx", im, d.dli_sname, (unsigned long)((uintptr_t)pc - (uintptr_t)d.dli_saddr));
     return snprintf(o, cap, "%s+%#lx", im, (unsigned long)((uintptr_t)pc - (uintptr_t)d.dli_fbase));
 }

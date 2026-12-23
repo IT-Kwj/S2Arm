@@ -30,6 +30,7 @@
 #endif
 #include <dlfcn.h>
 #include "s2a_mono_wait.h"   // 带超时的等待按单调钟算截止（墙钟被校时会跳）：苹果与安卓都用（thread_android.inc 的停世界等待）
+#include "s2a_funcstart.h"   // 宿主地址越过最近有名符号时给真正所在的无符号函数（12-21 treg_sweep_gone+0x7b0 之鉴）
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 #else
@@ -1968,10 +1969,11 @@ static void sched_nocore_top(void) {   // 收局：「在跑客体却不持核�
 }
 static void hc_ret_str(uint64_t ret, char *b, size_t n) {   // 返回地址 + 宿主符号（dladdr 只解析，不加锁）
     Dl_info d;
-    if (ret && dladdr((void *)(uintptr_t)ret, &d) && d.dli_sname) {
+    char fn[96]; uintptr_t from; const char *nm;
+    if (ret && dladdr((void *)(uintptr_t)ret, &d) && (nm = s2a_func_name(&d, (uintptr_t)ret, fn, sizeof fn, &from))) {
         const char *im = d.dli_fname ? strrchr(d.dli_fname, '/') : NULL; im = im ? im + 1 : d.dli_fname;
-        snprintf(b, n, "%#llx（%s+%#llx，%s）", (unsigned long long)ret, d.dli_sname,
-                 (unsigned long long)(ret - (uint64_t)(uintptr_t)d.dli_saddr), im ? im : "?");
+        snprintf(b, n, "%#llx（%s+%#llx，%s）", (unsigned long long)ret, nm,
+                 (unsigned long long)(ret - (uint64_t)from), im ? im : "?");
     } else snprintf(b, n, "%#llx", (unsigned long long)ret);
 }
 static void sched_corewait_top(int thr);
@@ -2770,9 +2772,11 @@ static uint32_t thr_pause(thr_t *t) {
             //   定它是在哪种宿主调用里长时间不回（图形 API 等 GPU？），再判该等它回游戏代码还是直接致命
             uint64_t pc = __darwin_arm_thread_state64_get_pc(st), lr = __darwin_arm_thread_state64_get_lr(st); Dl_info di = {0}, dl = {0};
             int okp = n == ARM_THREAD_STATE64_COUNT && dladdr((void *)pc, &di), okl = n == ARM_THREAD_STATE64_COUNT && dladdr((void *)lr, &dl);
+            char fp_[96], fl_[96]; uintptr_t ap = 0, al = 0;   // 越过最近有名符号时给真正所在的无符号函数
+            const char *np = okp ? s2a_func_name(&di, (uintptr_t)pc, fp_, sizeof fp_, &ap) : NULL, *nl = okl ? s2a_func_name(&dl, (uintptr_t)lr, fl_, sizeof fl_, &al) : NULL;
             die("【红】SetThreadActivity：线程 %#x 2 秒内没停到游戏代码或系统调用里（重试 %d 次）；最后一次挂住时 pc %#llx（%s+%#llx）lr %#llx（%s+%#llx）", t->handle, k,
-                (unsigned long long)pc, okp && di.dli_sname ? di.dli_sname : "?", (unsigned long long)(okp && di.dli_saddr ? pc - (uint64_t)di.dli_saddr : 0),
-                (unsigned long long)lr, okl && dl.dli_sname ? dl.dli_sname : "?", (unsigned long long)(okl && dl.dli_saddr ? lr - (uint64_t)dl.dli_saddr : 0));
+                (unsigned long long)pc, np ? np : "?", (unsigned long long)(np && ap ? pc - (uint64_t)ap : 0),
+                (unsigned long long)lr, nl ? nl : "?", (unsigned long long)(nl && al ? lr - (uint64_t)al : 0));
         }
         usleep(20);
     }
@@ -4410,14 +4414,16 @@ void s2a_thread_dump(void) {
             char hb[1536]; int hn = 0; uint64_t fp0 = fp; int hosted = 0;
             if (run && (pc || lr)) for (int k = 0; k < 2; k++) { if (!at[k] || module_of((void *)at[k])) continue;
                 Dl_info di = {0}; if (dladdr((void *)at[k], &di) && hn < (int)sizeof hb - 160) { const char *lib = di.dli_fname ? strrchr(di.dli_fname, '/') : NULL;
-                    hn += snprintf(hb + hn, sizeof hb - hn, " %s%s:%s+%#llx", k ? "lr " : "pc ", lib ? lib + 1 : "?", di.dli_sname ? di.dli_sname : "?", (unsigned long long)(at[k] - (uint64_t)(di.dli_saddr ? di.dli_saddr : di.dli_fbase))); } }
+                    char fn[96]; uintptr_t from; const char *nm = s2a_func_name(&di, (uintptr_t)at[k], fn, sizeof fn, &from);   // 越界给真正所在的无符号函数
+                    hn += snprintf(hb + hn, sizeof hb - hn, " %s%s:%s+%#llx", k ? "lr " : "pc ", lib ? lib + 1 : "?", nm ? nm : "?", (unsigned long long)(at[k] - (uint64_t)(nm && from ? from : (uintptr_t)di.dli_fbase))); } }
             for (int d = 0; d < 16 && fp && !(fp & 0xF); d++) {
                 uint64_t fr[2]; vm_size_t got = 0;
                 if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof fr, (vm_address_t)fr, &got) != KERN_SUCCESS || got != sizeof fr) break;
                 uint64_t ra = fr[1] & 0x0000007fffffffffull;   // 去掉指针认证位
                 if (s2a_guest_where(ra, w, sizeof w)) bn += snprintf(bt + bn, sizeof bt - bn, " ← %s", w);
                 else if (run) { Dl_info di = {0}; if (!dladdr((void *)ra, &di)) break; const char *lib = di.dli_fname ? strrchr(di.dli_fname, '/') : NULL; hosted = 1;
-                    bn += snprintf(bt + bn, sizeof bt - bn, " ← 宿主 %s:%s+%#llx", lib ? lib + 1 : "?", di.dli_sname ? di.dli_sname : "?", (unsigned long long)(ra - (uint64_t)(di.dli_saddr ? di.dli_saddr : di.dli_fbase))); }
+                    char fn[96]; uintptr_t from; const char *nm = s2a_func_name(&di, (uintptr_t)ra, fn, sizeof fn, &from);
+                    bn += snprintf(bt + bn, sizeof bt - bn, " ← 宿主 %s:%s+%#llx", lib ? lib + 1 : "?", nm ? nm : "?", (unsigned long long)(ra - (uint64_t)(nm && from ? from : (uintptr_t)di.dli_fbase))); }
                 else break;
                 if (fr[0] <= fp || bn >= (int)sizeof bt - 256) break;
                 fp = fr[0];

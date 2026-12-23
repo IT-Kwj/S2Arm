@@ -144,6 +144,7 @@ hdr runtime/include/s2a_direct_prompt.h
 hdr runtime/include/s2a_docs.h
 hdr runtime/include/s2a_emul_ld.h
 hdr runtime/include/s2a_emul_st.h
+hdr runtime/include/s2a_funcstart.h
 hdr runtime/include/s2a_gfx_mode.h
 hdr runtime/include/s2a_home_quit.h
 hdr runtime/include/s2a_host_abi.h

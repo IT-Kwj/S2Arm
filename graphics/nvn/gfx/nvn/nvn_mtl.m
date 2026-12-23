@@ -18,6 +18,7 @@
 #include <mach/mach_time.h>
 #include <mach/mach.h>
 #include <dlfcn.h>
+#include "../../../../runtime/include/s2a_funcstart.h"   // dladdr 越过最近有名符号时给真正所在的无符号函数（12-21 treg_sweep_gone+0x7b0 实为本文件的 gpu_land_eager）
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -7706,12 +7707,12 @@ static void *lazy_thread(void *u) {
                 if (ev & ~NVN_LW_EV_SAVE) lazy_mark(w.pool, tl, th, (ev & ~NVN_LW_EV_SAVE) == NVN_LW_EV_WRITE); if (ns > 0) lazy_again(w.pool, w.lo, w.hi); }
             {   // 宿主代码等到上限就先放行的：说清是哪段代码、哪几张贴图（它这次可能读到旧内容）
                 static uint64_t seen; uint64_t v[NVN_LW_ST_N]; nvn_dirty_lw_stats(v);
-                if (v[NVN_LW_LETGO] != seen && w.id) { seen = v[NVN_LW_LETGO]; Dl_info di = {0}; void *pc = (void *)(uintptr_t)v[NVN_LW_LETGO_PC]; int got = dladdr(pc, &di); char s[512]; int k = 0; s[0] = 0;
+                if (v[NVN_LW_LETGO] != seen && w.id) { seen = v[NVN_LW_LETGO]; Dl_info di = {0}; void *pc = (void *)(uintptr_t)v[NVN_LW_LETGO_PC]; int got = dladdr(pc, &di); char s[512]; int k = 0; s[0] = 0; char fnb[96]; const char *fnm = NULL; uintptr_t ffrom = 0;
                     uint64_t pkey = (uint64_t)(uintptr_t)w.pool; pthread_mutex_lock(&g_smu); alias_pool_list *pl = nvn_hm_get(&g_alias_pool, &pkey);
                     for (uint32_t i = 0; pl && i < pl->n && k < (int)sizeof s - 96; i++) { const alias_pool_ent *e = &pl->e[i]; if (e->k.off >= (int64_t)w.hi || e->k.off + (int64_t)e->size <= (int64_t)w.lo) continue;
                         k += snprintf(s + k, sizeof s - k, " %ux%u format %#x at +%#llx;", e->k.d.width, e->k.d.height, e->k.d.format, (long long)e->k.off); }
                     pthread_mutex_unlock(&g_smu);
-                    MLOG("【红】 landing on read: host code went on after 100 ms without waiting for the landing (%llu so far): %s %s+%#lx, frame %llu, textures held there:%s", (unsigned long long)seen, got && di.dli_fname ? strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname : "?", got && di.dli_sname ? di.dli_sname : "?", got && di.dli_saddr ? (unsigned long)((uintptr_t)pc - (uintptr_t)di.dli_saddr) : 0ul, (unsigned long long)atomic_load(&g_cur_frame), s); } }
+                    MLOG("【红】 landing on read: host code went on after 100 ms without waiting for the landing (%llu so far): %s %s+%#lx, frame %llu, textures held there:%s", (unsigned long long)seen, got && di.dli_fname ? strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname : "?", got && (fnm = s2a_func_name(&di, (uintptr_t)pc, fnb, sizeof fnb, &ffrom)) ? fnm : "?", got && fnm && ffrom ? (unsigned long)((uintptr_t)pc - ffrom) : 0ul, (unsigned long long)atomic_load(&g_cur_frame), s); } }
             nvn_dirty_lw_release(id);   // 没有要落的（已被上传前落回等落过）也放行
             static uint64_t n; uint64_t c = ++n; if (c <= 64 || !(c & (c - 1))) { uint64_t v[NVN_LW_ST_N]; nvn_dirty_lw_stats(v);
                 MLOG("GPU content landed on the first read (%s): pool %p+%#llx..%#llx, %llu KB landed in %.2f ms, frame %llu, %llu KB of it touched; %s (%llu so far, waited %.1f ms in all, longest %.2f ms)",

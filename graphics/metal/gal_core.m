@@ -11,6 +11,7 @@
 #include "mtl_slot.h"   // 全机 Metal 客户进程名额（建设备前拿）   // GPU 挂死看门狗（T10 / #635，缺省关）：见 gal_gpuwd.h 顶部与 gal_commit 的接线点
 #include <stdlib.h>
 #include <string.h>
+#include "../../runtime/include/s2a_funcstart.h"   // 调用点名字：越过最近有名符号时给真正所在的无符号函数，不挂到前面的导出名上
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -717,7 +718,7 @@ static void esite_dump(void) {
     for (int i = 0; i < g_nesite; i++) for (int j = i + 1; j < g_nesite; j++) if (g_esite[j].n > g_esite[i].n) { enc_site t = g_esite[i]; g_esite[i] = g_esite[j]; g_esite[j] = t; }
     for (int i = 0; i < g_nesite && i < 30; i++) {
         fprintf(stderr, "[enc] %s %8llu ", g_esite[i].kind ? "开拷贝" : "结束渲染", (unsigned long long)g_esite[i].n);
-        for (int k = 0; k < 3; k++) { Dl_info d; const char *nm = dladdr(g_esite[i].pc[k], &d) && d.dli_sname ? d.dli_sname : "?"; fprintf(stderr, " ← %s", nm); }
+        for (int k = 0; k < 3; k++) { Dl_info d; char fb[96]; const char *nm = dladdr(g_esite[i].pc[k], &d) ? s2a_func_name(&d, (uintptr_t)g_esite[i].pc[k], fb, sizeof fb, NULL) : NULL; fprintf(stderr, " ← %s", nm ? nm : "?"); }
         fprintf(stderr, "\n"); }
 }
 // 按帧：NXGAL_TRACE_ENC=1 时每帧出图前调；本帧渲染遍 ≥ NXGAL_TRACE_ENC_PASSES（缺省 150）就打本帧的切遍调用点排行，然后清零（进岛重帧 374 遍 / 3.35 GB 附件读写，查谁切的）
@@ -1332,8 +1333,8 @@ static void pass_agg(uint64_t efr, uint32_t w, uint32_t h, uint32_t fmt, uint32_
                  (unsigned long long)t[b].n, t[b].ns / 1e6 / t[b].n, (double)t[b].draws / t[b].n, t[b].ld / 1048576.0 / t[b].n, t[b].st / 1048576.0 / t[b].n,
                  t[b].kind == 1 ? "渲染" : "拷贝 / 计算", t[b].w, t[b].h, t[b].fmt, (unsigned long long)t[b].ka, (unsigned long long)t[b].kb);
             if (t[b].nc1 || t[b].nc2) {
-                const char *nm[3] = {"?", "?", "?"}; Dl_info di;
-                for (int q = 0; q < 3; q++) if (t[b].why[q] && dladdr(t[b].why[q], &di) && di.dli_sname) nm[q] = di.dli_sname;
+                const char *nm[3] = {"?", "?", "?"}; Dl_info di; char fb[3][96];
+                for (int q = 0; q < 3; q++) { const char *x = t[b].why[q] && dladdr(t[b].why[q], &di) ? s2a_func_name(&di, (uintptr_t)t[b].why[q], fb[q], sizeof fb[q], NULL) : NULL; if (x) nm[q] = x; }
                 GLOG("[按遍汇总]       与上一遍附件完全相同 %llu 次、部分共用 %llu 次；上一遍收于 %s ← %s ← %s", (unsigned long long)t[b].nc1, (unsigned long long)t[b].nc2, nm[0], nm[1], nm[2]);
             }
         }

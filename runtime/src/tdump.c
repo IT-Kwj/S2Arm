@@ -4,6 +4,7 @@
 #include "native.h"
 #include "s2a_docs.h"   // 文档根唯一取法
 #include <dlfcn.h>
+#include "s2a_funcstart.h"   // 地址越过最近有名符号时找真正所在的无符号函数（同 crash.c）
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -48,7 +49,10 @@ static void where(uint64_t a, char *b, size_t n) {
         const char *lib = strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname;
         uint64_t off = a - (uint64_t)di.dli_fbase;
         note_image((uint64_t)di.dli_fbase, lib);
-        if (di.dli_sname) snprintf(b, n, "%s+%#llx（%s+%#llx）", di.dli_sname, (unsigned long long)(a - (uint64_t)di.dli_saddr), lib, (unsigned long long)off);
+        uintptr_t fs;
+        if (s2a_func_unnamed(&di, (uintptr_t)a, &fs))
+            s2a_func_unnamed_text(&di, (uintptr_t)a, fs, NULL, b, n);
+        else if (di.dli_sname) snprintf(b, n, "%s+%#llx（%s+%#llx）", di.dli_sname, (unsigned long long)(a - (uint64_t)di.dli_saddr), lib, (unsigned long long)off);
         else snprintf(b, n, "?+0（%s+%#llx）", lib, (unsigned long long)off);
         return;
     }
