@@ -5657,8 +5657,10 @@ static void up_blit_add(id<MTLBuffer> src, size_t off, size_t row, size_t image,
 //   hash and the final XOR fold keeps that visible; two changed words cancel only if every chain they land in cancels — a same-chain pair at 2^-64 as
 //   the old chain, a cross-chain pair needs both (2^-128). The tail below 4 words runs on one chain (a change there moves that chain, the others stay).
 //   Values are only compared within a run (marked vs re-read), never persisted — the seeds are free to differ
-static uint64_t span_hash(const uint8_t *m, size_t n) {
+static inline __attribute__((always_inline)) uint64_t span_hash_core(const uint8_t *m, size_t n) {
     uint64_t a = 0x9e3779b97f4a7c15ull ^ n, b = 0xbf58476d1ce4e5b9ull ^ n, c = 0x94d049bb133111ebull ^ n, d = 0x2545f4914f6cdd1dull ^ n, w; size_t i = 0;
+    // 按 4 组交错展开，保持原有逐字运算。给固定长度 GOB 单独生成一次循环，通用入口仍接收任意长度。
+#pragma clang loop unroll_count(4)
     for (; i + 32 <= n; i += 32) {
         memcpy(&w, m + i, 8); a = (a ^ w) * 0xff51afd7ed558ccdull; a ^= a >> 32;
         memcpy(&w, m + i + 8, 8); b = (b ^ w) * 0x2545f4914f6cdd1dull; b ^= b >> 32;
@@ -5669,6 +5671,8 @@ static uint64_t span_hash(const uint8_t *m, size_t n) {
     for (; i < n; i++) a = (a ^ m[i]) * 0x100000001b3ull;
     return a ^ b ^ c ^ d;
 }
+static uint64_t span_hash(const uint8_t *m, size_t n) { return span_hash_core(m, n); }
+static uint64_t gob_bytes_hash(const uint8_t *h) { return span_hash_core(h, 512); }
 // Guest storage bytes as the host can read them (P1-160): a texture's storage address is the guest's (pool->mem + off), and in a far-alias pool (runtime/src/far.c) that address is
 //   unmapped — reading it directly faults once per load into the far-fault emulation, or stops the game where an access cannot be emulated. Read the shadow instead (s2a_far_g2h, the
 //   one address map). Valid for a span inside one host page (a GOB, a page_span piece): the shadow's 2 MiB blocks are page-aligned. Outside the far region the guest address is the host's
@@ -6637,8 +6641,16 @@ typedef struct { uint64_t a, n, pg; int off; unsigned char v[256]; } gob_win;   
 static uint64_t g_gob_untouched, g_gob_untouched_n;   // 没读的未触碰 GOB 数、有这种 GOB 的记账次数（under g_gpw_mu；诊断行，首 4 次后按 2 的幂）
 static uint64_t gob_zero_hash(void) { static uint64_t h; static dispatch_once_t o; dispatch_once(&o, ^{ static const uint8_t z[512]; h = span_hash(z, sizeof z); }); return h; }
 static gob_win gob_win_new(void) { return (gob_win){.pg = (uint64_t)getpagesize(), .off = s2a_guest_fd() >= 0}; }
-static uint64_t gob_hash_w(gob_win *w, uint64_t g, uint64_t ge) {   // = gob_hash(g)；ge：调用方这一趟走到哪个 GOB 为止（决定往前查多少页）
-    const uint8_t *h = host_rd((const uint8_t *)(uintptr_t)(g << 9));
+#if __INCLUDE_LEVEL__ > 0
+static uint64_t g_gob_test_queries;
+#endif
+static inline const uint8_t *gob_host(const uint8_t *p) {
+#if __INCLUDE_LEVEL__ > 0
+    g_gob_test_queries++;
+#endif
+    return host_rd(p);
+}
+static inline int gob_zero_page(gob_win *w, const uint8_t *h, uint64_t g, uint64_t ge) {
     uint64_t pg = w->pg, p = (uint64_t)(uintptr_t)h & ~(pg - 1);
     if (p < w->a || p >= w->a + w->n * pg) {
         uint64_t n = MIN(((ge - g) * 512 + pg - 1) / pg + 1, (uint64_t)sizeof w->v);
@@ -6647,23 +6659,41 @@ static uint64_t gob_hash_w(gob_win *w, uint64_t g, uint64_t ge) {   // = gob_has
         pages_mask_readable((uintptr_t)p, n, (uintptr_t)pg, w->v);   // 诊断#f83b30：驻留不等于可读，不可读的页按「没碰过」= 0，不读
         w->a = p; w->n = n;
     }
-    if (!(w->v[(p - w->a) / pg] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) { g_gob_untouched++; return gob_zero_hash(); }
-    return span_hash(h, 512);
+    return !(w->v[(p - w->a) / pg] & (MINCORE_INCORE | MINCORE_PAGED_OUT));
+}
+static uint64_t gob_hash_w(gob_win *w, uint64_t g, uint64_t ge) {   // = gob_hash(g)；ge：调用方这一趟走到哪个 GOB 为止（决定往前查多少页）
+    const uint8_t *h = gob_host((const uint8_t *)(uintptr_t)(g << 9));
+    if (gob_zero_page(w, h, g, ge)) { g_gob_untouched++; return gob_zero_hash(); }
+    return gob_bytes_hash(h);
 }
 static void gpw_add(void *u, uint64_t lo, uint64_t hi) {   // under g_gpw_mu; u = the texture's storage base: [lo, hi) are offsets from it
     uint64_t base = (uint64_t)(uintptr_t)u, u0 = g_gob_untouched, st = 0; gob_win w = gob_win_new();
     const void *m = (const void *)(uintptr_t)(base + lo);
     if (hi > lo && nvn_dirty_span(m, hi - lo)) { nvn_dirty_protect(m, hi - lo); st = nvn_dirty_now(); }   // 先上保护再取戳（同上传）：戳之后的 CPU 写都查得到
-    // Under g_gpw_mu the 512 entries of a block share one map lookup.
-    // Their hashes and page access checks remain independent.
+    // 同页、同一个记账字内的 GOB 只查一次地址和页状态。各块仍分别核对内容、保存写戳。
     for (uint64_t g = (base + lo) >> 9, ge = (base + hi + 511) >> 9; g < ge;) {
         uint64_t k = g >> 9, stop = MIN(ge, (k + 1) << 9);
         gpw_blk *b = nvn_hm_get(&g_gpw, &k);
         if (!b) { if (!(b = calloc(1, sizeof *b))) MDIE("stale-byte table allocation failed"); nvn_hm_put(&g_gpw, &k, b); atomic_fetch_add(&g_gpw_nblk, 1); }
-        for (; g < stop; g++) {
-            unsigned i = (unsigned)(g & 511);
-            b->bits[i >> 6] |= 1ull << (i & 63);
-            b->h[i] = gob_hash_w(&w, g, ge); b->st[i] = st;
+        while (g < stop) {
+            const uint8_t *addr = (const uint8_t *)(uintptr_t)(g << 9);
+            const uint8_t *h = gob_host(addr);
+            unsigned i = (unsigned)(g & 511), bit = i & 63;
+            unsigned count = (unsigned)MIN(stop - g, 64u - bit);
+            // host_rd 只保证单页连续。保护别名、远端影子与原地址都不能跨页沿用。
+            uintptr_t offset = MAX((uintptr_t)h & (w.pg - 1), (uintptr_t)addr & (w.pg - 1));
+            unsigned room = (unsigned)((w.pg - offset) >> 9);
+            count = room ? MIN(count, room) : 1;
+            b->bits[i >> 6] |= (UINT64_MAX >> (64 - count)) << bit;
+            if (gob_zero_page(&w, h, g, ge)) {
+                uint64_t z = gob_zero_hash();
+                g_gob_untouched += count;
+                for (unsigned j = 0; j < count; j++) b->h[i + j] = z;
+            } else {
+                for (unsigned j = 0; j < count; j++) b->h[i + j] = gob_bytes_hash(h + j * 512);
+            }
+            for (unsigned j = 0; j < count; j++) b->st[i + j] = st;
+            g += count;
         }
     }
     if (g_gob_untouched != u0) { uint64_t k = ++g_gob_untouched_n;
@@ -7080,11 +7110,14 @@ static void gpw_remark(uint64_t lo, uint64_t n) {   // [lo, lo + n) 刚落进一
         unsigned i = (unsigned)(g & 511); if (b->bits[i >> 6] >> (i & 63) & 1) b->h[i] = gob_hash_w(&w, g, ge); }
     pthread_mutex_unlock(&g_gpw_mu);
 }
-static int gpw_stale_x(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes, int land) {
-    uint64_t a = (uint64_t)(uintptr_t)mem, e = a + size, *r = NULL; int n = 0, cap = 0; *runs = NULL; *bytes = 0;
-    if (!atomic_load_explicit(&g_gpw_nblk, memory_order_relaxed)) return 0;
+// 保护窗口只问还有没有陈旧内容（first 非空），核实一块就够了。查过但内容已变的块照常销账，
+// 没找到仍须查完整段。实际回写仍枚举全部区间、核对写戳（land），不使用 first。
+static int gpw_stale_x(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes, int land, uintptr_t *first) {
+    uint64_t a = (uintptr_t)mem, e = a + size, *r = NULL; int n = 0, cap = 0;
+    if (!first) { *runs = NULL; *bytes = 0; }
+    if (!size || e < a || !atomic_load_explicit(&g_gpw_nblk, memory_order_relaxed)) return 0;
     pthread_mutex_lock(&g_gpw_mu); gob_win w = gob_win_new(); gpw_wc c = {1, 0, 0};
-    for (uint64_t g = a >> 9, ge = (e + 511) >> 9; g < ge;) {
+    for (uint64_t g = a >> 9, ge = ((e - 1) >> 9) + 1; g < ge;) {
         uint64_t k = g >> 9, stop = MIN(ge, (k + 1) << 9);
         gpw_blk *b = nvn_hm_get(&g_gpw, &k);
         if (!b) { g = stop; continue; }
@@ -7094,10 +7127,17 @@ static int gpw_stale_x(const uint8_t *mem, uint64_t size, uint64_t **runs, uint6
             uint64_t mask = 1ull << (i & 63);
             if (!(b->bits[i >> 6] & mask)) continue;
             if (land && gpw_cpu_wrote(&c, b, i, g)) continue;   // 仍陈旧（Metal 贴图里的是 GPU 内容），但这段游戏已写过：不落
-            if (gob_hash_w(&w, g, ge) != b->h[i]) {
+            // 只问有无时，首个候选先按一块查询页状态。块已变才按原窗口批量查后续页。
+            if (gob_hash_w(&w, g, first && !removed ? g + 1 : ge) != b->h[i]) {
                 b->bits[i >> 6] &= ~mask;
                 removed++;
                 continue;
+            }
+            if (first) {
+                *first = MAX(g << 9, a);
+                gpw_removed(k, b, removed);
+                pthread_mutex_unlock(&g_gpw_mu);
+                return 1;
             }
             uint64_t lo = MAX(g << 9, a) - a, hi = MIN((g + 1) << 9, e) - a;
             if (n && r[2 * n - 1] == lo) r[2 * n - 1] = hi;
@@ -7106,10 +7146,16 @@ static int gpw_stale_x(const uint8_t *mem, uint64_t size, uint64_t **runs, uint6
         }
         gpw_removed(k, b, removed);
     }
-    pthread_mutex_unlock(&g_gpw_mu); *runs = r; return n;
+    pthread_mutex_unlock(&g_gpw_mu);
+    if (!first) *runs = r;
+    return n;
 }
-static int gpw_stale(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes) { return gpw_stale_x(mem, size, runs, bytes, 0); }
-static int gpw_stale_land(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes) { return gpw_stale_x(mem, size, runs, bytes, 1); }
+static int gpw_stale(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes) { return gpw_stale_x(mem, size, runs, bytes, 0, NULL); }
+static int gpw_stale_land(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes) { return gpw_stale_x(mem, size, runs, bytes, 1, NULL); }
+static int gpw_any_stale(const uint8_t *mem, uint64_t size) {
+    uintptr_t first;
+    return gpw_stale_x(mem, size, NULL, NULL, 0, &first);
+}
 // A texture's content is in the guest's bit order (what its packed-format swizzle is for, nvn_fmt_to_mtl): built on the pool buffer (tex_linear), packaged (NvPkg), or holding only
 //   what was taken from its storage — no GPU write on record over its bytes (the write ledger, gpw_stale). Anything the GPU wrote into it is in Metal's order
 static int tex_guest_order(const tex_t *t, id<MTLTexture> base) {
@@ -7379,6 +7425,13 @@ static int land_put(uint8_t *dst, const uint8_t *src, uint64_t n) {
         o += m; }
     return def;
 }
+static int land_window_pending(uintptr_t lo, uintptr_t hi, uintptr_t *hint) {
+    // 通知可能改变窗口或消掉最后一块。任务内只记位置，每次重查范围、标记及所在 GOB 的 512 字节。
+    // 恰好在起点时直接从头找，首块命中同样立即返回。候选失效时，前面也可能有新写入。
+    if (*hint > lo && *hint < hi && gpw_any_stale((const uint8_t *)*hint, 1)) return 1;
+    *hint = 0;
+    return hi > lo && gpw_stale_x((const uint8_t *)lo, hi - lo, NULL, NULL, 0, hint);
+}
 static void land_finish(land_job *j, int ok) {
     struct { uint8_t *p; uint64_t n; } *df = NULL; uint32_t dn = 0, dc = 0;   // 经别名写好、等全部写完再通知的段
     const int back0 = t_lw_back; t_lw_back = 1;
@@ -7500,8 +7553,9 @@ static void land_finish(land_job *j, int ok) {
         o2 += L[i].sz;
     }
     // 全部写完才解除陷阱：等着的游戏线程从这里放行。主动落 / 上传前落的这张只是和别人同页，那段陷阱里还有没落的内容：只记脏、陷阱留着（解除了，邻居的旧内容就露给游戏）
+    uintptr_t hint = 0;
     for (uint32_t i = 0; i < dn; i++) { uintptr_t wl = 0, wh = 0; int keep = 0;
-        if (j->async != 2 && nvn_dirty_lw_win(df[i].p, &wl, &wh)) { uint64_t *r = NULL, b = 0; keep = gpw_stale((uint8_t *)wl, wh - wl, &r, &b) > 0; free(r); }
+        if (j->async != 2 && nvn_dirty_lw_win(df[i].p, &wl, &wh)) keep = land_window_pending(wl, wh, &hint);
         // 通知会记写：同页仍陈旧的 GOB 要在通知之后重取戳（gpw_host_write_end），否则下次核对把这次落回当成游戏写、邻居的 GPU 内容再也不落
         gpw_host_write_begin(df[i].p, df[i].n);
         if (keep) nvn_dirty_lw_note(df[i].p, df[i].n); else dm_guest_write_prepare(df[i].p, df[i].n);
@@ -7768,9 +7822,9 @@ static void lazy_tick(void) {   // 每帧一次：被放开（宿主写、权限
 }
 static void lazy_tick_win(lazy_win w, int gone) {   // lazy_tick 的一个窗口：调用方已计入在途读
         if (!gone && w.wo && !w.served && w.mem) {   // 写陷阱：按轮主动落回已把内容落好（经别名写、陷阱留着），没有要等的了：摘掉，让出槽
-            uint64_t *r = NULL, b = 0; int ns = gpw_stale(w.mem + w.lo, w.hi - w.lo, &r, &b); free(r); if (!ns) nvn_dirty_lw_release(w.id); return; }
+            if (!gpw_any_stale(w.mem + w.lo, w.hi - w.lo)) nvn_dirty_lw_release(w.id); return; }
         if (!gone || w.served || !w.mem) return;
-        uint64_t *r = NULL, b = 0; int ns = gpw_stale(w.mem + w.lo, w.hi - w.lo, &r, &b); free(r); if (!ns) return;
+        if (!gpw_any_stale(w.mem + w.lo, w.hi - w.lo)) return;
         if (w.tries < 4 && lazy_try((uint64_t)(uintptr_t)w.pool, w.mem, w.lo, w.hi, w.tries + 1, w.wo)) return;
         if (w.wo) return;   // 只拦写的挂不上：照旧按轮主动落（它本来就读过）
         uintptr_t ta, te; uint64_t tl = w.lo, th = w.hi; if (nvn_dirty_lw_touched(w.id, &ta, &te)) lazy_rel(w.mem, ta, te, &tl, &th);
@@ -7836,7 +7890,7 @@ static void gpu_land_eager(void) {
 #if __INCLUDE_LEVEL__ > 0
         if (g_eager_test_before_gpw) g_eager_test_before_gpw();   // 单测：inflight 已自增、读 storage 前并发 drop（修前读悬垂、修后屏障挡住）
 #endif
-        uint64_t *r = NULL, b = 0; int ns = gpw_stale(pmem + zs[i].off, TL.size, &r, &b); free(r); atomic_fetch_sub_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); if (!ns) continue;
+        int ns = gpw_any_stale(pmem + zs[i].off, TL.size); atomic_fetch_sub_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); if (!ns) continue;
         if (!lazy_try(zs[i].pool, pmem, (uint64_t)zs[i].off, (uint64_t)zs[i].off + TL.size, 0, 0)) {   // 盖不住：这张照旧主动落，本帧就落
             if (n == cap) { uint32_t nc = cap ? 2 * cap : 64; alias_key *q = realloc(ks, nc * sizeof *q); if (!q) break; ks = q; cap = nc; }
             ks[n++] = zs[i]; pthread_mutex_lock(&g_smu); nvn_hm_put(&g_lazy_rd, &zs[i], (void *)1); nvn_hm_put(&g_eager_at, &zs[i], (void *)(uintptr_t)(f + 1)); pthread_mutex_unlock(&g_smu); }
@@ -7847,7 +7901,7 @@ static void gpu_land_eager(void) {
         pool_t *p = (pool_t *)(uintptr_t)ws[i].pool; nvn_texlayout TL; nvn_tex_layout(&ws[i].d, &TL);
         if (!p || !TL.size || ws[i].off < 0) continue;
         pthread_mutex_lock(&g_smu); void *o = nvn_hm_get(&g_alias, &ws[i]); int ok = o && p->mem && (uint64_t)ws[i].off + TL.size <= p->size && !(p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) && !nvn_sparse_pool(p); uint8_t *pmem = ok ? p->mem : NULL; if (ok) atomic_fetch_add_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); else if (!o) atomic_fetch_add_explicit(&g_eager_skip_wn, 1, memory_order_relaxed); pthread_mutex_unlock(&g_smu); if (!ok) continue;   // 同 zn：池解引用在 g_smu 内、别名仍登记时做；inflight 在同一临界区自增，屏障保护随后 gpw_stale 的 storage 读；o 为空=池已 drop 诊断计数
-        uint64_t *r = NULL, b = 0; int ns = gpw_stale(pmem + ws[i].off, TL.size, &r, &b); free(r); atomic_fetch_sub_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); if (!ns) continue;
+        int ns = gpw_any_stale(pmem + ws[i].off, TL.size); atomic_fetch_sub_explicit(&g_land_rd_inflight, 1, memory_order_acq_rel); if (!ns) continue;
         if (lazy_try(ws[i].pool, pmem, (uint64_t)ws[i].off, (uint64_t)ws[i].off + TL.size, 0, 1)) { g_wo_n++; live++; } else g_wo_fail++;
     }
     free(ws); free(zs); lt += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lt0; if (lazy) { g_lzt_ns += lt; g_lzt_max = MAX(g_lzt_max, lt); g_lzt_n++; }
