@@ -3274,6 +3274,33 @@ static void t_linear_rt_upload(void) {
     nvn_be_tex_release(&c); res_fresh();
 }
 
+// #3457 真机（Adreno 830，一款大型 3D 游戏主菜单）：视频面 R8 1280x720 / 640x360，flags = LINEAR | LINEAR_RENDER_TARGET（0x50），池 CPU_CACHED | GPU_CACHED（0x24），
+//   CPU 逐帧解码写入（亮度面 0x10…、色度面 0x80…），再由 GPU 拷进同池别的目标——池被 GPU 写过。逐笔日志：这些面态 8（有存储、没传过、不是 CPU 贴图），
+//   GPU 采到的全是清零的内容，主菜单背景整屏单色。期望（手算）：R8 8×4、行距 16，第 y 行第 x 字节 = 0x10 + y * 8 + x：
+//   ① 首用整张上传、逐行拷（填充不进缓冲），不报红；② 游戏又写了（下一帧）：按脏页重传新字节 0x80 + …；③ 被当目标写过之后归 GPU，不再传
+static void t_linear_rt_linear_video_upload(void) {
+    res_fresh(); nvn_unimpl_reset();
+    nvn_be_pool_gpu_written(&g_tp);   // 同池的拷贝目标被 GPU 写过
+    tex_t v = mk_tex(9341, 0x4000, NVN_FORMAT_R8, 8, 4, 1, NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
+    v.d.stride = 16; nvn_tex_layout(&v.d, &v.L); v.mem = g_tmem + v.off; lup_fill(&v);
+    nvn_be_sub_begin();
+    int n0 = g_nup;
+    CHECK(rp_tex_resolve(&v, &g_fake_cmd) != NULL && g_nup == n0 + 1 && g_up[n0].pitch == 8 && g_up[n0].img == 32 && nvn_unimpl_kinds() == 0);
+    { int same = g_nup == n0 + 1; for (int y = 0; y < 4 && same; y++) for (int x = 0; x < 8; x++) same &= g_up[n0].first[y * 8 + x] == (uint8_t)(0x10 + y * 8 + x);
+      CHECK(same); }
+    CHECK(rp_tex_debug_state(9341) & 1);   // 当 CPU 贴图跟踪（逐笔日志的态位 0）
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 8; x++) v.mem[y * 16 + x] = (uint8_t)(0x80 + y * 8 + x);
+    g_dirty_written = g_dirty_now + 1; g_dirty_now += 2;
+    n0 = g_nup;
+    CHECK(rp_tex_resolve(&v, &g_fake_cmd) != NULL && g_nup == n0 + 1);
+    { int same = g_nup == n0 + 1; for (int y = 0; y < 4 && same; y++) for (int x = 0; x < 8; x++) same &= g_up[n0].first[y * 8 + x] == (uint8_t)(0x80 + y * 8 + x);
+      CHECK(same); }
+    rp_tex_mark_gpu_written(&v); g_dirty_written = g_dirty_now + 1; g_dirty_now += 2;
+    n0 = g_nup; CHECK(rp_tex_resolve(&v, &g_fake_cmd) != NULL && g_nup == n0);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&v); res_fresh();
+}
+
 // 线性贴图（字体 / UI 图集）在客体 CPU 不可访问的池里：内容由前端随包拷入 / 驱动写进同一段存储，首用按 CPU 内容上传；
 //   虚拟池（映射出来的保留页）宿主也读不到，照旧填零（负对照）。010059C014C40000（索尼克 未知边境）：
 //   字库页 R8 512×512 LINEAR 被填零，菜单文字 / 开场动画全透明。
@@ -17174,7 +17201,7 @@ int main(int argc, char **argv) {
     CASE(t_tex_gpu_land_eager);
     CASE(t_tex_gpu_land_late);
     CASE(t_tex_gpu_land_fast);
-    CASE(t_linear_wb_land); CASE(t_linear_wb_retry); CASE(t_linear_rt_upload); CASE(t_linear_cpu_no_access_upload); CASE(t_linear_rt_video_pool_upload);
+    CASE(t_linear_wb_land); CASE(t_linear_wb_retry); CASE(t_linear_rt_upload); CASE(t_linear_rt_linear_video_upload); CASE(t_linear_cpu_no_access_upload); CASE(t_linear_rt_video_pool_upload);
     CASE(t_tex_gpu_land_pool_wake);
     CASE(t_tex_gpu_land_sync);
     CASE(t_treg_changed_during_resolve);
