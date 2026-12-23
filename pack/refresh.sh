@@ -77,7 +77,7 @@ if [ "${S2A_PACK_PLAT:-ios}" = android ]; then
   export S2A_RESOURCE_KEY_ONCE_FILE="$L/resource-input.key"   # 同苹果路线：抽取与直连库共用这一轮算好的资源输入键
   CT=${J:-${S2A_DIRECT_J:-$S2A_CPU_BAKE}}; DY=; DN=0; KF=$(dirname "$(dirname "$L")")/.failed; COFF=
   ayel() {   # ayel <段> <rc>：记黄项（原因取该段输出末行）、输出副本进 .failed/<款>_android_<段>.out
-    DN=$((DN + 1)); DY="${DY:+${DY}；}安卓直连库没出（$1 rc=$2：$(tail -1 "$L/$1.out" | sed -E 's/^【(红|黄)】//' | s2a_clip 200)；运行时现编）"
+    DN=$((DN + 1)); DY="${DY:+${DY}；}这款游戏的着色器库没能编出来：安卓直连库没出（$1 rc=$2：$(tail -1 "$L/$1.out" | sed -E 's/^【(红|黄)】//' | s2a_clip 200)）"   # 开头那句是作业层上完成页的标记（pack/jobs/milestones.py ShaderNotes，同 oneclick_win SHADERS_NONE）
     if mkdir -p "$KF" && cp "$L/$1.out" "$KF/${G}_android_$1.out"; then echo "🟡 $G ${DY}，接着出包（输出副本 $KF/${G}_android_$1.out）"
     else echo "🟡 $G ${DY}，接着出包（输出副本没留下：写不进 ${KF}）"; fi
   }

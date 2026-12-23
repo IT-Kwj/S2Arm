@@ -11746,5 +11746,17 @@
  {
   "source": "Xcode 比设备系统旧：电脑上的 Xcode 找不到这台手机 / 平板系统版本需要的开发组件。",
   "en": "Xcode is older than the device's iOS version: the Xcode on this computer does not have the developer components for this phone's / tablet's iOS version."
+ },
+ {
+  "source": "这款游戏的着色器没能编出来（{0} 个），包照常生成，但装上后画面可能是黑屏；已记日志，诊断时请附上。原因：{0}",
+  "en": "This game's shaders could not be built ({0} of them). The package was still created, but the screen may stay black after you install it. This was logged; please include it in a diagnostic report. Reason: {0}"
+ },
+ {
+  "source": "这款游戏的着色器没能编出来，包照常生成，但装上后画面可能是黑屏；已记日志，诊断时请附上。原因：{0}",
+  "en": "This game's shaders could not be built. The package was still created, but the screen may stay black after you install it. This was logged; please include it in a diagnostic report. Reason: {0}"
+ },
+ {
+  "source": "包已经生成、能装上，但这款游戏的着色器没能编出来，装上后画面可能是黑屏（声音照常）。请导出诊断附上反馈给我们，修好后重新出包。",
+  "en": "The package was created and can be installed, but this game's shaders could not be built, so the screen may stay black after you install it (sound still plays). Please export a diagnostic report and send it to us; once it is fixed, export the game again."
  }
 ]

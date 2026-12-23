@@ -1364,7 +1364,7 @@ class AndroidDirect(unittest.TestCase):
         oneclick_win.stages = lambda run, game, x, src, own=False: self.cur
         def direct(run, cur, target, jobs, tid=None, name='direct'):
             self.calls.append(('direct', cur.name, target))
-            if self.fail_at == 'direct_lib': raise oneclick_win.Fail('direct_lib.log：rc=1；桩失败')
+            if self.fail_at == 'direct_lib': raise oneclick_win.Fail('direct_lib.log：rc=1；[直连库] 🔴 安卓 Vulkan 库出库失败 rc=1：dsh_vklib.py 退出码 1：dsh_vklib (vkfp 8f5f40ad9806d29f): 10723 keys, ok 0, skipped 0 (), failed 10723 ⏎ Vulkan 翻译失败 10723 键（其余照常出库，这几键运行时现编）')
             return self.t / 'dlib'
         oneclick_win.direct = direct
         def refresh_stage(run, game, name):
@@ -1399,22 +1399,25 @@ class AndroidDirect(unittest.TestCase):
         want += [('product', cur, 'dlib'), ('android', 'w')]
         self.assertEqual(rc, 0); self.assertEqual(self.calls, want)
         self.assertIn(('refresh', 'direct_profile'), self.calls)   # 配置推导在链上（Mac 原先缺它）
-    # 12-10：缺直连库出包报红（同 iOS 直连单轨与 export_s2arm）。Linux 在 WSL 挂的 Windows 盘上出 NVN 款安卓包，直连库建临时目录失败（v9fs EINVAL）被黄口径吞掉、
-    #   包照出不带库。期望手写：链里任一段失败 → 退非 0、不组包（product / android 都不调）、不打「安卓直连库没出」黄行
-    def test_chain_failure_is_red_and_stops_packing(self):
+    # 12-23 D-784W：直连链三段回到黄口径。12-10 改红后，一款 Vulkan 款 10723 键全部翻不出（dsh_vklib 退 1、自己还写着「其余照常出库」）→ 整单失败、包出不来。
+    #   直连库只为少卡顿，缺了手机首遇现编，物理上能出包就照出、只打黄。期望手写：链里一段失败 → 退 0、打「安卓直连库没出」黄行、后面几段不跑、不带库照常组包出包
+    def test_chain_failure_is_yellow_and_stops_chain(self):
         first = sorted((e for e in self.plan() if e.get('chain') and not e.get('windows')), key=lambda e: e['group'])[0]['id']
         self.fail_at = first
         rc, out = self.run_main()
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(self.calls, [('refresh', first)])
-        self.assertNotIn('🟡 安卓直连库没出', out)
-    def test_direct_lib_failure_is_red(self):
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.calls, [('refresh', first), ('product', 'cur', None), ('android', 'w')])
+        self.assertIn('🟡 ' + oneclick_win.SHADERS_NONE + '安卓直连库没出（' + first, out)
+    def test_whole_library_failed_still_packs(self):
+        """D-784W 原样：直连库全部键翻不出，direct_lib 退 1 → 仍出包成功（退 0、组包不带库、安卓包照打），黄行以「这款游戏的着色器库没能编出来：」开头、带工具原话"""
         self.fail_at = 'direct_lib'
         rc, out = self.run_main()
-        self.assertNotEqual(rc, 0)
-        self.assertFalse([c for c in self.calls if c[0] in ('product', 'android')], self.calls)
-    def test_chain_stages_are_all_red_in_the_list(self):
-        self.assertEqual({e['id']: e['fail'] for e in self.plan() if e.get('chain')}, {'direct_profile': 'red', 'extract': 'red', 'direct': 'red', 'direct_seed': 'red'})
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.calls[-2:], [('product', 'cur-direct_profile', None), ('android', 'w')])
+        line = next(l for l in out.splitlines() if oneclick_win.SHADERS_NONE in l)   # 作业层按这句上完成页（direct_none）
+        self.assertIn('Vulkan 翻译失败 10723 键', line); self.assertNotIn('；运行时现编）', line)   # 12-23：不再只写安抚话
+    def test_chain_stages_fail_levels_in_the_list(self):
+        self.assertEqual({e['id']: e['fail'] for e in self.plan() if e.get('chain')}, {'direct_profile': 'yellow', 'extract': 'yellow', 'direct': 'yellow', 'direct_seed': 'red'})
     def test_light_stages_come_from_the_list(self):
         from pack.orch.stages import LIGHT_ORDER
         want = ','.join(sorted((e['id'] for e in self.plan() if not e.get('chain')), key=LIGHT_ORDER.index))

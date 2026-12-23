@@ -806,6 +806,7 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
 
 
 SHADERS_PARTIAL = '有一部分着色器没能提前编好：'   # 作业层按这一行上完成页（pack/jobs/milestones.py ShaderNotes）
+SHADERS_NONE = '这款游戏的着色器库没能编出来：'   # 安卓直连链一段失败、包照出不带库：作业层按这一行上完成页说真话（ShaderNotes → direct_none，12-23 D-784W）
 
 
 def extract_lost(log):
@@ -1171,7 +1172,7 @@ def refresh_stage(run, game, name):
 def android_chain(run, game, cur, jobs, tid):
     """安卓 direct 链（配置推导 → 抽取 → 直连库，出离线 Vulkan 库 shaders/direct/b-<链>-vk/）：按唯一的阶段清单逐段跑，同 Mac pack/refresh.sh 安卓段——
     标 windows=direct_lib 的几段由 direct()（同 iOS，调 graphics/tools/direct/direct_lib.py，目标 android）一次做完，其余经 pack.orch.refresh 单跑；
-    跑不跑问同一个开关（package.py direct_enabled）；三段在 target.json 里都是红口径（12-10），一段失败即停出包；Vulkan / OpenGL 款各段正常退 0、不出库。
+    跑不跑问同一个开关（package.py direct_enabled）；失败口径看 target.json：黄的一段失败打黄、后面不跑、照常出包（手机首遇现编），红的停出包（12-23 D-784W：三段回黄口径）。
     （11-19 起 Windows 安卓段一直没接这条链，Windows 出的安卓包从来不带直连库，12-04 补上）→ (现行根, 库目录或 None)"""
     pkg = android_package()
     chain = [r for r in pkg.refresh_plan('windows') if r['chain']]
@@ -1190,7 +1191,7 @@ def android_chain(run, game, cur, jobs, tid):
         except Fail as e:
             if r['fail'] == 'red':
                 raise
-            run.say(f'🟡 安卓直连库没出（{r["id"]}：{e}；运行时现编），接着出包')
+            run.say(f'🟡 {SHADERS_NONE}安卓直连库没出（{r["id"]}：{e}），接着出包')
             run.ev('direct_skipped', reason='android_' + r['id'] + '_failed')
             return cur, None
     return cur, dlib
