@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "graphics/nvn/tools"))
 from vulkan_modules import replaced_modules
 import nso_syms
 import make_pack
+import gfx_api
 
 
 def rows(imports=(), exports=()):
@@ -155,7 +156,13 @@ class SharedCases(unittest.TestCase):
         self.assertGreaterEqual(len(cases), 15)
         for case, expect, has_name, modules in cases:
             with self.subTest(case=case):
-                if expect == "-":
+                # 是不是 Vulkan 客体以 gfx_api 为准（出包分流同一判法）：n 判不成，g 与位图例判成；运行时 *vulkan 同义（guest_gl_test.c）
+                main_imports = set(modules["main"][0])
+                lookup = gfx_api.vk_lookup(main_imports, has_name,
+                                           lambda: ((n, set(e)) for n, (_, e) in sorted(modules.items()) if n != "main"))
+                is_vk = gfx_api.vulkan_why(gfx_api.vk_imports(main_imports), "nvnBootstrapLoader" in main_imports, lookup)
+                self.assertEqual(bool(is_vk), expect != "n", f"{case}: gfx_api 判 Vulkan={bool(is_vk)}，用例写 {expect}")
+                if expect in ("n", "g"):
                     with self.assertRaises(ValueError):
                         self.run_case(has_name, modules)
                 else:

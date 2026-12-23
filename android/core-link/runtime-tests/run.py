@@ -31,7 +31,7 @@ cases = ["invalid", "long-path", "window", "selfcheck", "signals", "writers-init
          "v2-frontend-missing", "v2-manual-direct-no-descriptor", "v2-bad-descriptor", "v2-manual-bad-descriptor",
          "v2-title-mismatch", "v2-manual-title-mismatch", "v2-closure-stale", "v2-closure-same", "v2-program",
          "v2-source-gl", "v2-source-gl-direct", "v2-source-vk-old", "v2-source-vk-old-direct",
-         "v2-dir-gl"]
+         "v2-source-vk-generic", "v2-source-vk-generic-direct", "v2-dir-gl"]
 results = []
 for case in cases:
     r = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=10)
@@ -83,6 +83,11 @@ for item in results:
     if (item["case"] in ("v2-source-vk-old", "v2-source-vk-old-direct")) != (VK_LINE in item["stderr"]):
         item["returncode"] = 1
         print(f"{item['case']}: FAIL (Vulkan-by-imports log line {'missing' if 'vk-old' in item['case'] else 'unexpected'})")
+    # #3328：Vulkan 款但驱动换不掉要有一行具名日志写明走通用（期望串手写，原因串同桩）；其余例不许有
+    VK_GEN = "[s2a] graphics selection: Vulkan 款但驱动换不掉（fixture: driver supplies non-Vulkan import drv_helper to main），走通用 GPU 路径，不进 NVN 直连"
+    if (item["case"] in ("v2-source-vk-generic", "v2-source-vk-generic-direct")) != (VK_GEN in item["stderr"]):
+        item["returncode"] = 1
+        print(f"{item['case']}: FAIL (Vulkan-not-replaceable log line {'missing' if 'vk-generic' in item['case'] else 'unexpected'})")
 (out / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
 if any(r["returncode"] for r in results):
     raise SystemExit(1)

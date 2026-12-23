@@ -275,9 +275,10 @@ static int gv_defines_gipa(const struct gv_mod *mods, const char *const *names, 
 }
 
 int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const char *const *names, int n,
-                               unsigned *skip_mask, char *why, size_t why_n) {
+                               unsigned *skip_mask, int *vulkan, char *why, size_t why_n) {
     if (why && why_n) why[0] = 0;
     if (skip_mask) *skip_mask = 0;
+    if (vulkan) *vulkan = 0;
     if (!source || !source->read_at || !source->size || !names || n < 1 || n > GG_MAX_MOD || strcmp(names[0], "main")) return 0;
     struct gv_mod mods[GG_MAX_MOD];
     memset(mods, 0, sizeof mods);
@@ -310,7 +311,15 @@ int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const cha
     if (main_nvn) goto out;
     int by_name = 0;
     if (!main_vk && main_lookup && gv_defines_gipa(mods, names, n) && scan_main_for(source, GV_VK_NAME, sizeof GV_VK_NAME - 1) == 1) by_name = 1;
-    if ((!main_vk && !by_name) || other_front) goto out;
+    if (!main_vk && !by_name) goto out;
+    // 到这里已是 Vulkan 客体（gfx_api 同一判法）：下面只决定驱动能不能整块换掉走 Vulkan 直连。换不掉（混 nvn* / egl* 前端、
+    //   驱动带非图形导出）也不是 NVN 款，调用方要改走通用 GPU 路径，不能落进 NVN 直连（#3328：游戏自带驱动建的 GPFIFO 通道没人接，0 帧黑屏）
+    if (vulkan) *vulkan = 1;
+    if (other_front) {
+        if (why && why_n) snprintf(why, why_n, "main also imports an nvn*/egl* front end besides %s",
+                                   main_vk ? "vk*" : "LookupSymbol(vkGetInstanceProcAddr)");
+        goto out;
+    }
     // ②
     unsigned mask = 0;
     for (int i = 1; i < n; i++) {

@@ -1,22 +1,24 @@
 # Vulkan 客体判定的共用用例：出包（android/tools/vulkan_modules.py replaced_modules，经 android/tests/vulkan_modules_test.py）与
 #   运行时兜底（runtime/src/guest_gl.c s2a_loader_source_guest_vk，经 android/tests/guest_gl_test.c）跑同一份，两侧判法不再各写各的期望。
 # 列：编号 <TAB> 期望 <TAB> main 映像里有没有 \0vkGetInstanceProcAddr\0 名字串（1/0）<TAB> 模块
-#   期望：- = 不是可直连的 Vulkan 客体（出包抛 ValueError、运行时回 0）；0x<位图> = 是，要换掉的 subsdkN 位图（出包回的模块名单同义）
+#   期望：n = 不是 Vulkan 客体（gfx_api 判不成 Vulkan：NVN 款等，运行时 *vulkan = 0）；g = 是 Vulkan 客体但驱动换不掉（混 nvn* / egl* 前端、驱动带非图形导出：出包抛 ValueError，运行时回 0、*vulkan = 1，起局走通用 GPU，#3328）；0x<位图> = 是且换得掉，要换掉的 subsdkN 位图（出包回的模块名单同义，运行时 *vulkan = 1）
 #   模块：<名>=<导入,…>/<导出,…>，分号隔开；没写的模块按空模块（main / subsdk0 / subsdk1 / sdk 四个都有）
 # 期望按 graphics/nvn/tools/gfx_api.py 的 Vulkan 判法（vulkan_why / vk_lookup）加两条换驱动的前提（main 不导入 nvn* / egl*、驱动的非 vk 导出不被留下的模块独用）手写
 V1	0x2	0	main=vkCreateInstance,vkQueuePresentKHR/;subsdk0=/lua_pcall;subsdk1=/vkGetInstanceProcAddr,vkCreateInstance;sdk=/nnMain
 V2	0x1	0	main=vkCreateDevice/;subsdk0=/vk_icdGetInstanceProcAddr
-V3	-	0	main=vkCreateInstance,nvnBootstrapLoader/;subsdk1=/vkGetInstanceProcAddr
-V4	-	0	main=vkCreateInstance,eglGetDisplay/
-V5	-	0	main=nvnBootstrapLoader/;sdk=/nvnBootstrapLoader
-V6	-	0	main=vkCreateInstance/;subsdk1=/vkGetInstanceProcAddr,drv_helper;sdk=drv_helper/
+V3	n	0	main=vkCreateInstance,nvnBootstrapLoader/;subsdk1=/vkGetInstanceProcAddr
+V4	g	0	main=vkCreateInstance,eglGetDisplay/
+V5	n	0	main=nvnBootstrapLoader/;sdk=/nvnBootstrapLoader
+V6	g	0	main=vkCreateInstance/;subsdk1=/vkGetInstanceProcAddr,drv_helper;sdk=drv_helper/
 V7	0x2	0	main=vkCreateInstance/;subsdk0=/drv_helper;subsdk1=/vkGetInstanceProcAddr,drv_helper;sdk=drv_helper/
 # 按名取（一款大型沙盒游戏更新后的实包形态：main 一个 vk* 都不导入、导入 nn::ro::LookupSymbol、映像里有名字串，subsdk0 定义 vkGetInstanceProcAddr 等 249 个 vk*）
 L1	0x1	1	main=_ZN2nn2ro12LookupSymbolEPmPKc,_ZN2nn2os9SleepThreadENS_8TimeSpanE/;subsdk0=nvnBootstrapLoaderInternal/vkGetInstanceProcAddr,vkCreateInstance;sdk=/_ZN2nn2ro12LookupSymbolEPmPKc
-L2	-	0	main=_ZN2nn2ro12LookupSymbolEPmPKc/;subsdk0=/vkGetInstanceProcAddr,vkCreateInstance
-L3	-	1	main=_ZN2nn2os9SleepThreadENS_8TimeSpanE/;subsdk0=/vkGetInstanceProcAddr,vkCreateInstance
-L4	-	1	main=_ZN2nn2ro12LookupSymbolEPmPKc/;subsdk0=/vkCreateInstance
-L5	-	1	main=_ZN2nn2ro12LookupSymbolEPmPKc,nvnBootstrapLoader/;subsdk0=/vkGetInstanceProcAddr
+L2	n	0	main=_ZN2nn2ro12LookupSymbolEPmPKc/;subsdk0=/vkGetInstanceProcAddr,vkCreateInstance
+L3	n	1	main=_ZN2nn2os9SleepThreadENS_8TimeSpanE/;subsdk0=/vkGetInstanceProcAddr,vkCreateInstance
+L4	n	1	main=_ZN2nn2ro12LookupSymbolEPmPKc/;subsdk0=/vkCreateInstance
+L5	n	1	main=_ZN2nn2ro12LookupSymbolEPmPKc,nvnBootstrapLoader/;subsdk0=/vkGetInstanceProcAddr
 L6	0x0	1	main=_ZN2nn2ro12LookupSymbolEPmPKc/;sdk=/vkGetInstanceProcAddr
-L7	-	1	main=_ZN2nn2ro12LookupSymbolEPmPKc,drv_helper/;subsdk0=/vkGetInstanceProcAddr,drv_helper
-L8	-	1	main=_ZN2nn2ro12LookupSymbolEPmPKc,eglGetDisplay/;subsdk0=/vkGetInstanceProcAddr
+L7	g	1	main=_ZN2nn2ro12LookupSymbolEPmPKc,drv_helper/;subsdk0=/vkGetInstanceProcAddr,drv_helper
+L8	g	1	main=_ZN2nn2ro12LookupSymbolEPmPKc,eglGetDisplay/;subsdk0=/vkGetInstanceProcAddr
+# 混 nvn* 前端但不导入 nvnBootstrapLoader（gfx_api 只看 nvnBootstrapLoader，仍判 Vulkan）：换不掉驱动，走通用
+G1	g	0	main=vkCreateInstance,nvnDeviceInitialize/;subsdk0=/vkGetInstanceProcAddr

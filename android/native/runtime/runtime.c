@@ -43,7 +43,7 @@ void s2a_det_init(void);
 void load_modules(const char *, const char **, int);
 void load_modules_from_source(const struct s2a_loader_source *, const char **, int);
 int s2a_loader_source_guest_gl(const struct s2a_loader_source *, const char *const *, int, char *, size_t) __attribute__((weak));
-int s2a_loader_source_guest_vk(const struct s2a_loader_source *, const char *const *, int, unsigned *, char *, size_t) __attribute__((weak));
+int s2a_loader_source_guest_vk(const struct s2a_loader_source *, const char *const *, int, unsigned *, int *, char *, size_t) __attribute__((weak));
 int s2a_android_vk_guest_derived(unsigned, const char *) __attribute__((weak));   // direct_session.c
 void s2a_caps_apply(const char *);   // runtime/src/caps.c
 void s2a_game_defaults_apply(const char *, const char *);   // runtime/src/gdefaults.c：逐款测过的缺省（11-27）
@@ -270,18 +270,24 @@ static int run_common(const struct s2a_android_runtime_request *r,
         // 包里没有 direct-vulkan.txt（0.8.3 及以前的旧包、或出包没写）：照出包同一判法从模块动态符号表认 Vulkan 款，
         //   认出就同有描述一样不冻结 NVN 直连、把要跳过的驱动模块交给 vk 直连准备（#3328：旧包换新 App 就能上屏，不用重出包）。
         int vk_pack = s2a_vk_lib_ready && s2a_vk_lib_ready(data_dir);
+        //   Vulkan 款而驱动换不掉（混 NVN / EGL 前端、驱动带非图形导出）：不进 Vulkan 直连，也不是 NVN 款，走通用 GPU 路径——
+        //   游戏自带的驱动建 nvgpu 通道（AllocGpfifoEx2）提交，只有托管 GPU 接得住；落进 NVN 直连就是 0 帧黑屏（#3328 实局）。
         unsigned vk_skip = 0;
+        int vk_class = 0;
         char vk_why[256] = "";
         int vk_derived = !vk_pack && r->module_source && s2a_loader_source_guest_vk && s2a_android_vk_guest_derived
-            && s2a_loader_source_guest_vk(r->module_source, r->module_names, (int)r->module_count, &vk_skip, vk_why, sizeof vk_why)
+            && s2a_loader_source_guest_vk(r->module_source, r->module_names, (int)r->module_count, &vk_skip, &vk_class, vk_why, sizeof vk_why)
             && s2a_android_vk_guest_derived(vk_skip, vk_why) == 0;
         if (vk_derived)
             fprintf(stderr, "[s2a] graphics selection: 包里没有 direct-vulkan.txt（旧包），按模块符号表认出 Vulkan 款，改走 Vulkan 直连（%s）\n", vk_why);
+        const int vk_generic = !vk_pack && !vk_derived && vk_class;
+        if (vk_generic)
+            fprintf(stderr, "[s2a] graphics selection: Vulkan 款但驱动换不掉（%s），走通用 GPU 路径，不进 NVN 直连\n", vk_why[0] ? vk_why : "-");
         int vk_guest = vk_pack || vk_derived;
         // 判 OpenGL 的读面：读面起局用宿主给的 module_source；按目录起局（鸿蒙）用模块目录的只读探针，两种宿主同一判法
         struct s2a_loader_source dir_probe = { .context = (void *)r->module_dir, .read_at = dir_probe_read_at, .size = dir_probe_size };
         const struct s2a_loader_source *gl_probe = r->module_source ? r->module_source : r->module_dir ? &dir_probe : NULL;
-        int gl_guest = !vk_guest && gl_probe && s2a_loader_source_guest_gl
+        int gl_guest = !vk_guest && !vk_generic && gl_probe && s2a_loader_source_guest_gl
             && s2a_loader_source_guest_gl(gl_probe, r->module_names, (int)r->module_count, gl_why, sizeof gl_why);
         // B′ GL 直通：EGL 层链着就定直连的 GL 一种（设备 + 上屏器，帧经外部图入口上屏）；准备不成报红停，不退通用——
         //   通用 GPU 路径画不了这类款（#3283 / #3284），退回去只是把报红换成黑屏。层没链（还没接上的构建）照旧通用。
@@ -291,6 +297,8 @@ static int run_common(const struct s2a_android_runtime_request *r,
         int32_t selected = vk_guest
             ? s2a_direct_select_generic(r->services.session_id, vk_pack ? "Vulkan guest (direct-vulkan.txt): NVN direct not frozen"
                                         : "Vulkan guest (module symbols, no direct-vulkan.txt): NVN direct not frozen", &selection)
+            : vk_generic
+            ? s2a_direct_select_generic(r->services.session_id, "Vulkan guest whose driver modules can't be replaced: generic GPU path, not NVN direct", &selection)
             : gl_direct
             ? s2a_direct_select_gl(r->services.session_id, r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why)
             : gl_guest
