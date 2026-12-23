@@ -249,6 +249,9 @@ pg=$(awk -F'\t' '$2 == "直连库·拉取基础管线" { print $3 "/" $4 }' "$PG
 ck "⑧f 进度：直连库·拉取基础管线 ${pg}（期望 0/12 起、12/12 止）" '[ $r = 0 ] && [ "${pg%% *}" = 0/12 ] && [ "$(awk "{print \$NF}" <<< "$pg")" = 12/12 ]'
 # ⑨ 超时记账
 printf '#!/bin/bash\nwhile [ $# -gt 1 ]; do case $1 in -o) o=$2;; *.mtl4-json) js=$1;; esac; shift; done\nif grep -q "s%s_main0" "$js"; then echo x >> "%s"; sleep 5; exit 0; fi\nhead -c 1000 /dev/zero > "$o"\n' $Q "$T/n9" > "$T/slowtt"; chmod +x "$T/slowtt"
+# 先空跑一次：macOS 对新写出的可执行文件第一次 exec 要过系统策略评估，偶尔卡 2.5 秒（Mac 实机 300 次里 2 次 >1 秒，第二次 exec 最长 17 ms），
+#   不预先跑一次，1 秒上限会把正常那支也判超时、慢那支还没写下第一行就被杀
+"$T/slowtt" < /dev/null > /dev/null 2>&1   # 不带参数：不读配方、不记调用次数
 BT() { S2A_METAL_TT=$T/slowtt python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import cs_pipelines as cs; cs.TT_TIMEOUT = int(sys.argv[2]); import base_pipelines as bp; sys.argv = sys.argv[2:]; sys.exit(bp.main())' \
        "$H/graphics/tools/direct" "$1" "$FB" "$2" --plat macos --os "$MAJ" --arch "$ARCH" --cache "$T/cache9" -j 1 2>&1; }
 marks() { find "$T/cache9" -name '*.t' | sort; }
