@@ -43,6 +43,10 @@ void nvn_dirty_set_rearm_max_chunks(uint32_t max_chunks);
 uint32_t nvn_dirty_rearm_max_chunks(void);
 // 代际此刻不可靠：整段解防重试在途或 mprotect 失败未恢复。为 1 时按保守路径查询（视为脏 / 代际 -1）。
 int nvn_dirty_tracking_unreliable(void);
+// 安全阀触发次数：缺页解保护撞上段数上限（ENOMEM）后改解相连整串只读页、该池停跟踪（每次报红，不是修好）。
+uint64_t nvn_dirty_valve_count(void);
+// 缺页换栈次数：信号栈小（< 128 KB）的线程缺页时改在本线程专用 256 KB 栈上跑处理链（只在 Linux arm64 编进来，其余平台恒为 0）。
+uint64_t nvn_dirty_fault_stack_switches(void);
 uint64_t nvn_dirty_now(void);                                      // Current generation: taken before upload, as the stamp of that content
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp); // Covered pages were written after the stamp -> 1
 const void *nvn_dirty_span(const void *addr, size_t len);          // The tracked range holding the span (a handle to keep; NULL = untracked)

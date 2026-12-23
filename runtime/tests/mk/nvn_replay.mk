@@ -167,7 +167,9 @@ native-test-lwb_readwait_default:
 	  $(CC) $$rw -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_READWAIT=128 -o $(BUILD)/tests/t_lwb_readwait_default_128 graphics/nvn/tests/t_lwb_readwait_default.c && $(BUILD)/tests/t_lwb_readwait_default_128 || { echo '【红】readwait 缺省：非安卓应为 0、安卓应为 128'; exit 1; }; \
 	  echo '【负对照开始】readwait 缺省期望写反'; \
 	  if $(CC) $$rw -DT_EXPECT_READWAIT=128 -fsyntax-only graphics/nvn/tests/t_lwb_readwait_default.c 2>/dev/null; then echo '【红】负对照没红：非安卓期望写成 128 也编过了'; exit 1; fi; \
-	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_lwb_readwait_default：缺省 非安卓 0 / 安卓 128'
+	  echo '【负对照结束】期望写反编不过（应有的红）'; \
+	  $(CC) $$rw -DNVK_LWB_READWAIT_DEFAULT=128 -DT_EXPECT_READWAIT=128 -fsyntax-only graphics/nvn/tests/t_lwb_readwait_default.c || { echo '【红】readwait 缺省：平台构建定的 128 没生效'; exit 1; }; \
+	  echo '✓ t_lwb_readwait_default：缺省 非安卓 0 / 安卓 128；平台构建可覆盖'
 TEST_TARGETS += native-test-lwb_readwait_default
 
 # native-test-nvn_res：资源池与绑定构造的省重（贴图内容纪元 / 整组绑定沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏）。

@@ -41,6 +41,9 @@ void s2a_tail_unmap(void *address,uint64_t len,int user){(void)address;(void)len
 void (*s2a_test_cv_after_release)(void);
 
 void s2a_crash_install(void);
+// 平台信号链挂点（crash.c s2a_platform_fault_chain_install，弱引用）：本单测提供一个，核安装时把认领函数交过来、只交一次
+static int (*g_chain_claim)(int, siginfo_t *, void *); static _Atomic int g_chain_n;
+void s2a_platform_fault_chain_install(int (*claim)(int, siginfo_t *, void *)) { g_chain_claim = claim; atomic_fetch_add(&g_chain_n, 1); }
 extern void s2a_fault_test_guest_stack(void (*)(void),void *), s2a_thread_test_loop(void *);
 extern void s2a_thread_test_fault(void *);
 extern char s2a_thread_test_guest_start[],s2a_thread_test_guest_end[];
@@ -379,6 +382,7 @@ static int thread_modes(int argc,char**argv){setenv("S2A_CORES",argc>1&&!strcmp(
     if(argc>1&&!strcmp(argv[1],"claimed-signal")){signal(SIGURG,claimed_handler);check(s2a_android_guest_writers_init()==EBUSY,"claimed SIGURG rejected");check(!s2a_android_guest_writers_ready(),"claimed not ready");return 0;}
     check(!pthread_key_create(&g_key18,NULL)&&!pthread_key_create(&g_keytls,NULL)&&!pthread_key_create(&g_keytlr,NULL)&&!pthread_key_create(&g_keygate,NULL),"fixture guest TLS keys");
     check(!s2a_android_guest_writers_ready(),"not ready before install");check(!s2a_android_guest_writers_init(),"real install");check(s2a_android_guest_writers_ready(),"installed ready");s2a_crash_install();
+    s2a_crash_install();check(atomic_load(&g_chain_n)==1&&g_chain_claim!=NULL,"platform fault chain gets the claim once");
     if(argc>1&&!strcmp(argv[1],"diag"))return diag_mode();
     if(argc>1&&!strcmp(argv[1],"ipc-stuck")){struct job j;pthread_t p=start(&j,15);check(s2a_android_guest_writers_begin()==ETIMEDOUT,"callback stuck in a service call times out the epoch");atomic_store(&j.release,1);until(&j.phase,3);stop(&j,p);return 0;}
 #ifdef S2A_THREAD_SVC_MEM

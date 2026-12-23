@@ -266,10 +266,11 @@ static void android_crash_fatal(int sig, siginfo_t *si, const ucontext_t *contex
 }
 static _Atomic uint64_t g_sp_unaligned;   // 替游戏模拟的「栈指针未对齐」读写条数（收局汇总报，s2a_sp_unaligned_count；同苹果段）
 uint64_t s2a_sp_unaligned_count(void) { return atomic_load(&g_sp_unaligned); }
-static void on_crash(int sig, siginfo_t *si, void *context) {
+// 我们自己能认领的信号（brk 兜底点、替游戏模拟的读写、写跟踪 / 直连缺页、切栈桩拷参越界）：1 = 已处理，返回后重执行；0 = 不是我们的
+static int android_claim(int sig, siginfo_t *si, void *context) {
     ucontext_t *u = context;
     // 双补丁岛 brk 兜底点（traps.c）：两岛都够不着的必改点，按原语义模拟后 pc += 4
-    if (sig == SIGTRAP && s2a_trap_brk && s2a_trap_brk(context)) return;
+    if (sig == SIGTRAP && s2a_trap_brk && s2a_trap_brk(context)) return 1;
     // 栈指针未对齐（ESR 类别 0x26）：Switch 不查、安卓内核查，替游戏做这一条读写（emul_sp.c 安卓段）。范围同苹果：
     //   游戏代码（含补丁区）+ 系统调用门进出两头（entry.S [sw_gate, sw_gate_end) 用客体 sp 借 32 字节）
     if (sig == SIGBUS) {
@@ -279,7 +280,7 @@ static void on_crash(int sig, siginfo_t *si, void *context) {
             uint64_t pc0 = (uint64_t)u->uc_mcontext.pc;
             int gate = pc0 >= (uint64_t)(uintptr_t)sw_gate && pc0 < (uint64_t)(uintptr_t)sw_gate_end;
             if ((gate || module_of((void *)(uintptr_t)pc0)) && s2a_emul_sp_unaligned(context)) {
-                atomic_fetch_add_explicit(&g_sp_unaligned, 1, memory_order_relaxed); return;
+                atomic_fetch_add_explicit(&g_sp_unaligned, 1, memory_order_relaxed); return 1;
             }
         }
     }
@@ -288,18 +289,27 @@ static void on_crash(int sig, siginfo_t *si, void *context) {
         if (s2a_android_fault_esr(context, &write)) {
             // Preserve the incoming direct-mode hook; no provider means zero.
             int s2a_direct_fault(void *, int, void *);
-            if (s2a_direct_fault(si->si_addr, write, context)) return;
+            if (s2a_direct_fault(si->si_addr, write, context)) return 1;
         }
     }
     int guest = (sig == SIGBUS || sig == SIGSEGV) && module_of((void *)(uintptr_t)u->uc_mcontext.pc) != NULL;
     int handled = s2a_android_fault_handle(sig, si->si_addr, context, guest);
-    if (handled == 1) return;
+    if (handled == 1) return 1;
     // 切栈桩拷栈参数越过栈顶读到不可读页（D-PNN6，同苹果段）：没人认领时参数已拷完，改 pc 到拷完处照常调用
-    if ((sig == SIGBUS || sig == SIGSEGV) && handled == 0 && sw_xstack_argcopy_cut && sw_xstack_argcopy_cut((uint64_t *)&u->uc_mcontext.pc)) return;
+    if ((sig == SIGBUS || sig == SIGSEGV) && handled == 0 && sw_xstack_argcopy_cut && sw_xstack_argcopy_cut((uint64_t *)&u->uc_mcontext.pc)) return 1;
     // Zero is unclaimed; negative means a required readback could not safely
     // run. Neither may fall back to tracker unprotect and return to guest.
-    android_crash_fatal(sig, si, u);
+    return 0;
 }
+static void on_crash(int sig, siginfo_t *si, void *context) {
+    if (android_claim(sig, si, context)) return;
+    android_crash_fatal(sig, si, (ucontext_t *)context);
+}
+// 平台信号链挂点：有的平台在 sigaction 装的处理函数之前，先跑自己登记的一串处理函数（系统崩溃收集器等）。
+//   它们对每一次缺页都先处理一遍（抓栈、写崩溃记录、写系统日志），而写跟踪 / 读时等 / 缺页自检的缺页都是我们故意制造、随后接住的。
+//   平台层提供 s2a_platform_fault_chain_install 时，把认领函数交给它登记到链的最前面：认领了返回非 0、链到此为止；
+//   认领不了返回 0，链上其余处理函数照常记录真崩溃，再到 on_crash 走致命路径。没有提供就照旧（只有 sigaction 这一层）。
+void s2a_platform_fault_chain_install(int (*claim)(int sig, siginfo_t *si, void *context)) __attribute__((weak));
 static void android_install(void) {
     s2a_fatal_in_module = s2a_rr_in_module;   // 寄存器原始内存一段：排除游戏模块地址、且只在 pc 落在游戏模块时打（crash_android_fatal.inc）
     s2a_fatal_guest_pc = s2a_rr_in_module;
@@ -309,6 +319,7 @@ static void android_install(void) {
         int error = plat_fault_install(s2a_android_fatal_signals[i], on_crash, PLAT_FAULT_ONSTACK);
         if (error) { android_install_error = error; return; }
     }
+    if (s2a_platform_fault_chain_install) s2a_platform_fault_chain_install(android_claim);   // 只认领 SIGSEGV / SIGBUS / SIGTRAP（android_claim）
     atomic_store_explicit(&android_installed, 1, memory_order_release);
 }
 int s2a_android_fault_dispatch_installed(void) {

@@ -10,6 +10,15 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+// 映射起点对齐到 64 页：保护块按绝对地址网格对齐（nvn_dirty.c chunk_first_page），用例里的「块 0 / 块 1」要和映射起点同一网格（mmap 只保证页对齐）。
+//   多映射的 64 页留作对齐余量，不回收（单测进程结束即释放）
+static void *gmap(size_t n) {
+    const size_t al = 64 * (size_t)getpagesize();
+    uint8_t *p = mmap(NULL, n + al, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (p == MAP_FAILED) return MAP_FAILED;
+    return (void *)(((uintptr_t)p + al - 1) & ~(uintptr_t)(al - 1));
+}
 // nvn_dirty.c 的缺页路径问「这个 pc 是不是游戏代码」：宿主单测没有原生层，这里一律当宿主代码（这些用例不走回写读时等）
 struct module; struct module *module_of(const void *p) { (void)p; return 0; }
 
@@ -80,10 +89,11 @@ static void record_whole_event(void *user, uintptr_t a, uintptr_t b) {
 }
 
 static void fault_recovery(size_t pg, int local_error, int retry_error, int shared) {
-    const int expect_retry = local_error == ENOMEM && !shared;
+    // 局部 ENOMEM：独占池整段重试；有别名的池走安全阀解相连整串只读页（这里整段都只读，串 = 整段），两者都下发一次整段长度的读写
+    const int expect_retry = local_error == ENOMEM;
     const int expect_success = expect_retry && !retry_error;
     recovery_len = RECOVERY_PAGES * pg;
-    uint8_t *mem = mmap(NULL, recovery_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *mem = gmap(recovery_len);
     if (mem == MAP_FAILED) { CK(0, "分配 ENOMEM 用例登记区"); return; }
     uint8_t *alias = mem + 11 * pg + pg / 2;
     nvn_dirty_add_range(mem, recovery_len);
@@ -161,7 +171,7 @@ static void failed_recovery(size_t pg, int local_error, int retry_error, int sha
 
 // A 的第 63 页与 B 的第 0 页是同一宿主页，两池的客体字节相邻、不重叠。
 static void shared_boundary(size_t pg, int via_fault) {
-    uint8_t *a = mmap(NULL, 128 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *a = gmap(128 * pg);
     if (a == MAP_FAILED) { CK(0, "分配相邻池"); return; }
     uint8_t *b = a + 63 * pg + pg / 2;
     nvn_dirty_set_chunk_pages(64);
@@ -204,7 +214,7 @@ int main(void) {
     nvn_dirty_set_chunk_pages(4);
     failed_recovery(pg, EACCES, 0, 0);
     failed_recovery(pg, ENOMEM, ENOMEM, 0);
-    failed_recovery(pg, ENOMEM, 0, 1);
+    failed_recovery(pg, ENOMEM, ENOMEM, 1);   // 共享池安全阀也失败：不声称已处理（安全阀成功的一侧见 t_dirty_enomem）
     fault_recovery(pg, ENOMEM, 0, 0);
     CK(nvn_dirty_log_configure(0), "还原日志模式");
     rec_n = 0;
@@ -212,7 +222,7 @@ int main(void) {
     nvn_dirty_set_chunk_pages(4);
     CK(nvn_dirty_chunk_pages() == 4, "分块页数可设置");
 
-    uint8_t *m = mmap(NULL, 64 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *m = gmap(64 * pg);
     nvn_dirty_add_range(m, 64 * pg);
     const void *span = nvn_dirty_span(m, 64 * pg);
     CK(span != NULL, "登记跟踪范围");
@@ -246,7 +256,7 @@ int main(void) {
 
         // 负对照：只换底、不 replace（旧行为）→ 写入不触发异常、判脏=否。
         // 这条断言用来证明反例对缺陷敏感，而不是“怎么改都过”。
-        uint8_t *nc = mmap(NULL, 16 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *nc = gmap(16 * pg);
         nvn_dirty_add_range(nc, 16 * pg);
         nvn_dirty_protect(nc, 16 * pg);
         uint64_t stn = nvn_dirty_now();
@@ -261,7 +271,7 @@ int main(void) {
         // 前提：此时跟踪必须仍可靠。否则“换底后判脏”会被恒脏状态掩盖，测试会误报通过
         // （维护者把 replace_range 换成空实现后测试仍全绿，就是这个原因）。
         CK(nvn_dirty_tracking_unreliable() == 0, "换底反例前提：跟踪必须仍可靠");
-        uint8_t *sw = mmap(NULL, 16 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *sw = gmap(16 * pg);
         nvn_dirty_add_range(sw, 16 * pg);
         nvn_dirty_protect(sw, 16 * pg);
         uint64_t stx = nvn_dirty_now();
@@ -278,7 +288,7 @@ int main(void) {
 
     // --- 反例6：同址重复登记只追加、不重加保护（共享 add_range 不再隐式转向 replace）---
     {
-        uint8_t *dup = mmap(NULL, 16 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *dup = gmap(16 * pg);
         nvn_dirty_add_range(dup, 16 * pg);
         nvn_dirty_protect(dup, 16 * pg);
         int rec_before = rec_n;
@@ -291,7 +301,7 @@ int main(void) {
 
     // --- 反例5：换底长度与登记长度不同：不能按旧 end 重加保护，必须删除 + 重新登记 ---
     {
-        uint8_t *rs = mmap(NULL, 32 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *rs = gmap(32 * pg);
         nvn_dirty_add_range(rs, 16 * pg);
         nvn_dirty_protect(rs, 16 * pg);
         CK(nvn_dirty_replace_range(rs, 32 * pg) == 1, "换底长度不等：走删除 + 重新登记");
@@ -310,7 +320,7 @@ int main(void) {
     // main 的连续只读页合并是 1 次。安卓 1 MiB 分块下连续块也必须合并。
     {
         nvn_dirty_set_chunk_pages(0);
-        uint8_t *bm = mmap(NULL, 64 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *bm = gmap(64 * pg);
         nvn_dirty_add_range(bm, 64 * pg);
         nvn_dirty_protect(bm, 64 * pg);
         uint64_t c0 = 0, p0 = 0, t0 = 0;
