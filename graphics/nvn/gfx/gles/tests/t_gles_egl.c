@@ -19,7 +19,7 @@ enum { NONE = 0x3038, RT = 0x3040, ST = 0x3033, RED = 0x3024, ES3 = 0x40, GLBIT 
        MAJ = 0x3098, MIN = 0x30FB, FLAGS = 0x30FC, PROFILE = 0x30FD, W = 0x3057, H = 0x3056, ES_API = 0x30A0, GL_API = 0x30A2,
        FENCE = 0x3144, FENCE_FD = 0x3145, FB = 0x8D40, RFB = 0x8CA8, DFB = 0x8CA9, DFB_B = 0x8CA6, RFB_B = 0x8CAA, SCISSOR = 0x0C11, RDISC = 0x8C89 };
 static int nofence;
-static char DPY, CFG, CTX, SURF, IMG, SYNC;
+static char DPY, CFG, CTX[8], SURF, SURF2, IMG, SYNC; static int n_ctx, n_pb;
 
 // ---------- 假 EGL ----------
 static EGLint last_cfg[64], last_ctx[16], last_pb[16], last_sync_attr[8]; static void *getdisplay_arg = (void *)1;
@@ -31,10 +31,11 @@ static uint32_t f_Terminate(void *d) { (void)d; return 1; }
 static uint32_t f_ReleaseThread(void) { return 1; }
 static uint32_t n_bindapi; static uint32_t f_BindAPI(uint32_t a) { (void)a; n_bindapi++; return 1; }
 static uint32_t f_ChooseConfig(void *d, const EGLint *a, void **c, EGLint n, EGLint *num) { (void)d; (void)n; cp(last_cfg, a, 64); if (c) c[0] = &CFG; *num = 1; return 1; }
-static void *cur_ctx; static void *f_CreateContext(void *d, void *c, void *s, const EGLint *a) { (void)d; (void)c; (void)s; cp(last_ctx, a, 16); return &CTX; }
+static void *cur_ctx; static void *f_CreateContext(void *d, void *c, void *s, const EGLint *a) { (void)d; (void)c; (void)s; cp(last_ctx, a, 16); return &CTX[n_ctx++ & 7]; }   // 每次一个新句柄
 static uint32_t f_DestroyContext(void *d, void *c) { (void)d; (void)c; return 1; }
 static uint32_t f_MakeCurrent(void *d, void *dr, void *rd, void *c) { (void)d; (void)dr; (void)rd; cur_ctx = c; return 1; }
-static void *f_CreatePbufferSurface(void *d, void *c, const EGLint *a) { (void)d; (void)c; cp(last_pb, a, 16); return &SURF; }
+static void *f_CreatePbufferSurface(void *d, void *c, const EGLint *a) { (void)d; (void)c; cp(last_pb, a, 16); return n_pb++ ? &SURF2 : &SURF; }   // 第一次是本层窗口面，之后是游戏自己的
+static uint32_t f_QuerySurface(void *d, void *s, EGLint a, EGLint *v) { (void)d; (void)s; *v = a == W ? 640 : a == H ? 480 : 0; return 1; }   // 游戏自己的 pbuffer 640×480
 static uint32_t f_DestroySurface(void *d, void *s) { (void)d; (void)s; return 1; }
 static int n_host_swap; static uint32_t f_SwapBuffers(void *d, void *s) { (void)d; (void)s; n_host_swap++; return 1; }
 static void *f_GetCurrentContext(void) { return cur_ctx; }
@@ -48,7 +49,7 @@ static EGLint f_Dup(void *d, void *s) { (void)d; (void)s; n_dup++; return dup_ne
 static int dfb, rfb, scissor_on = 1, rdisc_on, n_draw_host; static int blit[8], n_blit, n_viewport_host;
 static void f_Viewport(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; n_viewport_host++; }
 static void f_BindFramebuffer(uint32_t t, uint32_t f) { if (t == FB || t == DFB) dfb = (int)f; if (t == FB || t == RFB) rfb = (int)f; }
-static void f_GetIntegerv(uint32_t p, int *v) { *v = p == DFB_B ? dfb : p == RFB_B ? rfb : 0; }
+static int msaa; static void f_GetIntegerv(uint32_t p, int *v) { *v = p == DFB_B ? dfb : p == RFB_B ? rfb : p == 0x80A8 ? (dfb == 0 && msaa) : 0; }   // GL_SAMPLE_BUFFERS 按绘制帧缓冲答
 static uint8_t f_IsEnabled(uint32_t c) { return c == SCISSOR ? (uint8_t)scissor_on : c == RDISC ? (uint8_t)rdisc_on : 0; }
 static int blit_saw_scissor = -1, blit_rfb = -1, blit_dfb = -1;
 static void f_Enable(uint32_t c) { if (c == SCISSOR) scissor_on = 1; if (c == RDISC) rdisc_on = 1; }
@@ -58,9 +59,14 @@ static void f_Gen(int n, uint32_t *o) { for (int i = 0; i < n; i++) o[i] = next_
 static void f_Del(int n, const uint32_t *o) { (void)n; (void)o; }
 static void f_BindTexture(uint32_t t, uint32_t n) { (void)t; (void)n; }
 static void f_FbTex(uint32_t a, uint32_t b, uint32_t c, uint32_t d, int e) { (void)a; (void)b; (void)c; (void)d; (void)e; }
-static uint32_t f_CheckFb(uint32_t t) { (void)t; return 0x8CD5; }
+static int fb_bad; static uint32_t f_CheckFb(uint32_t t) { (void)t; return fb_bad ? 0x8CD6 : 0x8CD5; }
+static uint32_t rb_name; static int rb_w, rb_h; static void f_BindRb(uint32_t t, uint32_t n) { (void)t; rb_name = n; }
+static void f_RbStorage(uint32_t t, uint32_t f, int w, int h) { (void)t; (void)f; rb_w = w; rb_h = h; }
+static void f_FbRb(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)a; (void)b; (void)c; (void)d; }
+static int hist[16][10];   // 每次 blit：8 个坐标 + 读 / 画帧缓冲
 static void f_Blit(int a, int b, int c, int d, int e, int f, int g, int h, uint32_t m, uint32_t fl) {
-    (void)m; (void)fl; int v[8] = {a, b, c, d, e, f, g, h}; memcpy(blit, v, sizeof v); n_blit++; blit_saw_scissor = scissor_on; blit_rfb = rfb; blit_dfb = dfb;
+    (void)m; (void)fl; int v[8] = {a, b, c, d, e, f, g, h}; memcpy(blit, v, sizeof v); blit_saw_scissor = scissor_on; blit_rfb = rfb; blit_dfb = dfb;
+    memcpy(hist[n_blit & 15], v, sizeof v); hist[n_blit & 15][8] = rfb; hist[n_blit & 15][9] = dfb; n_blit++;
 }
 static void f_ImgTarget(uint32_t t, void *i) { (void)t; (void)i; }
 static void f_Flush(void) { n_flush++; }
@@ -81,6 +87,8 @@ static void *fake_sym(const char *n) {
         {"glGenFramebuffers", (void *)f_Gen}, {"glDeleteFramebuffers", (void *)f_Del}, {"glGenTextures", (void *)f_Gen},
         {"glDeleteTextures", (void *)f_Del}, {"glBindTexture", (void *)f_BindTexture}, {"glFramebufferTexture2D", (void *)f_FbTex},
         {"glCheckFramebufferStatus", (void *)f_CheckFb}, {"glBlitFramebuffer", (void *)f_Blit}, {"glFlush", (void *)f_Flush},
+        {"eglQuerySurface", (void *)f_QuerySurface}, {"glGenRenderbuffers", (void *)f_Gen}, {"glDeleteRenderbuffers", (void *)f_Del},
+        {"glBindRenderbuffer", (void *)f_BindRb}, {"glRenderbufferStorage", (void *)f_RbStorage}, {"glFramebufferRenderbuffer", (void *)f_FbRb},
         {"glFinish", (void *)f_Finish}, {"glGetError", (void *)f_GetError}, {"glClear", (void *)f_Clear}, {"glDrawArrays", (void *)f_DrawArrays},
     };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (!strcmp(n, t[i].n)) return t[i].f;
@@ -153,7 +161,8 @@ int main(int argc, char **argv) {
     CHECK(BindAPI(0x30A1) == 0, "eglBindAPI(OpenVG) 拒");
     CHECK(BindAPI(GL_API) == 1 && n_bindapi == 0, "eglBindAPI(桌面 GL) 照收、不转宿主");
     const EGLint c1[] = {MAJ, 4, MIN, 5, PROFILE, 1, FLAGS, 1, NONE};
-    CHECK(CreateCtx(&DPY, cfg, NULL, c1) == &CTX, "建上下文成功");
+    void *ctx1 = CreateCtx(&DPY, cfg, NULL, c1);
+    CHECK(ctx1 == &CTX[0], "建上下文成功");
     CHECK(last_ctx[0] == MAJ && last_ctx[1] == 3 && last_ctx[2] == MIN && last_ctx[3] == 2 && last_ctx[4] == FLAGS && last_ctx[5] == 1 && last_ctx[6] == NONE,
           "桌面 GL 4.5 核心配置档 + 调试 → GLES 3.2 + 调试，配置档不转");
     BindAPI(ES_API);
@@ -167,7 +176,7 @@ int main(int argc, char **argv) {
     void *surf = CreateWin(&DPY, cfg, (void *)0x77, NULL);
     CHECK(surf == &SURF && last_pb[0] == W && last_pb[1] == 1920 && last_pb[2] == H && last_pb[3] == 1080 && last_pb[4] == NONE, "窗口面 → 宿主 pbuffer 1920×1080");
     uint32_t (*MakeCur)(void *, void *, void *, void *) = (uint32_t (*)(void *, void *, void *, void *))s2a_gles_entry("eglMakeCurrent");
-    CHECK(MakeCur(&DPY, surf, surf, &CTX) == 1, "绑当前");
+    CHECK(MakeCur(&DPY, surf, surf, ctx1) == 1, "绑当前");
 
     void (*Viewport)(int, int, int, int) = (void (*)(int, int, int, int))s2a_gles_entry("glViewport");
     void (*BindFb)(uint32_t, uint32_t) = (void (*)(uint32_t, uint32_t))s2a_gles_entry("glBindFramebufferEXT");
@@ -215,6 +224,39 @@ int main(int argc, char **argv) {
     CHECK(n_free == freed0 + 3 && alloc_w == 1920 && alloc_h == 1080 && pr_w == 1920, "范围变 1920×1080：旧的 3 张放掉、按新尺寸建");
     CHECK(strstr(logbuf, "上屏范围改为 1920x1080"), "范围变化记一行");
 
+    // 复审②：范围记在窗口面上。上下文切到游戏自己的 pbuffer 按 1920×1080 画 0 号帧缓冲，不算进窗口面的范围
+    BindFb(DFB, 0); Viewport(0, 0, 1280, 720); Draw(4, 0, 3); Swap(&DPY, surf);
+    CHECK(pr_w == 1280 && pr_h == 720, "窗口面这帧画到 1280×720");
+    void *(*CreatePb)(void *, void *, const EGLint *) = (void *(*)(void *, void *, const EGLint *))s2a_gles_entry("eglCreatePbufferSurface");
+    void *pb = CreatePb(&DPY, cfg, NULL);
+    CHECK(pb == &SURF2, "游戏自己的 pbuffer 照转宿主");
+    MakeCur(&DPY, pb, pb, ctx1); Viewport(0, 0, 1920, 1080); Draw(4, 0, 3);
+    MakeCur(&DPY, surf, surf, ctx1); Swap(&DPY, surf);
+    CHECK(pr_w == 1280 && pr_h == 720, "画在游戏 pbuffer 上的 1920×1080 不改窗口面上屏范围（读到 %dx%d）", pr_w, pr_h);
+    //   新上下文先绑游戏 pbuffer：视口初值按那个面的尺寸（宿主答 640×480），不是一律 1920×1080
+    void *ctx4 = CreateCtx(&DPY, cfg, NULL, NULL);
+    MakeCur(&DPY, pb, pb, ctx4); MakeCur(&DPY, surf, surf, ctx4); BindFb(DFB, 0); Draw(4, 0, 3); Swap(&DPY, surf);
+    CHECK(pr_w == 640 && pr_h == 480, "视口初值取第一次绑的面的尺寸 640×480（读到 %dx%d）", pr_w, pr_h);
+
+    // 复审①：多重采样窗口面。先同矩形解析到单采样中转，再从中转上下翻进原生缓冲
+    const int d_before = dfb, r_before = rfb;
+    msaa = 1; int b0 = n_blit; Swap(&DPY, surf); msaa = 0;
+    CHECK(n_blit == b0 + 2, "多重采样：两次 blit（%d）", n_blit - b0);
+    { const int *x = hist[b0 & 15], *y = hist[(b0 + 1) & 15];
+      CHECK(x[0] == 0 && x[1] == 0 && x[2] == 640 && x[3] == 480 && x[4] == 0 && x[5] == 0 && x[6] == 640 && x[7] == 480 && x[8] == 0 && x[9] != 0,
+            "第一次：读 0 号、同矩形解析到中转");
+      CHECK(y[4] == 0 && y[5] == 480 && y[6] == 640 && y[7] == 0 && y[8] == x[9] && y[9] != x[9], "第二次：读中转、上下翻进原生缓冲");
+      CHECK(rb_w == 640 && rb_h == 480, "中转按上屏范围建（%dx%d）", rb_w, rb_h); }
+    CHECK(dfb == d_before && rfb == r_before, "多重采样交换后帧缓冲绑定还回（画 %d→%d、读 %d→%d）", d_before, dfb, r_before, rfb);
+
+    // 提示③：带损伤区的交换同样上屏，不交宿主
+    uint32_t (*SwapDmg)(void *, void *, const EGLint *, EGLint) = (uint32_t (*)(void *, void *, const EGLint *, EGLint))s2a_gles_entry("eglSwapBuffersWithDamageKHR");
+    int p0 = n_present; CHECK(SwapDmg && SwapDmg(&DPY, surf, NULL, 0) == 1 && n_present == p0 + 1 && n_host_swap == 0, "eglSwapBuffersWithDamageKHR 走本层上屏");
+    // 提示⑥：挂帧缓冲失败这帧不上屏，但交换回成功
+    void *ctx5 = CreateCtx(&DPY, cfg, NULL, NULL); MakeCur(&DPY, surf, surf, ctx5); fb_bad = 1; p0 = n_present;
+    CHECK(Swap(&DPY, surf) == 1 && n_present == p0, "挂帧缓冲不完整：不上屏、交换仍回 1");
+    fb_bad = 0;
+
     void *(*Proc)(const char *) = (void *(*)(const char *))s2a_gles_entry("eglGetProcAddress");
     CHECK(Proc && Proc("eglSwapBuffers") == (void *)Swap, "eglGetProcAddress(egl*) → 本层");
     CHECK(Proc("glClearDepth") && Proc("glClearDepth") == s2a_gles_stub("glClearDepth"), "eglGetProcAddress 找遍没有的桌面核心名 → 安全空实现");
@@ -222,7 +264,7 @@ int main(int argc, char **argv) {
     CHECK(s2a_gles_entry("eglQueryString") == NULL, "宿主也没有的 egl* 回空");
     uint32_t (*Destroy)(void *, void *) = (uint32_t (*)(void *, void *))s2a_gles_entry("eglDestroySurface");
     freed0 = n_free; Destroy(&DPY, surf);
-    CHECK(n_free == freed0 + 1, "删窗口面放掉手上的原生缓冲（换尺寸后只交换过 1 次，按用到才建，只有 1 张）");
+    CHECK(n_free > freed0 && n_free == n_alloc, "删窗口面放掉手上的原生缓冲：分配 %d = 释放 %d", n_alloc, n_free);
     CHECK(nwrap > 0, "交出的函数都经切栈桩");
     if (fails) { printf("%s", logbuf); return 1; }
     printf("PASS t_gles_egl（%s）：%d 项\n", nofence ? "无栅栏退路" : "sync fd", checks);

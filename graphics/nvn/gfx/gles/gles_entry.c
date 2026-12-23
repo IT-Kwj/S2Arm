@@ -53,7 +53,8 @@ void *s2a_gles_entry(const char *name) {
         return fn;
     }
     if (strncmp(name, "gl", 2)) return NULL;
-    {   // EGL 层要看见的几个（跟踪 0 号帧缓冲范围）：后缀别名也算，按核心名问
+    {   // EGL 层要看见的几个（跟踪 0 号帧缓冲范围）：后缀别名也算，按核心名问。排在差异层前面：差异层以后接管这几个名字里的任何一个，
+        //   EGL 层的钩子要改成转调差异层的实现，不能再直接转宿主（gles_egl.c s2a_gles_egl_gl_hook）
         char hc[128]; const char *hn = gl_core_alias(name, hc, sizeof hc) ? hc : name;
         if (s2a_gles_egl_gl_hook && (fn = s2a_gles_egl_gl_hook(hn))) { note(name, "EGL 层"); return g_host.wrap(hn, fn); }
     }

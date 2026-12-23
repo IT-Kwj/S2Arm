@@ -43,6 +43,7 @@ enum {
     GL_FRAMEBUFFER = 0x8D40, GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9,
     GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6, GL_READ_FRAMEBUFFER_BINDING = 0x8CAA, GL_COLOR_ATTACHMENT0 = 0x8CE0,
     GL_FRAMEBUFFER_COMPLETE = 0x8CD5, GL_COLOR_BUFFER_BIT = 0x4000, GL_NEAREST = 0x2600, GL_NO_ERROR = 0,
+    GL_SAMPLE_BUFFERS = 0x80A8, GL_RENDERBUFFER = 0x8D41, GL_RENDERBUFFER_BINDING = 0x8CA7, GL_RGBA8 = 0x8058,
 };
 #define EGL_DEFAULT_DISPLAY ((void *)0)
 #define WIN_W 1920u
@@ -72,6 +73,9 @@ static struct {
     void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint); GLenum (*CheckFramebufferStatus)(GLenum);
     void (*BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
     void (*EGLImageTargetTexture2DOES)(GLenum, void *); void (*Flush)(void); void (*Finish)(void); GLenum (*GetError)(void);
+    void (*GenRenderbuffers)(GLsizei, GLuint *); void (*DeleteRenderbuffers)(GLsizei, const GLuint *); void (*BindRenderbuffer)(GLenum, GLuint);
+    void (*RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei); void (*FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
+    EGLBoolean (*QuerySurface)(EGLDisplay, EGLSurface, EGLint, EGLint *);
     void (*DrawArrays)(GLenum, GLint, GLsizei); void (*DrawElements)(GLenum, GLsizei, GLenum, const void *);
     void (*DrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei); void (*DrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei);
     void (*DrawRangeElements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const void *);
@@ -109,6 +113,8 @@ static int load(void) {
     SYM(GenTextures, "glGenTextures"); SYM(DeleteTextures, "glDeleteTextures"); SYM(BindTexture, "glBindTexture");
     SYM(FramebufferTexture2D, "glFramebufferTexture2D"); SYM(CheckFramebufferStatus, "glCheckFramebufferStatus"); SYM(BlitFramebuffer, "glBlitFramebuffer");
     PROC(EGLImageTargetTexture2DOES, "glEGLImageTargetTexture2DOES"); SYM(Flush, "glFlush"); SYM(Finish, "glFinish"); SYM(GetError, "glGetError");
+    SYM(GenRenderbuffers, "glGenRenderbuffers"); SYM(DeleteRenderbuffers, "glDeleteRenderbuffers"); SYM(BindRenderbuffer, "glBindRenderbuffer");
+    SYM(RenderbufferStorage, "glRenderbufferStorage"); SYM(FramebufferRenderbuffer, "glFramebufferRenderbuffer"); SYM(QuerySurface, "eglQuerySurface");
     // 画到 0 号帧缓冲的 draw 入口（GLES 3.2 核心；系统没有的那几个本层也不交，游戏取不到）
     SYM(DrawArrays, "glDrawArrays"); SYM(DrawElements, "glDrawElements"); SYM(DrawArraysInstanced, "glDrawArraysInstanced");
     SYM(DrawElementsInstanced, "glDrawElementsInstanced"); SYM(DrawRangeElements, "glDrawRangeElements"); SYM(DrawElementsBaseVertex, "glDrawElementsBaseVertex");
@@ -120,12 +126,14 @@ static int load(void) {
         (void **)&H.Viewport, (void **)&H.BindFramebuffer, (void **)&H.GetIntegerv, (void **)&H.IsEnabled, (void **)&H.Enable, (void **)&H.Disable,
         (void **)&H.GenFramebuffers, (void **)&H.DeleteFramebuffers, (void **)&H.GenTextures, (void **)&H.DeleteTextures, (void **)&H.BindTexture,
         (void **)&H.FramebufferTexture2D, (void **)&H.CheckFramebufferStatus, (void **)&H.BlitFramebuffer, (void **)&H.EGLImageTargetTexture2DOES,
-        (void **)&H.Flush, (void **)&H.Finish, (void **)&H.GetError};
+        (void **)&H.Flush, (void **)&H.Finish, (void **)&H.GetError, (void **)&H.GenRenderbuffers, (void **)&H.DeleteRenderbuffers,
+        (void **)&H.BindRenderbuffer, (void **)&H.RenderbufferStorage, (void **)&H.FramebufferRenderbuffer, (void **)&H.QuerySurface};
     static const char *const need_name[] = {"eglGetDisplay", "eglInitialize", "eglTerminate", "eglReleaseThread", "eglBindAPI", "eglChooseConfig",
         "eglCreateContext", "eglDestroyContext", "eglMakeCurrent", "eglCreatePbufferSurface", "eglDestroySurface", "eglSwapBuffers",
         "eglGetCurrentContext", "eglCreateImageKHR", "eglDestroyImageKHR", "glViewport", "glBindFramebuffer", "glGetIntegerv", "glIsEnabled",
         "glEnable", "glDisable", "glGenFramebuffers", "glDeleteFramebuffers", "glGenTextures", "glDeleteTextures", "glBindTexture",
-        "glFramebufferTexture2D", "glCheckFramebufferStatus", "glBlitFramebuffer", "glEGLImageTargetTexture2DOES", "glFlush", "glFinish", "glGetError"};
+        "glFramebufferTexture2D", "glCheckFramebufferStatus", "glBlitFramebuffer", "glEGLImageTargetTexture2DOES", "glFlush", "glFinish", "glGetError",
+        "glGenRenderbuffers", "glDeleteRenderbuffers", "glBindRenderbuffer", "glRenderbufferStorage", "glFramebufferRenderbuffer", "eglQuerySurface"};
     for (size_t i = 0; i < sizeof need / sizeof need[0]; i++)
         if (!*need[i]) { say("【红】 系统 EGL / GLES 缺 %s：EGL 层不可用", need_name[i]); return 0; }
     g_fence = H.CreateSyncKHR && H.DestroySyncKHR && H.WaitSyncKHR && H.DupNativeFenceFDANDROID;
@@ -135,9 +143,11 @@ static int load(void) {
 }
 
 // ---------- 上下文 / 窗口面记录 ----------
-struct ctx { EGLContext h; GLint vp[4]; int fb0; uint32_t ext_w, ext_h; };   // 0 号帧缓冲画到的范围：本帧在它上面 draw 时的视口右上角，取最大
+// 上下文：当前视口、绘制目标是不是 0 号帧缓冲；多重采样窗口面的解析中转（帧缓冲对象不跨上下文共享，按上下文建）
+struct ctx { EGLContext h; GLint vp[4]; int fb0; GLuint rfbo, rrb; uint32_t rw, rh; };
 struct slot { void *native, *client; EGLImageKHR img; nvn_gpu_tex tex; nvn_gpu_view view; int done_fd; EGLContext ctx; GLuint fbo, gltex; uint32_t w, h; };
-struct win { EGLSurface h; EGLDisplay dpy; uint32_t interval, cur, last_w, last_h; double next_swap; struct slot s[NSLOT]; };   // last_*：上一帧上屏的范围
+// 窗口面：ext_*：本帧画到它 0 号帧缓冲的范围（draw 时的视口右上角取最大；同苹果记在当前画面上，不记在上下文上）；last_*：上一帧上屏的范围
+struct win { EGLSurface h; EGLDisplay dpy; uint32_t interval, cur, ext_w, ext_h, last_w, last_h; double next_swap; struct slot s[NSLOT]; };
 static struct ctx g_ctx[NCTX]; static struct win g_win[NWIN];
 static __thread EGLenum t_api = EGL_OPENGL_ES_API;
 static __thread struct ctx *t_ctx;
@@ -204,13 +214,31 @@ static int slot_attach(struct slot *s, EGLContext cur) {
 static double mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
 static struct { double t_prev, frame, blit, sync, present, pace; uint64_t n; } g_acct;
 
+// 多重采样 0 号帧缓冲 → 本上下文的单采样中转（同尺寸同矩形，合规的解析）；之后读帧缓冲留在中转上。没跟踪到的上下文没法建中转：报红、这帧不上屏
+static int resolve_ms(struct ctx *c, uint32_t cw, uint32_t ch) {
+    if (!c) { static int n; if (!n++) say("【红】 交换：多重采样窗口面，但当前上下文不在本层记录里（超过 %d 个），没法解析", NCTX); return -1; }
+    if (!c->rfbo || c->rw != cw || c->rh != ch) {
+        GLint rb0 = 0; H.GetIntegerv(GL_RENDERBUFFER_BINDING, &rb0);
+        if (!c->rfbo) { H.GenFramebuffers(1, &c->rfbo); H.GenRenderbuffers(1, &c->rrb); }
+        H.BindRenderbuffer(GL_RENDERBUFFER, c->rrb); H.RenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, (GLsizei)cw, (GLsizei)ch);
+        H.BindRenderbuffer(GL_RENDERBUFFER, (GLuint)rb0);
+        H.BindFramebuffer(GL_DRAW_FRAMEBUFFER, c->rfbo); H.FramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, c->rrb);
+        c->rw = cw; c->rh = ch;
+        say("交换：窗口面是多重采样，先解析到 %ux%u 单采样中转再交上屏", cw, ch);
+    }
+    H.BindFramebuffer(GL_DRAW_FRAMEBUFFER, c->rfbo);
+    H.BlitFramebuffer(0, 0, (GLint)cw, (GLint)ch, 0, 0, (GLint)cw, (GLint)ch, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    H.BindFramebuffer(GL_READ_FRAMEBUFFER, c->rfbo);
+    return 0;
+}
+
 static EGLBoolean swap_window(EGLDisplay dpy, struct win *w) {
     const double t0 = mono();
     struct ctx *c = t_ctx; EGLContext cur = H.GetCurrentContext();
     // 本帧 0 号帧缓冲画到的范围；本帧没往 0 号上画（内容没变）沿用上一帧，第一帧也没画按整面
     uint32_t cw = w->last_w ? w->last_w : WIN_W, ch = w->last_h ? w->last_h : WIN_H;
-    if (c && c->ext_w && c->ext_h) { cw = c->ext_w < WIN_W ? c->ext_w : WIN_W; ch = c->ext_h < WIN_H ? c->ext_h : WIN_H; }
-    if (c) c->ext_w = c->ext_h = 0;
+    if (w->ext_w && w->ext_h) { cw = w->ext_w; ch = w->ext_h; }
+    w->ext_w = w->ext_h = 0;
     w->last_w = cw; w->last_h = ch;
     struct slot *s = &w->s[w->cur];
     if (s->native && (s->w != cw || s->h != ch)) {   // 范围变了：整组换成新尺寸（换档 / 换场景才发生）
@@ -227,9 +255,14 @@ static EGLBoolean swap_window(EGLDisplay dpy, struct win *w) {
     if (rd) H.Disable(GL_RASTERIZER_DISCARD);
     int ok = slot_attach(s, cur) == 0;
     if (ok) {
-        H.BindFramebuffer(GL_READ_FRAMEBUFFER, 0); H.BindFramebuffer(GL_DRAW_FRAMEBUFFER, s->fbo);
+        H.BindFramebuffer(GL_FRAMEBUFFER, 0);   // GL_SAMPLE_BUFFERS 问的是绘制帧缓冲：读 / 画都先绑 0 号
+        // 多重采样窗口面（游戏选配置要了 EGL_SAMPLES）：GLES 3.0 §4.3.3 规定读多重采样时源 / 目标矩形必须相同，上下翻的一次 blit 会
+        //   INVALID_OPERATION、不拷。先同矩形解析到单采样中转，再从中转翻进原生缓冲
+        GLint ms = 0; H.GetIntegerv(GL_SAMPLE_BUFFERS, &ms);
+        if (ms > 0) ok = resolve_ms(c, cw, ch) == 0;
+        H.BindFramebuffer(GL_DRAW_FRAMEBUFFER, s->fbo);
         // GL 行序第 0 行在底；原生缓冲给 Vulkan 按第 0 行在顶读：目标上下颠倒，上屏不再翻
-        H.BlitFramebuffer(0, 0, (GLint)cw, (GLint)ch, 0, (GLint)ch, (GLint)cw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (ok) H.BlitFramebuffer(0, 0, (GLint)cw, (GLint)ch, 0, (GLint)ch, (GLint)cw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         const GLenum ge = H.GetError();
         if (ge != GL_NO_ERROR) { static int n; if (!n++) say("【红】 交换：blit 出错 0x%x（%ux%u）", ge, cw, ch); }
     }
@@ -271,7 +304,7 @@ static EGLBoolean swap_window(EGLDisplay dpy, struct win *w) {
             g_acct.sync / 300 * 1e3, g_fence ? "sync fd" : "glFinish", g_acct.present / 300 * 1e3, g_acct.pace / 300 * 1e3, cw, ch, w->interval);
         g_acct.frame = g_acct.blit = g_acct.sync = g_acct.present = g_acct.pace = 0;
     }
-    return ok;
+    return 1;   // 这帧没上屏也回成功（红行已记）：有的游戏交换失败会走自己的退出路径
 }
 
 // ---------- 交给游戏的 EGL 函数 ----------
@@ -349,8 +382,13 @@ static EGLBoolean e_MakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read
     if (!r) return r;
     pthread_mutex_lock(&g_mu);
     struct ctx *c = ctx_of(ctx);
-    if (c && draw && !c->vp[2] && !c->vp[3]) { c->vp[2] = (GLint)WIN_W; c->vp[3] = (GLint)WIN_H; }   // 初次绑表面：视口 = 表面尺寸（GL 规范初值）
-    t_ctx = c; t_win = win_of(draw);
+    struct win *w = win_of(draw);
+    if (c && draw && !c->vp[2] && !c->vp[3]) {   // 初次绑表面：视口 = 这个表面的尺寸（GL 规范初值）；本层窗口面 1920×1080，游戏自己的面问宿主
+        EGLint sw = (EGLint)WIN_W, sh = (EGLint)WIN_H;
+        if (!w) { H.QuerySurface(dpy, draw, EGL_WIDTH, &sw); H.QuerySurface(dpy, draw, EGL_HEIGHT, &sh); }
+        c->vp[2] = sw; c->vp[3] = sh;
+    }
+    t_ctx = c; t_win = w;
     pthread_mutex_unlock(&g_mu);
     return r;
 }
@@ -360,6 +398,8 @@ static EGLBoolean e_SwapBuffers(EGLDisplay dpy, EGLSurface h) {
     pthread_mutex_lock(&g_mu); struct win *w = win_of(h); pthread_mutex_unlock(&g_mu);
     return w ? swap_window(dpy, w) : H.SwapBuffers(dpy, h);   // 游戏自己建的 pbuffer：照转（隐式刷新、不上屏）
 }
+// 带损伤区的交换（EGL_KHR_swap_buffers_with_damage / EXT）：损伤区不管，整块照常上屏（照转宿主 = 交换 pbuffer = 不上屏）
+static EGLBoolean e_SwapBuffersWithDamage(EGLDisplay dpy, EGLSurface h, const EGLint *rects, EGLint n) { (void)rects; (void)n; return e_SwapBuffers(dpy, h); }
 static void *e_GetProcAddress(const char *name) { void *p = s2a_gles_entry(name); return p ? p : s2a_gles_stub(name); }
 
 // ---------- 0 号帧缓冲范围跟踪 ----------
@@ -367,11 +407,11 @@ static void *e_GetProcAddress(const char *name) { void *p = s2a_gles_entry(name)
 //   清除不受视口限制，不记）。
 //   这样「先在离屏帧缓冲上按全尺寸画、再绑 0 号按小视口画」与「视口只在初始化时设一次」两种写法都对
 static void ext_note(void) {
-    struct ctx *c = t_ctx;
-    if (!c || !c->fb0) return;
+    struct ctx *c = t_ctx; struct win *w = t_win;
+    if (!c || !c->fb0 || !w) return;   // 只记画到本层窗口面的：游戏自己的 pbuffer 上画 0 号帧缓冲不算
     const int64_t r = (int64_t)c->vp[0] + c->vp[2], t = (int64_t)c->vp[1] + c->vp[3];
-    if (r > 0 && (uint64_t)r > c->ext_w) c->ext_w = (uint32_t)(r < WIN_W ? r : WIN_W);
-    if (t > 0 && (uint64_t)t > c->ext_h) c->ext_h = (uint32_t)(t < WIN_H ? t : WIN_H);
+    if (r > 0 && (uint64_t)r > w->ext_w) w->ext_w = (uint32_t)(r < WIN_W ? r : WIN_W);
+    if (t > 0 && (uint64_t)t > w->ext_h) w->ext_h = (uint32_t)(t < WIN_H ? t : WIN_H);
 }
 static void g_Viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
     H.Viewport(x, y, w, h);
@@ -418,6 +458,7 @@ void *s2a_gles_egl_entry(const char *name) {
         {"eglCreateWindowSurface", (void *)e_CreateWindowSurface}, {"eglDestroySurface", (void *)e_DestroySurface},
         {"eglMakeCurrent", (void *)e_MakeCurrent}, {"eglReleaseThread", (void *)e_ReleaseThread}, {"eglSwapInterval", (void *)e_SwapInterval},
         {"eglSwapBuffers", (void *)e_SwapBuffers}, {"eglGetProcAddress", (void *)e_GetProcAddress},
+        {"eglSwapBuffersWithDamageKHR", (void *)e_SwapBuffersWithDamage}, {"eglSwapBuffersWithDamageEXT", (void *)e_SwapBuffersWithDamage},
     };
     for (size_t i = 0; i < sizeof own / sizeof own[0]; i++) if (!strcmp(name, own[i].n)) return g_host->wrap(name, own[i].f);
     void *f = g_host->sym(name);   // eglInitialize / eglTerminate / eglQuerySurface / eglGetError / eglQueryString… 照转宿主
