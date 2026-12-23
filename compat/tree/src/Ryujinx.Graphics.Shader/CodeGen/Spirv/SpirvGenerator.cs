@@ -210,7 +210,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return result;
         }
 
-        private static void EmitVectorHmma(CodeGenContext context, int scratchId)
+        private static void EmitVectorHmma(CodeGenContext context, int scratchId, bool workgroupBarrier)
         {
             SpvInstruction u32 = context.TypeU32();
             SpvInstruction s32 = context.TypeS32();
@@ -240,8 +240,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             // All reads keep the same A/B indexing and 16 ordered FP32 FMAs per result.
             void WriteWord(uint offset, int arg) => context.Store(
                 context.AccessChain(wordPointer, scratch, Add(rowOffset, offset), laneInRow), ReadArg(arg));
+            // S2A（#2918）：窄子组上按 32 道模拟时一个 warp 跨两个子组，子组屏障同步不到另一半：换工作组屏障（S2ANarrowWarp 已核过调用处一致）
+            Scope scope = workgroupBarrier ? Scope.Workgroup : Scope.Subgroup;
             void ScratchBarrier() => context.ControlBarrier(
-                Imm((uint)Scope.Subgroup), Imm((uint)Scope.Subgroup),
+                Imm((uint)scope), Imm((uint)scope),
                 Imm((uint)(MemorySemanticsMask.WorkgroupMemory | MemorySemanticsMask.AcquireRelease)));
             SpvInstruction ReadVector(SpvInstruction index, uint offset) =>
                 context.Load(packed4, context.AccessChain(tilePointer, scratch, Add(index, offset)));
@@ -303,7 +305,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             if (function.HmmaVectorScratch is int scratchId)
             {
-                EmitVectorHmma(context, scratchId);
+                EmitVectorHmma(context, scratchId, function.S2AWorkgroupBarrier);
                 context.FunctionEnd();
                 return;
             }

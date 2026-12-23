@@ -1,0 +1,335 @@
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+index 313d7c2b8e4209d19fc01005f7a7feab17b3eac7..dc2fa2e266b00ec7967485906e8400cdc1557f51 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+@@ -210,7 +210,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             return result;
+         }
+ 
+-        private static void EmitVectorHmma(CodeGenContext context, int scratchId)
++        private static void EmitVectorHmma(CodeGenContext context, int scratchId, bool workgroupBarrier)
+         {
+             SpvInstruction u32 = context.TypeU32();
+             SpvInstruction s32 = context.TypeS32();
+@@ -240,8 +240,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             // All reads keep the same A/B indexing and 16 ordered FP32 FMAs per result.
+             void WriteWord(uint offset, int arg) => context.Store(
+                 context.AccessChain(wordPointer, scratch, Add(rowOffset, offset), laneInRow), ReadArg(arg));
++            // S2A（#2918）：窄子组上按 32 道模拟时一个 warp 跨两个子组，子组屏障同步不到另一半：换工作组屏障（S2ANarrowWarp 已核过调用处一致）
++            Scope scope = workgroupBarrier ? Scope.Workgroup : Scope.Subgroup;
+             void ScratchBarrier() => context.ControlBarrier(
+-                Imm((uint)Scope.Subgroup), Imm((uint)Scope.Subgroup),
++                Imm((uint)scope), Imm((uint)scope),
+                 Imm((uint)(MemorySemanticsMask.WorkgroupMemory | MemorySemanticsMask.AcquireRelease)));
+             SpvInstruction ReadVector(SpvInstruction index, uint offset) =>
+                 context.Load(packed4, context.AccessChain(tilePointer, scratch, Add(index, offset)));
+@@ -303,7 +305,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+ 
+             if (function.HmmaVectorScratch is int scratchId)
+             {
+-                EmitVectorHmma(context, scratchId);
++                EmitVectorHmma(context, scratchId, function.S2AWorkgroupBarrier);
+                 context.FunctionEnd();
+                 return;
+             }
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs
+index 9122e0e2c8e15716f72d67f4ae972ebb660f46f8..be986ef5f358dca5b4cce36616771bf8323ee09a 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs
+@@ -116,14 +116,31 @@ namespace Ryujinx.Graphics.Shader.Instructions
+         // The warp is 32 lanes; a host subgroup of any wider size (64 on Adreno, 128) holds several warps, warp w at lanes 32w .. 32w + 31. Lane numbers here are the
+         // warp's own (0..31, ALaneId): read that lane of this lane's warp (base = host lane & ~31), and take this warp's word (host lane >> 5) of the active mask.
+         // Reading physical lanes 0..31 and ballot word 0 made the second warp of every 64-lane wave reduce the first warp's values. A host subgroup of 32 emits
+-        // exactly what it did before; one narrower than the warp, or not a whole number of warps, cannot hold the warp's lanes: named failure, not wrong values.
++        // exactly what it did before; one not a whole number of warps cannot hold the warp's lanes: named failure, not wrong values.
++        // S2A (#2918): a compute shader on a host subgroup narrower than the warp (16 on Mali) emits the 32-lane form, and S2ANarrowWarp rewrites its lane number,
++        // shuffles, ballots and subgroup barriers into the workgroup's linear index, shared memory and workgroup barriers, which do not depend on the host width.
++        // When it cannot (an exchange in divergent control flow), the translator fails by name (TranslatorContext.S2AAmpereNarrowWarp). Other stages have no shared
++        // memory: named failure.
+         private static int AHostWarps(EmitterContext context)
+         {
+-            int width = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize();
++            return AHostWarps(context, TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage));
++        }
++
++        private static int AHostWarps(EmitterContext context, int width)
++        {
++            ShaderStage stage = context.TranslatorContext.Definitions.Stage;
++
++            if (width < 32 && width > 0 && 32 % width == 0 && stage == ShaderStage.Compute)
++            {
++                context.TranslatorContext.S2AAmpereNarrowWarp = width;
++
++                return 1;
++            }
+ 
+             if (width < 32 || width % 32 != 0 || width > 128)
+             {
+-                throw AFail(context, $"warp-cooperative instruction on a host subgroup of {width} lanes (needs a multiple of 32, at most 128)");
++                throw AFail(context, $"warp-cooperative instruction on a host subgroup of {width} lanes (needs a multiple of 32, at most 128" +
++                    (width < 32 ? $"; the 32-lane emulation is for compute shaders, this is {stage}" : "") + ")");
+             }
+ 
+             return width / 32;
+@@ -190,6 +207,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+             if (size == 1 && !f32 && defs.Stage == ShaderStage.Compute)
+             {
++                // S2A (#2918): the helper exchanges through the scratch block; on a narrow host the warp spans two subgroups (S2ANarrowWarp registers it).
++                // One width query, as ALaneId made before (the direct compiler records every query in the result)
++                int width = TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, defs.Stage);
++
++                if (width < 32)
++                {
++                    AHostWarps(context, width);
++                }
++
+                 int threads = defs.ComputeLocalSizeX * defs.ComputeLocalSizeY * defs.ComputeLocalSizeZ;
+                 bool vectorRows = context.TranslatorContext.Options.Flags.HasFlag(TranslationFlags.OrderedHmma);
+                 int memoryId = context.ResourceManager.GetHmmaScratchMemoryId(System.Math.Max(1, (threads + 31) / 32), vectorRows);
+@@ -201,7 +227,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
+                                                               context.IMultiply(tidZ, Const(defs.ComputeLocalSizeX * defs.ComputeLocalSizeY))));
+                 Operand block = context.ShiftLeft(context.ShiftRightU32(flat, Const(5)), Const(8));   // the subgroup's 256 words (Metal SIMD-groups are 32 wide, as the warp)
+ 
+-                (Operand d0, Operand d1) = context.Add(Instruction.MatrixMultiplyAdd, (Local(), Local()), Const(memoryId), ALaneId(context), block,
++                // the lane as EmitLoadSubgroupLaneId gives it, emitted where ALaneId was (after the block), so wide hosts translate as before
++                Operand hmmaLane = context.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
++
++                if (width > 32)
++                {
++                    hmmaLane = context.BitwiseAnd(hmmaLane, Const(0x1f));
++                }
++
++                (Operand d0, Operand d1) = context.Add(Instruction.MatrixMultiplyAdd, (Local(), Local()), Const(memoryId), hmmaLane, block,
+                     AGpr(x.Ra), AGpr(x.Ra + 1), AGpr(x.Ra + 2), AGpr(x.Ra + 3), AGpr(x.Rb), AGpr(x.Rb + 1), AGpr(x.Rc), AGpr(x.Rc + 1));
+ 
+                 if (x.Rd < RegisterConsts.RegisterZeroIndex)
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs
+index 06fc21e8880b4bcd804bf59b29ddbcf5dc83e379..72ac7fc6831bb6479b11661972429b62d7dd02a5 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMove.cs
+@@ -213,7 +213,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+         private static Operand EmitLoadSubgroupLaneId(EmitterContext context)
+         {
+-            if (context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize() <= 32)
++            if (TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage) <= 32)
+             {
+                 return context.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
+             }
+@@ -223,7 +223,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+         private static Operand EmitLoadSubgroupMask(EmitterContext context, IoVariable ioVariable)
+         {
+-            int subgroupSize = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize();
++            int subgroupSize = TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage);
+ 
+             if (subgroupSize <= 32)
+             {
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitWarp.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitWarp.cs
+index 73eea5c34d25c4f63339fbfc7bd82e49c2ece42e..dfbfe9ae834124f8ebc5304f6ff840ff83d63be4 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitWarp.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitWarp.cs
+@@ -69,7 +69,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+         private static Operand EmitVote(EmitterContext context, VoteMode voteMode, Operand pred)
+         {
+-            int subgroupSize = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize();
++            int subgroupSize = TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage);
+ 
+             if (subgroupSize <= 32)
+             {
+@@ -103,7 +103,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+         private static Operand EmitBallot(EmitterContext context, Operand pred)
+         {
+-            int subgroupSize = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize();
++            int subgroupSize = TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage);
+ 
+             if (subgroupSize <= 32)
+             {
+diff --git a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Function.cs b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Function.cs
+index f94757090b5cb79571468cad2246e07fc4fed043..03cca97d00567520417ca0d51e2a163093e21563 100644
+--- a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Function.cs
++++ b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Function.cs
+@@ -13,6 +13,9 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+ 
+         public int? HmmaVectorScratch { get; init; }
+ 
++        // S2A（#2918）：S2ANarrowWarp 按 32 道模拟时 warp 跨两个子组，HMMA 块的读写要用工作组屏障同步（缺省子组屏障）
++        public bool S2AWorkgroupBarrier { get; set; }
++
+         public Function(BasicBlock[] blocks, string name, bool returnsValue, int inArgumentsCount, int outArgumentsCount)
+         {
+             Blocks = blocks;
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredFunction.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredFunction.cs
+index ae6ba3459d08c46203e33391f3d01dddca326739..96d32d065b07d8ca0d382a50eb0a83b4dbc14b2b 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredFunction.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredFunction.cs
+@@ -17,6 +17,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+         public HashSet<AstOperand> Locals { get; }
+ 
+         public int? HmmaVectorScratch { get; init; }
++        public bool S2AWorkgroupBarrier { get; init; }
+ 
+         public StructuredFunction(
+             AstBlock mainBlock,
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
+index 7fe28f8c7277a03982e272c9fa04ea5e98a8835b..5adb90cc00dc1f658f889abab639bf0d8f196137 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
+@@ -43,7 +43,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+                     outArguments[i] = FuncParameterType;
+                 }
+ 
+-                context.EnterFunction(blocks.Length, function.Name, returnType, inArguments, outArguments, function.HmmaVectorScratch);
++                context.EnterFunction(blocks.Length, function.Name, returnType, inArguments, outArguments, function.HmmaVectorScratch, function.S2AWorkgroupBarrier);
+ 
+                 PhiFunctions.Remove(blocks);
+ 
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
+index 47ce5cfd35453482034b900f76c7dff4a9923c12..5ab0568b9cee0cb07409cd5e2a2475c23b9500f5 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
+@@ -68,7 +68,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+             AggregateType returnType,
+             AggregateType[] inArguments,
+             AggregateType[] outArguments,
+-            int? hmmaVectorScratch = null)
++            int? hmmaVectorScratch = null,
++            bool s2aWorkgroupBarrier = false)
+         {
+             _loopTails = [];
+ 
+@@ -88,6 +89,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+             CurrentFunction = new StructuredFunction(_currBlock, name, returnType, inArguments, outArguments)
+             {
+                 HmmaVectorScratch = hmmaVectorScratch,
++                S2AWorkgroupBarrier = s2aWorkgroupBarrier,
+             };
+         }
+ 
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/Transforms/S2ANarrowWarp.cs b/src/Ryujinx.Graphics.Shader/Translation/Transforms/S2ANarrowWarp.cs
+index 54d259f861bff1c23bd8faba155b210b7484fddd..6706911ebbef3b91c26b383c73bc0db5d6be67cf 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/Transforms/S2ANarrowWarp.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Transforms/S2ANarrowWarp.cs
+@@ -13,13 +13,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
+     //   屏障要求工作组每个线程都到：含交换的块必须在所在函数里恰好执行一次（不在循环里、函数每条出口都经过它），调用链上同理；
+     //   有一处不满足就整支不改、照旧出原生子组运算（不让着色器翻译失败、整支绘制被跳过）；机上 warp_on_narrow_subgroup 照报。
+     //   图形阶段没有共享内存，同样不改、照报。
++    //   Ampere 张量指令的 HMMA 辅助函数（Vulkan 直出、无 IR 块）经共享块交换：算交换，调用处同样要一致；改写时它的块屏障换成工作组屏障。
++    //   返回：模拟成立（改写了，或本来就没有要模拟的）为真；不适用（非计算阶段 / 宿主 ≥ 32 道）或发散控制流整支不改为假。
++    //   hostLanes 是出码用的宿主宽度（TranslatorContext.S2AWarpLanes：诊断开关 S2A_WARP32_EMULATE 下计算阶段按 16 道）
+     static class S2ANarrowWarp
+     {
+-        public static void Run(List<Function> funcs, ShaderDefinitions definitions, ResourceManager resourceManager, IGpuAccessor gpuAccessor)
++        public static bool Run(List<Function> funcs, ShaderDefinitions definitions, ResourceManager resourceManager, int hostLanes)
+         {
+-            if (definitions.Stage != ShaderStage.Compute || gpuAccessor.QueryHostSubgroupSize() >= 32)
++            if (definitions.Stage != ShaderStage.Compute || hostLanes >= 32)
+             {
+-                return;
++                return false;
+             }
+ 
+             int threads = definitions.ComputeLocalSizeX * definitions.ComputeLocalSizeY * definitions.ComputeLocalSizeZ;
+@@ -27,14 +30,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
+ 
+             if (!Array.Exists(exchanges, x => x) && !UsesLaneIdentity(funcs))
+             {
+-                return;
++                return true;
+             }
+ 
+             for (int i = 0; i < funcs.Count; i++)
+             {
+                 if (exchanges[i] && !IsUniform(funcs, i, exchanges))
+                 {
+-                    return;
++                    return false;
+                 }
+             }
+ 
+@@ -52,7 +55,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
+                         }
+                     }
+                 }
++
++                if (funcs[i].HmmaVectorScratch != null)
++                {
++                    funcs[i].S2AWorkgroupBarrier = true;
++                }
+             }
++
++            return true;
+         }
+ 
+         public static bool IsExchange(Operation operation)
+@@ -93,6 +103,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
+             bool[] result = new bool[funcs.Count];
+             bool changed = true;
+ 
++            for (int i = 0; i < funcs.Count; i++)
++            {
++                result[i] = funcs[i].HmmaVectorScratch != null;   // 块屏障在 SPIR-V 生成里，IR 里看不到
++            }
++
+             while (changed)
+             {
+                 changed = false;
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/Transforms/ShufflePass.cs b/src/Ryujinx.Graphics.Shader/Translation/Transforms/ShufflePass.cs
+index 9cb361e6ca2410bb705e96e24ad2d754515b7e64..1bbbc5c94e629a056279c0d79e9befdd8521b842 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/Transforms/ShufflePass.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Transforms/ShufflePass.cs
+@@ -30,7 +30,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
+                 return node;
+             }
+ 
+-            int functionId = context.Hfm.GetOrCreateShuffleFunctionId(functionName, context.GpuAccessor.QueryHostSubgroupSize());
++            int functionId = context.Hfm.GetOrCreateShuffleFunctionId(functionName, TranslatorContext.S2AWarpLanes(context.GpuAccessor, context.Stage));
+ 
+             Operand result = operation.GetDest(0);
+             Operand valid = operation.GetDest(1);
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+index a75fd82b31508b51579804a4a021dc235d1b3aca..8af973d909ba669fe3fa40a43ecb1506cfa5f525 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+@@ -207,6 +207,21 @@ namespace Ryujinx.Graphics.Shader.Translation
+         // S2A：顶点输入按原始位读（缺省开；NXGAL_VPULL=0 关，与渲染器顶点自取同一开关——烘焙与运行时必须同一取值）。只在宿主报顶点自取时生效，顶点转计算不用
+         public static bool S2AVertexRawEnv = Environment.GetEnvironmentVariable("NXGAL_VPULL") != "0";
+ 
++        // S2A（#2918）：warp（32 道）指令按多宽的宿主子组出码。S2A_WARP32_EMULATE=1（诊断，缺省关）让计算着色器按 16 道宿主出码、走 S2ANarrowWarp 的
++        //   32 道模拟，真实宽度不变：在 32 / 64 道机器上验模拟路径本身（模拟只用工作组序号与共享内存，和真实子组宽度无关）。出包与运行时同一取值
++        public static bool S2AWarp32Emulate = Environment.GetEnvironmentVariable("S2A_WARP32_EMULATE") == "1";
++
++        public static int S2AWarpLanes(IGpuAccessor gpuAccessor, ShaderStage stage)
++        {
++            int lanes = gpuAccessor.QueryHostSubgroupSize();
++
++            return S2AWarp32Emulate && stage == ShaderStage.Compute ? Math.Min(lanes, 16) : lanes;
++        }
++
++        // S2A（#2918）：Ampere warp 协作指令（InstEmitAmpereTensor）在窄子组计算着色器里按 32 道形态出码、交给 S2ANarrowWarp 模拟时记下宿主宽度；
++        //   模拟做不了（交换落在发散控制流里）就具名拒绝，不出只看得到半个 warp 的错值
++        internal int S2AAmpereNarrowWarp;
++
+         private bool S2AVertexRawFor(bool asCompute) => S2AVertexRawEnv && !asCompute && GpuAccessor.QueryHostS2AVertexPull();
+ 
+         /// <summary>S2A：单独翻译顶点阶段（离线批量翻译里没配上片元的顶点）：按「下一阶段是片元、读全部通用输入」处理，结果与配任何片元时相同</summary>
+@@ -819,7 +834,15 @@ namespace Ryujinx.Graphics.Shader.Translation
+             }
+ 
+             // S2A（#2918）：宿主子组窄于 32 道时计算着色器按 32 道 warp 模拟；放在所有函数（含 hfm 生成的辅助函数）都建好之后
+-            S2ANarrowWarp.Run(funcs, Definitions, resourceManager, GpuAccessor);
++            //   宽度只在计算阶段问（同改前）：直连编译器把每次问到的都记进结果依赖，设备端按有没有这条判程序用没用 warp 指令（nvn_vk_warp_lanes.h）
++            bool emulated = Definitions.Stage == ShaderStage.Compute &&
++                S2ANarrowWarp.Run(funcs, Definitions, resourceManager, S2AWarpLanes(GpuAccessor, Definitions.Stage));
++
++            if (S2AAmpereNarrowWarp != 0 && !emulated)
++            {
++                throw new NotSupportedException($"warp-cooperative instruction on a host subgroup of {S2AAmpereNarrowWarp} lanes: a warp exchange is in divergent control flow " +
++                    "(the 32-lane emulation needs every exchange reached exactly once by every thread of the workgroup)");
++            }
+ 
+             S2AReportStorageOffsetFindings(storageRange);
+             S2AReportUnrecordedStorageAccesses(storageRange);

@@ -68,7 +68,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             AggregateType returnType,
             AggregateType[] inArguments,
             AggregateType[] outArguments,
-            int? hmmaVectorScratch = null)
+            int? hmmaVectorScratch = null,
+            bool s2aWorkgroupBarrier = false)
         {
             _loopTails = [];
 
@@ -88,6 +89,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             CurrentFunction = new StructuredFunction(_currBlock, name, returnType, inArguments, outArguments)
             {
                 HmmaVectorScratch = hmmaVectorScratch,
+                S2AWorkgroupBarrier = s2aWorkgroupBarrier,
             };
         }
 

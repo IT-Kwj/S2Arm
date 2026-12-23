@@ -594,6 +594,25 @@ internal static unsafe class Program
     private static byte[] ComputeImageLoadStoreGuest() => ComputeOps(
         Fadd32i(0, 0f), Fadd32i(1, 0f), SuldRgba(4, 0, 72), Fadd32i(0, 0f), Fadd32i(1, 0f), SustRgba(4, 0, 72));
     // OpVectorShuffle 结果分量恰为 [2,1,0,3] 的条数（R/B 互换）。
+    // 计算着色器 SPIR-V 的子组事实：原生子组运算（OpGroupNonUniform* 333–366）+ 车道号 / 车道掩码输入（BuiltIn 41、4416–4420）的条数，OpControlBarrier 用到的执行范围（2 工作组、3 子组）
+    private static (int native, SortedSet<uint> scopes) WarpFacts(byte[] result)
+    {
+        using JsonDocument doc = ParseResult(result);
+        uint[] w = MemoryMarshal.Cast<byte, uint>(doc.RootElement.GetProperty("content").GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64()).ToArray();
+        var consts = new Dictionary<uint, uint>();
+        int native = 0;
+        var scopeIds = new List<uint>();
+        for (int i = 5; i < w.Length && (w[i] >> 16) != 0; i += (int)(w[i] >> 16))
+        {
+            uint op = w[i] & 0xffff, wc = w[i] >> 16;
+            if (op == 43 && wc == 4) consts[w[i + 2]] = w[i + 3];
+            if (op >= 333 && op <= 366) native++;
+            if (op == 71 && wc >= 4 && w[i + 2] == 11 && (w[i + 3] == 41 || (w[i + 3] >= 4416 && w[i + 3] <= 4420))) native++;
+            if (op == 224) scopeIds.Add(w[i + 1]);
+        }
+        return (native, new SortedSet<uint>(scopeIds.Select(id => consts.TryGetValue(id, out uint v) ? v : uint.MaxValue)));
+    }
+
     private static int CountRbSwapShuffles(byte[] spv)
     {
         uint[] w = MemoryMarshal.Cast<byte, uint>(spv.AsSpan()).ToArray();
@@ -1368,8 +1387,49 @@ internal static unsafe class Program
                     Check(ok, $"REDUX / MATCH on a {lanes}-lane host: " + (warps == 1 ? "64 shuffles from constant lanes, ballot word 0 only (as before)" : $"every shuffle reads lane (host lane & ~31) | k, active mask from words 0..{warps - 1}")
                         + $" (constant sources {r.constIdx}, total {r.total}, warp-based {r.based}, ballot words {string.Join(",", r.wordsTaken)})");
                 }
+                // #2918：宿主 16 宽（天玑 Mali）。计算着色器按 32 道形态出码、由 S2ANarrowWarp 按工作组序号 + 共享内存 + 工作组屏障模拟（它的逐线程语义对照在
+                //   tests/narrow_warp）：编译成功，SPIR-V 里不剩原生子组运算（OpGroupNonUniform* 333–366）和车道号 / 车道掩码输入（BuiltIn 41、4416–4420），有工作组屏障。
+                //   修前：具名失败「host subgroup of 16 lanes」（D-2WD4 / D-J9GX 张量核层就是这样没了）。图形阶段没有共享内存：仍具名失败，不出半个 warp 的错值
                 string narrow = Fail(WarpReq(16));
-                Check(narrow != null && narrow.Contains("host subgroup of 16 lanes"), "REDUX / MATCH on a 16-lane host fails by name instead of computing wrong values: " + narrow);
+                Check(narrow == null, "REDUX / MATCH in a compute shader on a 16-lane host compiles through the 32-lane emulation" + (narrow == null ? "" : ": " + narrow));
+                if (narrow == null)
+                {
+                    var f = WarpFacts(DirectShaderCompiler.Compile(WarpReq(16)));
+                    Check(f.native == 0 && f.scopes.Contains(2) && !f.scopes.Contains(3),
+                        $"REDUX / MATCH on a 16-lane host: no native subgroup op or lane input left, workgroup barriers only (native {f.native}, barrier scopes {string.Join(",", f.scopes)})");
+                }
+                var fsWarp = Nvn2(Sph(2u | 3u << 5 | 5u << 10, true), A(MovC(0, 0, 4), MovC(3, 0, 5), Ins(0x3a1, (16, 1), (24, 3), (79, 1)), Movi(0, colors[0]), Movi(2, colors[2]), Movi(3, colors[3]), exit), 1);
+                string gfxNarrow = Fail(Patch(RequestJson(ProfileJson(subgroupSize: 16), "graphics", 1, 1, "nvn2-warp-fs-16", vs, fs), (0, vs2.code, vs2.ctl, vs2.c1), (1, fsWarp.code, fsWarp.ctl, fsWarp.c1)));
+                Check(gfxNarrow != null && gfxNarrow.Contains("host subgroup of 16 lanes") && gfxNarrow.Contains("compute shaders"),
+                    "MATCH in a fragment shader on a 16-lane host fails by name (no shared memory for the emulation): " + gfxNarrow);
+                string gfxWide = Fail(Patch(RequestJson(ProfileJson(subgroupSize: 32), "graphics", 1, 1, "nvn2-warp-fs-32", vs, fs), (0, vs2.code, vs2.ctl, vs2.c1), (1, fsWarp.code, fsWarp.ctl, fsWarp.c1)));
+                Check(gfxWide == null, "the same fragment shader on a 32-lane host compiles (the failure above is the narrow host, not the shader): " + gfxWide);
+
+                // HMMA.16816 f16（安卓走 SPIR-V 直出的有序辅助函数，块读写之间有屏障）：16 宽上一个 warp 跨两个子组，块屏障要是工作组屏障；32 宽照旧子组屏障
+                byte[] HmmaReq(int hostLanes) => Patch(RequestJson(ProfileJson(subgroupSize: hostLanes), "compute", 2, 1, "nvn2-hmma-" + hostLanes, cs: cs, localSize: 64, sharedBytes: 0x100),
+                    (0, hmmaStage.code, hmmaStage.ctl, hmmaStage.c1));
+                // 结果依赖里「问宿主子组宽度」的条数（直连编译器每问一次记一条、不去重；设备端按有没有这条判程序用没用 warp 指令，nvn_vk_warp_lanes.h）：
+                //   宽宿主与改前同样——HMMA.16816 问 2 次（改前 ALaneId 一次、S2ANarrowWarp 入口一次）、没有 warp 指令的图形程序 0 次（改前只在计算阶段问）
+                static int WidthQueries(byte[] result)
+                {
+                    using JsonDocument d = ParseResult(result);
+                    return d.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray().Count(q => q.GetProperty("method").GetString() == "QueryHostSubgroupSize");
+                }
+                foreach (int lanes in new[] { 32, 64 })
+                {
+                    int hq = WidthQueries(DirectShaderCompiler.Compile(HmmaReq(lanes)));
+                    int gq = WidthQueries(DirectShaderCompiler.Compile(Patch(RequestJson(ProfileJson(subgroupSize: lanes), "graphics", 1, 1, "nvn2-graphics-" + lanes, vs, fs), (0, vs2.code, vs2.ctl, vs2.c1), (1, fs2.code, fs2.ctl, fs2.c1))));
+                    Check(hq == 2 && gq == 0, $"{lanes}-lane host: width queries recorded as before (HMMA.16816 {hq}, want 2; graphics without warp ops {gq}, want 0)");
+                }
+                foreach (int lanes in new[] { 16, 32 })
+                {
+                    string hf = Fail(HmmaReq(lanes));
+                    Check(hf == null, $"HMMA.16816 on a {lanes}-lane host compiles" + (hf == null ? "" : ": " + hf));
+                    if (hf != null) continue;
+                    var f = WarpFacts(DirectShaderCompiler.Compile(HmmaReq(lanes)));
+                    bool ok = lanes == 16 ? f.native == 0 && f.scopes.SetEquals(new uint[] { 2 }) : f.scopes.SetEquals(new uint[] { 3 });
+                    Check(ok, $"HMMA.16816 on a {lanes}-lane host: block barriers {(lanes == 16 ? "workgroup (2), no native lane input" : "subgroup (3), as before")} (native {f.native}, barrier scopes {string.Join(",", f.scopes)})");
+                }
             }
 
             // 控制段 +0x58 是 64、请求说 32：按 NVN2 控制段核出不一致（读的是 +0x58，不是 Switch 1 的 +0x748）
