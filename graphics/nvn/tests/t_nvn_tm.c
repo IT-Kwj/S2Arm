@@ -49,14 +49,20 @@ static void set_sampled(int stride) { set_tm(stride, neg_full()); }
 
 // ---------- 假时钟（仅 Linux）：开着时每读一次走 g_clk_step 纳秒，并数读了几次；关着时转给真时钟 ----------
 #if defined(__linux__)
-static int g_clk_fake; static uint64_t g_clk_ns = 1000000000000ull, g_clk_reads, g_clk_step = 50000;
+static int g_clk_fake; static uint64_t g_clk_ns, g_clk_reads, g_clk_step = 50000;
 int clock_gettime(clockid_t id, struct timespec *ts) {
     if (!g_clk_fake) return (int)syscall(SYS_clock_gettime, id, ts);
     g_clk_reads++; g_clk_ns += g_clk_step;
     ts->tv_sec = (time_t)(g_clk_ns / 1000000000ull); ts->tv_nsec = (long)(g_clk_ns % 1000000000ull);
     return 0;
 }
-static void clk_begin(void) { g_clk_reads = 0; g_clk_fake = 1; }
+// 假时钟从当下的真单调钟接着走：被测代码在假时钟开之前（会话重开 rp_tm_reset）用真时钟记过起点，
+//   假时钟若从固定值起，起点与它的先后取决于宿主开机多久（开机不满约 16 分钟时假时钟领先 1 秒以上，按时间保底每帧都触发、抽样用例全红）
+static void clk_begin(void) {
+    struct timespec r; syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &r);
+    g_clk_ns = (uint64_t)r.tv_sec * 1000000000ull + (uint64_t)r.tv_nsec;
+    g_clk_reads = 0; g_clk_fake = 1;
+}
 static uint64_t clk_reads(void) { return g_clk_reads; }
 static void clk_end(void) { g_clk_fake = 0; }
 #define HAVE_FAKE_CLOCK 1
