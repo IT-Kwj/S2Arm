@@ -295,6 +295,15 @@ ck "并行异常第二条才是缺密钥：分类 keys_missing、rc=1、不出�
 S2A_NXUNPACK_TEST_THROW=magic run "$T/m1" "$K" "$T/om" "$T/junk.bin"
 ck "分区头魔数不对：分类 keys_wrong、rc=1、不出「校验跳过」与 hash_mismatch、不出调用栈" '[ "$(cat "$T/m1.rc")" = 1 ] && grep -q "【原因 keys_wrong】" "$T/m1" && ! grep -q "校验跳过\|hash_mismatch\|哈希校验不过" "$T/m1" && ! grep -q "Unhandled exception\|   at " "$T/m1"'
 
+# ---- 用例：降级重跑撞上自己上一遍写的 exefs（#3427：exefs 写完、读资源时哈希不符，重跑报「exefs 已有内容；要重解先自己挪走」）----
+#   期望手写：第一遍出黄字「原件有数据和原版对不上」+【校验跳过】行，重跑越过 exefs 关、往下照常解（junk.bin 不是容器 → 报源文件红、rc=1），不出「已有内容」
+S2A_NXUNPACK_TEST_THROW=hash-after-exefs run "$T/r1" "$K" "$T/or1" "$T/junk.bin"
+ck "降级重跑不被自己写的 exefs 拦：出黄字与校验跳过行、不出「已有内容」、rc=1、不出调用栈" '[ "$(cat "$T/r1.rc")" = 1 ] && grep -q "原件有数据和原版对不上" "$T/r1" && grep -q "【校验跳过】" "$T/r1" && ! grep -q "已有内容" "$T/r1" && ! grep -q "Unhandled exception\|   at " "$T/r1"'
+#   对照：进程开始前就有的 exefs/main 照旧拒（不覆盖别人的产物）
+mkdir -p "$T/or2/exefs"; printf x > "$T/or2/exefs/main"
+run "$T/r2" "$K" "$T/or2" "$T/junk.bin"
+ck "进程开始前就有 exefs/main：照旧报「已有内容」、rc=1、原文件不动" '[ "$(cat "$T/r2.rc")" = 1 ] && grep -q "exefs 已有内容；要重解先自己挪走" "$T/r2" && [ "$(cat "$T/or2/exefs/main")" = x ]'
+
 # ---- 用例：并行异常里带位置的哈希错（#787：原先只有一行原因，不说读到哪个文件 / 偏移）----
 S2A_NXUNPACK_TEST_THROW=agg-hash run "$T/h1" "$K" "$T/oh" "$T/junk.bin"
 ck "并行异常第二条是带位置的哈希错：rc=1、报哈希红、点名阶段 + 文件 + 偏移、不出调用栈" '[ "$(cat "$T/h1.rc")" = 1 ] && grep -q "源文件数据哈希校验不过" "$T/h1" && grep -q "读到坏块时在：建索引，文件 romfs/x.bin，文件内偏移 7" "$T/h1" && ! grep -q "Unhandled exception\|   at " "$T/h1"'

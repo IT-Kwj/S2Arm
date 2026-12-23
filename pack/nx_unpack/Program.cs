@@ -69,7 +69,10 @@ static partial class P {
         SkipLine(Stage, string.Join(",", fresh), place);
         ResetForRetry(); return true;
     }
-    static void ResetForRetry() { Where.Clear(); Copies.Clear(); Broken.Clear(); Involved.Clear(); FromOf.Clear(); PatchBase.Clear(); NczCores.Clear(); NczCore.CleanupAll(); }
+    // 降级重跑时为真：输出目录里的 exefs/ 是本进程上一遍写的（第一遍开头已核过没有），Run 开头「已有内容」那道关只拦进程开始前就有的。
+    //   #3427：上一遍 exefs 写完、读资源时哈希不符，重跑撞上自己写的 exefs/main 报「已有内容；要重解先自己挪走」，降级重跑永远走不通
+    static bool Rerun;
+    static void ResetForRetry() { Rerun = true; Where.Clear(); Copies.Clear(); Broken.Clear(); Involved.Clear(); FromOf.Clear(); PatchBase.Clear(); NczCores.Clear(); NczCore.CleanupAll(); }
     // 建索引时同一内容号的每一份（来源文件, 打开办法）；全部建完由 Resolve 按 CopyPick 选定一份进 Where
     static readonly Dictionary<string, List<(string From, Func<IStorage> Open)>> Copies = new();
     const long PartSize = 1024L << 20;
@@ -459,8 +462,15 @@ static partial class P {
                 selectedTitle = title;
             } else srcs.Add(a[i]);
         }
-        if (!nacpOnly && !aocOnly && !htmlOnly && File.Exists(Path.Combine(D, "exefs", "main"))) { Console.Error.WriteLine($"🔴 {D}/exefs 已有内容；要重解先自己挪走（不覆盖）"); return 1; }
+        if (!Rerun && !nacpOnly && !aocOnly && !htmlOnly && File.Exists(Path.Combine(D, "exefs", "main"))) { Console.Error.WriteLine($"🔴 {D}/exefs 已有内容；要重解先自己挪走（不覆盖）"); return 1; }
         NczCore.TempDir = Path.GetDirectoryName(Path.GetFullPath(D.TrimEnd('/')));
+        // 单测注入（#3427）：第一遍像真解包那样先写出 exefs/main，再在读资源时撞上数据哈希不符（真的 2002-4604），走真实的降级重跑
+        if (!Rerun && Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "hash-after-exefs") {
+            Directory.CreateDirectory(Path.Combine(D, "exefs")); File.WriteAllBytes(Path.Combine(D, "exefs", "main"), new byte[0x100]);
+            LevelOf("0123456789abcdef0123456789abcdef"); Stage = "逐文件读出资源（RomFS / DLC）";
+            Exception hash = null; try { ResultFs.NonRealDataVerificationFailed.Value.ThrowIfFailure(); } catch (Exception x) { hash = x; }
+            throw new ReadPlace("文件 romfs/x.bin，文件内偏移 0（读 16 字节）", hash);
+        }
         LoadTitleKeys(a[0], titleKeys);
         // 源文件坏（0 字节 / 分区表打不开）：只跳过这一个文件并点名，其余照常；本体 / 更新缺了，下面「不在给的文件里」照样报红并附上这些坏文件
         //   （11-01 出包线：七龙珠 电光炸裂 ZERO 一个 21 KB 的截断 DLC 让本体 + 更新整款解不了）
