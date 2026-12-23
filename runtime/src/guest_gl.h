@@ -16,8 +16,10 @@ int s2a_loader_source_guest_gl(const struct s2a_loader_source *source, const cha
 
 // 返回 1 = Vulkan 款（同 android/tools/vulkan_modules.py 判法：main 导入 vk*、不导入 nvn* / egl*，驱动模块能干净换掉）；
 //   *skip_mask 置要跳过的 subsdkN 位图（同 direct-vulkan.txt 的模块行）。包里没有 direct-vulkan.txt 时起局据此改走 Vulkan 直连。
+//   *vulkan（可为 NULL）置 1 = 按 gfx_api.py vulkan_why 是 Vulkan 客体，不论驱动换不换得掉；返回 0 而 *vulkan 为 1 = Vulkan 款但驱动换不掉，
+//   起局走通用 GPU 路径（游戏自带驱动经 nvgpu 通道进托管 GPU），不进 NVN 直连（#3328）。
 int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const char *const *names, int n,
-                               unsigned *skip_mask, char *why, size_t why_n);
+                               unsigned *skip_mask, int *vulkan, char *why, size_t why_n);
 
 #ifdef __cplusplus
 }

@@ -95,10 +95,10 @@ static int detect(char *why, size_t why_n) {
     return s2a_loader_source_guest_gl(&src, names, 4, w, why ? why_n : sizeof why_buf);
 }
 
-static int detect_vk(unsigned *skip, char *why, size_t why_n) {
+static int detect_vk(unsigned *skip, int *vulkan, char *why, size_t why_n) {
     static const char *const names[] = {"main", "subsdk0", "subsdk1", "sdk"};
     struct s2a_loader_source src = {.context = NULL, .read = NULL, .release = NULL, .read_at = fake_read_at, .size = fake_size};
-    return s2a_loader_source_guest_vk(&src, names, 4, skip, why, why_n);
+    return s2a_loader_source_guest_vk(&src, names, 4, skip, vulkan, why, why_n);
 }
 
 // 一个用例的模块串：<名>=<导入,…>/<导出,…>，分号隔开（格式见 vk_guest_cases.tsv 头注释）
@@ -133,13 +133,15 @@ static int run_vk_cases(const char *path) {
             add_spec_module(m, eq + 1, slash + 1, has[0] == '1');
         }
         for (int k = 0; k < 4; k++) if (!seen[k]) add_spec_module(all[k], (char[]){""}, (char[]){""}, has[0] == '1');
-        unsigned skip = 0xffffffffu; char why[256];
-        int got = detect_vk(&skip, why, sizeof why);
-        if (!strcmp(expect, "-")) {
-            if (got != 0) { fprintf(stderr, "FAIL guest_vk %s: 期望不是 Vulkan 客体，判成了（%s）\n", id, why); exit(1); }
+        unsigned skip = 0xffffffffu; int vulkan = -1; char why[256];
+        int got = detect_vk(&skip, &vulkan, why, sizeof why);
+        if (!strcmp(expect, "n") || !strcmp(expect, "g")) {
+            int want_vk = expect[0] == 'g';   // g：Vulkan 款但驱动换不掉 → 起局走通用（#3328）；n：不是 Vulkan 款
+            if (got != 0 || vulkan != want_vk) { fprintf(stderr, "FAIL guest_vk %s: 期望 换不掉（回 0）且 Vulkan 款=%d，读到 判定 %d Vulkan 款=%d（%s）\n", id, want_vk, got, vulkan, why); exit(1); }
         } else {
+            assert(!strncmp(expect, "0x", 2));
             unsigned want = (unsigned)strtoul(expect, NULL, 16);
-            if (got != 1 || skip != want) { fprintf(stderr, "FAIL guest_vk %s: 期望 Vulkan 客体、位图 %s，读到 判定 %d 位图 0x%x（%s）\n", id, expect, got, skip, why); exit(1); }
+            if (got != 1 || skip != want || vulkan != 1) { fprintf(stderr, "FAIL guest_vk %s: 期望 Vulkan 客体、位图 %s，读到 判定 %d 位图 0x%x Vulkan 款=%d（%s）\n", id, expect, got, skip, vulkan, why); exit(1); }
         }
         printf("ok vk %s (%s)\n", id, why[0] ? why : "-");
         count++;

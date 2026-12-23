@@ -89,7 +89,7 @@ void load_modules(const char *dir, const char **names, int n) {
     record("load"); if (is("stop-load")) assert(!s2a_android_runtime_request_stop(session));
 }
 void load_modules_from_source(const struct s2a_loader_source *source, const char **names, int count) {
-    assert((is("source-ready") || is("v2-source-gl") || is("v2-source-gl-direct") || is("v2-source-vk-old") || is("v2-source-vk-old-direct")) &&
+    assert((is("source-ready") || is("v2-source-gl") || is("v2-source-gl-direct") || is("v2-source-vk-old") || is("v2-source-vk-old-direct") || is("v2-source-vk-generic") || is("v2-source-vk-generic-direct")) &&
            source==(const struct s2a_loader_source *)0x789 && count==2 && !strcmp(names[0],"main"));
     record("load");
 }
@@ -116,14 +116,22 @@ int s2a_loader_source_guest_gl(const struct s2a_loader_source *source, const cha
     if (why && why_n) snprintf(why, why_n, "fixture OpenGL guest");
     return 1;
 }
-// Vulkan 客体判定桩（#3328）：旧包（没有 direct-vulkan.txt，本夹具不给 s2a_vk_lib_ready）只有新增两例回 1、跳过 subsdk1；
+// Vulkan 客体判定桩（#3328）：旧包（没有 direct-vulkan.txt，本夹具不给 s2a_vk_lib_ready）只有 vk-old 两例回 1、跳过 subsdk1；
+//   vk-generic 两例是「Vulkan 款但驱动换不掉」：回 0、*vulkan = 1，runtime 要选通用 GPU，不登记 vk 直连、不进 NVN 直连。
 //   真实判法由 android/tests/guest_gl_test.c 覆盖。登记桩记下位图与原因，例里核 runtime 真把它交给了 vk 直连准备。
 static unsigned g_vk_derived_mask = ~0u;
 static char g_vk_derived_why[256];
 int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const char *const *names, int n,
-                               unsigned *skip_mask, char *why, size_t why_n) {
-    assert(source==(const struct s2a_loader_source *)0x789 && n==2 && names && !strcmp(names[0],"main") && skip_mask);
+                               unsigned *skip_mask, int *vulkan, char *why, size_t why_n) {
+    assert(source==(const struct s2a_loader_source *)0x789 && n==2 && names && !strcmp(names[0],"main") && skip_mask && vulkan);
+    *vulkan = 0;
+    if (is("v2-source-vk-generic") || is("v2-source-vk-generic-direct")) {
+        *vulkan = 1;
+        if (why && why_n) snprintf(why, why_n, "fixture: driver supplies non-Vulkan import drv_helper to main");
+        return 0;
+    }
     if (!is("v2-source-vk-old") && !is("v2-source-vk-old-direct")) return 0;
+    *vulkan = 1;
     *skip_mask = 1u << 1;
     if (why && why_n) snprintf(why, why_n, "fixture Vulkan guest: subsdk1");
     return 1;
@@ -135,7 +143,7 @@ int s2a_android_vk_guest_derived(unsigned skip_mask, const char *why) {
 }
 unsigned s2a_unresolved_count(void) { return is("unresolved"); }
 uint64_t s2a_mem_init(const char *npdm) {
-    assert(!strcmp(npdm, (is("source-ready") || is("v2-source-gl") || is("v2-source-gl-direct") || is("v2-source-vk-old") || is("v2-source-vk-old-direct"))
+    assert(!strcmp(npdm, (is("source-ready") || is("v2-source-gl") || is("v2-source-gl-direct") || is("v2-source-vk-old") || is("v2-source-vk-old-direct") || is("v2-source-vk-generic") || is("v2-source-vk-generic-direct"))
                          ? "/verified/input/main.npdm" : !strcmp(g_mod_dir, "/frozen/modules") ? "/frozen/modules/main.npdm" : g_dir_npdm));
     record("memory"); return is("stack") ? 3 : 0x10000;
 }
@@ -350,7 +358,9 @@ int main(int argc,char **argv) {
             expect_gl = 1; g_frontend_ready = 0;
             { const char *f = getenv("S2A_TEST_GL_PREPARE_FAIL"); g_v2_seen_direct = !(f && *f == '1'); }
 #endif
-        } else if (is("v2-source-vk-old") || is("v2-source-vk-old-direct")) {
+        } else if (is("v2-source-vk-old") || is("v2-source-vk-old-direct") || is("v2-source-vk-generic") || is("v2-source-vk-generic-direct")) {
+            // vk-generic：Vulkan 款但驱动换不掉（混 EGL / 驱动带非图形导出）。同样不许冻结 NVN 直连（游戏自带驱动的 nvgpu 通道只有托管 GPU 接得住），
+            //   也不登记 vk 直连，选通用 GPU。手动直连同样。
             // #3328：0.8.3 出的旧包没有 direct-vulkan.txt，主模块导入 vk*。NVN 描述有效、前端就绪（照旧会冻结 NVN 直连 → 全黑），
             //   新 App 必须按模块符号表认出 Vulkan 款：不冻结 NVN 直连、把跳过位图交给 vk 直连准备。手动直连同样。
             r2.module_dir = NULL; r2.module_source = (const struct s2a_loader_source *)0x789;
@@ -358,7 +368,7 @@ int main(int argc,char **argv) {
             r2.graphics.json = (const uint8_t *)descriptor_json;
             r2.graphics.bytes = descriptor_bytes;
             g_provider_available = 1; g_frontend_ready = 1;
-            if (is("v2-source-vk-old-direct")) r2.mode_preference = S2A_DIRECT_MODE_DIRECT;
+            if (is("v2-source-vk-old-direct") || is("v2-source-vk-generic-direct")) r2.mode_preference = S2A_DIRECT_MODE_DIRECT;
             expect_generic = 1; g_v2_seen_direct = 0;
         } else if (is("v2-generic") || is("v2-program")) {
             // AUTO + 无描述：不大意创建 provider。
@@ -479,6 +489,8 @@ int main(int argc,char **argv) {
                 if (is("v2-source-vk-old") || is("v2-source-vk-old-direct"))
                     assert(g_vk_derived_mask == (1u << 1) && strstr(g_vk_derived_why, "subsdk1") &&
                            strstr(sel->reason, "module symbols, no direct-vulkan.txt"));
+                else if (is("v2-source-vk-generic") || is("v2-source-vk-generic-direct"))
+                    assert(g_vk_derived_mask == ~0u && strstr(sel->reason, "driver modules can't be replaced: generic GPU path"));
                 else assert(g_vk_derived_mask == ~0u);   // 其余例不许登记
             } else {
                 assert(sel->decision == S2A_DIRECT_DECISION_DIRECT && g_provider_prepares == 1);
