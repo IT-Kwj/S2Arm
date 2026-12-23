@@ -115,6 +115,42 @@ static void test_barrier(void) {
     if (!g_dropped) API(nvnTextureFinalize)(&g_ta);
 }
 
+// 场景三：池对象所在那页已经没了，lazy_tick 不读它（12-23 iOS 0.8.4 / 0.8.5 四份 SIGBUS，崩溃指令 ldr x8,[x26,#8]，反汇编定在 lazy_tick：
+//   nvn_dirty_lw_armed 之后读 w.pool->mem；0.8.5 已含上面场景一、二的根修仍崩）。
+//   池对象单放一页（客体内存里的 NVNmemoryPool），GPU 写过池里一张贴图，在这张贴图的存储上挂一个只拦写的窗口，再把池对象那页设成不可读，
+//   连跑两次 lazy_tick：第一次走「还武装着、只拦写」那支（存储已落好 → 摘陷阱），第二次走「已不武装」那支（摘窗口）。
+//   期望：两支都只用建窗口时记下的存储起点，不碰池对象 → 不崩，陷阱摘了、窗口摘了。改前任一支读 w.pool->mem → SIGBUS，整个单测进程崩（红）。
+static int lzw_count(const void *pool) { int k = 0; pthread_mutex_lock(&g_lzw_mu); for (uint32_t i = 0; i < g_lzw_n; i++) k += g_lzw[i].pool == pool; pthread_mutex_unlock(&g_lzw_mu); return k; }
+static void test_lazy_pool_page_gone(void) {
+    const size_t pg = (size_t)getpagesize();
+    g_lazy_off = 0; REQUIRE(lazy_on());
+    REQUIRE(!posix_memalign((void **)&g_hp_storage, 65536, HP_SIZE)); memset(g_hp_storage, 0, HP_SIZE);
+    NVNmemoryPool *po = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); REQUIRE(po != MAP_FAILED);
+    NVNmemoryPoolBuilder pb; API(nvnMemoryPoolBuilderSetDefaults)(&pb); API(nvnMemoryPoolBuilderSetDevice)(&pb, &device);
+    API(nvnMemoryPoolBuilderSetStorage)(&pb, g_hp_storage, HP_SIZE);
+    API(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+    REQUIRE(API(nvnMemoryPoolInitialize)(po, &pb));
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, 64, 64);
+    API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+    API(nvnTextureBuilderSetStorage)(&b, po, 0);
+    memset(&g_ta, 0, sizeof g_ta); REQUIRE(API(nvnTextureInitialize)(&g_ta, &b));
+    clear_rgba8(&g_ta, 64, 64, 0x5A, 1501);   // GPU 写这张贴图：池登记进 g_alias_pool
+    gpu_land_x(&(tex_t){.pool = (pool_t *)po, .off = 0, .mem = g_hp_storage, .L.size = 16384}, 2);   // 内容先落好：只拦写的窗口第一轮就该摘陷阱
+    REQUIRE(lazy_try((uint64_t)(uintptr_t)po, g_hp_storage, 0, 16384, 0, 1));
+    uint64_t id = 0; pthread_mutex_lock(&g_lzw_mu); for (uint32_t i = 0; i < g_lzw_n; i++) if (g_lzw[i].pool == (pool_t *)po) id = g_lzw[i].id; pthread_mutex_unlock(&g_lzw_mu);
+    REQUIRE(id && nvn_dirty_lw_armed(id));
+    REQUIRE(!mprotect(po, pg, PROT_NONE));   // 游戏放掉了池对象那页
+    lazy_tick();                             // 武装着、只拦写
+    int armed = nvn_dirty_lw_armed(id);
+    lazy_tick();                             // 已不武装
+    int left = lzw_count(po);
+    REQUIRE(!mprotect(po, pg, PROT_READ | PROT_WRITE));
+    CHECK(!armed && !left, "池对象那页不可读时 lazy_tick 两支都不读池对象：陷阱还武装 %d（期望 0）、窗口还在 %d（期望 0）", armed, left);
+    API(nvnTextureFinalize)(&g_ta); API(nvnMemoryPoolFinalize)(po);
+    free(g_hp_storage); g_hp_storage = NULL; munmap(po, pg);
+}
+
 int main(void) { @autoreleasepool {
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO; sigaction(SIGBUS, &sa, NULL); sigaction(SIGSEGV, &sa, NULL);
     const char *bo = getenv("DM_TEST_BARRIER_OFF"); atomic_store(&g_land_barrier_test_off, bo && atoi(bo) != 0);
@@ -132,6 +168,7 @@ int main(void) { @autoreleasepool {
     test_eager_drop(1);   // n（主动落回）：drop 早于确认
     test_eager_drop(0);   // zn（lazy）：drop 早于确认
     test_barrier();       // zn（lazy）：drop 在确认后、读 storage 前 —— 屏障在这里起作用
+    test_lazy_pool_page_gone();   // lazy_tick 不读池对象（池对象那页已经没了）
 
     API(nvnCommandBufferFinalize)(&commands); API(nvnQueueFinalize)(&queue);
     API(nvnMemoryPoolFinalize)(&pool); API(nvnDeviceFinalize)(&device); free(memory);
