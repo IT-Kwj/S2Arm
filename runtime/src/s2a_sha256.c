@@ -9,7 +9,18 @@
 
 #if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__linux__) || defined(__APPLE__))
 #define S2A_SHA256_ARM 1
+// clang 15 及更早的 arm_neon.h 只在 __ARM_FEATURE_SHA2 已定义时才声明 vsha256*（16 起改为总声明、靠函数级 target 把关），
+//   基线 AArch64 编译时没有这个宏，compress_sha2 上的 target("sha2") 拿不到声明（隐式声明 → 类型错，编不过）。只为这次 include 临时定义它：
+//   声明出来的都是 always_inline 内联函数，只在下面带 target("sha2") 的 compress_sha2 里调，运行前仍按 cpu_has_sha2 判；新版 clang 与 GCC 不走这段。
+#if defined(__clang__) && __clang_major__ < 16 && !defined(__ARM_FEATURE_SHA2)
+#define __ARM_FEATURE_SHA2 1
+#define S2A_SHA256_FEATURE_SHIM 1
+#endif
 #include <arm_neon.h>
+#ifdef S2A_SHA256_FEATURE_SHIM
+#undef __ARM_FEATURE_SHA2
+#undef S2A_SHA256_FEATURE_SHIM
+#endif
 #include <stdatomic.h>
 #ifdef __APPLE__
 #include <sys/types.h>
