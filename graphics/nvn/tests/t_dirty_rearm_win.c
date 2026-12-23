@@ -124,9 +124,16 @@ static unsigned rec_mp_count(int prot) {
     return n;
 }
 
+// 池起点对齐到 64 页：保护块按绝对地址网格对齐（nvn_dirty.c chunk_first_page），用例按「池起点 = 块 0 起点」数 mprotect（mmap 只保证页对齐）
+#define POOL_ALIGN_PAGES 64u
 static uint8_t *alloc_pool(size_t bytes) {
-    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    return p == MAP_FAILED ? NULL : (uint8_t *)p;
+    const size_t al = POOL_ALIGN_PAGES * (size_t)getpagesize();
+    void *p = mmap(NULL, bytes + al, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    uint8_t *a = (uint8_t *)(((uintptr_t)p + al - 1) & ~(uintptr_t)(al - 1));
+    if (a > (uint8_t *)p) munmap(p, (size_t)(a - (uint8_t *)p));   // 前后余量还回去，free_pool 照旧按 (p, bytes) 收
+    if ((uint8_t *)p + bytes + al > a + bytes) munmap(a + bytes, (size_t)((uint8_t *)p + bytes + al - (a + bytes)));
+    return a;
 }
 static void free_pool(uint8_t *p, size_t bytes) {
     if (p) munmap(p, bytes);

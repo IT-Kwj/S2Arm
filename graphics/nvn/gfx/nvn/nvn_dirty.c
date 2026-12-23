@@ -20,6 +20,7 @@
 #include <time.h>
 #endif
 #include <sched.h>
+#include <signal.h>
 
 // Platform clock: Apple keeps mach_absolute_time (async-signal-safe, already used by the fault path);
 // other hosts use CLOCK_MONOTONIC ns, so the dirty-page policy and its test build off-Mac too.
@@ -120,7 +121,8 @@ typedef struct { uintptr_t base, end, mem; const void *own; _Atomic uint8_t *sta
                  _Atomic uint32_t rearm_cooldown;      // 恢复冷扩前所需的连续无缺页 rearm 门槛（缺省 4，打中前瞻区时 4→8→16→32→64）
                  _Atomic uintptr_t widen_lo, widen_hi; // 最近一次前瞻预布防区间 [lq+1, end)（缺页/写准备用于检测是否误伤活跃区）
                  _Atomic uintptr_t rearm_end;   // 上次冷池前瞻布防覆盖到的页尾（开区间）
-                 _Atomic uint32_t rearm_chunks; } range_t;   // 当前自适应窗口（chunk 数，1..g_rearm_max_chunks）
+                 _Atomic uint32_t rearm_chunks;   // 当前自适应窗口（chunk 数，1..g_rearm_max_chunks）
+                 _Atomic int off; } range_t;   // 这个池已停跟踪（缺页解保护撞上 ENOMEM 后由安全阀置位，见 unprotect_valve）：不再加保护
 static _Atomic uint64_t g_widen_calls, g_widen_extra_chunks, g_widen_skip_cool, g_widen_skip_alias, g_widen_bad_hits;
 static inline void last_max(range_t *r, uint64_t g) { uint64_t c = atomic_load(&r->last); while (c < g && !atomic_compare_exchange_weak(&r->last, &c, g)) {} }   // async-signal-safe: atomics only
 static _Atomic(range_t *) g_blk[NBLK];
@@ -289,7 +291,7 @@ static void span_reset(void) {   // 重置会话：所有读者线程已收拢�
 }
 static _Atomic uint64_t g_mp_calls, g_mp_pages, g_mp_ticks;
 static _Atomic uint64_t g_mp_cause_calls[3], g_mp_cause_pages[3], g_mp_cause_ticks[3];
-// 保护分块（页数，相对所属映射起点对齐）。共享默认 0 = 逐页，与 main 行为一致：
+// 保护分块（页数，按绝对地址的固定网格对齐，见 chunk_first_page）。共享默认 0 = 逐页，与 main 行为一致：
 // Apple 路径（iOS / Mac 也编本文件）没有 VMA 上限问题，不能替它付整块重传的代价（维护方审 11-04）。
 // 安卓直连为什么分块：真机反例里一个 32 MiB AHB 初始只有 1 条 VMA，逐页 mprotect 后变成 65 条，
 // 而且恢复读写、甚至整段恢复都不合并——碎片永久留下，世界跑几分钟就把 vm.max_map_count 吃满。
@@ -501,20 +503,24 @@ static range_t *find_span(uintptr_t a, size_t len) {
     g_span_scans++;
     return find_span_scan(a, len);
 }
-// 分块边界：以所属映射（r->base）为基准，块内页号 c*CP..c*CP+CP-1，末块按映射长度截断。
+// 分块边界：按绝对地址网格（块号 = 绝对页号 ÷ CP），首末块截在池边界内。返回池内页号。
 // 加保护、缺页解保护、宿主写前解除、范围销毁四条路径都必须用它，否则仍会制造页级碎片。
+// 不按池起点对齐：安卓等 Linux 系内核不合并改保护切出的相邻段（见上面 g_chunk_pages），按池起点对齐时，池销毁后同一段内存
+//   再登记成起点不同的池，内部切点整批换位置，切点随池生灭无上界累积，段数涨到上限后缺页解保护回 ENOMEM。落在固定网格上后，
+//   池内部的切点只可能是网格点：跟踪造成的段数 ≤ 受跟踪字节 ÷ 块大小 + 每个不同池边界 2 个，与运行时长无关。
+//   池边界不在网格上时，边上那一块只到池边界为止（不越界保护相邻内存）。cp = 0（逐页，苹果路径）不变。
 static uintptr_t chunk_first_page(range_t *r, uintptr_t p) {
-    (void)r;
     uint32_t cp = atomic_load(&g_chunk_pages);
-    return cp ? (p / cp * cp) : p;
+    if (!cp) return p;
+    const uintptr_t b = r->base >> g_shift, f = (b + p) / cp * cp;
+    return f > b ? f - b : 0;
 }
 static uintptr_t chunk_last_page(range_t *r, uintptr_t p) {
     uint32_t cp = atomic_load(&g_chunk_pages);
     if (!cp) return p;
     uintptr_t npg = (r->end - r->base) >> g_shift;
     if (!npg) return p;
-    uintptr_t first = p / cp * cp;
-    uintptr_t last = first + cp - 1;
+    const uintptr_t b = r->base >> g_shift, last = (b + p) / cp * cp + cp - 1 - b;
     return last < npg - 1 ? last : npg - 1;
 }
 // 追加一条事件（缺页路径可调：只有原子操作）。先把槽的 seq 清 0（读者见 0 = 正在写），写区间，最后发布 seq = 下标 + 1。
@@ -541,6 +547,52 @@ static void log_append(dirty_log *lg, uintptr_t a, uintptr_t b) {
 // 先逐页认领（PROT→BUSY、NONE→BUSY_WRITABLE），挡住并发的加保护，再整段 mprotect：
 // 不能 mprotect 完再无条件写状态——另一线程刚把某页 NONE→BUSY→mprotect(READ)，本线程再写 NONE
 // 就留下“状态可写、内存只读”的漏检（维护方审 11-04 第 7 条）。
+// ---- ENOMEM 安全阀 ----
+// 缺页解保护撞上段数上限（mprotect 回 ENOMEM）：独占池走上面的整段重试；有别名的池（别的池也盖着这些页）不能整段重试，原先直接
+//   返回「没处理」→ 写入 SIGSEGV 崩溃。这里改为解「这一块两侧相连的整串只读页」：只读页与可写页 / 不可访问页之间必然是段边界，
+//   整串解除只改已有各段的权限、不用切段。整串推进代际（记脏）、追加日志；别名池的状态还是只读、查不准，置全局不可靠（查询一律按写过答，
+//   用到时重传）；这个池停跟踪（off：不再加保护、不再往上切段）。每次报红：它只保证不崩，不是修好，段数的根因在切点（见 chunk_first_page 的固定网格）。
+// 调用时 first..last 已由本线程认领（BUSY / BUSY_WRITABLE），代际已推、日志已追加。失败（串两端碰到池边界不是段边界等）：
+//   把多认领的页退回 PROT，返回 0，按原路径报红。缺页路径可调：只有原子操作、mprotect 和栈上缓冲的 read。
+static _Atomic uint64_t g_valve_n;
+uint64_t nvn_dirty_valve_count(void) { return atomic_load(&g_valve_n); }
+// 进程当前的段数（/proc/self/maps 行数）；读不到（苹果、无 /proc）为 -1。noinline：4 KB 缓冲只在真调到时占栈
+__attribute__((noinline)) static long vma_count(void) {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[4096]; long n = 0; ssize_t k;
+    while ((k = read(fd, buf, sizeof buf)) > 0) for (ssize_t i = 0; i < k; i++) n += buf[i] == '\n';
+    close(fd);
+    return n;
+}
+static int unprotect_valve(range_t *r, uintptr_t first, uintptr_t last) {
+    const uintptr_t npg = (r->end - r->base) >> g_shift;
+    atomic_store(&r->off, 1);   // 先置：并发的加保护从此跳过这个池，不再往上切段
+    tracking_mark_unreliable();   // 变可写之前让全部查询走保守（别名池那边的页状态还是只读）
+    uintptr_t lo = first, hi = last;
+    while (lo) { uint8_t st = PG_PROT; if (!atomic_compare_exchange_strong(&r->state[lo - 1], &st, PG_BUSY)) break; lo--; }
+    while (hi + 1 < npg) { uint8_t st = PG_PROT; if (!atomic_compare_exchange_strong(&r->state[hi + 1], &st, PG_BUSY)) break; hi++; }
+    const uintptr_t begin = r->base + (lo << g_shift), end = r->base + ((hi + 1) << g_shift);
+    {   // 同主路径：日志与代际都在变可写之前
+        dirty_log *lg = atomic_load_explicit(&r->log, memory_order_acquire);
+        if (lg) log_append(lg, begin, end);
+    }
+    const uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
+    for (uintptr_t k = lo; k <= hi; k++) atomic_store(&r->gen[k], g);
+    last_max(r, g);
+    if (mp(begin, end - begin, PROT_READ | PROT_WRITE, MP_FAULT)) {
+        for (uintptr_t k = lo; k < first; k++) atomic_store(&r->state[k], PG_PROT);
+        for (uintptr_t k = last + 1; k <= hi; k++) atomic_store(&r->state[k], PG_PROT);
+        return 0;
+    }
+    for (uintptr_t k = lo; k <= hi; k++) atomic_store(&r->state[k], PG_NONE);
+    const uint64_t nth = atomic_fetch_add(&g_valve_n, 1) + 1;
+    LOG("【红】 dirty-page tracking: 安全阀第 %llu 次：解保护撞上段数上限（ENOMEM），进程当前段数 %ld；整串解除 [%p,%p)（%zu 页）并记脏，"
+        "池 [%p,%p)（%zu 页，有别名）停跟踪、全部查询转保守（用到时重传）。这不是修好：段数为什么涨到上限要接着查",
+        (unsigned long long)nth, vma_count(), (void *)begin, (void *)end, (size_t)(hi - lo + 1),
+        (void *)r->base, (void *)r->end, (size_t)npg);
+    return 1;
+}
 static int unprotect_span_pages(range_t *r, uintptr_t first, uintptr_t last, enum mp_cause cause) {
     const int whole = !first && last + 1 == (r->end - r->base) >> g_shift;
     const uintptr_t limit = last;
@@ -597,6 +649,10 @@ next_run:
     if (error) {
         const int retry = !whole && cause == MP_FAULT && error == ENOMEM &&
                           (begin != r->base || end != r->end) && !atomic_load(&r->aliases);
+        if (!retry && !whole && cause == MP_FAULT && error == ENOMEM && atomic_load(&r->aliases) && unprotect_valve(r, first, last)) {
+            if (last < limit) { first = last + 2; last = limit; goto next_run; }
+            return 1;
+        }
         if (retry) atomic_fetch_add(&g_local_fault_unprotects, 1);
         else tracking_mark_unreliable();
         // 按认领前状态回退。跨 VMA 的 mprotect 可能已改过局部页，重试期间仍禁止读旧代际。
@@ -1262,7 +1318,8 @@ static int rw_fault(uintptr_t a, int is_write, void *uc) {
     atomic_fetch_add(&g_rw_st[NVN_DIRTY_RW_OTHER], 1);
     return 0;
 }
-static int on_fault(void *addr, int is_write, void *uc) {
+// noinline：它和下面整条解保护链的栈帧只在换栈之后才分配（内联进 on_fault 就会在切栈前、原信号栈上占掉）
+__attribute__((noinline)) static int on_fault_body(void *addr, int is_write, void *uc) {
     if (atomic_load(&g_rw_on)) { const int e = errno; const int t = rw_fault((uintptr_t)addr, is_write, uc); errno = e; if (t) return t > 0; }
     if (!is_write) return 0;
     unsigned bit = fault_phase_bit(atomic_fetch_add(&g_fault_walks, 1));
@@ -1274,6 +1331,111 @@ static int on_fault(void *addr, int is_write, void *uc) {
     }
     atomic_fetch_sub(&g_fault_walks, 1);
     return ours;
+}
+// ---- 缺页处理换栈 ----
+// 宿主线程（视频解码、音频、.NET 线程池等）写到受保护的游戏页时，缺页处理跑在该线程自己的信号栈上。有的 musl 平台给每个线程装的
+//   信号栈只有 28 KB（安卓 bionic 宿主线程约 16 KB），处理链（崩溃分发 → on_fault → 解保护 → mprotect 进 libc）实测约 28.9 KB，撞信号栈底的保护页，
+//   进程崩溃（真机：解码线程写受保护页，三次逐字节同址）。我们 256 KB 的信号栈只装在游戏线程上。
+// 做法：on_fault 入口看本线程在哪块栈上。在足够大（≥ 128 KB）的信号栈上（游戏线程）就地跑，零额外开销；否则切到本线程
+//   专用的 256 KB 栈上跑（第一次缺页时 mmap，底部一页保护页，按线程存在 pthread key 里，线程退出时还回）。
+// 切栈期间屏蔽所有可屏蔽信号：内核只按 sp 判断「是否已在信号栈上」，离开原信号栈后再来一个 SA_ONSTACK 的信号会从原信号栈顶
+//   重新建帧，盖掉外层处理函数还活着的帧和内核保存的现场。已在专用栈上（嵌套）就不再换，接着往下用，不会重入同一块栈顶。
+// 默认只在 Linux 系编进来，换不换按本线程信号栈的实际大小判（能力判断，不按平台名）：苹果宿主线程没有信号栈，处理跑在线程栈上（512 KB 起）。单测可用 -DNVN_DIRTY_FAULT_STACK=1 / 0 强制。
+#ifndef NVN_DIRTY_FAULT_STACK
+#  if defined(__linux__) && defined(__aarch64__)
+#    define NVN_DIRTY_FAULT_STACK 1
+#  else
+#    define NVN_DIRTY_FAULT_STACK 0
+#  endif
+#endif
+#if NVN_DIRTY_FAULT_STACK && !defined(__aarch64__)
+#  undef NVN_DIRTY_FAULT_STACK
+#  define NVN_DIRTY_FAULT_STACK 0   // 切栈跳板只写了 arm64
+#endif
+static _Atomic uint64_t g_fs_switches;
+uint64_t nvn_dirty_fault_stack_switches(void) { return atomic_load(&g_fs_switches); }
+#if NVN_DIRTY_FAULT_STACK
+static _Atomic uint64_t g_fs_maps, g_fs_map_fails;   // 建了几块专用栈 / 建失败几次（失败就地跑，同改前）
+#define FS_SIZE (256u << 10)
+#define FS_BIG  (128u << 10)   // 信号栈达到这么大就就地跑（游戏线程 256 KB）
+typedef struct { uintptr_t lo, hi; void *map; size_t maplen; size_t alt_size; } fault_stack;   // 放在专用栈映射的最高处，栈从它下面往下长
+#define FS_BIG_ALT ((void *)1)   // pthread key 里的标记：本线程信号栈够大，不换
+static pthread_key_t g_fs_key;
+static _Atomic int g_fs_key_ok;
+static pthread_once_t g_fs_once = PTHREAD_ONCE_INIT;
+static _Atomic int g_fs_logged;
+static void fs_free(void *v) { if (v && v != FS_BIG_ALT) { fault_stack *s = v; munmap(s->map, s->maplen); } }
+static void fs_key_init(void) { if (!pthread_key_create(&g_fs_key, fs_free)) atomic_store_explicit(&g_fs_key_ok, 1, memory_order_release); }
+// 在 top 指的新栈上调 fn(arg)，返回后回到原栈。x29 是被调者保存寄存器，存着原栈上的帧，回来时据它恢复 sp；
+//   帧链经 x29 连回原栈，栈回溯照样走得通
+int nvn_dirty_call_on_stack(int (*fn)(void *), void *arg, void *top);
+__asm__(".text\n.p2align 2\n"
+#if defined(__APPLE__)
+        ".globl _nvn_dirty_call_on_stack\n.private_extern _nvn_dirty_call_on_stack\n_nvn_dirty_call_on_stack:\n"
+#else
+        ".globl nvn_dirty_call_on_stack\n.hidden nvn_dirty_call_on_stack\n.type nvn_dirty_call_on_stack, %function\nnvn_dirty_call_on_stack:\n"
+#endif
+        "  stp x29, x30, [sp, #-16]!\n"
+        "  mov x29, sp\n"
+        "  mov x9, x0\n"
+        "  mov x0, x1\n"
+        "  mov sp, x2\n"
+        "  blr x9\n"
+        "  mov sp, x29\n"
+        "  ldp x29, x30, [sp], #16\n"
+        "  ret\n"
+#if !defined(__APPLE__)
+        ".size nvn_dirty_call_on_stack, .-nvn_dirty_call_on_stack\n"
+#endif
+);
+typedef struct { void *addr; int is_write; void *uc; size_t alt_size; } fault_args;
+static int on_fault_thunk(void *p) {   // 已在专用栈上：首次换栈报一行（打日志要栈，不能在原信号栈上打）
+    fault_args *a = p;
+    if (!atomic_exchange(&g_fs_logged, 1))
+        LOG("【绿】 dirty-page tracking: 缺页换栈生效：本线程信号栈 %zu 字节（< %u），缺页处理改在专用 %u KB 栈上跑", a->alt_size, FS_BIG, FS_SIZE >> 10);
+    return on_fault_body(a->addr, a->is_write, a->uc);
+}
+// 本线程的专用栈：第一次缺页时建。失败返回 NULL（就地跑，同改前）
+static fault_stack *fs_map(size_t alt_size) {
+    const size_t pg = (size_t)getpagesize(), len = FS_SIZE + pg;
+    uint8_t *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (m == MAP_FAILED) return NULL;
+    if (mprotect(m, pg, PROT_NONE)) { munmap(m, len); return NULL; }   // 底部保护页：专用栈溢出也是确定的崩溃，不悄悄写坏相邻内存
+    fault_stack *s = (fault_stack *)(((uintptr_t)m + len - sizeof(fault_stack)) & ~(uintptr_t)63);
+    s->lo = (uintptr_t)m + pg; s->hi = (uintptr_t)s & ~(uintptr_t)15; s->map = m; s->maplen = len; s->alt_size = alt_size;
+    if (pthread_setspecific(g_fs_key, s)) { munmap(m, len); return NULL; }
+    return s;
+}
+#endif
+static int on_fault(void *addr, int is_write, void *uc) {
+    if (!is_write && !atomic_load(&g_rw_on)) return 0;   // 读时等武装时读缺页也要进来（同 on_fault_body 头两行）
+#if NVN_DIRTY_FAULT_STACK
+    if (atomic_load_explicit(&g_fs_key_ok, memory_order_acquire)) {
+        void *v = pthread_getspecific(g_fs_key);
+        if (v != FS_BIG_ALT) {
+            const uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+            fault_stack *s = v;
+            if (!s) {   // 本线程第一次缺页：看它的信号栈
+                stack_t ss = {0}; size_t alt = 0;
+                if (!sigaltstack(NULL, &ss) && !(ss.ss_flags & SS_DISABLE)) alt = ss.ss_size;
+                if ((ss.ss_flags & SS_ONSTACK) && alt >= FS_BIG) { pthread_setspecific(g_fs_key, FS_BIG_ALT); return on_fault_body(addr, is_write, uc); }
+                s = fs_map(alt);
+                if (!s) { atomic_fetch_add(&g_fs_map_fails, 1); return on_fault_body(addr, is_write, uc); }
+                atomic_fetch_add(&g_fs_maps, 1);
+            }
+            if (sp < s->lo || sp >= s->hi) {   // 不在专用栈上：屏蔽信号、换栈跑、换回、恢复原屏蔽字
+                fault_args a = { addr, is_write, uc, s->alt_size };
+                sigset_t all, old; sigfillset(&all);
+                pthread_sigmask(SIG_SETMASK, &all, &old);
+                const int r = nvn_dirty_call_on_stack(on_fault_thunk, &a, (void *)s->hi);
+                pthread_sigmask(SIG_SETMASK, &old, NULL);
+                atomic_fetch_add_explicit(&g_fs_switches, 1, memory_order_relaxed);
+                return r;
+            }
+        }
+    }
+#endif
+    return on_fault_body(addr, is_write, uc);
 }
 // Unprotect pages p..q of a range with one mprotect per run of protected pages (a host write over a whole texture, e.g. WriteTexels, used to make one system call per 16 KB page:
 // Link's Awakening, about 275 a frame). Pages another thread is changing are handled one by one after the run so far is finished, so no BUSY page is held while waiting
@@ -1448,6 +1610,9 @@ static void dirty_add(const void *own, const void *mem, size_t size) {
     }
     static int inited;
     if (!inited) { inited = 1; g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); dirty_tick_rate(&g_tb_num, &g_tb_den); }
+#if NVN_DIRTY_FAULT_STACK
+    pthread_once(&g_fs_once, fs_key_init);   // 缺页换栈要的 pthread key：在信号路径外建好
+#endif
     if (!atomic_exchange(&g_hooks_on, 1)) { dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write); }   // before any page of this session is protected
     atomic_fetch_add(&g_adds_total, 1);
     // 新池与在飞的旧池共页时，先让旧页落地，避免新池以独立页状态改掉它的保护。
@@ -1527,7 +1692,7 @@ static void dirty_add(const void *own, const void *mem, size_t size) {
         if (ol) atomic_store_explicit(&ol->bad, 1, memory_order_release);
         if (lg) atomic_store_explicit(&lg->bad, 1, memory_order_release);
     }
-    r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->own = own; r->state = state; r->gen = gen; atomic_store(&r->last, 0);   // every gen is 0 here (calloc / memset above)
+    r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->own = own; r->state = state; r->gen = gen; atomic_store(&r->last, 0); atomic_store(&r->off, 0);   // every gen is 0 here (calloc / memset above)
     atomic_store_explicit(&r->mp_faults, 0, memory_order_relaxed);
     atomic_store_explicit(&r->rearm_seen_faults, 0, memory_order_relaxed);
     atomic_store_explicit(&r->rearm_clean, 0u, memory_order_relaxed);
@@ -1671,10 +1836,10 @@ static uintptr_t rearm_widen_forward(range_t *r, uintptr_t fp, uintptr_t lq, uin
 // Set read-only: mark the pages BUSY first and mark them PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)
 int nvn_dirty_protect_armed(const void *addr, size_t len) {
     range_t *r = len ? find_span((uintptr_t)addr, len) : NULL;
-    if (!r) return 0;
+    if (!r || atomic_load(&r->off)) return 0;   // 停跟踪的池不再加保护（安全阀）
     uintptr_t a = (uintptr_t)addr, p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
     uintptr_t npg = (r->end - r->base) >> g_shift;
-    // 按整块加保护：块边界以所属映射为基准，连续块合并成一次 mprotect。
+    // 按整块加保护：块边界落在绝对地址网格上（chunk_first_page），连续块合并成一次 mprotect。
     // 逐页/跨块保护都会在映射里制造新的 VMA，而实测恢复后不合并（32 MiB AHB：1 条 → 65 条）。
     uintptr_t fp = chunk_first_page(r, p), lq = chunk_last_page(r, q);
     uintptr_t run = 0; int open = 0;
