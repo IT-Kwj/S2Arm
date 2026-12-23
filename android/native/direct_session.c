@@ -21,6 +21,7 @@ uint64_t s2a_android_nvn_present_count(void) {
 
 #if defined(S2A_ANDROID_GAME_RUNTIME)
 #include "s2a_hostapi.h"
+#include "gfx_plat/gles_host.h"
 #include "runtime/vm/memory.h"
 #include <android/log.h>
 #include <dirent.h>
@@ -805,6 +806,10 @@ uint64_t s2a_direct_lookup(const char *name) {
         if (!selection || selection->mode != 1 || !s2a_guest_resolve || !s2a_nvgr_import_guard_entry) return 0;
         return (uint64_t)(uintptr_t)s2a_nvgr_import_guard_entry(s2a_guest_resolve(name));
     }
+    {   // B′ GL 直通：egl* / gl* 交 GLES 层（规则见 gfx_plat/gles_host.c）
+        const uint64_t gl = s2a_gles_direct_lookup(name);
+        if (gl) return gl;
+    }
     void *ns2 = name ? ns2_sdk_entry(name) : NULL;
     if (ns2) {
         static _Atomic int said;
@@ -816,6 +821,8 @@ uint64_t s2a_direct_lookup(const char *name) {
     }
     return name && s2a_gfx_mode() == 1 && !strncmp(name, "vk", 2) ? (uint64_t)(uintptr_t)s2a_vk_entry(name) : 0;
 }
+// 装载器找遍之后（runtime/src/loader.c）：GL 直通的 _gl* / _egl* 与 gl* 核心名空实现（gfx_plat/gles_host.c）
+uint64_t s2a_direct_stub(const char *name) { return s2a_gles_direct_stub(name); }
 #else
 // 非游戏运行时构建（诊断壳）没有直连：手动直连 ENOTSUP，AUTO 与通用一样就是通用
 int s2a_android_vk_select(int direct) {

@@ -555,6 +555,7 @@ int plat_thread_self(plat_thread_t *out) {
 #if !defined(S2A_ANDROID_GAME_RUNTIME)
 int s2a_gfx_mode(void) { return 0; }  // Diagnostic only; game choice is frozen by direct_session.c.
 uint64_t s2a_direct_lookup(const char *name) { (void)name; return 0; }
+uint64_t s2a_direct_stub(const char *name) { (void)name; return 0; }   // 没有直连就没有 GL 直通
 #endif
 void *s2a_tail_map(uint64_t len, int user, int prot) { (void)len; (void)user; (void)prot; return NULL; }
 void s2a_tail_unmap(void *p, uint64_t len, int user) { (void)user; if (p) munmap(p, len); }

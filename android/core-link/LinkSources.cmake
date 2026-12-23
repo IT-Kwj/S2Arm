@@ -114,6 +114,8 @@ function(s2a_android_nvk_sources output)
         ../graphics/nvn/replay/rp_res.c ../graphics/nvn/replay/rp_buf.c ../graphics/nvn/replay/rp_pass.c
         ../graphics/nvn/replay/rp_present.c ../graphics/nvn/replay/rp_draw.c
         ../graphics/nvn/replay/nvn_unimpl.c
+        # B′ GL 直通（GL 款画在系统 GLES 驱动里、帧经上屏器外部图入口合成）：GLES 层（装载入口 / EGL 层 / GL 名字规则）+ 平台宿主
+        ../graphics/nvn/gfx/gles/gles_entry.c ../graphics/nvn/gfx/gles/gles_egl.c ../graphics/nvn/gfx/gl/gl_names.c native/gfx_plat/gles_host.c
         # 安卓平台件
         native/gfx_plat/nvk_session.c native/gfx_plat/plat_nvn.c native/gfx_plat/plat_nvn_vk.c
         native/nvn/nvn_vsync_android.c native/nvn/nvn_vk_lifecycle.c native/nvn/poolahb_alias.c

@@ -29,7 +29,9 @@ flags = [cc, "-std=c11", "-D_GNU_SOURCE", "-DS2A_ANDROID_GAME_RUNTIME=1", "-O2",
          "-I" + str(native), "-I" + str(root / "runtime/include")]
 selection = [native / "direct" / name for name in
              ("selection.c", "attempt.c", "graphics.c", "json.c", "s2a_direct_abi.c")] + [root / "runtime/src/s2a_sha256.c"]
-others = [native / "direct_vk.c", native / "direct_choice.c", native / "wsi_lease.c", *selection]
+# s2a_direct_lookup / s2a_direct_stub 问 GL 直通的 GLES 层（gfx_plat/gles_host.c 及其两件）
+gles = [native / "gfx_plat/gles_host.c", root / "graphics/nvn/gfx/gles/gles_entry.c", root / "graphics/nvn/gfx/gl/gl_names.c"]
+others = [native / "direct_vk.c", native / "direct_choice.c", native / "wsi_lease.c", *selection, *gles]
 states = ("none", "generic", "direct")
 switches = ("switch2", "switch1")
 

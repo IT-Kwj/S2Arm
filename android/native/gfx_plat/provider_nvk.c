@@ -31,6 +31,7 @@
 #include "direct/compile_worker.h"
 // direct 会话挂新回放层：回放核心 graphics/nvn/replay + Vulkan 后端 nvn_gpu_*，会话装配在 gfx_plat/nvk_session.c。
 #include "gfx_plat/nvk_session.h"
+#include "gfx_plat/gles_host.h"
 #include "nvn/nvn_vk_frame_log.h"
 #include "nvn/nvn_vk_lifecycle.h"
 #include "wsi_lease.h"
@@ -1106,6 +1107,8 @@ static int32_t prepare_gl(uint64_t session, const char *state_dir, void *user, s
         snprintf(why, why_size, "GL direct needs native buffer import (AHardwareBuffer / OH_NativeBuffer) + VK_EXT_queue_family_foreign");
         return gl_prepare_fail(ctx, S2A_DIRECT_RES_UNSUPPORTED);
     }
+    // GLES 层的宿主（系统 EGL / GLES、原生缓冲分配）要在装载前装好：重定位时 egl* / gl* 就解析到 GLES 层
+    if (s2a_gles_host_install(why, why_size)) return gl_prepare_fail(ctx, S2A_DIRECT_RES_UNSUPPORTED);
     __android_log_print(ANDROID_LOG_INFO, TAG, "GL direct prepare: storage_admit / closure / profile skipped (GLSL runs in the system GLES driver; "
                         "no offline NVN shader library; no NVN compile requests); semaphore fd=%d",
                         ctx->device.external_semaphore_fd_enabled);

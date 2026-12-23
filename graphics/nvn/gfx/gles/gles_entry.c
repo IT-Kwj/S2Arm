@@ -15,15 +15,18 @@ static int g_ready;   // 0 没配、-1 配置中、1 可用（__atomic_* 读写�
 // 弱引用 s2a_gles_egl_entry（单测不链 EGL 层，测「没链」分支；ELF 弱未定义为 0，macOS 要放行）
 extern void *s2a_gles_egl_entry(const char *name) __attribute__((weak));
 extern void *s2a_gles_diff_entry(const char *name) __attribute__((weak));
+extern void *s2a_gles_egl_gl_hook(const char *core) __attribute__((weak));
 
 int s2a_gles_configure(const struct s2a_gles_host *host) {
-    if (!host || host->size < sizeof *host || !host->sym || !host->proc || !host->wrap || !host->log) return EINVAL;
+    if (!host || host->size < sizeof *host || !host->sym || !host->proc || !host->wrap || !host->log || !host->buf_alloc || !host->buf_free) return EINVAL;
     int expected = 0;
     if (!__atomic_compare_exchange_n(&g_ready, &expected, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EALREADY;
     g_host = *host;
     __atomic_store_n(&g_ready, 1, __ATOMIC_RELEASE);
     return 0;
 }
+
+const struct s2a_gles_host *s2a_gles_host_current(void) { return __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 1 ? &g_host : NULL; }
 
 void gl_names_log(const char *fmt, ...) {
     char line[512] = "[gles] ";
@@ -50,6 +53,10 @@ void *s2a_gles_entry(const char *name) {
         return fn;
     }
     if (strncmp(name, "gl", 2)) return NULL;
+    {   // EGL 层要看见的几个（跟踪 0 号帧缓冲范围）：后缀别名也算，按核心名问
+        char hc[128]; const char *hn = gl_core_alias(name, hc, sizeof hc) ? hc : name;
+        if (s2a_gles_egl_gl_hook && (fn = s2a_gles_egl_gl_hook(hn))) { note(name, "EGL 层"); return g_host.wrap(hn, fn); }
+    }
     if (s2a_gles_diff_entry && (fn = s2a_gles_diff_entry(name))) { note(name, "差异层"); return fn; }   // 差异层自己的实现已按需切栈
     const char *use = name; char core[128];
     if ((fn = g_host.sym(name))) note(name, "系统核心");

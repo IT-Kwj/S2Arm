@@ -100,8 +100,10 @@ def main():
     # direct_session.c 的 s2a_direct_lookup 引用 NVN 选择器（direct/selection.c 及其依赖），一并编入才链得上
     selection = [NATIVE / "direct" / name for name in
                  ("selection.c", "attempt.c", "graphics.c", "json.c", "s2a_direct_abi.c")] + [ROOT / "runtime/src/s2a_sha256.c"]
+    # 同上：s2a_direct_lookup / s2a_direct_stub 问 GL 直通的 GLES 层（gfx_plat/gles_host.c 及其两件）
+    gles = [NATIVE / "gfx_plat/gles_host.c", ROOT / "graphics/nvn/gfx/gles/gles_entry.c", ROOT / "graphics/nvn/gfx/gl/gl_names.c"]
     run(common + ["-DS2A_ANDROID_GAME_RUNTIME=1", bridge, NATIVE / "direct_session.c", NATIVE / "direct_choice.c", NATIVE / "direct_meta.c",
-        NATIVE / "wsi_lease.c", NATIVE / "vk_loader_shim.c", *selection, TESTS / "session_test.c", "-ldl", "-lm", "-o", out / "session-test"], "compile-session-test")
+        NATIVE / "wsi_lease.c", NATIVE / "vk_loader_shim.c", *selection, *gles, TESTS / "session_test.c", "-ldl", "-lm", "-o", out / "session-test"], "compile-session-test")
     def allocator_compile(name, asm=None, source=None):
         run(common + ["-DS2A_DIRECT_CALLBACK_TEST=1", source or bridge,
             NATIVE / "direct_callback.c", asm or NATIVE / "direct_callback.S",
