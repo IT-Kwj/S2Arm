@@ -1,0 +1,135 @@
+diff --git a/3rdparty/omnisette/src/identity.rs b/3rdparty/omnisette/src/identity.rs
+index a18f065..0e913a2 100644
+--- a/3rdparty/omnisette/src/identity.rs
++++ b/3rdparty/omnisette/src/identity.rs
+@@ -18,6 +18,13 @@ pub fn apple_user_agent() -> &'static str {
+     &machine().1
+ }
+ 
++/// S2Arm (b): normalise an anisette source's self-reported X-Mme-Client-Info for Apple's GsService2, which accepts the
++/// source's machine (it matches the source's ADI) only when the OS-name token is "Mac OS X"; some sources report "macOS",
++/// which GsService2 answers with HTTP 503. Keep the model / version / build the source gave; rewrite only that token.
++pub fn normalize_client_info(server_client_info: &str) -> String {
++    server_client_info.replace("<macOS;", "<Mac OS X;")
++}
++
+ // One real Mac, all values read together off it on 11-20; used off macOS or when this Mac's values can't be read.
+ const PINNED: [&str; 5] = ["Mac17,6", "27.2.1", "26B131", "3896.200.61", "27.2.0"];
+ 
+diff --git a/3rdparty/omnisette/src/lib.rs b/3rdparty/omnisette/src/lib.rs
+index 59a34fb..00c50c1 100755
+--- a/3rdparty/omnisette/src/lib.rs
++++ b/3rdparty/omnisette/src/lib.rs
+@@ -158,18 +158,17 @@ impl AnisetteConfiguration {
+             .unwrap_or_else(|| self.anisette_url_v3.clone())
+     }
+ 
+-    /// S2Arm: remember the fallback v3 server for this data folder → true if it switched (false if already on it / cannot write)
+-    pub fn switch_to_fallback_v3(&self) -> bool {
+-        if self.effective_anisette_url_v3() == FALLBACK_ANISETTE_URL_V3 {
+-            return false;
+-        }
++    /// S2Arm: remember the fallback v3 server for this data folder (write V3_URL_FILE). Called ONLY after a sign-in on the
++    /// fallback has actually succeeded, so a transient or dead fallback is never persisted — a lone SRP -23782 no longer
++    /// traps the account on a fallback (e.g. ani.sidestore.io) that can never complete a sign-in.
++    pub fn persist_fallback_v3(&self) {
+         let _ = std::fs::create_dir_all(&self.configuration_path);
+-        std::fs::write(self.configuration_path.join(V3_URL_FILE), FALLBACK_ANISETTE_URL_V3).is_ok()
++        let _ = std::fs::write(self.configuration_path.join(V3_URL_FILE), FALLBACK_ANISETTE_URL_V3);
+     }
+ 
+     /// S2Arm: use this v3 server for one login only, without writing V3_URL_FILE — so the choice is NOT remembered and the
+     /// next login starts from the default server again. (effective_anisette_url_v3 reads V3_URL_FILE first, so this takes
+-    /// effect only when no file was written, i.e. the account was not permanently moved by switch_to_fallback_v3.) Used to
++    /// effect only when no file was written, i.e. the account was not permanently moved by persist_fallback_v3.) Used to
+     /// try a fallback server once when the default one is merely having a transient outage.
+     pub fn with_anisette_url_v3(mut self, anisette_url_v3: String) -> AnisetteConfiguration {
+         self.anisette_url_v3 = anisette_url_v3;
+diff --git a/3rdparty/omnisette/src/remote_anisette_v3.rs b/3rdparty/omnisette/src/remote_anisette_v3.rs
+index 392482b..2be183d 100755
+--- a/3rdparty/omnisette/src/remote_anisette_v3.rs
++++ b/3rdparty/omnisette/src/remote_anisette_v3.rs
+@@ -177,10 +177,13 @@ impl AnisetteData {
+     }
+ }
+ 
+-/// S2Arm: the machine identity (X-Mme-Client-Info, User-Agent) to provision under, given the server's own values:
+-/// always the one every later request to Apple carries (identity.rs). Separate so patches/check/identity_check.rs can call it.
+-pub fn provisioning_identity(_server_client_info: &str, _server_user_agent: &str) -> (String, String) {
+-    (crate::identity::apple_client_info().to_string(), crate::identity::apple_user_agent().to_string())
++/// S2Arm (b): the identity to provision under and to send on every later request to Apple — the anisette source's OWN
++/// machine (its /v3/client_info), with the OS-name token normalised to "Mac OS X" (identity::normalize_client_info), so it
++/// matches the ADI the source provisioned (a differing machine gives SRP -29004; the raw "macOS" token gives HTTP 503).
++/// The User-Agent is a current akd value (identity::apple_user_agent); the source's own UA is not required. Separate so
++/// patches/check/identity_check.rs can call it.
++pub fn provisioning_identity(server_client_info: &str, _server_user_agent: &str) -> (String, String) {
++    (crate::identity::normalize_client_info(server_client_info), crate::identity::apple_user_agent().to_string())
+ }
+ 
+ /// S2Arm: how many times a provisioning step (lookup / start / finish) is sent when Apple's reply is not the plist we need,
+diff --git a/crates/plume_core/src/auth/account/login.rs b/crates/plume_core/src/auth/account/login.rs
+index 7c27ba0..3cda2e2 100644
+--- a/crates/plume_core/src/auth/account/login.rs
++++ b/crates/plume_core/src/auth/account/login.rs
+@@ -251,8 +251,9 @@ fn anisette_server_unreachable(e: &Error) -> bool {
+ 
+ /// S2Arm: log in on the data folder's anisette v3 server, and when the default server cannot serve this login, try the
+ /// fallback server (omnisette FALLBACK_ANISETTE_URL_V3) once more:
+-///   - the account is rejected on it with SRP -23782 ("A Mac with macOS 10.13 or later is required") — a persistent
+-///     rejection of this account, so the fallback is remembered for this data folder (switch_to_fallback_v3); or
++///   - the account is rejected on the default with SRP -23782 ("A Mac with macOS 10.13 or later is required") — the fallback
++///     is tried for this login and remembered for this data folder ONLY if the sign-in on it succeeds (persist_fallback_v3),
++///     so a dead fallback that also cannot sign in never traps the account; or
+ ///   - the anisette server itself is unreachable / answers 5xx (anisette_server_unreachable) — a transient outage, so the
+ ///     fallback is tried for THIS login only (with_anisette_url_v3, not written to V3_URL_FILE): once the default server
+ ///     recovers the next login starts from it again, and provisioning state is kept per server so neither try pollutes the other.
+@@ -272,12 +273,19 @@ where
+ {
+     let from = config.effective_anisette_url_v3();
+     match attempt(config.clone()).await {
+-        Err(Error::AuthSrpWithMessage(-23782, msg)) if config.switch_to_fallback_v3() => {
++        Err(Error::AuthSrpWithMessage(-23782, msg)) if from.as_str() == omnisette::DEFAULT_ANISETTE_URL_V3 => {
+             log::warn!(
+-                "S2Arm anisette fallback: account {} rejected on {} (SRP -23782: {}); switching this data folder to {} and retrying",
++                "S2Arm anisette fallback: account {} rejected on {} (SRP -23782: {}); trying {} for this login and remembering it only if the sign-in succeeds",
+                 who(), from, msg, omnisette::FALLBACK_ANISETTE_URL_V3
+             );
+-            attempt(config).await
++            let fb = config.clone().with_anisette_url_v3(omnisette::FALLBACK_ANISETTE_URL_V3.to_string());
++            match attempt(fb).await {
++                Ok(v) => {
++                    config.persist_fallback_v3();
++                    Ok(v)
++                }
++                Err(e2) => Err(e2),
++            }
+         }
+         Err(e) if anisette_server_unreachable(&e) && from.as_str() == omnisette::DEFAULT_ANISETTE_URL_V3 => {
+             log::warn!(
+diff --git a/crates/plume_core/src/auth/anisette_data.rs b/crates/plume_core/src/auth/anisette_data.rs
+index 7639966..cec31de 100644
+--- a/crates/plume_core/src/auth/anisette_data.rs
++++ b/crates/plume_core/src/auth/anisette_data.rs
+@@ -51,15 +51,15 @@ impl AnisetteData {
+         let mut headers = self.base_headers.clone();
+         let old_client_info = headers.remove("X-Mme-Client-Info");
+ 
+-        // S2Arm: Apple only trusts a machine whose model / OS / build hang together; anisette servers report a stale
+-        // "<MacBookPro13,3> <Mac OS X;10.12.6;16G29>" (or macOS 13.1), and with it Apple accepts a 2FA code and then asks
+-        // for another one on the next sign-in, forever. Every header sent to Apple uses apple_client_info() instead
+-        // (the provisioning with the anisette server keeps the server's own value, so signed-in sessions stay valid).
++        // S2Arm (b, 2026-12-23): the X-Mme-Client-Info sent to Apple must name the SAME machine the anisette data was
++        // provisioned under, or Apple rejects the login with SRP -29004 ("environment mismatch"). On the remote path that
++        // machine is the anisette source's own (provisioning_identity normalises its OS-name token to "Mac OS X"; the raw
++        // "macOS" token makes GsService2 answer 503). Keep the provider's own value here instead of a pinned identity.
+         if client_info {
+-            if old_client_info.is_none() {
+-                return headers;
++            match old_client_info {
++                Some(ci) => { headers.insert("X-Mme-Client-Info".to_owned(), ci); }
++                None => return headers,
+             }
+-            headers.insert("X-Mme-Client-Info".to_owned(), apple_client_info().to_owned());
+         }
+ 
+         if app_info {
