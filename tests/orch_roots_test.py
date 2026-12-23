@@ -399,6 +399,24 @@ class RootsTest(unittest.TestCase):
         self.assertEqual(src.read_bytes(), (self.home / 'l-fallback').read_bytes())
         self.assertIn('硬链接不可用', out)
 
+    def test_linux_ficlone_selinux_denied(self):
+        # 12-23 vivo 手机出包：安卓 App 的 SELinux 策略拒绝 FICLONE ioctl（logcat avc denied ioctlcmd=0x9409），回 EACCES；
+        #   原先只放行「不支持」一类错误码，root_begin 克隆现行时报「[Errno 13] Permission denied」整单停在刷新各阶段。
+        #   期望手写：EACCES / EPERM 与「不支持」同样处理——给 link_ok 建硬链接，不给就实拷、字节相同、打「块克隆不可用：实拷」
+        import fcntl
+        src = self.home / 'romfs-selinux'
+        src.write_bytes(bytes(range(256)) * 7)
+        for code in (errno.EACCES, errno.EPERM):
+            err = io.StringIO()
+            with patch.object(roots.sys, 'platform', 'linux'), patch.object(fcntl, 'ioctl', side_effect=OSError(code, 'denied')), \
+                 contextlib.redirect_stderr(err):
+                roots.copy_file(src, self.home / f'sel-linked-{code}', link_ok=True)
+                roots.copy_file(src, self.home / f'sel-copied-{code}')
+            self.assertTrue(os.path.samefile(src, self.home / f'sel-linked-{code}'))
+            self.assertFalse(os.path.samefile(src, self.home / f'sel-copied-{code}'))
+            self.assertEqual(src.read_bytes(), (self.home / f'sel-copied-{code}').read_bytes())
+            self.assertIn('块克隆不可用：实拷', err.getvalue())
+
     def test_owning_stage_gets_private_romfs_image(self):
         # 12-11 维护者定：拥有 RomFS 的阶段（own_romfs）会改权限 / 原地写拿到的 RomFS，开工时在 Roots._clone 一处断链。期望手写（Linux、FICLONE 报不支持）：
         #   ① 不拥有的阶段：romfs.std 与现行是同一个文件（硬链接）；② 拥有的阶段：romfs.std 是独立一份、字节相同；对它原地写 + 改权限后，

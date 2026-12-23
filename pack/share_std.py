@@ -20,7 +20,8 @@ import stat
 import sys
 
 REC = '.romfs.std.src'
-NO_CLONE = {errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY, errno.EPERM}
+# 克隆不可用（转硬链接 / 实拷）：卷不支持、跨卷，或系统不许这个 ioctl——安卓 App 的 SELinux 策略拒绝 FICLONE（0x9409），回 EACCES（12-23 vivo 手机出包）
+NO_CLONE = {errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY, errno.EPERM, errno.EACCES}
 
 
 def _clone(src, dst):

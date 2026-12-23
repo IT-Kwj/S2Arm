@@ -316,7 +316,7 @@ def copy_file(source, dest, link_ok=False, refs=None):
                 fcntl.ioctl(dst.fileno(), 0x40049409, src.fileno())
                 cloned = True
             except OSError as error:
-                if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY):
+                if error.errno not in share_std.NO_CLONE:   # 与 share_std 同一判据（安卓 SELinux 拒 FICLONE 回 EACCES）
                     raise
         if not cloned:
             dest.unlink()   # 上面 'xb' 建的空文件：下面建硬链接 / 实拷都要目标不在
