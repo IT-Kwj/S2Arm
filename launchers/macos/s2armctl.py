@@ -155,7 +155,11 @@ def launch_args(app, root=None, custom=None):
     root, custom = (ROOT if root is None else root), (CUSTOM_ROOT if custom is None else custom)
     if WINDOWS or LINUX: return [app, '--control'] + ([f'--data-root={root}'] if custom else [])
     # open -g：开在后台、不抢焦点（App 是普通 App，open 默认会把它带到前台）
-    return ['open', '-g', app, '--args', '--control'] + ([f'--data-root={root}'] if custom else [])
+    # 重活锁的持锁标记 HEAVY_HELD_BY（持锁者 pid）用 open --env 带进 App：经 LaunchServices 起的 App 不继承本命令的环境、也不在持锁进程树里，
+    #   开发机的占用巡查靠这个标记认出它和它起的游戏宿主是持锁作业的一部分。只认纯数字，没有就不带
+    held = os.environ.get('HEAVY_HELD_BY', '')
+    env = ['--env', f'HEAVY_HELD_BY={held}'] if held.isdigit() else []
+    return ['open', '-g', *env, app, '--args', '--control'] + ([f'--data-root={root}'] if custom else [])
 
 def start_failure(path, since):
     # App 起不来控制口时把原因写在这里；只认这次启动之后写的

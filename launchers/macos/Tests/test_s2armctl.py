@@ -640,6 +640,20 @@ class NextTargetTests(unittest.TestCase):
 class LaunchArgsTests(unittest.TestCase):
     # 11-02 beta.3 走查：`--control --data-root <目录>` 让 <目录> 落单被 macOS 当成要打开的文件，App 不建窗口。期望：数据目录是一个整体参数，没有落单的路径
     def test_data_root_is_one_token(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HEAVY_HELD_BY", None)   # 在重活锁里跑本单测时环境里带着持锁标记，这里核的是不带标记的形状
+            self._data_root_is_one_token()
+
+    # 12-22 持锁标记：环境里有 HEAVY_HELD_BY=<数字> → open --env 带进 App（经 LaunchServices 起的 App 不继承环境）；不是纯数字 → 不带
+    def test_held_marker_passed_with_open_env(self):
+        with mock.patch.object(ctl, "WINDOWS", False), mock.patch.object(ctl, "LINUX", False):
+            with mock.patch.dict(os.environ, {"HEAVY_HELD_BY": "4242"}):
+                self.assertEqual(ctl.launch_args("/A/S2Arm.app", root="/d", custom=False),
+                                 ["open", "-g", "--env", "HEAVY_HELD_BY=4242", "/A/S2Arm.app", "--args", "--control"])
+            with mock.patch.dict(os.environ, {"HEAVY_HELD_BY": "42 x"}):
+                self.assertEqual(ctl.launch_args("/A/S2Arm.app", root="/d", custom=False), ["open", "-g", "/A/S2Arm.app", "--args", "--control"])
+
+    def _data_root_is_one_token(self):
         args = ctl.launch_args("/A/S2Arm.app", root="/d/数据 目录", custom=True)
         self.assertEqual(args, ["open", "-g", "/A/S2Arm.app", "--args", "--control", "--data-root=/d/数据 目录"])
         self.assertTrue(all(a.startswith("-") for a in args[3:]))
