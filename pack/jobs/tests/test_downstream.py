@@ -1080,7 +1080,7 @@ esac
 exit 0
 '''
 
-    def go(self, **env):
+    def go(self, **env):   # install 时限只在测 install 卡住时收紧到 1.5 秒：别的用例也要先过 install，机器忙时替身 install 起 sh 就超 1.5 秒、被误判成 install 卡住
         import android_export as ax
         t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); d = Path(t.name)
         (d / "phone").mkdir(); (d / "data").mkdir(); (d / "android").mkdir()
@@ -1089,7 +1089,7 @@ exit 0
         rec = dict(scheme="demo", name="Demo", gameId=TITLE, package="p", apk=str(d / "app.apk"), androidDir=str(d / "android"), dataDir=str(d / "data"))
         P = unittest.mock.patch.object
         with P(ax, "fetch_adb", lambda c=None: stub), P(ax, "QUIET", 1.5, create=True), P(ax, "QUIET_POLL", 0.1, create=True), \
-                P(ax, "install_limit", lambda apk: 1.5, create=True), P(ds, "out_dir", lambda c, gid, s: d / "out"), \
+                P(ax, "install_limit", lambda apk: 1.5 if env.get("HANG") == "install" else 30, create=True), P(ds, "out_dir", lambda c, gid, s: d / "out"), \
                 unittest.mock.patch.dict(os.environ, dict(PHONE=str(d / "phone"), HANG="", SLOW=""), clear=False), \
                 unittest.mock.patch.dict(os.environ, env):
             t0 = time.monotonic()
