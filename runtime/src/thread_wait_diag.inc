@@ -111,7 +111,8 @@ static void wait_diag_block_locked(thr_t *t, int kind, int64_t ns, const struct 
     wait_diag_record_t *r=wait_diag_add_locked(t, WD_BLOCK); if (!r) return;
     t->trace_block_start=r->mono;
     r->kind=kind; r->ns=ns;
-    r->deadline=dl ? (uint64_t)dl->tv_sec * 1000000000ull + (uint64_t)dl->tv_nsec : 0;
+    // dl 是单调钟截止；日志字段仍报墙钟口径（deadline_real_ns，与 real_ns 对照），按本条记录同时取的两只钟换算
+    r->deadline=dl ? r->real + ((uint64_t)dl->tv_sec * 1000000000ull + (uint64_t)dl->tv_nsec - r->mono) : 0;
 }
 static void wait_diag_condition_locked(thr_t *t, int rc) {
     if (!t->trace_wait) return;

@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include "../../include/s2a_mono_wait.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,7 +83,7 @@ static int observed_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const str
     check(d->tv_sec == first_deadline.tv_sec && d->tv_nsec == first_deadline.tv_nsec,
           "same operation preserves absolute deadline");
     ++deadlines;
-    return pthread_cond_timedwait(cv, mu, d);
+    return s2a_cond_wait_mono(cv, mu, d);   // 生产里有限等待走单调钟
 }
 /* Sleeps the target starts after the last resume. An expired deadline must not
  * be restarted: the target returns without sleeping again. Counted, not timed:
@@ -93,11 +94,11 @@ static int observed_nanosleep(const struct timespec *req, struct timespec *rem) 
 }
 static void sleep_wait_boundary(thr_t *);
 #define pthread_cond_signal observed_signal
-#define pthread_cond_timedwait observed_timedwait
+#define s2a_cond_wait_mono observed_timedwait
 #define nanosleep observed_nanosleep
 #include "production.inc"
 #undef pthread_cond_signal
-#undef pthread_cond_timedwait
+#undef s2a_cond_wait_mono
 #undef nanosleep
 
 struct job { thr_t thread; _Atomic int done, ready; int sleep, masked; int64_t ns, result; uint64_t elapsed; };

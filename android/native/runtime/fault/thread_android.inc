@@ -120,7 +120,7 @@ static int android_condition_wait(thr_t *thread, pthread_cond_t *condition, cons
         android_wait_pause_locked(thread);
     } else {
         thread->vm_wait_safe = 1;
-        error = deadline ? pthread_cond_timedwait(condition, &G, deadline) : pthread_cond_wait(condition, &G);
+        error = deadline ? s2a_cond_wait_mono(condition, &G, deadline) : pthread_cond_wait(condition, &G);   // deadline 是单调钟（s2a_mono_after_ns）
         pause_diag_condition_locked(thread,error);
         if (condition!=&g_pause_cv && android_wait_pause_on()) android_wait_pause_locked(thread);
     }

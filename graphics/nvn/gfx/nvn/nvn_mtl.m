@@ -32,6 +32,7 @@
 #include "../../../metal/mtl_slot.h"   // machine-wide Metal client slot
 #include "../../../dsx/gal_colorround.h"   // GAL_PBST_FC0：可编程混合的混合状态函数常量编号（库与宿主的契约）
 #include "nvn_fps.h"
+#include "mono_wait.h"   // 带超时的等待按单调钟（墙钟被校时会跳：iOS 联网对时、玩家改时间）
 #include "nvn_land_log.h"   // 回写明细行的打印规则（#3028）
 #include "nvn_link_backoff.h"   // 低频链路档降档退避（link_sync）
 #include "nvn_pass_clears.h"   // 开遍时哪些要清的附件单开一遍清（pass_clears；纯判定）
@@ -3755,12 +3756,10 @@ static int fence_reached_locked(uint64_t f, int strict) {
 }
 int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) { return nvn_be_wait_ex(fence & ~NVN_FENCE_SOLO, timeout_ns, !(fence & NVN_FENCE_SOLO)); }   // only a second-queue sync fence is reached alone
 static int nvn_be_wait_ex(uint64_t fence, uint64_t timeout_ns, int strict) {
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
-    uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
-    dl.tv_sec += ns / 1000000000ull; dl.tv_nsec = ns % 1000000000ull;
+    const uint64_t dl = mono_now_ns() + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
     pthread_mutex_lock(&g_mu);
     int r = 0, blk = !fence_reached_locked(fence, strict); if (blk) { pthread_mutex_unlock(&g_mu); DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_be_wait_blocked, 1); atomic_store(&g_be_wait_last_fence, fence); }
-    while (!fence_reached_locked(fence, strict) && !dm_gfx_session_stopping()) if ((r = pthread_cond_timedwait(&g_cv, &g_mu, &dl))) break;
+    while (!fence_reached_locked(fence, strict) && !dm_gfx_session_stopping()) if ((r = mono_cond_wait_until(&g_cv, &g_mu, dl))) break;
     int ok = fence_reached_locked(fence, strict);
     if (blk) atomic_fetch_sub(&g_be_wait_blocked, 1);
     pthread_mutex_unlock(&g_mu);
@@ -3819,8 +3818,8 @@ int nvn_be_wait_error(uint64_t *seen, uint64_t timeout_ns) {
         uint64_t n = atomic_load(&g_commit_error_n); if (n > *seen) { *seen = n; return 1; }
         uint64_t el = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; if (el >= timeout_ns || dm_gfx_session_stopping()) return 0;
         uint64_t step = timeout_ns - el > 100000000ull ? 100000000ull : timeout_ns - el;   // 每个提交完成都会广播 g_cv；至多 100 ms 自查一次（段命令缓冲的报错不广播）
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); uint64_t ns = (uint64_t)dl.tv_nsec + step; dl.tv_sec += ns / 1000000000ull; dl.tv_nsec = ns % 1000000000ull;
-        pthread_mutex_lock(&g_mu); if (atomic_load(&g_commit_error_n) <= *seen) pthread_cond_timedwait(&g_cv, &g_mu, &dl); pthread_mutex_unlock(&g_mu);
+        const uint64_t dl = mono_now_ns() + step;
+        pthread_mutex_lock(&g_mu); if (atomic_load(&g_commit_error_n) <= *seen) mono_cond_wait_until(&g_cv, &g_mu, dl); pthread_mutex_unlock(&g_mu);
     }
 }
 static void mtl_finish_gpu(void) {
@@ -5305,7 +5304,7 @@ static void up_wake(void) { pthread_mutex_lock(&g_up_wmu); pthread_cond_broadcas
 static void up_wait_zero(_Atomic int *v) {
     if (!atomic_load(v)) return;
     DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_up_wmu);
-    while (atomic_load(v)) { struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 10000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } pthread_cond_timedwait(&g_up_wcv, &g_up_wmu, &dl); }
+    while (atomic_load(v)) mono_cond_wait_until(&g_up_wcv, &g_up_wmu, mono_now_ns() + 10000000ull);
     pthread_mutex_unlock(&g_up_wmu); DM_BLOCK_END();
 }
 static unsigned g_up_seq;
@@ -13391,8 +13390,8 @@ static NvArena *arena_new(size_t minimum) {   // caller holds g_mu
         uint64_t wf = UINT64_MAX, ws = UINT64_MAX;   // the oldest block still with the GPU: by submission, by segment
         for (NvArena *it in g_arenas) { if (it->fence > g_done && it->fence < wf) wf = it->fence; if (it->sfence > g_seg_done && it->sfence < ws) ws = it->sfence; }
         if (wf == UINT64_MAX && ws == UINT64_MAX) break;   // all blocks are this segment's own: nothing to wait for
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ARENA_WAIT_S; int late = 0;
-        while (!(wf != UINT64_MAX && g_done >= wf) && !(ws != UINT64_MAX && g_seg_done >= ws)) if (pthread_cond_timedwait(&g_cv, &g_mu, &dl)) { late = 1; break; }
+        const uint64_t dl = mono_now_ns() + (uint64_t)ARENA_WAIT_S * 1000000000ull; int late = 0;
+        while (!(wf != UINT64_MAX && g_done >= wf) && !(ws != UINT64_MAX && g_seg_done >= ws)) if (mono_cond_wait_until(&g_cv, &g_mu, dl)) { late = 1; break; }
         g_arena_waits++; if (late && !g_arena_wait_late++) MLOG("【红】 frame scratch: waited %d s for the GPU to give a block back, made a new one (%llu MB of blocks; first case)", ARENA_WAIT_S, (unsigned long long)(g_arena_bytes >> 20));
     }
     NvArena *a = [NvArena new]; a->buf = [g_dev newBufferWithLength:need options:MTLResourceStorageModeShared];
@@ -14964,8 +14963,8 @@ static id<MTLRenderPipelineState> pso_pend_take(const pso_key *k, int *timed_out
     //   10-27: three draws in a row each waited 10 s for the same pipeline, 31 s in one frame
     if (at >= 0 && g_pp[at].stuck && !g_pp[at].done) { pthread_mutex_unlock(&g_pp_mu); *timed_out = 1; return nil; }
     if (at >= 0) { blk = !g_pp[at].done; if (blk) { DM_BLOCK_BEGIN(); g_pp_wait_n++; } uint64_t w0 = bp_now();
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ms / 1000; dl.tv_nsec += (long)(ms % 1000) * 1000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-        while (!g_pp[at].done) if (ms ? pthread_cond_timedwait(&g_pp_cv, &g_pp_mu, &dl) == ETIMEDOUT : pthread_cond_wait(&g_pp_cv, &g_pp_mu)) break;
+        const uint64_t dl = mono_now_ns() + (uint64_t)ms * 1000000ull;
+        while (!g_pp[at].done) if (ms ? mono_cond_wait_until(&g_pp_cv, &g_pp_mu, dl) == ETIMEDOUT : pthread_cond_wait(&g_pp_cv, &g_pp_mu)) break;
         if (blk && bp_now() - w0 > (uint64_t)PSO_WAIT_LONG_MS * 1000000ull) { static unsigned n; if (n++ < 8) MLOG("【红】 a first use waited %.0f ms for its pipeline to compile%s", (bp_now() - w0) / 1e6, g_pp[at].done ? "" : ": past the stuck-compiler cap DM_NVN_PSO_UNSAFE_WAIT_MS, skipped after all (the picture may be wrong until the pipeline arrives)"); }
         if (g_pp[at].done) { ps = g_pp[at].ps; g_pp[at].ps = nil; g_pp[at].used = 0; }
         else { *timed_out = 1; g_pp[at].stuck = 1; g_pp_timeouts++; } }
@@ -15225,9 +15224,9 @@ static int advb_gate(const prog_t *p, NvShader *vs, NvShader *fs) {
     }
     // being made in the background: wait for it, up to the stuck-compiler cap
     int ms = pso_unsafe_wait_ms(), busy; uint64_t w0 = bp_now();
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ms / 1000; dl.tv_nsec += (long)(ms % 1000) * 1000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+    const uint64_t dl = mono_now_ns() + (uint64_t)ms * 1000000ull;
     pthread_mutex_lock(&g_advb_mu);
-    while ((busy = advb_state(fs, mode, NULL, NULL) == ADVB_BUSY)) if (ms ? pthread_cond_timedwait(&g_advb_cv, &g_advb_mu, &dl) == ETIMEDOUT : pthread_cond_wait(&g_advb_cv, &g_advb_mu)) { busy = advb_state(fs, mode, NULL, NULL) == ADVB_BUSY; break; }
+    while ((busy = advb_state(fs, mode, NULL, NULL) == ADVB_BUSY)) if (ms ? mono_cond_wait_until(&g_advb_cv, &g_advb_mu, dl) == ETIMEDOUT : pthread_cond_wait(&g_advb_cv, &g_advb_mu)) { busy = advb_state(fs, mode, NULL, NULL) == ADVB_BUSY; break; }
     pthread_mutex_unlock(&g_advb_mu);
     fuw_note(FUW_ADVB, bp_now() - fw0);
     if (!busy) return 0;
@@ -18345,8 +18344,8 @@ static void se_fold_wait(const prog_t *p, NvShader *sh) {
         if (__atomic_compare_exchange_n(&sh->se_st, &st, SE_BUSY, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { se_kick(p, sh, 1); return; }   // the prewarm gave up: made here
         if (st != SE_BUSY || dm_gfx_session_stopping()) return;
         pthread_mutex_lock(&g_se_mu);
-        if (__atomic_load_n(&sh->se_st, __ATOMIC_ACQUIRE) == SE_BUSY) { struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 100000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-            pthread_cond_timedwait(&g_se_cv, &g_se_mu, &dl); }   // woken by se_done / se_signal; the 100 ms bound only re-checks the session stop (a background job dropped at the stop never finishes)
+        if (__atomic_load_n(&sh->se_st, __ATOMIC_ACQUIRE) == SE_BUSY) 
+            mono_cond_wait_until(&g_se_cv, &g_se_mu, mono_now_ns() + 100000000ull);   // woken by se_done / se_signal; the 100 ms bound only re-checks the session stop (a background job dropped at the stop never finishes)
         pthread_mutex_unlock(&g_se_mu);
     }
 }
@@ -27632,12 +27631,12 @@ void nvn_be_present_wait(uint64_t tk) {
     while (g_pq_done < tk && !atomic_load(&g_present_discard)) {
         if (!g_link_owns_layer) { pthread_cond_wait(&g_pq_cv, &g_pq_mu); continue; }
         if (g_pq_read >= tk) { pthread_cond_wait(&g_pq_cv, &g_pq_mu); continue; }   // This one has already been taken by the display link and is being presented: wait for it to be handed to the GPU (the GPU completion callback will wake us)
-        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += (long)STALL_NS; if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        const uint64_t ts = mono_now_ns() + (uint64_t)STALL_NS;
         // Already determined to be in a stall (when the display link comes back the callback first clears g_stall_t0, then records the display-link tick time): no longer wait 100 ms in vain every frame, drop directly, and the game proceeds by its own display-link wait timeout (about two ticks)
-        if (!g_stall_t0 && (pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &ts) != ETIMEDOUT || g_pq_done >= tk)) continue;
+        if (!g_stall_t0 && (mono_cond_wait_until(&g_pq_cv, &g_pq_mu, ts) != ETIMEDOUT || g_pq_done >= tk)) continue;
         uint64_t now = now_ns(), last = __atomic_load_n(&g_link_tick_ns, __ATOMIC_RELAXED);
         if (g_pq_read >= tk) continue;
-        if (now - last < STALL_NS) { pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &ts); continue; }   // The display link is still running, it is just not this one's turn yet: keep waiting (bounded, no busy spinning)
+        if (now - last < STALL_NS) { mono_cond_wait_until(&g_pq_cv, &g_pq_mu, ts); continue; }   // The display link is still running, it is just not this one's turn yet: keep waiting (bounded, no busy spinning)
         uint64_t n = tk - g_pq_read;
         for (uint64_t k = g_pq_read + 1; k <= tk; k++) g_pres[k % PRING] = (pres_ent){k, -1};
         g_link_dropped += n; g_pq_read = tk;
@@ -27712,11 +27711,9 @@ int nvn_be_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
     pthread_mutex_lock(&g_link_mu);
     g_link_pace[0]++; g_link_pace[1] = step; g_link_pace[2] = (uint64_t)rate; g_link_pace[3] += step * 1000000000ull / (uint64_t)rate;
     if (g_link_tick_n >= g_link_started_tick + step) { g_link_started_tick = g_link_tick_n; pthread_mutex_unlock(&g_link_mu); return 1; }
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeout_ns / 1000000000ull; ts.tv_nsec += timeout_ns % 1000000000ull;
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    const uint64_t ts = mono_now_ns() + timeout_ns;
     pthread_mutex_unlock(&g_link_mu); DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_link_mu);
-    while (g_link_tick_n < g_link_started_tick + step) if (pthread_cond_timedwait(&g_link_cv, &g_link_mu, &ts) == ETIMEDOUT) { pthread_mutex_unlock(&g_link_mu); DM_BLOCK_END(); return 0; }
+    while (g_link_tick_n < g_link_started_tick + step) if (mono_cond_wait_until(&g_link_cv, &g_link_mu, ts) == ETIMEDOUT) { pthread_mutex_unlock(&g_link_mu); DM_BLOCK_END(); return 0; }
     g_link_started_tick = g_link_tick_n;
     pthread_mutex_unlock(&g_link_mu); DM_BLOCK_END(); return 1;
 }

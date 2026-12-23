@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include "gal_abi_hash.h"   // 构建时生成（Makefile → tools/abi_hash.py）
 #include "gal_pstat.h"
+#include "../nvn/gfx/nvn/mono_wait.h"   // 带超时的等待按单调钟（墙钟被校时会跳）
 #include "gal_gpuwd.h"
 #include "mtl_slot.h"   // 全机 Metal 客户进程名额（建设备前拿）   // GPU 挂死看门狗（T10 / #635，缺省关）：见 gal_gpuwd.h 顶部与 gal_commit 的接线点
 #include <stdlib.h>
@@ -1238,8 +1239,8 @@ NXGAL_API void nxgal_gpu_hold(int on, const char *why) {
     // 进后台：设备归档立刻写盘（iOS 之后可能直接杀进程）
     gal_pso_dev_flush("进后台");
     // 闸内的提交者（出图线程可能卡在取画布上，≤1 秒）出去后，已提交的栅栏值才是全集
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 3;
-    while (g_in_gate > 0) if (pthread_cond_timedwait(&g_hold_cv, &g_hold_mu, &dl)) break;
+    const uint64_t dl = mono_now_ns() + 3000000000ull;
+    while (g_in_gate > 0) if (mono_cond_wait_until(&g_hold_cv, &g_hold_mu, dl)) break;
     int left = g_in_gate; uint64_t f = g_gfence;
     pthread_mutex_unlock(&g_hold_mu);
     int ok = !g_gev || [g_gev waitUntilSignaledValue:f timeoutMS:3000];

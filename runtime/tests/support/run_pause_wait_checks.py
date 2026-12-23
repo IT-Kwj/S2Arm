@@ -54,9 +54,9 @@ assert run('asan-deadline-scope',[exe,'scope'],candidate).returncode==0
 def retry_deadline_changed():
  # 同一真实等待重试改 1ns 必须失败，不能靠仅时长。
  retry=('android/native/runtime/fault/tests/pause_wait_test.inc',
-        '    pw_wait_probe(cv,d); int e=pthread_cond_timedwait(cv,mu,d);',
+        '    pw_wait_probe(cv,d); int e=s2a_cond_wait_mono(cv,mu,d);',
         '    struct timespec changed; if(pw_operation && pw_has_deadline && cv==&pw_operation_thread->cv) { changed=*d;changed.tv_nsec+=1; if(changed.tv_nsec==1000000000){++changed.tv_sec;changed.tv_nsec=0;}d=&changed;}\n'
-        '    pw_wait_probe(cv,d); int e=pthread_cond_timedwait(cv,mu,d);')
+        '    pw_wait_probe(cv,d); int e=s2a_cond_wait_mono(cv,mu,d);')
  exe,_=build('retry-deadline-changed',retry)
  c=run('retry-deadline-changed',[exe,'scope'],candidate)
  assert c.returncode==1 and c.stdout.count(b'FAIL pause-wait original absolute deadline is unchanged')>=4

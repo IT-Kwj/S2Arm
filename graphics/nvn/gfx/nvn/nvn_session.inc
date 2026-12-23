@@ -1,9 +1,7 @@
 // Included after the backend implementation. Only the session coordinator calls
 // these after joining every guest thread. Device/compiler caches stay reusable;
 // guest-address tables and all resources wrapping guest memory do not.
-static struct timespec session_deadline(void) {
-    struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 10; return t;
-}
+static uint64_t session_deadline(void) { return mono_now_ns() + 10000000000ull; }   // 单调钟（mono_wait.h）：墙钟被校时会让 10 秒上限提前到或拉长
 int nvn_be_request_stop(void) {
     mtl_gpu_waits_release("收局");   // 收局后没人再放 GPU 上等宿主事件的命令缓冲（D-MN9Q：退出卡住、整台手机被挡）
     os_unfair_lock_lock(&g_shpre_mu);
@@ -20,11 +18,11 @@ int nvn_be_request_stop(void) {
 }
 int nvn_be_present_shutdown(void) {
     nvn_be_request_stop();
-    struct timespec dl = session_deadline();
+    const uint64_t dl = session_deadline();
     pthread_mutex_lock(&g_pq_mu);
     while (g_link_started || g_classic_busy || g_pq_inflight) {
         link_stop_locked();
-        if (pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &dl) == ETIMEDOUT) {
+        if (mono_cond_wait_until(&g_pq_cv, &g_pq_mu, dl) == ETIMEDOUT) {
             pthread_mutex_unlock(&g_pq_mu); MLOG("【红】重启：上屏线程/完成回调未排空"); return -ETIMEDOUT;
         }
     }
@@ -41,7 +39,7 @@ int nvn_be_present_shutdown(void) {
     return 0;
 }
 static int session_wait_backend(void) {
-    struct timespec dl = session_deadline();
+    const uint64_t dl = session_deadline();
     // Both lane sets (the prefetch and the lookahead's loads): stopping is set and enqueues happen under g_shpre_mu, so no load can be queued after these markers
     dispatch_group_t prefetch_done = dispatch_group_create();
     os_unfair_lock_lock(&g_shpre_mu);
@@ -53,14 +51,14 @@ static int session_wait_backend(void) {
     // producer remains here; neither queue can gain new work after this point.
     pthread_mutex_lock(&g_rb_mu);
     while (g_rb_head || g_rb_busy) {
-        if (pthread_cond_timedwait(&g_rb_idle, &g_rb_mu, &dl) == ETIMEDOUT) { pthread_mutex_unlock(&g_rb_mu); return -ETIMEDOUT; }
+        if (mono_cond_wait_until(&g_rb_idle, &g_rb_mu, dl) == ETIMEDOUT) { pthread_mutex_unlock(&g_rb_mu); return -ETIMEDOUT; }
     }
     pthread_mutex_unlock(&g_rb_mu);
     if (atomic_load(&g_ubc_done) != atomic_load(&g_ubc_head) || g_cb || g_up_cb) return -EBUSY;
     if (g_nubd) { MLOG("【红】重启：仍有 %d 项常量更新未落地，保留旧会话", g_nubd); return -EBUSY; }
     pthread_mutex_lock(&g_mu);
     while (g_done < g_fence) {
-        if (pthread_cond_timedwait(&g_cv, &g_mu, &dl) == ETIMEDOUT) { pthread_mutex_unlock(&g_mu); return -ETIMEDOUT; }
+        if (mono_cond_wait_until(&g_cv, &g_mu, dl) == ETIMEDOUT) { pthread_mutex_unlock(&g_mu); return -ETIMEDOUT; }
     }
     pthread_mutex_unlock(&g_mu);
     uint64_t end = now_ns() + 10000000000ull;
@@ -72,7 +70,7 @@ static int session_wait_backend(void) {
     for (;;) {
         int busy = 0; for (int i = 0; i < PSO_PEND_MAX; i++) busy |= g_pp[i].used && !g_pp[i].done;
         if (!busy) break;
-        if (pthread_cond_timedwait(&g_pp_cv, &g_pp_mu, &dl) == ETIMEDOUT) { pthread_mutex_unlock(&g_pp_mu); return -ETIMEDOUT; }
+        if (mono_cond_wait_until(&g_pp_cv, &g_pp_mu, dl) == ETIMEDOUT) { pthread_mutex_unlock(&g_pp_mu); return -ETIMEDOUT; }
     }
     pthread_mutex_unlock(&g_pp_mu);
     if (g_feedback_q) {

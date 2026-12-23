@@ -5,6 +5,7 @@
 // 射程：只为「同一局记录 → 重放」；只有真并行才出现的竞态（宿主线程之间的互锁、游戏线程真并发的数据竞争）复现不了，那类靠全线程现场。
 // 宿主线程异步写游戏内存（输入、时间共享内存、GPU 回写）还不在轮次里（下一步：伪线程进轮次），是现阶段已知的分叉来源。
 #include "native.h"
+#include "s2a_mono_wait.h"
 // 独立确定性 / 快照工具不链接直连宿主。
 // 弱链接[host]：s2a_guest_read_prep（graphics/track/track.c 提供，独立确定性测试不链写跟踪）
 extern void s2a_guest_read_prep(uint64_t addr, uint64_t len) __attribute__((weak));
@@ -151,8 +152,8 @@ void s2a_det_acquire(void) {
                 const dent_t *e = &g_pl[g_pos];
                 if (e->type == E_TURN && e->ord == (uint16_t)t_ord) { g_pos++; break; }
             }
-            struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 10;
-            if (pthread_cond_timedwait(&g_pc, &g_pm, &dl) == ETIMEDOUT && !g_held && !atomic_load(&g_div)) {
+            struct timespec dl = s2a_mono_after_ns(10000000000ull);
+            if (s2a_cond_wait_mono(&g_pc, &g_pm, &dl) == ETIMEDOUT && !g_held && !atomic_load(&g_div)) {
                 const dent_t *e = &g_pl[g_pos]; pthread_mutex_unlock(&g_pm);
                 diverge(e->type == E_TURN ? "10 秒等不到该轮到的线程" : "轮次空档卡住", E_TURN, 0, 0); pthread_mutex_lock(&g_pm);
             }
