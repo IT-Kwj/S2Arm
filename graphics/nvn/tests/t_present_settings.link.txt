@@ -156,6 +156,7 @@ hdr runtime/include/s2a_launch_ctx.h
 hdr runtime/include/s2a_loadprog.h
 hdr runtime/include/s2a_lowva.h
 hdr runtime/include/s2a_mac_focus.h
+hdr runtime/include/s2a_mono_wait.h
 hdr runtime/include/s2a_native.h
 hdr runtime/include/s2a_pad.h
 hdr runtime/include/s2a_pad_face.h

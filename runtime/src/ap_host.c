@@ -1,6 +1,7 @@
 // 测试层（通用自动玩家，tests/autoplay/autoplay_host.h）要原生层提供的四项：上屏帧数、标称帧率、收局、写一行 host.log。
 // 上屏帧数由渲染器每上屏一帧调 s2a_frame_presented() 累加；标称帧率由各出图路径报进 s2a_nominal_fps_set()（见该函数）。s2a_ap_draws 归帧率能耗线、s2a_ap_audio_mark 归服务接入线，frames.tsv 由渲染器写。
 #include "native.h"
+#include "s2a_mono_wait.h"
 #include "dev_facilities.h"
 #include "../include/s2a_hud.h"
 #include "../include/s2a_ui_text.h"   // 停住提示文字：中文原宏 + _EN，S2A_UI 按界面语言取（#316）
@@ -166,12 +167,11 @@ void s2a_ap_test_step_mode(int on) { pthread_mutex_lock(&g_step_mu); g_step_on =
 // 放 k 格，等看门走完这 k 圈、回到圈首等下一格（或线程已退出）；timeout_ms 内没等到回 0（线程没起来 / 卡在圈里）
 int s2a_ap_test_step(uint64_t k, int timeout_ms);
 int s2a_ap_test_step(uint64_t k, int timeout_ms) {
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
-    dl.tv_sec += timeout_ms / 1000; dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L; if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+    const struct timespec dl = s2a_mono_after_ns((uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000ull);
     pthread_mutex_lock(&g_step_mu); g_step_grant += k; pthread_cond_broadcast(&g_step_cv);
     int ok = 1;
     while (!g_step_gone && !(g_step_grant == 0 && g_step_idle))
-        if (pthread_cond_timedwait(&g_step_cv, &g_step_mu, &dl) == ETIMEDOUT) { ok = 0; break; }
+        if (s2a_cond_wait_mono(&g_step_cv, &g_step_mu, &dl) == ETIMEDOUT) { ok = 0; break; }
     pthread_mutex_unlock(&g_step_mu); return ok;
 }
 static void tick_wait(void) {

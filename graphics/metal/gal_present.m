@@ -29,6 +29,7 @@
 // PR7：同一策略抽象（评审稿 v3 §2.2 接缝「gal_present.m 只读」/ §4 PR7）：层态与出图模式经直连层的 nvn2_hdr_* 入口只读
 //   （存储与层状态机在 graphics/nvn/gfx/nvn/nvn2.c——gal 不各自判，策略单源）；纯 C 不引平台头，gal 同样能包
 #include "../nvn/gfx/nvn/nvn_hdr_policy.h"
+#include "../nvn/gfx/nvn/mono_wait.h"   // 带超时的等待按单调钟（墙钟被校时会跳）
 
 // ---------- 定格贴图环 ----------
 #define NSLOT 12   // 平时至多用 6 张（按需建，空槽不占内存）；逐帧亮度 / 存帧诊断另钉至多 LQN 张
@@ -584,8 +585,7 @@ static void *present_main(void *arg) {
     for (;;) @autoreleasepool {
         pthread_mutex_lock(&g_mu);
         while (g_pending < 0 || !g_layer) {
-            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 1;
-            pthread_cond_timedwait(&g_cv, &g_mu, &ts);   // 空闲等新帧（1 秒醒一次，不影响语义）
+            mono_cond_wait_until(&g_cv, &g_mu, mono_now_ns() + 1000000000ull);   // 空闲等新帧（1 秒醒一次，不影响语义）
         }
         int s = g_pending; g_pending = -1; g_slot[s].presenting++;
         pslot sl = g_slot[s];
@@ -851,8 +851,7 @@ NXGAL_API void nxgal_present(uint32_t tex, const nxgal_crop *crop) { nxgal_pool_
         for (int waited = 0; s < 0; ) {
             for (int i = 0; i < NSLOT; i++) if (i != g_latest && !g_slot[i].presenting && !g_slot[i].reading) { s = i; break; }
             if (s >= 0) break;
-            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 2;
-            if (pthread_cond_timedwait(&g_cv, &g_mu, &ts) && !waited++) GLOG("【红】出图：定格贴图 2 秒没有空闲的（上屏 / 截图占着），继续等");
+            if (mono_cond_wait_until(&g_cv, &g_mu, mono_now_ns() + 2000000000ull) && !waited++) GLOG("【红】出图：定格贴图 2 秒没有空闲的（上屏 / 截图占着），继续等");
         }
         int antialiasing = g_antialiasing;
         pthread_mutex_unlock(&g_mu);
@@ -1020,11 +1019,11 @@ int gal_present_shutdown_session(void) {
     pthread_mutex_lock(&g_mu);
     if (g_fit_q >= 0) { g_slot[g_fit_q].reading--; g_fit_q = -1; }
     while (g_lqc) { g_slot[g_lq[g_lqh]].reading--; g_lqh = (g_lqh + 1) % LQN; g_lqc--; }
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 10;
+    const uint64_t dl = mono_now_ns() + 10000000000ull;
     for (;;) {
         int busy = 0; for (int i = 0; i < NSLOT; i++) busy |= g_slot[i].presenting || g_slot[i].reading;
         if (!busy) break;
-        if (pthread_cond_timedwait(&g_cv, &g_mu, &dl) == ETIMEDOUT) { pthread_mutex_unlock(&g_mu); return -ETIMEDOUT; }
+        if (mono_cond_wait_until(&g_cv, &g_mu, dl) == ETIMEDOUT) { pthread_mutex_unlock(&g_mu); return -ETIMEDOUT; }
     }
     if (g_applied) [g_pq removeResidencySet:g_applied.residencySet];
     g_applied = nil; g_applied_vsync = -1; g_applied_size = (CGSize){0, 0};

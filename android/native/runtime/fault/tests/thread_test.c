@@ -11,16 +11,16 @@
 static int pw_pthread_cond_signal(pthread_cond_t *);
 static int pw_pthread_mutex_lock(pthread_mutex_t *);
 static int pw_pthread_cond_wait(pthread_cond_t *,pthread_mutex_t *);
-static int pw_pthread_cond_timedwait(pthread_cond_t *,pthread_mutex_t *,const struct timespec *);
+static int pw_s2a_cond_wait_mono(pthread_cond_t *,pthread_mutex_t *,const struct timespec *);
 #define pthread_mutex_lock pw_pthread_mutex_lock
 #define pthread_cond_signal pw_pthread_cond_signal
 #define pthread_cond_wait pw_pthread_cond_wait
-#define pthread_cond_timedwait pw_pthread_cond_timedwait
+#define s2a_cond_wait_mono pw_s2a_cond_wait_mono
 #include "../../../../../runtime/src/thread.c"
 #undef pthread_mutex_lock
 #undef pthread_cond_signal
 #undef pthread_cond_wait
-#undef pthread_cond_timedwait
+#undef s2a_cond_wait_mono
 
 #include "../../../guest_signal.h"
 #include <sys/mman.h>
@@ -207,10 +207,7 @@ static void *diag_worker(void *arg) {
             atomic_store(&d->ordinary,0);
             glock();
             for(int i=0;i<4;i++) {
-                struct timespec dl;
-                clock_gettime(CLOCK_REALTIME,&dl);
-                dl.tv_nsec+=1000000;
-                if(dl.tv_nsec>=1000000000){dl.tv_sec++;dl.tv_nsec-=1000000000;}
+                struct timespec dl=s2a_mono_after_ns(1000000);   // thread_condition_wait 的截止一律是单调钟
                 check(thread_condition_wait(d->thread,&d->thread->cv,&dl)==ETIMEDOUT,
                       "ordinary diagnostic wait actually times out");
             }

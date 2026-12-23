@@ -65,7 +65,7 @@ static void pw_wait_probe(pthread_cond_t *cv,const struct timespec *deadline) {
         ++pw_native_parks;
     }
     if (deadline && cv==&g_wd_cv) {
-        // 真实 watchdog 每次调用是新一轮 CLOCK_REALTIME+20ms，不是客体重试。
+        // 真实 watchdog 每次调用是新一轮单调钟 +20ms，不是客体重试。
         ++pw_watchdog_calls;
         if (pw_watchdog_seen && (deadline->tv_sec!=pw_watchdog_previous.tv_sec
                                 || deadline->tv_nsec!=pw_watchdog_previous.tv_nsec))
@@ -90,8 +90,8 @@ static int pw_pthread_cond_wait(pthread_cond_t *cv,pthread_mutex_t *mu) {
 //   原先到期全凭墙钟：从目标进等待到发出暂停之间被调度器停顿超过期限（50ms / 1s），目标已超时返回，「finite wait pauses」假红。
 static _Atomic int pw_hold_expiry;
 static int pw_held;   // 持 G 读写：目标正压着一次到期
-static int pw_pthread_cond_timedwait(pthread_cond_t *cv,pthread_mutex_t *mu,const struct timespec *d) {
-    pw_wait_probe(cv,d); int e=pthread_cond_timedwait(cv,mu,d);
+static int pw_s2a_cond_wait_mono(pthread_cond_t *cv,pthread_mutex_t *mu,const struct timespec *d) {
+    pw_wait_probe(cv,d); int e=s2a_cond_wait_mono(cv,mu,d);
     thr_t *t=pthread_getspecific(g_keythr);
     if (e==ETIMEDOUT && mu==&G && atomic_load(&pw_hold_expiry) && pw_operation && t==pw_operation_thread && cv==&t->cv) {
         pw_held=1; pthread_cond_wait(cv,mu); pw_held=0;

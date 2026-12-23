@@ -25,6 +25,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#include "../nvn/gfx/nvn/mono_wait.h"   // 带超时的等待按单调钟（墙钟被校时会跳）
 
 GAL_MTL4_ZONE_BEGIN   // Metal 4 可用性区（gal_internal.h）
 enum { CNT_SAMPLES = 0, CNT_PRIMS = 1, CNT_XFB = 2, CNT_TIME = 3, CNT_NTYPES = 4 };   // = Ryujinx.Graphics.GAL.CounterType（CNT_TIME = S2ATimestamp，S2A 加）
@@ -349,9 +350,8 @@ NXGAL_API int32_t nxgal_counter_wait(int32_t timeout_ms) {
     pthread_mutex_lock(&g_wm);
     if (st == 0) while (g_wgen == gen) pthread_cond_wait(&g_wc, &g_wm);
     else {
-        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += timeout_ms / 1000; ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-        while (g_wgen == gen && pthread_cond_timedwait(&g_wc, &g_wm, &ts) == 0) {}
+        const uint64_t dl = mono_now_ns() + (uint64_t)timeout_ms * 1000000ull;
+        while (g_wgen == gen && mono_cond_wait_until(&g_wc, &g_wm, dl) == 0) {}
     }
     pthread_mutex_unlock(&g_wm);
     return st;

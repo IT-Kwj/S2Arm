@@ -29,6 +29,7 @@
 #include <os/workgroup.h>
 #endif
 #include <dlfcn.h>
+#include "s2a_mono_wait.h"   // 带超时的等待按单调钟算截止（墙钟被校时会跳）：苹果与安卓都用（thread_android.inc 的停世界等待）
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 #else
@@ -243,7 +244,7 @@ void s2a_thread_ipc_now(uint32_t handle, int cmd) {
 static int thread_condition_wait(thr_t *t, pthread_cond_t *cv, const struct timespec *deadline) {
 #if defined(__APPLE__)
     (void)t;
-    return deadline ? pthread_cond_timedwait(cv, &G, deadline) : pthread_cond_wait(cv, &G);
+    return deadline ? s2a_cond_wait_mono(cv, &G, deadline) : pthread_cond_wait(cv, &G);   // deadline 一律是单调钟（s2a_mono_after_ns）
 #else
     return android_condition_wait(t, cv, deadline);
 #endif
@@ -831,7 +832,7 @@ int s2a_det_replaying(void); void s2a_det_acquire(void), s2a_det_release(void); 
 static int64_t block_det(thr_t *t, int64_t ns) {
     int mode = s2a_det_replaying() ? 3 : s2a_det_mode();   // 分叉后的重放按真等走
     struct timespec dl;
-    if (ns > 0) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
+    if (ns > 0) { dl = s2a_mono_after_ns((uint64_t)ns); }
     pthread_mutex_unlock(&G); s2a_det_release();
     for (int real = mode != 3;; real = 1) {
         if (real) { glock(); while (!t->woke && (thread_condition_wait(t, &t->cv, ns > 0 ? &dl : NULL)) != ETIMEDOUT) {} pthread_mutex_unlock(&G); }
@@ -841,7 +842,7 @@ static int64_t block_det(thr_t *t, int64_t ns) {
     }
     int64_t want = 0; int woke = s2a_det_wait_outcome(t->woke, t->woke ? t->wres : R_TIMEOUT, &want);
     if (mode == 3 && woke && !t->woke) {   // 录的被唤醒：等真唤醒（10 秒上限）
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 10;
+        struct timespec dl = s2a_mono_after_ns(10000000000ull);
         while (!t->woke) if (thread_condition_wait(t, &t->cv, &dl) == ETIMEDOUT) { s2a_det_diverge_note("录的被唤醒，重放 10 秒等不到唤醒"); break; }
     }
     if (mode == 3 && !woke && t->woke && t->wkind != 4) s2a_det_diverge_note("录的超时，重放时已被唤醒（锁 / 条件 / 地址）");
@@ -870,7 +871,7 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
     if (s2a_det_mode()) return block_det(t, ns);
 #endif
     struct timespec dl;
-    if (ns > 0) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
+    if (ns > 0) { dl = s2a_mono_after_ns((uint64_t)ns); }
     wait_diag_block_locked(t, kind, ns, ns > 0 ? &dl : NULL);
 #if defined(__APPLE__)
     // 带超时：在本线程 kqueue 上等按时定时器或唤醒方的用户事件（按时醒，见 thr_kq）；放 G 等、拿回 G 复查 woke，唤醒在 G 下置位，不会丢
@@ -2079,8 +2080,8 @@ static void *preempt_watchdog(void *a) {
         pthread_mutex_lock(&g_cmu);
         while (!g_ncw && !sched_diag()) pthread_cond_wait(&g_wd_cv, &g_cmu);   // 调度诊断关：空闲期没事可做，等第一个等核者叫醒（不再每 20 ms 醒一次采样）
         while (!g_ncw) {
-            struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 20000000; if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-            if (pthread_cond_timedwait(&g_wd_cv, &g_cmu, &dl) == ETIMEDOUT && !g_ncw) { pthread_mutex_unlock(&g_cmu); sched_sample(); pthread_mutex_lock(&g_cmu); }
+            struct timespec dl = s2a_mono_after_ns(20000000);
+            if (s2a_cond_wait_mono(&g_wd_cv, &g_cmu, &dl) == ETIMEDOUT && !g_ncw) { pthread_mutex_unlock(&g_cmu); sched_sample(); pthread_mutex_lock(&g_cmu); }
         }
         pthread_mutex_unlock(&g_cmu);
         struct timespec ts = {per_ns / 1000000000L, per_ns % 1000000000L}; nanosleep(&ts, NULL);   // 有等核者时 0.5 ms 周期 → 抢占延迟上界 ~0.5 ms + 投递
