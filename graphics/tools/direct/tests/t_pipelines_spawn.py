@@ -32,7 +32,9 @@ with tempfile.TemporaryDirectory() as d:
     ck(f'② run_tt 走 posix_spawnp {calls["spawnp"]} 次（期望 1）、退出 {rc}（期望 5）、子进程组 {pg} = 自身 {pid}、≠ 本进程组 {os.getpgid(0)}、log 同输出',
        calls['spawnp'] == 1 and rc == 5 and pg == pid and int(pg) != os.getpgid(0) and (d / 'tt.log').read_text() == text)
     slow = d / 'slow'; mark = d / 'gc.pid'
-    slow.write_text(f'#!/bin/sh\nsleep 30 & echo $! > {mark}\nsleep 30\n'); slow.chmod(0o755)
+    slow.write_text(f'#!/bin/sh\n[ "$1" = --warm ] && exit 0\nsleep 30 & echo $! > {mark}\nsleep 30\n'); slow.chmod(0o755)
+    # 先空跑一次：macOS 对新写出的可执行文件第一次 exec 要过系统策略评估，偶尔卡 2.5 秒；不预先跑，1 秒上限会在孙进程起来、写下进程号之前就杀掉
+    subprocess.run([str(slow), '--warm'], check=True)
     cs.TT_TIMEOUT = 1; t = time.monotonic()
     rc, text = cs.run_tt([str(slow), str(d / 'slow.mtl4-json'), '-o', 'out'], dict(os.environ), d / 'slow.log')
     dt = time.monotonic() - t
