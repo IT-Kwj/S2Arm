@@ -92,6 +92,11 @@ s2a_gate_step "$out/guest-gl-test" "$android_dir/tests/vk_guest_cases.tsv"
 gles_undef=(); [ "$(uname)" = Darwin ] && read -r -a gles_undef <<< "$(python3 "$repo_dir/tools/weak_link_decl.py" flags glestest)"   # 放行集由 tools/weak_link_decl.py 按源码弱声明推出
 s2a_gate_step "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror "$repo_dir/graphics/nvn/gfx/gles/tests/t_gles_entry.c" "$repo_dir/graphics/nvn/gfx/gles/gles_entry.c" "$repo_dir/graphics/nvn/gfx/gl/gl_names.c" -lpthread "${gles_undef[@]}" -o "$out/gles-entry-test"
 s2a_gate_step "$out/gles-entry-test"
+# GLES 直通层 EGL 层（gles_egl.c：游戏面 pbuffer → 原生缓冲 → 上屏器外部图入口）：假 EGL / GLES / 上屏器，两档各跑一遍——
+#   有原生栅栏扩展（sync fd）与没有（退路：交出前 glFinish、复用前主机等完成 fd）
+s2a_gate_step "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I "$repo_dir/graphics/nvn/gfx/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn/include" -I "$repo_dir/graphics/nvn/replay" "$repo_dir/graphics/nvn/gfx/gles/tests/t_gles_egl.c" "$repo_dir/graphics/nvn/gfx/gles/gles_egl.c" "$repo_dir/graphics/nvn/gfx/gles/gles_entry.c" "$repo_dir/graphics/nvn/gfx/gl/gl_names.c" -lpthread -lm "${gles_undef[@]}" -o "$out/gles-egl-test"
+s2a_gate_step "$out/gles-egl-test"
+s2a_gate_step "$out/gles-egl-test" nofence
 s2a_gate_step bash "$android_dir/tests/cf_dictionary_test.sh"
 # 模拟机型档（tests/vk/sim_tiers.sh）每次运行的独立检出：两份并行互不覆盖产物（不要 Vulkan）
 s2a_gate_step bash "$android_dir/tests/vk/sim_tree_test.sh"

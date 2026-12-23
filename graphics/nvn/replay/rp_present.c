@@ -249,6 +249,8 @@ static void on_shown_dup(void *ctx, const nvn_gpu_shown *sh) { (void)ctx; (void)
 //   补帧线程在没有新帧的时候按目标节奏把最近一帧再交一次（同一张图，画面不变），让系统看到目标帧率的上屏节奏，从而给够频率。
 //   交上屏和真帧共用 g_pmu（取窗口图 / 交上屏对同一个窗口必须串行）。补的那几次不回调、不计入我们自己的帧数。
 static int g_pump_ready; static uint64_t g_pump_last_ns; static int g_pump_hz = -1; static uint64_t g_pump_n;
+// GL 直通会话开 / NVN 回放会话关。只在会话开始时设一次：一个进程只有一种会话靠选择是进程级冻结保证（direct/selection.c 发布一次、
+//   同进程不能再选别的），所以这里不必处理「GL 会话与 NVN 回放会话同时在」。
 void rp_present_external_only(int on) {
     pthread_mutex_lock(&g_pmu);
     if (on) g_pump_hz = 0;      // 补帧线程会在另一条线程上重交上一帧：外部图入口必须是这条队列唯一的提交者

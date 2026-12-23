@@ -28,5 +28,3 @@ runtime/src/waived.c	校验没过照常继续的原生记账（FATAL / 崩溃补
 runtime/src/selfsign.c	手机端自签（0.6.0 通用壳）：在 iOS 上用玩家开发证书给游戏程序库重签，只用 CommonCrypto / Security；唯一调用方 launchctx.c 只在苹果（见上 launchctx.c 例外）。安卓侧装包与签名不走 Apple 代码签名，没有对应需求	开发乙线	2026-11-17
 graphics/nvn/gfx/nvn/nvn2_vi.c	已链接（android/CMakeLists.txt game 模式 + VK 引擎）：构造函数把 vi::GetDisplayVsyncEvent 宿主实现与宿主 SystemEvent 挂接登记进 nvn2.c 的接管表（nvn2_vi_entry / nvn2_sev_attach_register），没有文本调用方是设计如此（同苹果端原先在 nvn2_codec.c 的登记方式）	维护者	2026-12-05
 graphics/tools/direct/dsh/pull/S2A.Dsh.Pull.csproj	拉取式顶点输入变体 _bp 的 Metal 源生成，宿主出库工具，苹果专用（安卓着色器走 vklib）	维护者	2026-12-07
-graphics/nvn/gfx/gles/gles_entry.c	B′ GLES 直通层分块落地：第 1 块装载入口先合（苹果不链），安卓 / 鸿蒙的构建清单与调用方（direct_session.c / plat_ohos.c 的 s2a_direct_lookup、准入 GL 分支）随第 2 块 EGL 层一起接上，接上同笔删本行	维护者	2026-12-21
-graphics/nvn/gfx/gl/gl_names.c	从苹果 gl_core.m 搬出的 GL 名字规则与空实现（苹果已链已用）；安卓 / 鸿蒙经 gles_entry.c 用，随第 2 块进安卓构建，接上同笔删本行	维护者	2026-12-21

@@ -143,6 +143,8 @@ rule	runtime-core	android/tests/guest_gl_test.c
 rule	runtime-core	$out/guest-gl-test
 rule	runtime-core	graphics/nvn/gfx/gles/tests/t_gles_entry.c
 rule	runtime-core	$out/gles-entry-test
+rule	runtime-core	graphics/nvn/gfx/gles/tests/t_gles_egl.c
+rule	runtime-core	$out/gles-egl-test
 rule	runtime-core	android/cs/
 rule	runtime-core	android/core-runtime/
 rule	runtime-core	graphics/track/tests/drain_readflush/

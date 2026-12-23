@@ -194,6 +194,11 @@ uint64_t s2a_direct_lookup(const char *name) {
             if (f) return (uint64_t)(uintptr_t)sw_xstack_wrap(name, f);
         }
     }
+    {   // B′ GL 直通：egl* / gl* 交 GLES 层（同安卓 direct_session.c，规则见 android/native/gfx_plat/gles_host.c）
+        extern uint64_t s2a_gles_direct_lookup(const char *name);   // gfx_plat/gles_host.c（平台壳不引图形内部头，同上面几处就地声明）
+        const uint64_t gl = s2a_gles_direct_lookup(name);
+        if (gl) return gl;
+    }
     const struct s2a_direct_selection *selection = s2a_direct_selection_current();
     if (!selection || selection->mode != 1 || !name) return 0;
     if (strcmp(name, "nvnBootstrapLoader")) return 0;
@@ -207,6 +212,11 @@ uint64_t s2a_direct_lookup(const char *name) {
     if (s2a_nvn_set_xwrap) s2a_nvn_set_xwrap(sw_xstack_wrap);
     // 与 gfxmode.c 一样经切栈桩交给游戏：宿主实现不跑在游戏的小栈上。
     return (uint64_t)(uintptr_t)sw_xstack_wrap(name, (void *)h_nvnBootstrapLoader);
+}
+// 装载器找遍之后（runtime/src/loader.c）：GL 直通的 _gl* / _egl* 与 gl* 核心名空实现（同安卓 direct_session.c）
+uint64_t s2a_direct_stub(const char *name) {
+    extern uint64_t s2a_gles_direct_stub(const char *name);   // gfx_plat/gles_host.c
+    return s2a_gles_direct_stub(name);
 }
 // No Apple tail region on OHOS: callers fall back to their own anonymous mappings.
 void *s2a_tail_map(uint64_t len, int user, int prot) { (void)len; (void)user; (void)prot; return NULL; }

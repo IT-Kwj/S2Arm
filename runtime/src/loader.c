@@ -482,9 +482,7 @@ static int jump_slot_addend(void) {
 void s2a_nro_table_load(const char *dir); const char *s2a_nro_defer_lookup(const char *name);   // nrodefer.c：romfs NRO 导出表
 uint64_t s2a_direct_lookup(const char *name);
 __attribute__((weak)) uint64_t s2a_guest_why_import(const char *name, uint64_t v) { (void)name; return v; }   // guest_why.c 强定义；只链装载器的单测用这份原样返回的
-#if !defined(__ANDROID__) && !defined(__OHOS__)
-uint64_t s2a_direct_stub(const char *name);   // gfxmode.c：找遍之后，直连模式下 gl* 核心名的安全空实现
-#endif
+uint64_t s2a_direct_stub(const char *name);   // 找遍之后，直连模式下 gl* 核心名的安全空实现（苹果 gfxmode.c；安卓 direct_session.c / 鸿蒙 plat_ohos.c 经 GLES 层）
 static uint64_t resolve_global(const char *name) {   // 按装载顺序找已装模块里的定义（ELF 缺省语义 = Horizon rtld）
     for (int i = 0; i < g_nmod; i++) { void *p = module_sym(&g_mod[i], name); if (p) return (uint64_t)p; }
     return 0;
@@ -662,9 +660,7 @@ static void relocate(module_t *m) {
                 if (!v) v = resolve_global(nm);
                 if (v) v = s2a_guest_why_import(nm, v);   // __assert_fail / __cxa_throw 先经记录桩再进游戏 sdk（guest_why.c：中止时写明断言 / 异常原文）
                 if (!v) { void *f = s2a_libc_lookup(nm); if (f) { v = (uint64_t)sw_xstack_wrap(nm, f); nlibc++; } }
-#if !defined(__ANDROID__) && !defined(__OHOS__)   // 安卓/鸿蒙没有直连 GL 层（s2a_direct_lookup 在 android/native 自给）
                 if (!v && !s2a_nro_defer_lookup(nm)) v = s2a_direct_stub(nm);   // 都没定义（romfs NRO 也没有）的 gl* 核心名：安全空实现；GL 驱动的带下划线名 _gl* / _egl* 去掉下划线交 GL 层。放最后免得顶掉游戏模块自己的定义（#601）
-#endif
                 if (!v && (s->st_info >> 4) == 2) {   // 无定义弱符号 = 0（ELF / rtld 语义）；D-WSFE：按名记下来（含槽位偏移），崩在「往全局指针写」时能对上是哪个
                     const char *wnro = s2a_nro_defer_lookup(nm);
                     nweak0++; *where = type == R_AARCH64_JUMP_SLOT ? 0 : (uint64_t)r->r_addend; cnt[type == R_AARCH64_JUMP_SLOT ? 2 : 1]++;

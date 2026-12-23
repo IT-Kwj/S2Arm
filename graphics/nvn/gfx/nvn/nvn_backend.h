@@ -809,6 +809,9 @@ void nvn_gpu_present_ext_sync(nvn_gpu_surface s, int wait_fd, int want_done);
 // 取完成 fd。-1 一律表示「已读完、可直接复用」：要了完成 fd 却导不出（没有扩展 / 导出失败）时，这里在主机上等合成段做完才回 -1；
 //   这一帧没提交合成段（没读源图）也回 -1。线程：[上屏]
 int nvn_gpu_present_ext_done_fd(nvn_gpu_surface s);
+// 上屏器的外部图入口（定义与正本说明在 graphics/nvn/replay/rp_present.c / rp_exec.h）：这里再声明一次给 GL 直通的 EGL 层
+//   （graphics/nvn/gfx/gles/gles_egl.c）用，免得它为一个函数引回放层的头。两处签名必须一致：回放层源码经 rp_exec.h 同时看到两份，不一致编不过
+uint64_t rp_present_external(nvn_gpu_view v, uint32_t w, uint32_t h, int wait_fd, int *done_fd, double period_s);
 typedef struct { uint64_t ticket; uint32_t status; double at; } nvn_gpu_shown;   // at 只在 SHOWN_AT 时有意义（主机单调秒）
 typedef void (*nvn_gpu_presented_fn)(void *user, const nvn_gpu_shown *s);
 // 把 src 画进 drawable 并呈现。后端自己持有内部 blit / present 命令，排在同一 owner 之前提交的段之后，寿命归 close 管（定稿 #8）。

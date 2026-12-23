@@ -20,9 +20,11 @@ static const char *last_wrap; static int nwrap;
 static void *fake_wrap(const char *n, void *fn) { last_wrap = n; nwrap++; return fn; }
 static char logbuf[8192];
 static void fake_log(const char *l) { strncat(logbuf, l, sizeof logbuf - strlen(logbuf) - 2); strcat(logbuf, "\n"); }
+static int fake_alloc(uint32_t w, uint32_t h, struct s2a_gles_buf *o) { (void)w; (void)h; (void)o; return ENOTSUP; }
+static void fake_free(const struct s2a_gles_buf *b) { (void)b; }
 
 int main(void) {
-    struct s2a_gles_host h = {sizeof h, fake_sym, fake_proc, fake_wrap, fake_log};
+    struct s2a_gles_host h = {sizeof h, fake_sym, fake_proc, fake_wrap, fake_log, fake_alloc, fake_free};
     CHECK(s2a_gles_entry("glBindBuffer") == NULL, "配置前一律回空");
     struct s2a_gles_host bad = h; bad.wrap = NULL;
     CHECK(s2a_gles_configure(&bad) == EINVAL, "缺切栈桩要拒");
