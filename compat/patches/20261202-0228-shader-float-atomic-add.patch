@@ -71,7 +71,7 @@ diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs b/src/Ry
 index 217efe02edce5c5fc19cb36ba91f2c4098845eb1..a4728b1c5ed33a12a531c281b13a85b91afe9eb1 100644
 --- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs
 +++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs
-@@ -218,6 +218,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
+@@ -218,5 +218,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
                      {
                          res = context.AtomicAdd(storageKind, e0, e1, value);
                      }
@@ -85,7 +85,6 @@ index 217efe02edce5c5fc19cb36ba91f2c4098845eb1..a4728b1c5ed33a12a531c281b13a85b9
 +                    }
                      else if (type == AtomSize.F32FtzRn)
                      {
-                         // S2Arm 11-05: a 32-bit float add (RED.E.ADD.F32.FTZ.RN / ATOM .F32; Zelda: Ocarina of Time, 398 in 33 shaders, which the old log-and-drop path lost:
 diff --git a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
 index 0eabfa81d118433bd8337b76e1ab3adddf352402..cd47ad5c9e10a55f8e8f3b2c053d3ba1c9e22fd6 100644
 --- a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
