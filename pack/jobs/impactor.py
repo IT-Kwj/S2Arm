@@ -204,6 +204,10 @@ EXPLAIN = (
     #   11-20 定因（D-6NB2 / D-KRNJ）：这不是网络问题——苹果 GSA 边缘层拒收 X-Mme-Client-Info 系统名写 macOS; 的请求，一律 503，换网络、换 anisette 服务器都一样；
     #   随包 plumesign 补丁 0002 曾这样拼（s2a4 起改 Mac OS X;）。单列 apple_login_refused，不再叫玩家换网络 / 换 DNS
     (r'http request error 5\d\d attempting to connect to https?://[^\s]*\bapple\.com', 'apple_login_refused'),
+    # 换源 + 换身份清单都试过仍 -29004「possible environment mismatch」(provisioning 层、核账号前被拒)：12-22 定因——
+    #   苹果校验登录身份(真实设备配置 + UA 的 Darwin 够新)，随包 plumesign 的身份清单逐套换过都被拒 = 苹果又提高了要求，
+    #   和 503 同性质(账号前被拒、换网络 / DNS 没用)。别把 SRP 英文原句上屏给玩家
+    (r'-29004|possible environment mismatch', 'apple_login_refused'),
     # Apple ID 在多个团队里、没定下用哪个（补丁 0007 的 plumesign 说清这一句；D-QH77）：和登录过期无关，叫玩家重新登录没用
     (r's2a_team_not_chosen', 'apple_team_not_chosen'),
     (r's2a_no_team', 'apple_no_team'),   # 账号一个团队都没有：旧 plumesign 也走那个选单、报同一句 not a terminal（dialoguer 先判没终端、再判列表空），新的说清

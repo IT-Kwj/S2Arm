@@ -96,6 +96,7 @@ MPL-2.0（`../LICENSE-apple-codesign-MPL-2.0.txt`）。
   4. Impactor 设置里「重置 anisette 数据」照旧删 `state*.plist`（注释更新）。
 - 检查：`check/identity_check.rs`（8 项）：开通身份 = 登录身份（服务器报什么都不用）；发给苹果的 `X-Mme-Client-Info` / UA 与开通的同源；
   状态文件名带身份指纹、默认与备用分开、旧名不再沿用、同一身份名字固定。负对照：开通改回用服务器身份时 ①② 三项红。
+  〔注：-29004 定因后，0011 (b) 起 `provisioning_identity` 改为跟随 anisette 源的机型（不再铉死本机），`check/identity_check.rs` 随之重写为 9 项，见「0011」节。〕
 - 协议层自测（不带账号）：全新数据目录用测试邮箱登录，开通在默认服务器上以本机身份走通、生成 `state-<指纹>.plist`，SRP init 照常拿到苹果回包；
   拿旧版开通过的数据目录跑新版，旧 `state.plist` 原样不动、另开一份按身份命名的状态。
 - 没有在真账号上实测（要账号本人的密码和验证码）：判据是上面的检查、协议层自测和 SideStore 的同类实测记录。
@@ -178,6 +179,27 @@ s2a5 只在 Windows 实机重编：0004 不碰 plumesign，Windows plumesign 编
 - 检查：`check/anisette_reply_check.rs`（10 项）：合法回复取出字段（spim、lookup 两个网址）；503 报状态码不解析；200 + HTML / 两个词的纯文本报「不是 plist」；
   缺字段、字段不是字符串、单个词都报路径；摘要至多 300 字；3 次、间隔 2 / 4 秒。没打本补丁时检查程序编不过（没有 `apple_step_fields`）。
 - 没有复现苹果回错误页的那一刻（时有时无），重试能否让这位玩家登上要看实测；下一次失败时日志里会有苹果回的状态码与原文。
+
+## 0011-29004-anisette-source-identity.patch
+
+- 现象（#3420 / -29004）：Apple ID 登录在开通（provisioning）之后、账号验证这一步被苹果以 SRP -29004「possible environment
+  mismatch」拒。2026-12-23 在假账号上隔离实测定因，推翻早先的「两条件模型」。
+- 真因（两条独立轴，各自隔离实测）：macOS 包不带本地 ADI 库（只有 Python .so），登录一律落远端 anisette 源；源的 ADI 机器数据是给
+  它自报机型生成的。① 发给苹果的 `X-Mme-Client-Info` 机型必须 = 源自报机型（现 mac-ani 报 `Mac15,7`），否则 -29004；
+  ② OS 名 token 必须是 `Mac OS X`——源若报 `macOS`，GsService2 回 HTTP 503（冷却 17 分钟后仍 503，非限流）。0002/0005 把身份
+  铉死成本机 / 固定机型（`provisioning_identity` 返回 `apple_client_info()`）正是 -29004 之源：mac-ani 近期把自报机型换成
+  `Mac15,7`，铉死值对不上即爆发。
+- 改法 (b)：`provisioning_identity` 改为取源自报机型、只把 OS 名 token 规整成 `Mac OS X`（`identity::normalize_client_info`）、
+  配现代 akd User-Agent；`anisette_data::generate_headers` 不再用 `apple_client_info()` 覆盖，原样保留 provider 的
+  `X-Mme-Client-Info`（= 规整后的源身份）。Windows / Linux 永远走远端，(b) 一并修好。实测（假账号、唯一变量=client-info 串）：
+  `<Mac16,11> …` → -29004；`<Mac15,7> <macOS;…>` → 503；`<Mac15,7> <Mac OS X;…>` + 现代 UA → **-20970**（账号信息错，已过
+  provisioning，即成功标志）。
+- 一并修 sidestore 死源陷阱：遇 SRP -23782 时只 session 内切备用源（`with_anisette_url_v3`），**仅当备用源上登录成功才**持久化
+  （`persist_fallback_v3` 写 `anisette-v3-url`）——一次 -23782 不再把账号永久铉死在一个无法完成登录的备用源（如 ani.sidestore.io）上。
+- 检查：`check/identity_check.rs`（9 项）：身份跟随源机型、只规整 OS token、换源身份跟着变（非铉死）、`X-Mme-Client-Info` 原样=源身份；
+  `check/login_fallback_check.rs`（10 项）：含「默认 -23782 + 备用也登不上 → 不持久化、下次仍从默认开始」。
+- 次要项（Mac，留待排查）：本地 ADI 为何坏（macOS 包不带安卓 `libstoreservicescore.so`，每台都 MissingLibraries 落远端）。
+  更长久的解法是随包带本地 ADI 库、去掉对第三方源的依赖——另立 0.8.6。
 
 ## 自编产物（v2.7.3-s2a9，补丁 0001～0009；s2a9 加 0009，三端都重编）
 
