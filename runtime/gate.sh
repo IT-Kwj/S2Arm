@@ -155,9 +155,11 @@ judge() {   # judge <键>：按 $OUT 里这一组的结果判，绿 G+1 / 红 R+
 #   那条 FAIL 被截掉，留存日志里查不到是哪一项不符。其余特征行与末尾 20 行照原顺序跟在后面
 #   awk 按字节跑（LC_ALL=C，12-11）：macOS 自带 awk 在 UTF-8 区域设置下碰到截断的半个汉字就报 towc 错、整段中止，
 #   一台 Mac 门禁机上「本机没有 libavc 源码包」那行缺件报错因此没进门禁日志，只剩「异常退出（rc=2）」；特征字都是 UTF-8 字节串，按字节照样匹配，输出再由 iconv 清掉坏字节
+#   判据行还认 CHECK 宏的「t_xxx:行号 失败：条件」与 make 的「make: *** … Error N」（12-22 nvn2_codec 五次先红后绿：失败行与 Error 1 都在末尾，
+#   前面几十行负对照打的【红】先占满 4 KB、末尾 20 行一行没进，留存日志只剩「异常退出（rc=2）」，查因只能本机并发复现；Error 码分得出判据红 1 与超时 124）
 red_excerpt() {
   LC_ALL=C awk '{ L[NR] = $0 } END { s = NR - 19
-         for (i = 1; i <= NR; i++) if (L[i] ~ /FAIL|✗|不通/) { print L[i]; P[i] = 1 }
+         for (i = 1; i <= NR; i++) if (L[i] ~ /FAIL|✗|不通|^t_[A-Za-z0-9_]+:[0-9]+ 失败|^g?make(\[[0-9]+\])?: \*\*\*/) { print L[i]; P[i] = 1 }
          for (i = 1; i <= NR; i++)
            if (!(i in P) && (i >= s || L[i] ~ /【红】|unrecognized selector|[Aa]ssertion|[Aa]ssert\(|signal|SIG[A-Z]+|Terminating app|uncaught exception|libc\+\+abi|Abort trap|Segmentation fault|Bus error|EXC_[A-Z_]+|panic|Killed/)) print L[i] }' \
     | head -c 4096 | iconv -c -f UTF-8 -t UTF-8
