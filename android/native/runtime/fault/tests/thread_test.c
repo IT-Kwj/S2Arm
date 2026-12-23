@@ -113,6 +113,9 @@ static void quiesce_stuck(void){while(!atomic_load(&g_q_release))usleep(100);}
 // g_hp_mode 1 = 登记过、正常过安全点；2 = 登记过、忙着卡住不过安全点（直到 g_hp_release）；3 = 没登记的读者（现有窗口的形状）。
 static struct s2a_host_participant g_hp = {0, 0, "测试回放线程"};
 static _Atomic int g_hp_rd, g_hp_quit, g_hp_mode, g_hp_release; static _Atomic uint64_t g_hp_count;
+static struct s2a_host_participant *g_hp_self;   // 模式 4 / 5：经 _new 分配登记、只拿指针的参与者（异步回放线程的用法），安全点走客体宿主安全点入口
+static _Atomic int g_hp_q;   // 模式 5：停驻前收尾被调了几次
+static void hp_quiesce(void){atomic_fetch_add(&g_hp_q,1);}
 static _Atomic int g_hp_at = -1;   // 线程已真正进入的模式（各分支做完入口动作后发布）：主线程切模式后等它，不按固定睡多久猜（11-29 负载下 2 ms 不够，门禁红）
 // 条件最多等 3 秒（不靠固定 usleep 猜线程切换要多久：同虚拟机里有编译时 CPU 被抢满）
 #define WAITC(cond,name) do{uint64_t end_=plat_now_ns()+3000000000ull;while(!(cond)&&plat_now_ns()<end_)usleep(100);check((cond),name);}while(0)
@@ -121,6 +124,10 @@ static void *host_participant(void *a){(void)a;
         int mode=atomic_load(&g_hp_mode);
         if(mode==1){s2a_android_host_participant_busy(&g_hp);atomic_store(&g_hp_at,1);for(int k=0;k<20;k++){atomic_store(&g_hp_rd,1);usleep(50);atomic_store(&g_hp_rd,0);s2a_android_host_participant_safepoint(&g_hp);atomic_fetch_add(&g_hp_count,1);}s2a_android_host_participant_idle(&g_hp);}
         else if(mode==2){s2a_android_host_participant_busy(&g_hp);atomic_store(&g_hp_rd,1);atomic_store(&g_hp_at,2);while(!atomic_load(&g_hp_release))usleep(100);atomic_store(&g_hp_rd,0);s2a_android_host_participant_safepoint(&g_hp);s2a_android_host_participant_idle(&g_hp);atomic_store(&g_hp_mode,0);}
+        else if(mode==4||mode==5){   // 一直忙到切模式才空闲：停世界只能靠安全点确认（每圈空闲一次的话，空闲本身就让停世界放行，测不出安全点）
+            s2a_android_host_participant_busy(g_hp_self);atomic_store(&g_hp_at,mode);
+            while(atomic_load(&g_hp_mode)==mode&&!atomic_load(&g_hp_quit)){atomic_store(&g_hp_rd,1);usleep(50);atomic_store(&g_hp_rd,0);if(mode==4)s2a_android_guest_host_safepoint();else s2a_android_guest_host_safepoint_quiesce(hp_quiesce);atomic_fetch_add(&g_hp_count,1);}
+            s2a_android_host_participant_idle(g_hp_self);}
         else if(mode==3){atomic_store(&g_hp_rd,1);atomic_store(&g_hp_at,3);usleep(50);atomic_fetch_add(&g_hp_count,1);}
         else{atomic_store(&g_hp_rd,0);atomic_store(&g_hp_at,0);usleep(100);}
     }
@@ -440,6 +447,14 @@ static int thread_modes(int argc,char**argv){setenv("S2A_CORES",argc>1&&!strcmp(
      check(s2a_android_guest_writers_begin()==ETIMEDOUT,"stuck host participant times out the epoch");check(!atomic_load(&android_vm_epoch),"stuck host participant cancel clears epoch");
      atomic_store(&g_hp_release,1);WAITC(atomic_load(&g_hp_mode)==0,"released host participant continues");
      s2a_android_host_participant_unregister(&g_hp);atomic_store(&g_hp_quit,1);pthread_join(hp,NULL);}
+    // 宿主参与者走客体宿主安全点入口（图形回放核心的包边界安全点 nvn_plat_safepoint 就是它）：非客体线程以 busy 登记的参与者身份确认并停驻；
+    //   ⑤ 普通安全点、⑥ 带停驻前收尾（先收尾再停驻）。没有这条分支时非客体线程在这里是空操作，忙着的参与者永不确认，停世界按预算超时（负对照 run_thread.py）
+    {pthread_t hp;g_hp_self=s2a_android_host_participant_new("测试异步回放线程");check(g_hp_self!=NULL,"participant_new allocates and registers");
+     atomic_store(&g_hp_quit,0);atomic_store(&g_hp_mode,0);atomic_store(&g_hp_at,-1);check(!pthread_create(&hp,NULL,host_participant,NULL),"self host thread");WAITC(atomic_load(&g_hp_at)==0,"self host idle");
+     atomic_store(&g_hp_mode,4);WAITC(atomic_load(&g_hp_at)==4,"self host busy");check(!s2a_android_guest_writers_begin(),"self host parks at the guest host safepoint");uint64_t hc=atomic_load(&g_hp_count);for(int i=0;i<20;i++){check(atomic_load(&g_hp_rd)==0,"no self host read during the epoch");usleep(250);}check(atomic_load(&g_hp_count)==hc,"self host parked in epoch");s2a_android_guest_writers_end();WAITC(atomic_load(&g_hp_count)>hc,"self host resumes after epoch");
+     atomic_store(&g_hp_mode,5);WAITC(atomic_load(&g_hp_at)==5,"self host busy (quiesce)");int q0=atomic_load(&g_hp_q);check(!s2a_android_guest_writers_begin(),"self host parks at the quiesce safepoint");check(atomic_load(&g_hp_q)>q0,"quiesce runs before the self host parks");hc=atomic_load(&g_hp_count);for(int i=0;i<20;i++){check(atomic_load(&g_hp_rd)==0,"no self host read during the quiesce epoch");usleep(250);}check(atomic_load(&g_hp_count)==hc,"self host parked in quiesce epoch");s2a_android_guest_writers_end();WAITC(atomic_load(&g_hp_count)>hc,"self host resumes after quiesce epoch");
+     atomic_store(&g_hp_mode,0);WAITC(atomic_load(&g_hp_at)==0,"self host idle again");check(!s2a_android_guest_writers_begin(),"idle self host does not block");s2a_android_guest_writers_end();
+     s2a_android_host_participant_unregister(g_hp_self);atomic_store(&g_hp_quit,1);pthread_join(hp,NULL);}
     check(!s2a_android_guest_writers_begin(),"epoch before entry");struct job newborn={0};pthread_t child;check(!pthread_create(&child,NULL,worker,&newborn),"spawn during epoch");usleep(10000);check(!atomic_load(&newborn.phase),"new entry stopped");s2a_android_guest_writers_end();until(&newborn.phase,3);stop(&newborn,child);
     struct job exiting;pthread_t exiting_thread=start(&exiting,5);check(!pthread_create(&releaser,NULL,release_later,&exiting),"exit release helper");check(!s2a_android_guest_writers_begin(),"exit drains pinned roster");check(exiting.thread->exited&&exiting.thread->closed&&exiting.thread->pins==1,"exit metadata pinned until epoch end");s2a_android_guest_writers_end();pthread_join(releaser,NULL);check(!pthread_join(exiting_thread,NULL),"actual ExitThread joins");
     struct job locked;pthread_t lock=start(&locked,3);check(s2a_android_guest_writers_begin()==ETIMEDOUT,"native G holder cancels");atomic_store(&locked.release,1);until(&locked.phase,3);stop(&locked,lock);
