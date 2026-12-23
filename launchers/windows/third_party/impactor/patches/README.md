@@ -223,3 +223,10 @@ Mac 用固定编译目录），没有重做可重复性核对。
 | macOS | plumesign-macos-universal | 31b7aec61a5fa51c95393a901952dca2e8f015c20fe94d19af34ecfac3014780 | 1.94.0 |
 
 两端编之前 6 支补丁检查程序均全过。macOS 换工作目录、清空固定编译目录各编一次，SHA-256 相同；Windows 只编了一次（源码与依赖用 `--src` / `--vendor` 离线给）。
+
+## 0011 撤回（2026-12-23）
+
+0011（远端源身份跟随）实测未降低 SRP -29004（Apple 一侧随 IP/时间翻的临时拒绝），反而更易判环境不匹配。
+已移入 `withdrawn/` 保留记录，补丁序列（plumesign_build.py 的 `*.patch` glob）不再应用它；Mac/Windows/Linux 三平台回到 0011 前的钉死本机身份。
+其中与身份跟随无关的 -23782 死源处理（登录成功才持久化 fallback v3）拆成 `0012-anisette-fallback-dead-source.patch` 保留并应用。
+`check/identity_check.rs` 回退到 0011 前版本；`check/login_fallback_check.rs` 保留（覆盖 0012）。
