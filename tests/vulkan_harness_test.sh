@@ -9,6 +9,7 @@
 # 判据：每支按自己的退出码（0 = 各支全部用例 PASS，见各支 results.json / result.json），一支非 0 整步红；末行「N 支，失败 M」。
 #   control 只跑一次（验收是十连约 15 分钟，见 android/tests/gate_not_default.tsv）；各支的变异模式（--mutation / --negative-control 等）不在这里跑。
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/s2a-vkh-XXXXXX"); trap 'rm -rf "$T"' EXIT
+mono() { local u; if read -r u _ < /proc/uptime 2> /dev/null; then echo "${u%%.*}"; else echo "$SECONDS"; fi; }   # 单调钟整秒（同 tools/gate.sh，12-22：WSL 墙钟约每 33 秒被校快 2 秒，date / SECONDS 量的时长凭空多出来）；没有 /proc/uptime（Mac）退回 SECONDS
 PY=${S2A_PY:-python3}
 D=$("$PY" "$H/graphics/vulkan/harness_deps.py" vulkan_harness_deps); r=$?
 [ $r = 75 ] && { echo "$D"; exit 75; }
@@ -16,10 +17,10 @@ D=$("$PY" "$H/graphics/vulkan/harness_deps.py" vulkan_harness_deps); r=$?
 DN=$("$PY" -c "import sys; sys.path.insert(0, '$H/graphics/vulkan'); import harness_deps; print(harness_deps.dotnet())") || exit 75
 n=0; bad=0
 one() {   # <名> <命令…>：输出目录各自新建在临时目录下（各支要求输出事先不存在、不在源码 / 依赖树里）
-    local nm=$1 s r; shift; n=$((n + 1)); s=$(date +%s)
+    local nm=$1 s r; shift; n=$((n + 1)); s=$(mono)
     "$@" > "$T/$nm.log" 2>&1 < /dev/null; r=$?
-    if [ $r = 0 ]; then echo "通 ${nm}（$(( $(date +%s) - s )) 秒）：$(tail -1 "$T/$nm.log" | cut -c1-160)"
-    else echo "不通 ${nm}（rc=${r}，$(( $(date +%s) - s )) 秒）：$(tail -4 "$T/$nm.log" | tr '\n' ' ' | cut -c1-500)"; bad=$((bad + 1)); fi
+    if [ $r = 0 ]; then echo "通 ${nm}（$(( $(mono) - s )) 秒）：$(tail -1 "$T/$nm.log" | cut -c1-160)"
+    else echo "不通 ${nm}（rc=${r}，$(( $(mono) - s )) 秒）：$(tail -4 "$T/$nm.log" | tr '\n' ' ' | cut -c1-500)"; bad=$((bad + 1)); fi
 }
 one control              timeout 900 "$PY" "$H/graphics/vulkan/runtime/control-tests/run.py"              --dotnet "$DN" --dependencies "$D" --output "$T/control"
 one descriptor-lifetime  timeout 900 "$PY" "$H/graphics/vulkan/runtime/descriptor-lifetime-tests/run.py"  --dotnet "$DN" --deps "$D" --out "$T/descriptor-lifetime"

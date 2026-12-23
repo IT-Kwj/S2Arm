@@ -193,7 +193,8 @@ dsh_prep_wanted() { [ -z "${GATE_HOOK_ONLY:-}" ] && return 0; hook_sel rest && r
 # 合成测试只跑这段生产检查，不能继续执行 GPU / regen / 编译步骤。
 if [ "${1:-}" = --check-macro-corpus ]; then check_macro_corpus; exit $?; fi
 if hook_sel rest; then check_macro_corpus || exit $?; fi   # 属于「其余」（见 HOOK_KEYS）
-T0=$(date +%s); LOG=build/gate_gfx; mkdir -p "$LOG"
+mono() { local u; if read -r u _ < /proc/uptime 2> /dev/null; then echo "${u%%.*}"; else echo "$SECONDS"; fi; }   # 单调钟整秒（同 tools/gate.sh，12-22：WSL 墙钟约每 33 秒被校快 2 秒，date / SECONDS 量的时长凭空多出来）；没有 /proc/uptime（Mac）退回 SECONDS
+T0=$(mono); LOG=build/gate_gfx; mkdir -p "$LOG"
 # 每项一行登记（10-24：末尾汇总的 ok= / echo 两行是全仓库最热的冲突点，一天四次因新加单测互撞被列车退回）：
 #   新加的单测在自己那一步后面写一行 reg <退出码> "<汇总片段>"，不要再改末尾那两行；末尾的老项照旧
 REGOK=1; REGS=; REGBAD=
@@ -217,12 +218,12 @@ evidence() { local lf k; for lf in $REDLOGS; do echo "  ┊ 红项日志 $(cd "$
 reg() { ev "$1" "${@:3}"; [ "$1" = 0 ] || { REGOK=0; REGBAD="${REGBAD:+${REGBAD}；}$(cut -c1-200 <<< "$2")"; }; REGS="$REGS / $2"; }   # REGBAD：判红的项原文，总判行点名（10-30 维护者：红藏在结果段里要人翻）
 for k in ${GATE_SKIP:-} ${GATE_ONLY:-}; do case $k in pso_cache|dsh|gl|vk|present_residency|shdist|m3pack|texture_dma_read|shared_gpu_contract|vulkan_diag) ;; *) echo "帧率能耗线钩子：子项键 $k 认不得（只认 pso_cache / dsh / gl / vk / present_residency / shdist / m3pack / texture_dma_read / shared_gpu_contract / vulkan_diag）→ 红"; exit 1;; esac; done
 run_vk() {
-  local start r r2; start=$(date +%s)
+  local start r r2; start=$(mono)
   timeout 300 make -s -j1 -f tests/vk_indirect_count/Makefile vk-indirect-count-test > "$LOG/vk_indirect.log" 2>&1; r=$?; redlog $r "$LOG/vk_indirect.log"
   timeout 300 make -s -j1 -f tests/vk_core/Makefile vk-core-test > "$LOG/vk_core.log" 2>&1; r2=$?; redlog $r2 "$LOG/vk_core.log"
   # 设备现编（乙）与出包工具对拍：vk_core 的着色器（含计算 / 子遍输入）两边资源栏逐字相同、现编得出入口
   timeout 120 bash tests/vk_xlate/t_vk_xlate.sh build/tests/vk_core/shaders/vk/vk_shaders.tsv build/tests/vk_core/spv > "$LOG/vk_xlate.log" 2>&1; r3=$?; redlog $r3 "$LOG/vk_xlate.log"
-  VK_RESULT="Vulkan 层：$(tail -1 "$LOG/vk_indirect.log")（退出 ${r}）/ $(tail -1 "$LOG/vk_core.log")（退出 ${r2}）/ $(tail -1 "$LOG/vk_xlate.log")（退出 ${r3}），用时 $(( $(date +%s) - start )) 秒"
+  VK_RESULT="Vulkan 层：$(tail -1 "$LOG/vk_indirect.log")（退出 ${r}）/ $(tail -1 "$LOG/vk_core.log")（退出 ${r2}）/ $(tail -1 "$LOG/vk_xlate.log")（退出 ${r3}），用时 $(( $(mono) - start )) 秒"
   [ $r = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ]
 }
 run_texture_dma_read() {
@@ -885,5 +886,5 @@ ok=$(( r4 == 0 )); for e_ in "${OKV[@]}"; do v_=${e_%%:*}; [ "${!v_:-0}" = 0 ] |
 wait   # 四道收尾（各项都已 rcof 取过；只剩预编这类不登记的项时也等它们完，钩子退出后不留孤儿进程）
 [ $REGOK = 1 ] || ok=0
 [ $ok = 1 ] || evidence
-echo "期望 写跟踪单测 0 失败 / 渲染器 7 组全过 / 对拍一致 / 排空时机单测 0 失败 / 回写锁顺序单测 0 失败 / 计数回调单测 0 失败 / MTL4 直接调用 ≤ $b4 / 管线分块单测与并行编单测全过 → 真结果 ${tr:-无输出}（退出 ${t}）/ 渲染器通过行 ${mr}（退出 ${m}${mx}）/ 对拍 ${cr:-无输出}（退出 ${c}）/ ${fr:-排空时机单测无输出}（退出 ${fd}）/ ${far:-回写锁顺序单测无输出}（退出 ${fa}） / ${plr:-部分回写换算单测无输出}（退出 ${pl}）/ ${kar:-保留回写动作单测无输出}（退出 ${ka}） / ${zpr:-零拷贝用法规则单测无输出}（退出 ${zp}） / ${vsr:-多段映射不压段单测无输出}（退出 ${vs}） / ${tpr:-贴图精确跳过单测无输出}（退出 ${tp}）/ ${cdr:-计数回调单测无输出}（退出 ${cd_}）/ MTL4 $n4 处 / 特化核对：${svr:-无输出} / 录段分块：${sgcr:-无输出} / ${qc:-RE 程序表单测无输出} / ${sphc:-SPCH 单测无输出} / ${uc:-nvn_uses 单测无输出} / ${vr:-转计算单测无输出}（退出 ${v}）/ ${for_:-片元输出类型变体单测无输出}（退出 ${fo}）/ ${wc_:-程序表读取器单测无输出} / ${xc_:-UE 冷冻表单测无输出} / ${yc_:-Unity 单测无输出} / ${zc_:-REDengine 静态单测无输出} / ${esc:-内嵌着色器程序表单测无输出} / ${ugc:-通用解压单测无输出} / ${ndc:-解压表单测无输出} / ${udc:-解不开数据块单测无输出} / ${pdc:-分块单测无输出} / ${puc:-首用表单测无输出} / ${pwc:-提前热程序表单测无输出} / ${zcc:-分块续解单测无输出} / ${upkc:-旧版 pak 单测无输出} / ${dtc:-metal-tt 重试单测无输出} / ${mxc:-合并抽取单测无输出}（退出 ${mx_}） / ${acc:-.air 缓存命中单测无输出} / ${fvc:-变体请求收集单测无输出} / ${spc:-特化管线收集单测无输出}，${REGS}，用时 $(( $(date +%s) - T0 )) 秒 $([ $ok = 1 ] && echo ✓ || echo "✗ 判红：${REGBAD:-（没有记下判红项：总判逻辑漏登记，查 OKV / reg）}")"
+echo "期望 写跟踪单测 0 失败 / 渲染器 7 组全过 / 对拍一致 / 排空时机单测 0 失败 / 回写锁顺序单测 0 失败 / 计数回调单测 0 失败 / MTL4 直接调用 ≤ $b4 / 管线分块单测与并行编单测全过 → 真结果 ${tr:-无输出}（退出 ${t}）/ 渲染器通过行 ${mr}（退出 ${m}${mx}）/ 对拍 ${cr:-无输出}（退出 ${c}）/ ${fr:-排空时机单测无输出}（退出 ${fd}）/ ${far:-回写锁顺序单测无输出}（退出 ${fa}） / ${plr:-部分回写换算单测无输出}（退出 ${pl}）/ ${kar:-保留回写动作单测无输出}（退出 ${ka}） / ${zpr:-零拷贝用法规则单测无输出}（退出 ${zp}） / ${vsr:-多段映射不压段单测无输出}（退出 ${vs}） / ${tpr:-贴图精确跳过单测无输出}（退出 ${tp}）/ ${cdr:-计数回调单测无输出}（退出 ${cd_}）/ MTL4 $n4 处 / 特化核对：${svr:-无输出} / 录段分块：${sgcr:-无输出} / ${qc:-RE 程序表单测无输出} / ${sphc:-SPCH 单测无输出} / ${uc:-nvn_uses 单测无输出} / ${vr:-转计算单测无输出}（退出 ${v}）/ ${for_:-片元输出类型变体单测无输出}（退出 ${fo}）/ ${wc_:-程序表读取器单测无输出} / ${xc_:-UE 冷冻表单测无输出} / ${yc_:-Unity 单测无输出} / ${zc_:-REDengine 静态单测无输出} / ${esc:-内嵌着色器程序表单测无输出} / ${ugc:-通用解压单测无输出} / ${ndc:-解压表单测无输出} / ${udc:-解不开数据块单测无输出} / ${pdc:-分块单测无输出} / ${puc:-首用表单测无输出} / ${pwc:-提前热程序表单测无输出} / ${zcc:-分块续解单测无输出} / ${upkc:-旧版 pak 单测无输出} / ${dtc:-metal-tt 重试单测无输出} / ${mxc:-合并抽取单测无输出}（退出 ${mx_}） / ${acc:-.air 缓存命中单测无输出} / ${fvc:-变体请求收集单测无输出} / ${spc:-特化管线收集单测无输出}，${REGS}，用时 $(( $(mono) - T0 )) 秒 $([ $ok = 1 ] && echo ✓ || echo "✗ 判红：${REGBAD:-（没有记下判红项：总判逻辑漏登记，查 OKV / reg）}")"
 [ $ok = 1 ]

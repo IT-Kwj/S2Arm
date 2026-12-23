@@ -4,6 +4,7 @@
 #define nvn_plat_flag backend_fixture_flag
 #define __wrap_vkCreateComputePipelines backend_fixture_create_compute
 #include "t_backend_vk.c"
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #undef __wrap_vkCreateComputePipelines
 #undef nvn_plat_flag
 #undef main
@@ -108,12 +109,10 @@ static void reset_probe(int hold, int fail) {
 }
 
 static int wait_observed(const int *count) {
-    struct timespec end;
-    clock_gettime(CLOCK_REALTIME, &end);
-    end.tv_sec += 3;
+    struct timespec end = s2a_mono_after_ns(3000000000ull);
     pthread_mutex_lock(&bc_mu);
     while (!*count) {
-        if (pthread_cond_timedwait(&bc_cv, &bc_mu, &end) != 0) break;
+        if (s2a_cond_wait_mono(&bc_cv, &bc_mu, &end) != 0) break;
     }
     const int seen = *count != 0;
     pthread_mutex_unlock(&bc_mu);

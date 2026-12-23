@@ -27,8 +27,8 @@ def spawn_sleeper():
 
 
 def wait_free(lock, root, serial, seconds=10.0):
-    deadline = time.time() + seconds
-    while time.time() < deadline:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         if not lock.status(root, serial)["held"]:
             return True
         time.sleep(0.1)

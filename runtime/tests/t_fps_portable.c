@@ -3,6 +3,7 @@
 #include "../src/native.h"
 #include <errno.h>
 #include <pthread.h>
+#include "../include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
@@ -76,16 +77,12 @@ void plat_guest_store32(uint64_t addr, uint32_t v) {
 int s2a_key_page_writable(module_t *m) { (void)m; return 0; }
 uint64_t plat_now_ns(void) { atomic_fetch_add(&clock_calls, 1); return 1000000000ull; }
 int plat_thread_name(const char *name) { (void)name; return 0; }
-static struct timespec deadline_ms(int ms) {
-    struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
-    t.tv_nsec += (long)(ms % 1000) * 1000000; t.tv_sec += ms / 1000 + t.tv_nsec / 1000000000;
-    t.tv_nsec %= 1000000000; return t;
-}
+static struct timespec deadline_ms(int ms) { return s2a_mono_after_ns((uint64_t)ms * 1000000ull); }
 static void require(int ok, const char *why) { if (!ok) { fprintf(stderr, "FAIL %s\n", why); exit(1); } }
 static void wait_flag(int *flag, const char *why) {
     struct timespec end = deadline_ms(3000);
     pthread_mutex_lock(&mu);
-    while (!*flag) { int e = pthread_cond_timedwait(&cv, &mu, &end); if (e == ETIMEDOUT) break; require(e == 0, "condition wait"); }
+    while (!*flag) { int e = s2a_cond_wait_mono(&cv, &mu, &end); if (e == ETIMEDOUT) break; require(e == 0, "condition wait"); }
     int got = *flag;
     pthread_mutex_unlock(&mu);
     require(got, why);
@@ -93,7 +90,7 @@ static void wait_flag(int *flag, const char *why) {
 static void wait_writes_after(int before, const char *why) {
     struct timespec end = deadline_ms(3000);
     pthread_mutex_lock(&mu);
-    while (writes <= before) { int e = pthread_cond_timedwait(&cv, &mu, &end); if (e == ETIMEDOUT) break; require(e == 0, "write wait"); }
+    while (writes <= before) { int e = s2a_cond_wait_mono(&cv, &mu, &end); if (e == ETIMEDOUT) break; require(e == 0, "write wait"); }
     int got = writes > before;
     pthread_mutex_unlock(&mu);
     require(got, why);
@@ -145,7 +142,7 @@ int main(void) {
     wait_flag(&stop_started, "stopper did not start");
     pthread_mutex_lock(&mu);
     struct timespec end = deadline_ms(100);
-    while (!stop_returned) { int e = pthread_cond_timedwait(&cv, &mu, &end); if (e == ETIMEDOUT) break; require(e == 0, "stop wait"); }
+    while (!stop_returned) { int e = s2a_cond_wait_mono(&cv, &mu, &end); if (e == ETIMEDOUT) break; require(e == 0, "stop wait"); }
     require(!stop_returned, "stop must wait for active writer");
     block_write = 0; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
     wait_flag(&stop_returned, "stop did not join writer");

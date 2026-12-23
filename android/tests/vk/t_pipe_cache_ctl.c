@@ -8,6 +8,7 @@
 //     - 关闭/隐藏扩展/隐藏特性/关管线缓存（mode=off/hide-ext/hide-feat/no-plc）：绝不传 FAIL_ON_COMPILE 标志，
 //       退回原后台路径，像素逐字节一致，VVL + SyncVal 0 错。
 #include <pthread.h>
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -672,9 +673,9 @@ int main(int argc, char **argv) {
         int kb = nvn_vk_pipe_demand_kick(&pd_b2, g_ident_b, &pb);
         REQUIRE(kb == NVK_DEMAND_PENDING && !pb);
         pthread_mutex_lock(&g_gate_mu);
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 10;
+        struct timespec dl = s2a_mono_after_ns(10000000000ull);
         while (!g_hold_entered) {
-            if (pthread_cond_timedwait(&g_gate_cv, &g_gate_mu, &dl) != 0) break;
+            if (s2a_cond_wait_mono(&g_gate_cv, &g_gate_mu, &dl) != 0) break;
         }
         int entered = g_hold_entered;
         pthread_mutex_unlock(&g_gate_mu);
@@ -687,12 +688,10 @@ int main(int argc, char **argv) {
         pthread_cond_init(&sk.cv, NULL);
         pthread_t sk_th;
         REQUIRE(pthread_create(&sk_th, NULL, probe_kick_main, &sk) == 0);
-        struct timespec kdl; clock_gettime(CLOCK_REALTIME, &kdl);
-        kdl.tv_nsec += 500000000L;
-        if (kdl.tv_nsec >= 1000000000L) { kdl.tv_sec++; kdl.tv_nsec -= 1000000000L; }
+        struct timespec kdl = s2a_mono_after_ns(500000000ull);
         pthread_mutex_lock(&sk.mu);
         while (!sk.done) {
-            if (pthread_cond_timedwait(&sk.cv, &sk.mu, &kdl) != 0) break;
+            if (s2a_cond_wait_mono(&sk.cv, &sk.mu, &kdl) != 0) break;
         }
         int sk_done_before_release = sk.done;
         pthread_mutex_unlock(&sk.mu);

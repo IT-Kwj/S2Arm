@@ -22,6 +22,7 @@
 //   负对照（改实现，各自应红；改坏的版本要先能编过才算数，跑的时候套 timeout、跑完删临时目录）：写盘线程从队尾取 → ①；不写记录头 → ①；wait_below 不等 → ③ 上限那条；
 //     put 不看 err → ④ ⑥ 的「之后 put」；丢弃时照写（drop 恒 0）→ ⑤ ⑥ 写入次数和文件长度；tick 每次醒都调 → ⑦ 头 200 ms；snap_read_done 先放开再问 → ⑧
 #include "../src/snap_wq.h"
+#include "../include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -61,10 +62,8 @@ static void release_writer(void) {
 }
 static int writer_ready(void) {
     pthread_mutex_lock(&gate_mu);
-    struct timespec limit;
-    clock_gettime(CLOCK_REALTIME, &limit);
-    limit.tv_sec += 5;   // 线程没起来或写盘路径没走到时，报错而不挂住测试
-    while (!arrived && !pthread_cond_timedwait(&gate_cv, &gate_mu, &limit)) {}
+    struct timespec limit = s2a_mono_after_ns(5000000000ull);   // 线程没起来或写盘路径没走到时，报错而不挂住测试
+    while (!arrived && !s2a_cond_wait_mono(&gate_cv, &gate_mu, &limit)) {}
     int ready = arrived;
     pthread_mutex_unlock(&gate_mu);
     return ready;

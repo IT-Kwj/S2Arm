@@ -25,6 +25,7 @@
 static int g_flag_pipe_memo;   // --pipe-memo 档设 1：回放私有管线备忘（产品缺省开）；其余档关，旧用例照旧从替身后端看每次取管线的描述
 #include <fcntl.h>
 #include <pthread.h>
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -4951,10 +4952,9 @@ void rp_test_tex_resolved(uint64_t serial) {
     tex_t *t = (tex_t *)g_tr_tex; g_tr_tex = NULL; g_tr_hits++;   // 只做一次
     if (pthread_create(&g_tr_th, NULL, tex_gone_thread, t)) return;
     g_tr_started = 1;
-    struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_nsec += 200000000;
-    if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
+    struct timespec until = s2a_mono_after_ns(200000000ull);
     pthread_mutex_lock(&g_tr_mu);
-    while (!g_tr_done && pthread_cond_timedwait(&g_tr_cv, &g_tr_mu, &until) == 0) {}
+    while (!g_tr_done && s2a_cond_wait_mono(&g_tr_cv, &g_tr_mu, &until) == 0) {}
     g_tr_early = g_tr_done;
     pthread_mutex_unlock(&g_tr_mu);
 }
@@ -11158,9 +11158,8 @@ static void t_gpu_land_destroy(void) {
     if (r) { pthread_mutex_lock(&g_land_mu); g_land_resume = 1; pthread_cond_broadcast(&g_land_cv); pthread_mutex_unlock(&g_land_mu); pthread_join(land, NULL); return; }
     pthread_mutex_lock(&g_land_mu);
     while (!g_destroy_enter) pthread_cond_wait(&g_land_cv, &g_land_mu);
-    struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_nsec += 200000000;
-    if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
-    while (!g_destroy_done && pthread_cond_timedwait(&g_land_cv, &g_land_mu, &until) == 0) {}
+    struct timespec until = s2a_mono_after_ns(200000000ull);
+    while (!g_destroy_done && s2a_cond_wait_mono(&g_land_cv, &g_land_mu, &until) == 0) {}
     int early = g_destroy_done;
     g_land_resume = 1; pthread_cond_broadcast(&g_land_cv); pthread_mutex_unlock(&g_land_mu);
     CHECK(pthread_join(land, NULL) == 0); CHECK(pthread_join(del, NULL) == 0);

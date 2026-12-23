@@ -97,8 +97,8 @@ class ControlPlaneTests(unittest.TestCase):
         return json.loads((self.jobs_dir(task) / ((task or self.task) + ".json")).read_text())
 
     def wait_state(self, state, task=None, timeout=10):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             path = self.jobs_dir(task) / ((task or self.task) + ".json")
             if path.exists():
                 record = json.loads(path.read_text())
@@ -109,8 +109,8 @@ class ControlPlaneTests(unittest.TestCase):
 
     def wait_attempt(self, attempt, task=None, timeout=10):
         """同一个 task 再被拉起来时，journal 里的 attemptNo 要变成第 N 次——不能只看 state=running（上一条被杀记录本来就是 running）。"""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             path = self.jobs_dir(task) / ((task or self.task) + ".json")
             if path.exists() and json.loads(path.read_text()).get("attemptNo") == attempt:
                 return
@@ -130,8 +130,8 @@ class ControlPlaneTests(unittest.TestCase):
         return child
 
     def wait_stage(self, stage, task=None, timeout=10):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             path = self.jobs_dir(task) / ((task or self.task) + ".json")
             if path.exists() and json.loads(path.read_text()).get("stage") == stage:
                 return
@@ -653,16 +653,16 @@ class ControlPlaneTests(unittest.TestCase):
                             privateRoot=str(self.private), library=str(self.library)))
 
     def grandchild(self, timeout=10):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if self.pidfile.exists() and self.pidfile.read_text().strip():
                 return int(self.pidfile.read_text().strip())
             time.sleep(0.05)
         self.fail("阶段工具没有拉起孙进程")
 
     def assert_dead(self, pid, timeout=10):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:

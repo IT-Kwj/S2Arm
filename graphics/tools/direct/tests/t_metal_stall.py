@@ -62,12 +62,12 @@ static class TestProgram {
         if (!OperatingSystem.IsMacOS()) return failures == 0 ? 0 : 1;
         var py = args[0];
         var sw = Stopwatch.StartNew();
-        var (rc1, _, why1) = Spawn.Run(new[] { py, "-c", "import time\nt=time.time()\nwhile time.time()-t<9: pass" }, 2);
+        var (rc1, _, why1) = Spawn.Run(new[] { py, "-c", "import time\nt=time.monotonic()\nwhile time.monotonic()-t<9: pass" }, 2);
         Check(why1 == null && rc1 == 0 && sw.Elapsed.TotalSeconds >= 8.5, $"busy child for 9 s with a 2 s no-progress limit: not stopped (rc {rc1}, why {why1}, {sw.Elapsed.TotalSeconds:F1} s)");
         sw.Restart();
         var (rc2, _, why2) = Spawn.Run(new[] { py, "-c", "import time; time.sleep(60)" }, 2);
         Check(why2 == "idle" && sw.Elapsed.TotalSeconds < 30, $"sleeping child: stopped as idle (rc {rc2}, why {why2}, {sw.Elapsed.TotalSeconds:F1} s)");
-        foreach (var (code, moves) in new[] { ("import os,time\nos.setpgid(0,0)\nt=time.time()\nwhile time.time()-t<4: pass", true), ("import os,time\nos.setpgid(0,0)\ntime.sleep(4)", false) }) {
+        foreach (var (code, moves) in new[] { ("import os,time\nos.setpgid(0,0)\nt=time.monotonic()\nwhile time.monotonic()-t<4: pass", true), ("import os,time\nos.setpgid(0,0)\ntime.sleep(4)", false) }) {
             var p = Process.Start(py, new[] { "-c", code }); Thread.Sleep(800);
             long a = Stall.MacGroupCpu(p.Id); Thread.Sleep(1000); long b = Stall.MacGroupCpu(p.Id);
             Check(a >= 0 && b >= 0 && (a != b) == moves, $"MacGroupCpu {(moves ? "busy group changes" : "sleeping group stays")} ({a} → {b})");

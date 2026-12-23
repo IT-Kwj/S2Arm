@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -4955,9 +4956,9 @@ static void c55_compute(const char *dir) {
     CHECK(ar == 0, "C55 预热线程启动");
     int entered = 0;
     if (!ar) {
-        struct timespec deadline; clock_gettime(CLOCK_REALTIME, &deadline); deadline.tv_sec += 5;
+        struct timespec deadline = s2a_mono_after_ns(5000000000ull);
         pthread_mutex_lock(&g_cs_gate_mu);
-        while (!g_cs_gate_entered) if (pthread_cond_timedwait(&g_cs_gate_cv, &g_cs_gate_mu, &deadline) == ETIMEDOUT) break;
+        while (!g_cs_gate_entered) if (s2a_cond_wait_mono(&g_cs_gate_cv, &g_cs_gate_mu, &deadline) == ETIMEDOUT) break;
         entered = g_cs_gate_entered; pthread_mutex_unlock(&g_cs_gate_mu);
     }
     CHECK(entered, "C55 预建到达真实驱动入口");

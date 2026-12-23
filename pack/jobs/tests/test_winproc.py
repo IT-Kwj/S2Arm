@@ -276,7 +276,7 @@ class WindowsBoundaries(OriginalContracts):
         # 12-07: the busy case uses a 7 s no-progress limit (was 1.5 s) so a host stall of up to 5 s cannot read as
         #   "no progress"; the child stays busy for 10 s, longer than the limit. The idle case is judged by order,
         #   not by seconds (was < 6 s): the stall is reported while the idle child is still asleep.
-        busy = self.child('import time\nt = time.time()\nwhile time.time() - t < 10: pass\nprint("done")')
+        busy = self.child('import time\nt = time.monotonic()\nwhile time.monotonic() - t < 10: pass\nprint("done")')
         out, _ = self.w.communicate_nostall(busy, 7, poll=0.3)
         self.assertEqual((busy.returncode, out.strip()), (0, b'done'))
         idle = self.child('import time; time.sleep(60)')

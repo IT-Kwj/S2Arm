@@ -51,9 +51,9 @@ def hedged(call, text):
         try: q.put((True, call(t)))
         except Exception as e: q.put((False, e))
     threading.Thread(target=run, args=(text,), daemon=True).start(); live, sent2 = 1, False
-    deadline = time.time() + TO
+    deadline = time.monotonic() + TO
     while True:
-        try: ok, v = q.get(timeout=max(0.1, (min(hedge, TO) if not sent2 else deadline - time.time())))
+        try: ok, v = q.get(timeout=max(0.1, (min(hedge, TO) if not sent2 else deadline - time.monotonic())))
         except queue.Empty:
             if not sent2: print(f"中转站 {hedge:g} 秒没回，同题再发一份（谁先回用谁）", file=sys.stderr); threading.Thread(target=run, args=(f"{text}\n（并发请求 {os.getpid()}-h）",), daemon=True).start(); sent2 = True; live += 1; continue
             raise TimeoutError(f"中转站 {TO:g} 秒没回")

@@ -34,8 +34,8 @@ k=$T/big.log; python3 -c 'import sys
 with open(sys.argv[1], "w") as f:
     line = "[s2a] 心跳 帧 123456 GPU 慢一点 正常 " + "y" * 200 + "\n"
     for _ in range(64 * 1024 * 1024 // len(line)): f.write(line)' "$k"
-t0=$(python3 -c 'import time; print(time.time())'); s2a_gpu_hang "$k" > /dev/null; t1=$(python3 -c 'import time; print(time.time())')
-echo "$SIG" >> "$k"; o=$(s2a_gpu_hang "$k"); r7=$?; t2=$(python3 -c 'import time; print(time.time())')
+t0=$(python3 -c 'import time; print(time.monotonic())'); s2a_gpu_hang "$k" > /dev/null; t1=$(python3 -c 'import time; print(time.monotonic())')
+echo "$SIG" >> "$k"; o=$(s2a_gpu_hang "$k"); r7=$?; t2=$(python3 -c 'import time; print(time.monotonic())')
 d1=$(python3 -c "print(round($t1 - $t0, 3))"); d2=$(python3 -c "print(round($t2 - $t1, 3))")
 ck "⑥ 64 MB：首扫 ${d1} 秒、追加 1 行后再扫 ${d2} 秒（读数只打出来看；只读新增部分由 ② 按事件证明，不按耗时判，免得负载高时偶发）、命中（实 ${r7}）" '[ $r7 = 0 ]'
 # ⑦ 不给状态目录：写在被扫文件旁边，TMPDIR 不新增

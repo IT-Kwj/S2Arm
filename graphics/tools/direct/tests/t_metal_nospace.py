@@ -128,10 +128,10 @@ with tempfile.TemporaryDirectory() as t:
         s = os.path.join(t, n + '.metal'); open(s, 'w').write(f'kernel void {n}() {{}}\n'); srcs.append(s)
     w = os.path.join(t, 'work'); os.makedirs(w); log = os.path.join(t, 'calls.log')
     env = dict(os.environ, PATH=b + os.pathsep + os.environ['PATH'], S2A_METAL_PCH='0', S2A_METAL_TIMEOUT_S='3', FAKE_LOG=log, FAKE_TAG=str(os.getpid()))
-    import time; t0 = time.time()
+    import time; t0 = time.monotonic()
     try: r = subprocess.run([*CMD, '--metal-compile', w, *srcs], capture_output=True, text=True, env=env, timeout=60); out = r.stdout
     except subprocess.TimeoutExpired: r, out = None, '60 秒没结束'
-    dt = time.time() - t0
+    dt = time.monotonic() - t0
     hangs = open(log).read().count('hang') if os.path.exists(log) else 0
     # 12-17 墙钟普查：删了「dt < 30 秒」上沿——没有限时的话卡住那支睡满 300 秒、外层 60 秒时限先到（r 为空），本项照样红；孙进程改轮询等它消失（最多 10 秒），不再固定睡 1 秒
     for _ in range(100):

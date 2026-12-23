@@ -17,8 +17,9 @@ cat > "$T/fake.c" <<'F'
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
-static double now(void) { struct timeval t; gettimeofday(&t, 0); return t.tv_sec + t.tv_usec / 1e6; }
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }   // 单调钟（12-22 去墙钟）：各进程的起止同一钟比先后
 int main(int c, char **v) {
     FILE *f = fopen(getenv("LOGF"), "a"); const char *nr = getenv("MSBUILDDISABLENODEREUSE"), *dy = getenv("DYLD_INSERT_LIBRARIES");
     fprintf(f, "%s 开始 %.3f nr=%s dy=%s\n", c > 1 ? v[1] : "-", now(), nr ? nr : "", dy ? dy : ""); fflush(f);

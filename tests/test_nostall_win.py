@@ -87,8 +87,8 @@ class WinTree(unittest.TestCase):
             p = subprocess.Popen([sys.executable, str(NOSTALL), '600', '--', sys.executable, '-c', CHILD, str(pids)])
             got = []
             try:
-                end = time.time() + 30
-                while time.time() < end and not got:
+                end = time.monotonic() + 30
+                while time.monotonic() < end and not got:
                     if pids.is_file() and pids.read_text().strip():
                         got = [int(x) for x in pids.read_text().split()]
                     else:
@@ -97,8 +97,8 @@ class WinTree(unittest.TestCase):
                 self.assertTrue(all(alive(x) for x in got), '结束看门狗之前子、孙进程应都活着')
                 p.terminate()   # Windows：TerminateProcess，看门狗的信号处理不会跑
                 p.wait(timeout=10)
-                end = time.time() + 10
-                while time.time() < end and any(alive(x) for x in got):
+                end = time.monotonic() + 10
+                while time.monotonic() < end and any(alive(x) for x in got):
                     time.sleep(0.2)
                 left = [x for x in got if alive(x)]
                 self.assertEqual(left, [], f'看门狗被结束后命令那棵树还有进程活着：{left}')

@@ -169,8 +169,8 @@ with p.open('a',encoding='utf-8') as f:
  f.write('#dsh_activity\\t'+json.dumps(dict(schema=1,pid=os.getpid(),stage='直连库·编批库（MB）',target=5,pool=10,state='active'))+'\\n')
 ack, need = os.environ.get('S2A_TEST_ACK'), int(sys.argv[3])
 if ack:
- end = time.time() + 60
- while time.time() < end and (not os.path.exists(ack) or len(open(ack).read().splitlines()) < need): time.sleep(.05)
+ end = time.monotonic() + 60
+ while time.monotonic() < end and (not os.path.exists(ack) or len(open(ack).read().splitlines()) < need): time.sleep(.05)
 else:
  time.sleep(float(sys.argv[1]))
 sys.exit(int(sys.argv[2]))

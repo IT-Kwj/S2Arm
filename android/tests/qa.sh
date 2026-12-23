@@ -15,6 +15,7 @@
 # 退出码：0 = 全绿且没有跳过；1 = 有步骤失败；2 = 环境不满足，或有步骤被跳过（不完整）。
 # 判据与 tools/contrib_check.sh 一致：跳过不是绿——报告要自报「跑了 N 步 / 应跑 M 步」。
 set -euo pipefail
+mono() { local u; if read -r u _ < /proc/uptime 2> /dev/null; then echo "${u%%.*}"; else echo "$SECONDS"; fi; }   # 单调钟整秒（同 tools/gate.sh，12-22：WSL 墙钟约每 33 秒被校快 2 秒，date / SECONDS 量的时长凭空多出来）；没有 /proc/uptime（Mac）退回 SECONDS
 
 android_dir=$(cd "$(dirname "$0")/.." && pwd)
 repo_dir=$(cd "$android_dir/.." && pwd)
@@ -91,9 +92,9 @@ run_step() {
     local log=$out/logs/$log_name
     local t0 t1 rc
     echo "▶ $name"
-    t0=$(date +%s)
+    t0=$(mono)
     if "$@" > "$log" 2>&1; then rc=ok; else rc=fail; fi
-    t1=$(date +%s)
+    t1=$(mono)
     printf '%s\t%s\t%s\t%s\n' "$name" "$rc" "$((t1 - t0))" "logs/$log_name" >> "$steps"
     if [ "$rc" = ok ]; then echo "  ✅ ${name}（$((t1 - t0))s）"; else echo "  🔴 ${name}（$((t1 - t0))s）→ $out/logs/$log_name"; fi
     return 0

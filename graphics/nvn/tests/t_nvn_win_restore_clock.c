@@ -16,6 +16,7 @@
 #include "nvn_mtl.h"
 #include "nvn_obj.h"
 #include <pthread.h>
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,8 +39,8 @@ static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static int g_done;   // 游戏线程走完的步数
 static void done(int s) { pthread_mutex_lock(&g_mu); g_done = s; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu); }
 static int wait_done(int s, double sec) {   // 等游戏线程走到第 s 步，最多 sec 秒；到了返回 1
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += (time_t)sec; dl.tv_nsec += (long)((sec - (time_t)sec) * 1e9); if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
-    pthread_mutex_lock(&g_mu); int rc = 0; while (g_done < s && rc == 0) rc = pthread_cond_timedwait(&g_cv, &g_mu, &dl); int ok = g_done >= s; pthread_mutex_unlock(&g_mu); return ok;
+    struct timespec dl = s2a_mono_after_ns((uint64_t)(sec * 1e9));
+    pthread_mutex_lock(&g_mu); int rc = 0; while (g_done < s && rc == 0) rc = s2a_cond_wait_mono(&g_cv, &g_mu, &dl); int ok = g_done >= s; pthread_mutex_unlock(&g_mu); return ok;
 }
 static void stale(win_t *o, uint64_t ahead) { uint64_t t = now_ns() + ahead; for (int i = 0; i < 4; i++) o->avail[i] = t; o->pace = t; }   // 像快照里带来的那样：全部在 ahead 纳秒之后
 static void restored(void) { hle_snap_win_clock_restored(); }

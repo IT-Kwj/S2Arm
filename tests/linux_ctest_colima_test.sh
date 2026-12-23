@@ -21,6 +21,7 @@ set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; SL=
 trap '[ -n "$SL" ] && kill $SL 2> /dev/null; rm -rf "$T"' EXIT
 [ "$(uname -s)" = Darwin ] || { echo "跳过：只在 macOS 上走 colima"; exit 75; }   # 环境未就绪、不当绿；Linux 自检按 tools/contrib_tools.tsv 记「交 Mac 门禁」，不选这一步
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
+mono() { local u; if read -r u _ < /proc/uptime 2> /dev/null; then echo "${u%%.*}"; else echo "$SECONDS"; fi; }   # 单调钟整秒（同 tools/gate.sh，12-22：WSL 墙钟约每 33 秒被校快 2 秒，date / SECONDS 量的时长凭空多出来）；没有 /proc/uptime（Mac）退回 SECONDS
 mkdir -p $T/bin; cat > $T/bin/colima <<'EOF'
 #!/bin/bash
 case $1 in
@@ -62,7 +63,7 @@ reset inst; touch $T/s/up; o=$(STUB_SSH_DROP=1 STUB_SSH_RC=1 run); rc=$?
 ck "⑨ 跑到一半虚拟机被停 → 退 75、点名跑到一半（rc=${rc}；$(tail -1 <<< "$o" | cut -c1-80)）" '[ $rc = 75 ] && grep -q "跑到一半 colima 虚拟机不在了" <<< "$o"'
 reset inst; touch $T/s/up; o=$(STUB_SSH_RC=1 run); rc=$?
 ck "⑩ ssh 失败但虚拟机还在 → 退 1 红（rc=${rc}；$(tail -1 <<< "$o" | cut -c1-80)）" '[ $rc = 1 ] && ! grep -q "环境未就绪" <<< "$o"'
-reset inst; t0=$(date +%s); o=$(STUB_STATUS_HANG=1 S2A_COLIMA_STATUS_S=3 run); rc=$?; dt=$(( $(date +%s) - t0 ))
+reset inst; t0=$(mono); o=$(STUB_STATUS_HANG=1 S2A_COLIMA_STATUS_S=3 run); rc=$?; dt=$(( $(mono) - t0 ))
 hp=$(cat $T/s/hang.pid 2> /dev/null); sleep 0.5
 ck "⑪ 虚拟机卡死 → ${dt} 秒退 75、点名不响应、不 start、卡住的进程收掉（rc=${rc}，$(starts) 次；$(tail -1 <<< "$o" | cut -c1-80)）" \
   '[ $rc = 75 ] && [ $dt -le 10 ] && grep -q "colima 虚拟机不响应" <<< "$o" && [ "$(starts)" = 0 ] && [ -n "$hp" ] && ! kill -0 $hp 2> /dev/null && ! pgrep -P $hp > /dev/null'

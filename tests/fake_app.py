@@ -33,8 +33,8 @@ def vsleep(d):
     if LAG and _n % 30 == 0: time.sleep(LAG)
     if not CLK: time.sleep(d); return
     if _vt is None: _vt = vread()
-    _vt += d; _ack(_vt); t0 = time.time()
-    while vread() < _vt - 1e-6 and time.time() - t0 < 900: time.sleep(0.002)
+    _vt += d; _ack(_vt); t0 = time.monotonic()
+    while vread() < _vt - 1e-6 and time.monotonic() - t0 < 900: time.sleep(0.002)
 if CLK: atexit.register(lambda: _ack('inf'))
 D = os.environ['FAKE_DOCS']; sc = os.environ.get('FAKE_SCENE', 'ok'); signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 if os.environ.get('S2A_PACK_APPLY_ONLY') == '1':
