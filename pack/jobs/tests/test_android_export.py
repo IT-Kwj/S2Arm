@@ -1462,7 +1462,8 @@ class AdbMissingTests(unittest.TestCase):
 
 class ReuseTests(unittest.TestCase):
     """「推到手机」重推（12-04）：上次出的两件套在、输入与游戏库这一款对得上 → 只推送（adapter.build 不跑）；
-    任一项变了（选中的原件版本、S 级优化开关、出包版本、.img 被动过、记录没了）或这次不推（纯导出）→ 照常整单出。期望按约定手写"""
+    任一项变了（选中的原件版本、S 级优化开关、两件套格式版本、.img 被动过、记录没了）或这次不推（纯导出）→ 照常整单出；
+    只换了启动器版本（出包版本）不算变（#3458：原先每发一版推送都整单重出）。期望按约定手写"""
     GID = "0100000000ABCDEF"
 
     def setUp(self):
@@ -1484,7 +1485,7 @@ class ReuseTests(unittest.TestCase):
         (out / "N.img").write_bytes(b"img %d" % self.builds)
         return dict(target="android", s2arm=str(out / "N.s2arm"), img=str(out / "N.img"), folder=str(out), outputBytes=1)
 
-    def job(self, serial="SER1", sgrade=None, packed=("1.0", "abc")):
+    def job(self, serial="SER1", sgrade=None, packed=("1.0", "abc"), fmt=None):
         from pack.targets.android import adapter
         r = dict(gameId=self.GID)
         if serial:
@@ -1497,6 +1498,7 @@ class ReuseTests(unittest.TestCase):
                 mock.patch.object(android_export, "fetch_adb", return_value="adb"), \
                 mock.patch.object(android_export, "push_to_phone") as push, \
                 mock.patch.object(android_export, "engine_dir", return_value=None), \
+                mock.patch.object(android_export, "PACK_FORMAT", fmt or android_export.PACK_FORMAT), \
                 mock.patch("core.packed_by", return_value=dict(packed_by_version=packed[0], packed_by_build=packed[1])), \
                 mock.patch("library.banner_for_export", lambda c, gid: None), \
                 mock.patch.object(android_export.layout, "path", return_value=Path("/nonexistent/banner.jpg")):
@@ -1524,16 +1526,24 @@ class ReuseTests(unittest.TestCase):
             cases.append((name, self.builds == n + 1 and not r.get("reused")))
         changed("更新版本变了", lambda: self.game["packages"][1].update(version=131072))
         changed("S 级优化取消", sgrade=False)
-        changed("出包版本变了", packed=("1.1", "def"))
         changed(".img 被动过（修改时间变）", lambda: os.utime(self.lib / "Android" / self.GID / "N.img", ns=(1, 1)))
         changed("记录被删", lambda: (self.lib / "Android" / self.GID / android_export.RECEIPT).unlink())
         changed(".s2arm 被删", lambda: (self.lib / "Android" / self.GID / "N.s2arm").unlink())
+        changed("两件套格式版本升了", fmt=android_export.PACK_FORMAT + 1)   # 放最后：之后这条记录的格式号和缺省不同，后面的用例会被它带着重出
         n = self.builds
         self.job(serial=None)
         cases.append(("纯导出（不推）照常出", self.builds == n + 1))
         r, _ = self.job()
         cases.append(("各项回到一致后：又只推送", r.get("reused") is True))
         self.assertEqual([name for name, ok in cases if not ok], [])
+
+    def test_launcher_version_only_reuses(self):
+        """#3458：只换了启动器版本（出包版本字 + 提交号），格式与引擎没变 → 只推送、不重出；记录里出包版本仍是上次出包那一版"""
+        self.job()
+        r, push = self.job(packed=("1.1", "def"))
+        self.assertEqual((self.builds, r.get("reused")), (1, True))
+        rec = json.loads((self.lib / "Android" / self.GID / android_export.RECEIPT).read_text(encoding="utf-8"))
+        self.assertEqual(rec["inputs"]["packedBy"], dict(packed_by_version="1.0", packed_by_build="abc"))
 
     def test_inputs_unavailable_never_reuse(self):
         """取不到输入（游戏库里没这款）→ 不复用、不记"""
@@ -1548,7 +1558,7 @@ class ReuseTests(unittest.TestCase):
 class CatalogStatusTests(unittest.TestCase):
     """游戏库目录的安卓状态（catalog_status，12-05）：没出过 → None；出过 → 两件套路径 + 出包版本 + update 原因码。
     期望按约定手写：原因码只有 game / launcher / engine 三种；两件套被动过 / 删掉 / 记录没了 → None（当没出过）"""
-    SHARED = dict(packedBy=dict(packed_by_version="1.0", packed_by_build="abc"), engine="")
+    SHARED = dict(packedBy=dict(packed_by_version="1.0", packed_by_build="abc"), engine="", packFormat=1, engineFile="")
     GID = ReuseTests.GID
     setUp, tearDown, fake_build, job = ReuseTests.setUp, ReuseTests.tearDown, ReuseTests.fake_build, ReuseTests.job   # 借出包替身，不重跑 ReuseTests 的用例
 
@@ -1573,12 +1583,13 @@ class CatalogStatusTests(unittest.TestCase):
         self.job(serial=None)
         out = self.lib / "Android" / self.GID
         cases = [("不变", self.status(), [])]
-        cases.append(("出包版本变了", self.status(dict(self.SHARED, packedBy=dict(packed_by_version="1.1", packed_by_build="def"))), ["launcher"]))
-        cases.append(("预编引擎变了", self.status(dict(self.SHARED, engine="e" * 64)), ["engine"]))
+        cases.append(("只换启动器版本（#3458）", self.status(dict(self.SHARED, packedBy=dict(packed_by_version="1.1", packed_by_build="def"))), []))
+        cases.append(("两件套格式版本升了", self.status(dict(self.SHARED, packFormat=2)), ["launcher"]))
+        cases.append(("预编引擎身份变了", self.status(dict(self.SHARED, engine=dict(closure="s2a-dc1-" + "e" * 64, vkfp="1"))), ["engine"]))
         cases.append(("共用身份取不到：不判 launcher / engine", self.status(None), []))
         self.game["packages"][1]["version"] = 131072
         cases.append(("更新版本变了", self.status(), ["game"]))
-        cases.append(("三项都变", self.status(dict(packedBy={}, engine="e")), ["game", "launcher", "engine"]))
+        cases.append(("三项都变", self.status(dict(packedBy={}, engine="e", packFormat=2, engineFile="")), ["game", "launcher", "engine"]))
         self.game["packages"][1]["version"] = 65536
         cases.append(("改回来", self.status(), []))
         self.assertEqual([(n, got["update"]) for n, got, want in cases if got is None or got["update"] != want], [])
@@ -1595,6 +1606,103 @@ class CatalogStatusTests(unittest.TestCase):
             act()
             cases.append((name, ok_before and self.status() is None))
         self.assertEqual([n for n, ok in cases if not ok], [])
+
+
+class EngineIdentityTests(unittest.TestCase):
+    """#3458（12-23）：引擎身份按设备端认的两项比——翻译闭包 translatorClosure + 离线 Vulkan 库指纹 vkfp，不按 identity.json 整份哈希；
+    修复前写的旧记录（engine = 整份 sha256）查发布物对照表换算，升级当天旧包不会全被标要更新。
+    期望手写：整份 sha256、闭包、vkfp 都是从发布物（S2Arm-windows-x64.zip / mac/S2Arm.zip）里读出来的值，不调被测表推导"""
+    E84 = dict(closure="s2a-dc1-868eaadda3464e91602f94df70de1b421277947f2a4d4650411c1db1a8724ce0", vkfp="61282dd3af405fa0")
+    SHA = {"v0.8.3": "eca69eb5a5051cd1e70a5cf6afe95fdb86af9b49187f05734ecb24d96b0e1ae5",
+           "v0.8.4": "b14f7c22c7af91101afe7ac586433afba07a8a5a3e5f7a57426341cd0438b92a",
+           "v0.8.5": "951a738be59c23fc381d7423fe7ba69d03b171693d3f4497245e0848c87fa12b",
+           "v0.8.5 Linux": "97f67c1eacec02de4180f18e73b764ec81f7fc58b4d9892186933004eb949819"}
+    GID = ReuseTests.GID
+    setUp, tearDown, fake_build, job = ReuseTests.setUp, ReuseTests.tearDown, ReuseTests.fake_build, ReuseTests.job
+
+    def engine_root(self, mvid, vkfp="61282dd3af405fa0"):
+        """一份引擎：<根>/Binaries/Android/engine/identity.json（只差 moduleVersionId 时闭包相同）+ <根>/Binaries/Prepare/dsh_vklib/.vkfpv"""
+        root = Path(self.tmp.name) / f"eng_{mvid}_{vkfp}"
+        (root / "Binaries" / "Android" / "engine").mkdir(parents=True)
+        (root / "Binaries" / "Prepare" / "dsh_vklib").mkdir(parents=True)
+        (root / "Binaries" / "Android" / "engine" / "identity.json").write_text(
+            json.dumps(dict(schema="s2a-direct-identity-v1", translatorClosure=self.E84["closure"], moduleVersionId=mvid)), encoding="utf-8")
+        (root / "Binaries" / "Prepare" / "dsh_vklib" / ".vkfpv").write_text(vkfp + "\n", encoding="utf-8")
+        return root
+
+    def shared(self, root):
+        c = types.SimpleNamespace(engine=root or ROOT)
+        with mock.patch.object(android_export, "engine_dir", return_value=root / "Binaries" / "Android" / "engine" if root else None), \
+                mock.patch("core.packed_by", return_value=dict(packed_by_version="v0.8.6", packed_by_build="abc")):
+            return android_export.shared_inputs(c)
+
+    def test_build_id_only_is_same_engine(self):
+        """红灯 1：两份引擎只差 moduleVersionId（0.8.4 → 0.8.5 发布物就是这样）→ 引擎身份相同、整份哈希不同；vkfp 变了 → 引擎身份不同"""
+        a, b = self.shared(self.engine_root("825bfcde")), self.shared(self.engine_root("83072ef3"))
+        self.assertEqual((a["engine"], b["engine"]), (self.E84, self.E84))
+        self.assertNotEqual(a["engineFile"], b["engineFile"])
+        self.assertEqual(self.shared(self.engine_root("825bfcde", vkfp="0000000000000001"))["engine"],
+                         dict(self.E84, vkfp="0000000000000001"))
+        self.assertEqual(self.shared(None)["engine"], "", "没带引擎 → 空串（同原先）")
+
+    def legacy(self, engine):
+        """把记录改成修复前的样子：没有 packFormat，engine 是 identity.json 整份 sha256"""
+        self.job(serial=None)
+        f = self.lib / "Android" / self.GID / android_export.RECEIPT
+        rec = json.loads(f.read_text(encoding="utf-8"))
+        rec["inputs"].pop("packFormat")
+        rec["inputs"].update(engine=engine, packedBy=dict(packed_by_version="v0.8.x", packed_by_build="xyz"))
+        f.write_text(json.dumps(rec), encoding="utf-8")
+
+    def test_legacy_receipts(self):
+        """红灯 2：修复前的记录在 0.8.5 引擎（闭包 868e…、vkfp 6128…）下：0.8.4 / 0.8.5 发布物出的不标；0.8.3 出的标 engine；
+        整份哈希等于本机那份（开发构建同一份引擎）不标；表外的哈希标 engine；旧记录都按格式版本 1 算，不标 launcher"""
+        shared = dict(packedBy=dict(packed_by_version="v0.8.6"), engine=self.E84, packFormat=1, engineFile="f" * 64)
+        c = types.SimpleNamespace(library=self.lib)
+        cases = []
+        for name, engine, want in (("0.8.4 发布物", self.SHA["v0.8.4"], []), ("0.8.5 发布物", self.SHA["v0.8.5"], []), ("0.8.5 Linux 发布物", self.SHA["v0.8.5 Linux"], []),
+                                   ("0.8.3 发布物", self.SHA["v0.8.3"], ["engine"]), ("本机同一份引擎", "f" * 64, []),
+                                   ("表外的哈希", "e" * 64, ["engine"])):
+            self.legacy(engine)
+            got = android_export.catalog_status(c, self.game, shared)
+            cases.append((name, got and got["update"], want))
+        self.assertEqual([x for x in cases if x[1] != x[2]], [])
+
+    def test_legacy_receipt_reused_for_push(self):
+        """修复前 0.8.4 出的包、现在 0.8.5 引擎：推到手机直接推，不重出（发布说明「安卓已出好的包不用重出」）；0.8.3 出的照常重出"""
+        now = dict(packedBy=dict(packed_by_version="1.0", packed_by_build="abc"), engine=self.E84, packFormat=1, engineFile="f" * 64)
+        got = []
+        for version in ("v0.8.4", "v0.8.3"):
+            self.legacy(self.SHA[version])
+            n = self.builds
+            with mock.patch.object(android_export, "shared_inputs", return_value=now):
+                r, _ = self.job()
+            got.append((version, self.builds - n, r.get("reused")))
+        self.assertEqual(got, [("v0.8.4", 0, True), ("v0.8.3", 1, None)])
+
+
+class PackFormatGuardTests(unittest.TestCase):
+    """红灯 3·PACK_FORMAT 守门（#3458）：两件套的各个格式号（.img 头格式号、.s2arm 的 format / schema、手机认的 host_abi、宿主读离线库的 dmsh_chain ABI）
+    任一项变了，PACK_FORMAT 必须跟着升，并在这里登记新的一组。期望手写：格式号 1 那一组是 12-23 时各处的值"""
+    FORMATS = {1: dict(img=1, s2arm="s2arm", schema=1, host_abi="android-arm64", chain_abi=1)}
+
+    @staticmethod
+    def current():
+        import inspect
+        import re
+        from pack import img
+        import install
+        from pack.targets.android import adapter
+        sys.path.insert(0, str(ROOT / "translator"))
+        import dmsh_chain
+        schema = re.search(r"\bschema=(\d+)", inspect.getsource(install.write_s2arm))
+        return dict(img=img.FORMAT, s2arm=install.S2ARM_FORMAT, schema=int(schema.group(1)) if schema else None,
+                    host_abi=adapter.HOST_ABI, chain_abi=dmsh_chain.ABI)
+
+    def test_format_numbers_match_pack_format(self):
+        want = self.FORMATS.get(android_export.PACK_FORMAT)
+        self.assertIsNotNone(want, f"PACK_FORMAT={android_export.PACK_FORMAT} 没在 FORMATS 登记")
+        self.assertEqual(self.current(), want, "两件套格式号变了：升 android_export.PACK_FORMAT 并在 FORMATS 登记新的一组（旧包会在游戏库标「要更新」）")
 
 
 class PhoneGamesTests(unittest.TestCase):

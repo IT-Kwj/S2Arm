@@ -1042,10 +1042,37 @@ def _size_gb(c, gid):
 
 RECEIPT = ".android_export.json"   # 交付文件夹（<游戏库>/Android/<程序号>/）里记这一单的输入身份与两件套的大小 / 修改时间
 
+# 两件套格式版本（12-23 #3458）：.s2arm / .img 的写出格式、手机导入规则、安卓宿主读离线库的方式（translator/dmsh_chain.py ABI）变了才升，升的那笔写原因。
+#   游戏库「要更新」的 launcher 项与「推到手机」复用按它判，不按启动器版本：原先比出包版本（版本字 + 提交号），每发一版所有旧包都标要更新、
+#   推送也整单重出，和发布说明「安卓已出好的包不用重出」矛盾。pack/jobs/tests/test_android_export.py PackFormatGuardTests 守着：写出格式的代码变了它没升就红
+PACK_FORMAT = 1
+
+# 修复前（v0.8.5 及以前）写的出包记录，engine 是预编引擎 identity.json 的整份 sha256。文件里有 moduleVersionId（.NET 每编一次就变的构建号），
+#   同一份源码每次发版都不同，不能直接比。这些旧记录按整份 sha256 查这张表，换成设备端真正认的两项：翻译闭包 translatorClosure（拒收、丢弃包里
+#   离线库看它，android/native/runtime/runtime.c）与离线 Vulkan 库指纹 vkfp（Binaries/Prepare/dsh_vklib/.vkfpv）。
+#   值直接读自发布物，不按源码推：Windows 包与 Mac 包的 identity.json 逐字节相同（一行）；Linux AppImage 的 identity.json 是发版流程拷进去的——
+#   v0.8.2 / v0.8.3 拷自同版 Windows 包（同一行），v0.8.4 / v0.8.5 拷自同版 payload.pkg（另一次构建，整份哈希不同、闭包相同，各占一行；
+#   哈希与 AppImage 构建日志「安卓编译器身份」一致，vkfp 与日志里 dsh_vklib/.vkfpv 的 sha256 一致）。
+#   只收修复前的发版，以后不再加行；表外（开发构建、本地没有发布物的版本）的整份 sha256 原样留着，和新引擎比必不同，保守地标要更新
+LEGACY_ENGINE = {
+    "bc60f20db0e0709b0456707d8ac3f167568c85877da2321ff1e46add6607484c":   # v0.8.2
+        dict(closure="s2a-dc1-81c7773eaec33e066f29dce79851dbe53419039b24c1454747650ac49c380c55", vkfp="9e7e5a96fa2b0d4e"),
+    "eca69eb5a5051cd1e70a5cf6afe95fdb86af9b49187f05734ecb24d96b0e1ae5":   # v0.8.3
+        dict(closure="s2a-dc1-81c7773eaec33e066f29dce79851dbe53419039b24c1454747650ac49c380c55", vkfp="9e7e5a96fa2b0d4e"),
+    "b14f7c22c7af91101afe7ac586433afba07a8a5a3e5f7a57426341cd0438b92a":   # v0.8.4
+        dict(closure="s2a-dc1-868eaadda3464e91602f94df70de1b421277947f2a4d4650411c1db1a8724ce0", vkfp="61282dd3af405fa0"),
+    "951a738be59c23fc381d7423fe7ba69d03b171693d3f4497245e0848c87fa12b":   # v0.8.5
+        dict(closure="s2a-dc1-868eaadda3464e91602f94df70de1b421277947f2a4d4650411c1db1a8724ce0", vkfp="61282dd3af405fa0"),
+    "3442f3f5573f8d9372fc3c3bfd5769166d71a728deb44c201ab9c99fe33a748f":   # v0.8.4 Linux
+        dict(closure="s2a-dc1-868eaadda3464e91602f94df70de1b421277947f2a4d4650411c1db1a8724ce0", vkfp="61282dd3af405fa0"),
+    "97f67c1eacec02de4180f18e73b764ec81f7fc58b4d9892186933004eb949819":   # v0.8.5 Linux
+        dict(closure="s2a-dc1-868eaadda3464e91602f94df70de1b421277947f2a4d4650411c1db1a8724ce0", vkfp="61282dd3af405fa0"),
+}
+
 
 def export_inputs(c, extra):
-    """这款这次出包的输入身份（纯数据，能比）：选中的原件（类型 / 程序号 / 版本 / 身份 / 大小）、出包版本（界面版本字 + 提交号）、
-    预编引擎 identity.json、S 级优化开关、商店横图（大小 + 修改时间）。哪样取不到 → None（不复用，照常出）"""
+    """这款这次出包的输入身份（纯数据，能比）：选中的原件（类型 / 程序号 / 版本 / 身份 / 大小）、出包版本（界面版本字 + 提交号，只记不比）、
+    预编引擎身份（翻译闭包 + 离线 Vulkan 库指纹）、两件套格式版本、S 级优化开关、商店横图（大小 + 修改时间）。哪样取不到 → None（不复用，照常出）"""
     try:
         gid = (c.r.get("gameId") or "").upper()
         game = next(g for g in c.catalog()["games"] if g["id"].upper() == gid)
@@ -1053,7 +1080,8 @@ def export_inputs(c, extra):
         st = os.stat(banner) if banner else None
         from build import folder_stamp
         stamp = folder_stamp(c, game)   # 文件夹形式的游戏：里面的文件改了就不复用上次的包
-        return dict(v=1, gameId=gid, packages=_packages(game), **shared_inputs(c), **({"folderStamp": stamp} if stamp else {}),
+        shared = {k: v for k, v in shared_inputs(c).items() if k != "engineFile"}
+        return dict(v=1, gameId=gid, packages=_packages(game), **shared, **({"folderStamp": stamp} if stamp else {}),
                     sgrade=c.r.get("sgrade") is not False, banner=[st.st_size, st.st_mtime_ns] if st else None)
     except Exception:
         return None
@@ -1066,12 +1094,35 @@ def _packages(game):
 
 
 def shared_inputs(c):
-    """各款共用的输入身份：出包版本（界面版本字 + 提交号）、预编引擎 identity.json 的 sha256（没带引擎 → 空串）"""
+    """各款共用的输入身份：出包版本（界面版本字 + 提交号，只记不比）、预编引擎身份 {closure: identity.json 的 translatorClosure,
+    vkfp: <引擎>/Binaries/Prepare/dsh_vklib/.vkfpv}（设备端认的两项；没带引擎 → 空串）、两件套格式版本 PACK_FORMAT；
+    另带 engineFile = identity.json 整份 sha256，只用来认修复前的旧记录，不写进记录"""
     import hashlib
+    import json
     import core
     engine = engine_dir(c)
-    ident = hashlib.sha256((engine / "identity.json").read_bytes()).hexdigest() if engine else ""
-    return dict(packedBy=core.packed_by(c.engine), engine=ident)
+    raw = (engine / "identity.json").read_bytes() if engine else b""
+    whole = hashlib.sha256(raw).hexdigest() if raw else ""
+    ident = ""
+    if raw:
+        vk = Path(c.engine) / "Binaries" / "Prepare" / "dsh_vklib" / ".vkfpv"   # 三个平台的发版都在这里（作业环境 S2A_PREBUILT_TOOLS 同一处）；开发树没有 → 空串
+        ident = dict(closure=json.loads(raw).get("translatorClosure") or f"sha256:{whole}",
+                     vkfp=vk.read_text(encoding="utf-8").strip() if vk.is_file() else "")
+    return dict(packedBy=core.packed_by(c.engine), engine=ident, packFormat=PACK_FORMAT, engineFile=whole)
+
+
+def _comparable(inputs, shared):
+    """记录里的输入 → 能和本次比的形态：去掉出包版本（只记不比）。修复前的旧记录（没有 packFormat）按格式版本 1 算，
+    engine 从整份 sha256 换成 {closure, vkfp}：正好等于本机这份 identity.json → 本机引擎出的，取本机的；否则查 LEGACY_ENGINE，查不到原样留着"""
+    d = {k: v for k, v in (inputs or {}).items() if k != "packedBy"}
+    if "packFormat" not in d:
+        d["packFormat"] = 1
+        if isinstance(d.get("engine"), str) and d["engine"]:
+            if shared and d["engine"] == shared.get("engineFile"):
+                d["engine"] = shared["engine"]
+            else:
+                d["engine"] = LEGACY_ENGINE.get(d["engine"], d["engine"])
+    return d
 
 
 def _stamp(path):
@@ -1095,14 +1146,15 @@ def remember(result, inputs):
 
 
 def reusable(c, inputs):
-    """上次出的两件套能不能直接推：记录在、输入逐项相同、两个文件都在且大小 / 修改时间没变 → 作业结果（同 adapter.build 的字段）；否则 None"""
+    """上次出的两件套能不能直接推：记录在、输入逐项相同（出包版本不比，旧记录按 _comparable 换算）、两个文件都在且大小 / 修改时间没变
+    → 作业结果（同 adapter.build 的字段）；否则 None"""
     if inputs is None:
         return None
     try:
         import json
         folder = Path(c.library) / "Android" / inputs["gameId"]
         rec = json.loads((folder / RECEIPT).read_text(encoding="utf-8"))
-        if rec.get("inputs") != inputs:
+        if _comparable(rec.get("inputs"), shared_inputs(c)) != _comparable(inputs, None):
             return None
         s2arm, img = Path(rec["s2arm"][0]), Path(rec["img"][0])
         if s2arm.parent != folder or img.parent != folder or _stamp(s2arm) != rec["s2arm"] or _stamp(img) != rec["img"]:
@@ -1116,7 +1168,8 @@ def reusable(c, inputs):
 def catalog_status(c, game, shared):
     """游戏库目录里这款的安卓状态（12-05，0.7.2 两端库卡「已出安卓包」标记与「更新这款」用；作业层算一处，两端只读）：
     没出过、记录不在或两件套被删 / 动过 → None；否则 {s2arm, img, folder, packedBy, at, update}。
-    update = 和上次出包比变了的输入：game（选中的原件 / 更新版本）、launcher（出包版本）、engine（预编引擎）；空 = 不用重出。
+    update = 和上次出包比变了的输入：game（选中的原件 / 更新版本）、launcher（两件套格式版本 PACK_FORMAT 升了；只换启动器版本不算，#3458）、
+    engine（预编引擎的翻译闭包或离线 Vulkan 库指纹变了；identity.json 里每编一次就变的构建号不算）；空 = 不用重出。
     shared 是 shared_inputs(c)（读库时各款共用，只算一次）；取不到 → 不判 launcher / engine。
     S 级优化开关、商店横图不进 update：前者是玩家每次出包时选的，后者不影响能不能玩（「推到手机」复用仍按 export_inputs 全量比）"""
     try:
@@ -1132,9 +1185,10 @@ def catalog_status(c, game, shared):
     update = []
     if inputs.get("packages") != _packages(game):
         update.append("game")
-    if shared and inputs.get("packedBy") != shared["packedBy"]:
+    old = _comparable(inputs, shared)
+    if shared and old.get("packFormat") != shared["packFormat"]:
         update.append("launcher")
-    if shared and inputs.get("engine") != shared["engine"]:
+    if shared and old.get("engine") != shared["engine"]:
         update.append("engine")
     return dict(s2arm=str(s2arm), img=str(img), folder=str(folder), packedBy=inputs.get("packedBy") or {},
                 at=rec["s2arm"][2] // 1_000_000_000, update=update)
