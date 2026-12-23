@@ -876,6 +876,7 @@
 文件	tools/redline.py
 文件	tools/refs_clone.py
 文件	tools/reglist.py
+文件	tools/rust_pin.py
 文件	tools/score_cells.py
 文件	tools/sha256_fast.py
 文件	tools/stage_deps.py
