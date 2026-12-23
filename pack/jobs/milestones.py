@@ -240,6 +240,7 @@ def win_milestone(text, final="ipa"):
 
 
 SHADERS_PARTIAL = "有一部分着色器没能提前编好："  # 非玩家句
+SHADERS_NONE = "这款游戏的着色器库没能编出来："  # 非玩家句：安卓直连链一段失败、包照出不带库（pack/orch/oneclick_win.py android_chain、pack/refresh.sh ayel）
 
 
 class ShaderNotes:
@@ -248,6 +249,19 @@ class ShaderNotes:
         self.c, self.said = c, set()
 
     def __call__(self, text):
+        _, none, why_none = text.partition(SHADERS_NONE)
+        if none:   # 12-23 D-784W：库一份没出、包照出。不拦玩家，但说真话（这款装上可能黑屏），不写「运行时现编」这类安抚话
+            why_none = why_none.strip()
+            if ("none", why_none) not in self.said:
+                self.said.add(("none", why_none))
+                m = re.search(r"failed (\d+)|翻译失败 (\d+) 键", why_none)  # 非玩家句
+                clip = why_none if len(why_none) <= 300 else why_none[:300] + "…"
+                if m:
+                    said = f"这款游戏的着色器没能编出来（{m.group(1) or m.group(2)} 个），包照常生成，但装上后画面可能是黑屏；已记日志，诊断时请附上。原因：{clip}"
+                else:
+                    said = f"这款游戏的着色器没能编出来，包照常生成，但装上后画面可能是黑屏；已记日志，诊断时请附上。原因：{clip}"
+                self.c.diagnostic(said, code="direct_none", severity="warning")
+            return
         _, hit, why = text.partition(SHADERS_PARTIAL)
         why = why.strip()
         if hit and why not in self.said:

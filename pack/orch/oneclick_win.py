@@ -806,6 +806,7 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
 
 
 SHADERS_PARTIAL = '有一部分着色器没能提前编好：'   # 作业层按这一行上完成页（pack/jobs/milestones.py ShaderNotes）
+SHADERS_NONE = '这款游戏的着色器库没能编出来：'   # 安卓直连链一段失败、包照出不带库：作业层按这一行上完成页说真话（ShaderNotes → direct_none，12-23 D-784W）
 
 
 def extract_lost(log):
@@ -1190,7 +1191,7 @@ def android_chain(run, game, cur, jobs, tid):
         except Fail as e:
             if r['fail'] == 'red':
                 raise
-            run.say(f'🟡 安卓直连库没出（{r["id"]}：{e}；运行时现编），接着出包')
+            run.say(f'🟡 {SHADERS_NONE}安卓直连库没出（{r["id"]}：{e}），接着出包')
             run.ev('direct_skipped', reason='android_' + r['id'] + '_failed')
             return cur, None
     return cur, dlib

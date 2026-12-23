@@ -159,6 +159,19 @@ class ShadersPartialTests(unittest.TestCase):
             c.diagnostic.assert_called_once_with("有一部分着色器没能提前编好，原因：" + self.WHY, code="direct_partial", severity="warning")
 
 
+    def test_no_library_tells_the_truth(self):
+        """12-23 D-784W：安卓直连链一段失败、包照出不带库 → 完成页一条黄字 direct_none：写个数、写「可能黑屏」、要诊断，不写「运行时现编」安抚话；
+        Windows 黄行（oneclick_win）与 Mac 刷新末行（refresh.sh，一键出包转打两次）同一原因只报一次。期望文案手写"""
+        from pack.orch import oneclick_win as ow
+        why = "安卓直连库没出（extract：direct_lib.log：rc=1；dsh_vklib (vkfp 8f5f40ad9806d29f): 10723 keys, ok 0, skipped 0 (), failed 10723），接着出包"
+        for line in ("🟡 " + ow.SHADERS_NONE + why, "   🟡 1 项：" + ow.SHADERS_NONE + why):
+            c = mock.Mock(); lines = ms.OneclickLines(c, Path("/none"), "android")
+            lines(line); lines(line)
+            c.diagnostic.assert_called_once_with("这款游戏的着色器没能编出来（10723 个），包照常生成，但装上后画面可能是黑屏；已记日志，诊断时请附上。原因：" + why,
+                                                 code="direct_none", severity="warning")
+        self.assertEqual(ms.SHADERS_NONE, ow.SHADERS_NONE)   # 两端同一句标记
+
+
 class MacIosUnchangedTests(unittest.TestCase):
     def test_ios_sequence(self):
         r = Recorder(self, "ipa_dual")

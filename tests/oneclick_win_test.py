@@ -1407,14 +1407,15 @@ class AndroidDirect(unittest.TestCase):
         rc, out = self.run_main()
         self.assertEqual(rc, 0)
         self.assertEqual(self.calls, [('refresh', first), ('product', 'cur', None), ('android', 'w')])
-        self.assertIn('🟡 安卓直连库没出', out)
+        self.assertIn('🟡 ' + oneclick_win.SHADERS_NONE + '安卓直连库没出（' + first, out)
     def test_whole_library_failed_still_packs(self):
-        """D-784W 原样：直连库全部键翻不出，direct_lib 退 1 → 仍出包成功（退 0、组包不带库、安卓包照打），黄行带工具原话"""
+        """D-784W 原样：直连库全部键翻不出，direct_lib 退 1 → 仍出包成功（退 0、组包不带库、安卓包照打），黄行以「这款游戏的着色器库没能编出来：」开头、带工具原话"""
         self.fail_at = 'direct_lib'
         rc, out = self.run_main()
         self.assertEqual(rc, 0)
         self.assertEqual(self.calls[-2:], [('product', 'cur-direct_profile', None), ('android', 'w')])
-        self.assertIn('🟡 安卓直连库没出', out); self.assertIn('Vulkan 翻译失败 10723 键', out)
+        line = next(l for l in out.splitlines() if oneclick_win.SHADERS_NONE in l)   # 作业层按这句上完成页（direct_none）
+        self.assertIn('Vulkan 翻译失败 10723 键', line); self.assertNotIn('；运行时现编）', line)   # 12-23：不再只写安抚话
     def test_chain_stages_fail_levels_in_the_list(self):
         self.assertEqual({e['id']: e['fail'] for e in self.plan() if e.get('chain')}, {'direct_profile': 'yellow', 'extract': 'yellow', 'direct': 'yellow', 'direct_seed': 'red'})
     def test_light_stages_come_from_the_list(self):
