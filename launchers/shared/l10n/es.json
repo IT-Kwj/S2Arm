@@ -4770,6 +4770,11 @@
   "手机恢复了，正在接着传": "El teléfono vuelve a responder. Continuando la transferencia",
   "手机上已传的部分不见了，正在重新传": "La parte que ya estaba en el teléfono ha desaparecido. Enviándola de nuevo",
   "手机断开了，请拔下数据线重新插上": "El teléfono se ha desconectado. Desenchufa el cable y vuelve a conectarlo",
-  "Xcode 比设备系统旧": "Xcode es más antiguo que el sistema del dispositivo"
+  "Xcode 比设备系统旧": "Xcode es más antiguo que el sistema del dispositivo",
+  "着色器没能编出来": "No se pudieron generar los shaders",
+  "包已经生成，但这款游戏的着色器没能编出来，装上后画面可能是黑屏。已记日志，诊断时请附上。": "El paquete se creó, pero no se pudieron generar los shaders de este juego, así que la pantalla puede quedarse en negro después de instalarlo. Se ha registrado en el log; inclúyelo en un informe de diagnóstico.",
+  "包已经生成、能装上，但这款游戏的着色器没能编出来，装上后画面可能是黑屏（声音照常）。请导出诊断附上反馈给我们，修好后重新出包。": "El paquete se creó y se puede instalar, pero no se pudieron generar los shaders de este juego, así que la pantalla puede quedarse en negro después de instalarlo (el sonido sí funciona). Exporta un informe de diagnóstico y envíanoslo; cuando esté corregido, vuelve a exportar el juego.",
+  "这款游戏的着色器没能编出来（{0} 个），包照常生成，但装上后画面可能是黑屏；已记日志，诊断时请附上。原因：{0}": "No se pudieron generar los shaders de este juego ({0}). El paquete se creó igualmente, pero la pantalla puede quedarse en negro después de instalarlo. Se ha registrado en el log; inclúyelo en un informe de diagnóstico. Motivo: {0}",
+  "这款游戏的着色器没能编出来，包照常生成，但装上后画面可能是黑屏；已记日志，诊断时请附上。原因：{0}": "No se pudieron generar los shaders de este juego. El paquete se creó igualmente, pero la pantalla puede quedarse en negro después de instalarlo. Se ha registrado en el log; inclúyelo en un informe de diagnóstico. Motivo: {0}"
  }
 }
