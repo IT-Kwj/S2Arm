@@ -124,6 +124,13 @@ int main(void) { @autoreleasepool {
     if (rc) goto done;
     VERIFY(cs->rf.nb == 4 && cs->rf.b[0].kind == NVN_RB_GMEM && cs->rf.b[0].rw && cs->rf.b[1].kind == NVN_RB_GMEML, "① 种类：%u（期望 GMEM %u）可写 %u、%u（期望 GMEML %u）",
            cs->rf.b[0].kind, (unsigned)NVN_RB_GMEM, cs->rf.b[0].rw, cs->rf.b[1].kind, (unsigned)NVN_RB_GMEML);
+    {   // ①b 没写 rw 的 gmem_map 按可写算（同 sbuf_rw）：只读的会被派发范围当成只读、派发之间不放屏障（disp_ranges）
+        nvn_refl rf0 = {0}, rf1 = {0}; char e0[256] = "";
+        int r0 = nvn_refl_from_json(@{ @"route": @"B", @"threadgroup_size": @[@8, @1, @1], @"bindings": @[ @{ @"kind": @"gmem_map", @"arg_id": @0, @"msl_name": @"map", @"msl_type": @"device const E*" } ] }, &rf0, e0, sizeof e0);
+        int r1 = nvn_refl_from_json(@{ @"route": @"B", @"threadgroup_size": @[@8, @1, @1], @"bindings": @[ @{ @"kind": @"gmem_map", @"arg_id": @0, @"rw": @NO, @"msl_name": @"map", @"msl_type": @"device const E*" } ] }, &rf1, e0, sizeof e0);
+        VERIFY(r0 == 0 && rf0.nb == 1 && rf0.b[0].kind == NVN_RB_GMEM && rf0.b[0].rw, "①b 没写 rw 的 gmem_map 应按可写：rc %d 可写 %u", r0, rf0.nb ? rf0.b[0].rw : 9u);
+        VERIFY(r1 == 0 && rf1.nb == 1 && !rf1.b[0].rw, "①b rw=false 的 gmem_map 应只读：rc %d 可写 %u", r1, rf1.nb ? rf1.b[0].rw : 9u);
+    }
     io_t *io = (io_t *)(A.mem + IO_OFF); uint32_t *res = (uint32_t *)(io + N);
     const uint32_t B10 = 0xb0000000u | 0x10;
     #define IO1 do { io[0] = (io_t){gA + 0x10, 0, 0}; io[1] = (io_t){gA + PSIZE - 4, 0, 0}; io[2] = (io_t){gB + 0x2000, 0, 0}; io[3] = (io_t){gC + 0x10, 0, 0}; \
