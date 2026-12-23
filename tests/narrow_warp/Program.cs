@@ -153,7 +153,7 @@ static class Program
     {
         var (funcs, outs) = Build();
         rm = new ResourceManager(ShaderStage.Compute, new Accessor(subgroup));
-        S2ANarrowWarp.Run(funcs, new ShaderDefinitions(ShaderStage.Compute, Sx, Sy, 1), rm, new Accessor(subgroup));
+        Check(S2ANarrowWarp.Run(funcs, new ShaderDefinitions(ShaderStage.Compute, Sx, Sy, 1), rm, subgroup), $"subgroup {subgroup}: Run reports the program emulated");
         var got = Execute(funcs[0], outs);
 
         // Switch 语义独立算：warp = flat / 32，lane = flat % 32，末尾 warp 只有 n 道
@@ -202,10 +202,38 @@ static class Program
         c.Return();
         List<Function> funcs = [new Function(ControlFlowGraph.Create(c.GetOperations()).Blocks, "main", false, 0, 0)];
         int before = CountNative(funcs);
-        S2ANarrowWarp.Run(funcs, new ShaderDefinitions(ShaderStage.Compute, 64, 1, 1), new ResourceManager(ShaderStage.Compute, new Accessor(16)), new Accessor(16));
+        bool emulated = S2ANarrowWarp.Run(funcs, new ShaderDefinitions(ShaderStage.Compute, 64, 1, 1), new ResourceManager(ShaderStage.Compute, new Accessor(16)), 16);
         int after = CountNative(funcs);
         Check(before > 0 && after == (want ? before : 0), $"{name}: native ops {before} → {after}, must be {(want ? "kept" : "replaced")}");
+        // 返回值是翻译器具名拒绝 Ampere warp 指令的依据（TranslatorContext.S2AAmpereNarrowWarp）：整支不改 = 假
+        Check(emulated == !want, $"{name}: Run returns {emulated}, must be {!want}");
         Console.WriteLine($"{name}: native ops {before} → {after}");
+    }
+
+    // Ampere HMMA.16816 的有序辅助函数（Vulkan 直出、IR 里没有块，块屏障在 SPIR-V 生成里）：调用它算交换。
+    //   直线调用 → 模拟成立、它的块屏障标成工作组屏障；调用落在按车道分支里 → 整支不改、返回假（翻译器据此具名拒绝），也不标
+    static void VectorHmma()
+    {
+        foreach (bool divergent in new[] { false, true })
+        {
+            EmitterContext c = new();
+            Operand skip = Label();
+            if (divergent)
+            {
+                c.BranchIfTrue(skip, c.ICompareEqual(c.Load(StorageKind.Input, IoVariable.ThreadId, null, Const(0)), Const(3)));
+            }
+            Operand lane = c.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
+            c.Call(1, true, lane);
+            c.MarkLabel(skip);
+            c.Return();
+            Function helper = new([], "dmsh_hmma16816_f16_ordered", true, 10, 1) { HmmaVectorScratch = 0 };
+            List<Function> funcs = [new Function(ControlFlowGraph.Create(c.GetOperations()).Blocks, "main", false, 0, 0), helper];
+            bool emulated = S2ANarrowWarp.Run(funcs, new ShaderDefinitions(ShaderStage.Compute, 64, 1, 1), new ResourceManager(ShaderStage.Compute, new Accessor(16)), 16);
+            string name = divergent ? "HMMA helper called under a lane-dependent branch" : "HMMA helper called in straight-line code";
+            Check(emulated == !divergent && helper.S2AWorkgroupBarrier == !divergent,
+                $"{name}: Run returns {emulated}, helper workgroup barrier {helper.S2AWorkgroupBarrier}; must both be {!divergent}");
+            Console.WriteLine($"{name}: emulated {emulated}, helper workgroup barrier {helper.S2AWorkgroupBarrier}");
+        }
     }
 
     static int Main()
@@ -216,7 +244,7 @@ static class Program
         // 32 道宿主（Apple / 多数桌面）原样：改写 pass 不动原生子组运算
         var (native, _) = Build();
         int before = CountNative(native);
-        S2ANarrowWarp.Run(native, new ShaderDefinitions(ShaderStage.Compute, Sx, Sy, 1), new ResourceManager(ShaderStage.Compute, new Accessor(32)), new Accessor(32));
+        Check(!S2ANarrowWarp.Run(native, new ShaderDefinitions(ShaderStage.Compute, Sx, Sy, 1), new ResourceManager(ShaderStage.Compute, new Accessor(32)), 32), "subgroup 32: Run reports not applicable");
         Check(before > 0 && CountNative(native) == before, $"subgroup 32 keeps the native ops ({before} → {CountNative(native)})");
         Console.WriteLine($"subgroup 32: native ops kept {CountNative(native)}/{before}");
 
@@ -258,6 +286,8 @@ static class Program
             c.MarkLabel(join);
             c.Shuffle(V(c), Const(1));
         }, false);
+
+        VectorHmma();
 
         Console.WriteLine(failures == 0 ? "PASS narrow warp emulation" : $"FAIL {failures}");
         return failures == 0 ? 0 : 1;

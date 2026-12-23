@@ -776,3 +776,4 @@
 20261222-0936-ctl-applet-cancel-result.patch
 20261221-1459-hid-joydual-one-side.patch
 20261202-0228-shader-float-atomic-add.patch
+20261222-2107-ampere-narrow-warp-emulate.patch

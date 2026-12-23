@@ -13,13 +13,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
     //   屏障要求工作组每个线程都到：含交换的块必须在所在函数里恰好执行一次（不在循环里、函数每条出口都经过它），调用链上同理；
     //   有一处不满足就整支不改、照旧出原生子组运算（不让着色器翻译失败、整支绘制被跳过）；机上 warp_on_narrow_subgroup 照报。
     //   图形阶段没有共享内存，同样不改、照报。
+    //   Ampere 张量指令的 HMMA 辅助函数（Vulkan 直出、无 IR 块）经共享块交换：算交换，调用处同样要一致；改写时它的块屏障换成工作组屏障。
+    //   返回：模拟成立（改写了，或本来就没有要模拟的）为真；不适用（非计算阶段 / 宿主 ≥ 32 道）或发散控制流整支不改为假。
+    //   hostLanes 是出码用的宿主宽度（TranslatorContext.S2AWarpLanes：诊断开关 S2A_WARP32_EMULATE 下计算阶段按 16 道）
     static class S2ANarrowWarp
     {
-        public static void Run(List<Function> funcs, ShaderDefinitions definitions, ResourceManager resourceManager, IGpuAccessor gpuAccessor)
+        public static bool Run(List<Function> funcs, ShaderDefinitions definitions, ResourceManager resourceManager, int hostLanes)
         {
-            if (definitions.Stage != ShaderStage.Compute || gpuAccessor.QueryHostSubgroupSize() >= 32)
+            if (definitions.Stage != ShaderStage.Compute || hostLanes >= 32)
             {
-                return;
+                return false;
             }
 
             int threads = definitions.ComputeLocalSizeX * definitions.ComputeLocalSizeY * definitions.ComputeLocalSizeZ;
@@ -27,14 +30,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
             if (!Array.Exists(exchanges, x => x) && !UsesLaneIdentity(funcs))
             {
-                return;
+                return true;
             }
 
             for (int i = 0; i < funcs.Count; i++)
             {
                 if (exchanges[i] && !IsUniform(funcs, i, exchanges))
                 {
-                    return;
+                    return false;
                 }
             }
 
@@ -52,7 +55,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                         }
                     }
                 }
+
+                if (funcs[i].HmmaVectorScratch != null)
+                {
+                    funcs[i].S2AWorkgroupBarrier = true;
+                }
             }
+
+            return true;
         }
 
         public static bool IsExchange(Operation operation)
@@ -92,6 +102,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
         {
             bool[] result = new bool[funcs.Count];
             bool changed = true;
+
+            for (int i = 0; i < funcs.Count; i++)
+            {
+                result[i] = funcs[i].HmmaVectorScratch != null;   // 块屏障在 SPIR-V 生成里，IR 里看不到
+            }
 
             while (changed)
             {

@@ -116,14 +116,31 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // The warp is 32 lanes; a host subgroup of any wider size (64 on Adreno, 128) holds several warps, warp w at lanes 32w .. 32w + 31. Lane numbers here are the
         // warp's own (0..31, ALaneId): read that lane of this lane's warp (base = host lane & ~31), and take this warp's word (host lane >> 5) of the active mask.
         // Reading physical lanes 0..31 and ballot word 0 made the second warp of every 64-lane wave reduce the first warp's values. A host subgroup of 32 emits
-        // exactly what it did before; one narrower than the warp, or not a whole number of warps, cannot hold the warp's lanes: named failure, not wrong values.
+        // exactly what it did before; one not a whole number of warps cannot hold the warp's lanes: named failure, not wrong values.
+        // S2A (#2918): a compute shader on a host subgroup narrower than the warp (16 on Mali) emits the 32-lane form, and S2ANarrowWarp rewrites its lane number,
+        // shuffles, ballots and subgroup barriers into the workgroup's linear index, shared memory and workgroup barriers, which do not depend on the host width.
+        // When it cannot (an exchange in divergent control flow), the translator fails by name (TranslatorContext.S2AAmpereNarrowWarp). Other stages have no shared
+        // memory: named failure.
         private static int AHostWarps(EmitterContext context)
         {
-            int width = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize();
+            return AHostWarps(context, TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage));
+        }
+
+        private static int AHostWarps(EmitterContext context, int width)
+        {
+            ShaderStage stage = context.TranslatorContext.Definitions.Stage;
+
+            if (width < 32 && width > 0 && 32 % width == 0 && stage == ShaderStage.Compute)
+            {
+                context.TranslatorContext.S2AAmpereNarrowWarp = width;
+
+                return 1;
+            }
 
             if (width < 32 || width % 32 != 0 || width > 128)
             {
-                throw AFail(context, $"warp-cooperative instruction on a host subgroup of {width} lanes (needs a multiple of 32, at most 128)");
+                throw AFail(context, $"warp-cooperative instruction on a host subgroup of {width} lanes (needs a multiple of 32, at most 128" +
+                    (width < 32 ? $"; the 32-lane emulation is for compute shaders, this is {stage}" : "") + ")");
             }
 
             return width / 32;
@@ -190,6 +207,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (size == 1 && !f32 && defs.Stage == ShaderStage.Compute)
             {
+                // S2A (#2918): the helper exchanges through the scratch block; on a narrow host the warp spans two subgroups (S2ANarrowWarp registers it).
+                // One width query, as ALaneId made before (the direct compiler records every query in the result)
+                int width = TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, defs.Stage);
+
+                if (width < 32)
+                {
+                    AHostWarps(context, width);
+                }
+
                 int threads = defs.ComputeLocalSizeX * defs.ComputeLocalSizeY * defs.ComputeLocalSizeZ;
                 bool vectorRows = context.TranslatorContext.Options.Flags.HasFlag(TranslationFlags.OrderedHmma);
                 int memoryId = context.ResourceManager.GetHmmaScratchMemoryId(System.Math.Max(1, (threads + 31) / 32), vectorRows);
@@ -201,7 +227,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
                                                               context.IMultiply(tidZ, Const(defs.ComputeLocalSizeX * defs.ComputeLocalSizeY))));
                 Operand block = context.ShiftLeft(context.ShiftRightU32(flat, Const(5)), Const(8));   // the subgroup's 256 words (Metal SIMD-groups are 32 wide, as the warp)
 
-                (Operand d0, Operand d1) = context.Add(Instruction.MatrixMultiplyAdd, (Local(), Local()), Const(memoryId), ALaneId(context), block,
+                // the lane as EmitLoadSubgroupLaneId gives it, emitted where ALaneId was (after the block), so wide hosts translate as before
+                Operand hmmaLane = context.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
+
+                if (width > 32)
+                {
+                    hmmaLane = context.BitwiseAnd(hmmaLane, Const(0x1f));
+                }
+
+                (Operand d0, Operand d1) = context.Add(Instruction.MatrixMultiplyAdd, (Local(), Local()), Const(memoryId), hmmaLane, block,
                     AGpr(x.Ra), AGpr(x.Ra + 1), AGpr(x.Ra + 2), AGpr(x.Ra + 3), AGpr(x.Rb), AGpr(x.Rb + 1), AGpr(x.Rc), AGpr(x.Rc + 1));
 
                 if (x.Rd < RegisterConsts.RegisterZeroIndex)

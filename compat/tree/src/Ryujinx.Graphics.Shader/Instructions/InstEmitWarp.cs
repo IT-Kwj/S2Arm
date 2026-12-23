@@ -69,7 +69,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         private static Operand EmitVote(EmitterContext context, VoteMode voteMode, Operand pred)
         {
-            int subgroupSize = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize();
+            int subgroupSize = TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage);
 
             if (subgroupSize <= 32)
             {
@@ -103,7 +103,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         private static Operand EmitBallot(EmitterContext context, Operand pred)
         {
-            int subgroupSize = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize();
+            int subgroupSize = TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage);
 
             if (subgroupSize <= 32)
             {

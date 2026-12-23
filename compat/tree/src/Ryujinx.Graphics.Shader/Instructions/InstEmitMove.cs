@@ -213,7 +213,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         private static Operand EmitLoadSubgroupLaneId(EmitterContext context)
         {
-            if (context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize() <= 32)
+            if (TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage) <= 32)
             {
                 return context.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
             }
@@ -223,7 +223,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         private static Operand EmitLoadSubgroupMask(EmitterContext context, IoVariable ioVariable)
         {
-            int subgroupSize = context.TranslatorContext.GpuAccessor.QueryHostSubgroupSize();
+            int subgroupSize = TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage);
 
             if (subgroupSize <= 32)
             {
