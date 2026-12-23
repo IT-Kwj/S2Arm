@@ -176,7 +176,12 @@ def bundle(target):
     win.stamp(spvc, spvc_inproc.prebuilt_id())
 
     # 与 Windows 的 Binaries/Prepare/devpush/s2a-devpush.exe 同一个名字（tools/push_pack.py devpush_path 按平台取）
-    run(["cargo", "build", "--release", "--locked", "--manifest-path", ROOT / "pack/devpush/Cargo.toml"], "devpush.log")
+    # 12-23：显式按钉的 Rust 版本编（tools/rust_pin.py；RUSTUP_TOOLCHAIN 优先于机器的 rustup default），对不上就红
+    import rust_pin
+    rust_env = rust_pin.env()
+    if (why := rust_pin.verify(shutil.which("cargo") or "cargo", rust_env)):
+        raise SystemExit(f"【红】编 devpush：{why}")
+    run(["cargo", "build", "--release", "--locked", "--manifest-path", ROOT / "pack/devpush/Cargo.toml"], "devpush.log", env=rust_env)
     win.copy_exe(ROOT / "pack/devpush/target/release", tools / "devpush", "s2a-devpush")
 
     from pack import astc_pack

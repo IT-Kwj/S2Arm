@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "pack/jobs"))
 sys.path.insert(0, str(ROOT / "translator"))
+sys.path.insert(0, str(ROOT / "tools"))   # rust_pin
 from core import atomic, digest   # noqa: E402  与 Mac 清单同一套写法
 from pack.orch import oneclick_win   # noqa: E402
 from pack import rewriter   # noqa: E402
@@ -129,13 +130,18 @@ def bundle(target):
 
     # --locked：按仓库里的 Cargo.lock 取依赖（同 Mac）
     # 静态 C 运行库（crt-static）：玩家机不用另装 VC++ 运行库（11-06 维护者批 MSVC 运行库优先静态链接）
+    # 12-23：显式按钉的 Rust 版本编（tools/rust_pin.py；RUSTUP_TOOLCHAIN 优先于机器的 rustup default），对不上就红
+    import rust_pin
+    rust_env = rust_pin.env(dict(os.environ, RUSTFLAGS=(os.environ.get("RUSTFLAGS", "") + " -C target-feature=+crt-static").strip()))
+    if (why := rust_pin.verify(shutil.which("cargo") or "cargo", rust_env)):
+        raise SystemExit(f"【红】编 devpush / selfsign：{why}")
     run(["cargo", "build", "--release", "--locked", "--manifest-path", ROOT / "pack/devpush/Cargo.toml", "--target-dir", ROOT / "build/devpush-static"], "devpush.log",
-        env=dict(os.environ, RUSTFLAGS=(os.environ.get("RUSTFLAGS", "") + " -C target-feature=+crt-static").strip()))
+        env=rust_env)
     (tools / "devpush").mkdir()
     shutil.copy2(ROOT / "build/devpush-static/release/s2a-devpush.exe", tools / "devpush/s2a-devpush.exe")
     # 电脑侧签程序库（pack/selfsign，同 Mac；静态 C 运行库同 devpush）
     run(["cargo", "build", "--release", "--locked", "--manifest-path", ROOT / "pack/selfsign/Cargo.toml", "--target-dir", ROOT / "build/selfsign-static"], "selfsign.log",
-        env=dict(os.environ, RUSTFLAGS=(os.environ.get("RUSTFLAGS", "") + " -C target-feature=+crt-static").strip()))
+        env=rust_env)
     (tools / "selfsign").mkdir()
     shutil.copy2(ROOT / "build/selfsign-static/release/s2a-selfsign.exe", tools / "selfsign/s2a-selfsign.exe")
 

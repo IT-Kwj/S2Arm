@@ -21,6 +21,8 @@ if [ -z "${CARGO:-}" ]; then   # 写成普通 if / for：门禁机上可能是�
     for h in "$HOME" "$_rh"; do [ -z "$CARGO" ] && [ -x "$h/.cargo/bin/cargo" ] && CARGO=$h/.cargo/bin/cargo; done
 fi
 case ${CARGO:-} in "$_rh"/*) [ -n "${RUSTUP_HOME:-}" ] || [ -d "$HOME/.rustup" ] || export RUSTUP_HOME="$_rh/.rustup" CARGO_HOME="${CARGO_HOME:-$_rh/.cargo}";; esac
+# 12-23：显式按钉的 Rust 版本编（tools/rust_pin.py；RUSTUP_TOOLCHAIN 优先于 rustup default），不吃门禁机的缺省工具链
+RUSTUP_TOOLCHAIN=$(python3 tools/rust_pin.py) || { echo "✗ pc_selfsign：读不出 tools/rust_pin.py 钉的 Rust 版本"; exit 1; }; export RUSTUP_TOOLCHAIN
 [ -x "$B" ] || { [ -x "$CARGO" ] || { echo "（环境未就绪：没有 cargo）"; exit 75; }; "$CARGO" build -q --release --manifest-path pack/selfsign/Cargo.toml --target-dir build/selfsign; } || { echo "✗ pc_selfsign：编不出 s2a-selfsign"; exit 1; }
 cd "$T"
 printf 'int f(void){return 1;}\nint g(void){return 2;}\n' > a.c && cc -arch arm64 -dynamiclib -o in.dylib a.c && codesign -f -s - in.dylib 2>/dev/null || { echo "✗ 造不出 ad-hoc dylib"; exit 1; }

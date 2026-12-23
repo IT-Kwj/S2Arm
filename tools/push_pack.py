@@ -98,9 +98,11 @@ def build_devpush(root=None, env=None, say=print):
     cargo = shutil.which("cargo", path=env.get("PATH")) or next((str(c) for c in [Path(env.get("HOME") or Path.home()) / ".cargo/bin/cargo"] if c.is_file()), None)
     if not cargo: return None, "本机没有 cargo（Rust 工具链），编不了"
     say("没有 s2a-devpush：按本树源码现编（cargo build --release --offline，约 20 秒）")
+    if str(Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import rust_pin
     try:
         p = subprocess.run([cargo, "build", "--release", "--offline", "--manifest-path", str(man), "--target-dir", str(root / "build/devpush")],
-                           capture_output=True, text=True, errors="replace", timeout=900, env=dict(env))
+                           capture_output=True, text=True, errors="replace", timeout=900, env=rust_pin.env(env))   # 12-23 显式按钉的 Rust 版本（tools/rust_pin.py）
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"现编没跑完（{e}）"
     exe = root / "build/devpush/release" / EXE
