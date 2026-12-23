@@ -669,12 +669,20 @@ static int dpool_add(struct dpool_base **t, int *cap, int *nt, int *next, const 
 //   宿主登记表按最大编号长到约 1370 万项（每项一份贴图对象快照 + 视图），常驻 1537 → 5292 MB 被内存哨兵杀。
 //   复用安全：编号在回放提交时当场解析（tex_by_id 在 nvnQueueSubmitCommands 里跑），NVN 要求游戏等 GPU 用完才销毁池——销毁时没有在跑的回放还引用这段；
 //   之后提交引用已销毁池的命令在真机也是未定义（池内存被重用就读到新描述符），同此
+// 异步回放开关（S2A_NVN_ASYNC_REPLAY，平台构建定义为 1 才走；缺省 0 = 同步回放，下面各处的 #else 桩与原先同一段代码）
+#ifndef S2A_NVN_ASYNC_REPLAY
+#define S2A_NVN_ASYNC_REPLAY 0
+#endif
+// 登记 / 撤销登记按提交顺序生效：异步回放时挂在排着的提交后面（定义在 g_sub_mu 之后）；同步回放当场生效
+static void reg_tex_ord(int id, const tex_t *t, const view_t *v);
+static void reg_samp_ord(int id, const samp_par *p);
+static void unreg_tex_range_ord(int base, int n);
 static void dpool_finalize(struct dpool_base *t, int nt, const void *pool, int tex) {
     pthread_mutex_lock(&g_dpool_mu);
     int base = -1, cap = 0;
     for (int i = 0; i < nt; i++) if (t[i].pool == pool) { t[i].pool = NULL; base = t[i].base; cap = t[i].cap; break; }
     pthread_mutex_unlock(&g_dpool_mu);
-    if (tex && base >= 0) nvn_be_unreg_tex_range(base, cap);   // 采样器项是参数值、不持 GPU 对象，复用时被新登记覆盖，不必清
+    if (tex && base >= 0) unreg_tex_range_ord(base, cap);   // 采样器项是参数值、不持 GPU 对象，复用时被新登记覆盖，不必清
 }
 static int dpool_base(const struct dpool_base *t, int nt, const void *pool) { for (int i = 0; i < nt; i++) if (t[i].pool == pool) return t[i].base; return 0; }
 int nvn_dpool_base(const void *pool, int tex) { return tex ? dpool_base(g_tpb, g_ntpb, pool) : dpool_base(g_spb, g_nspb, pool); }   // the replay's bound pools (nvn_mtl.m state_op)
@@ -688,12 +696,12 @@ NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPoo
 }
 NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { dpool_finalize(g_tpb, g_ntpb, tp, 1); }
 NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    nvn_be_reg_tex(dpool_base(g_tpb, g_ntpb, tp) + id, (const tex_t *)t, (const view_t *)v);
+    reg_tex_ord(dpool_base(g_tpb, g_ntpb, tp) + id, (const tex_t *)t, (const view_t *)v);
 }
 // Image descriptors live in the same pool index space as texture descriptors, and image handles are pool indices (nvnDeviceGetImageHandle; BindImages below), so an image
 // registers into the same table. Hyrule Warriors: Age of Calamity registers the images its compute shaders write in the first battle (earlier games registered only textures)
 NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    nvn_be_reg_tex(dpool_base(g_tpb, g_ntpb, tp) + id, (const tex_t *)t, (const view_t *)v);
+    reg_tex_ord(dpool_base(g_tpb, g_ntpb, tp) + id, (const tex_t *)t, (const view_t *)v);
 }
 // 采样器的缺省参数（nvnSamplerBuilderSetDefaults 与下面池初始化的保留项共用；与游戏自带驱动 SetDefaults 写的逐项一致）
 static void samp_defaults(samp_par *o) {
@@ -711,13 +719,13 @@ NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPoo
     if (dpool_add(&g_spb, &g_cap_spb, &g_nspb, &g_snext, sp, n, "sampler") < 0) return 0;
     int base = dpool_base(g_spb, g_nspb, sp);
     samp_par r; samp_defaults(&r); r.ws = r.wt = r.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE;
-    for (int id = 0; id < 2 && id < n; id++) { r.aniso = id ? 2.f : 1.f; nvn_be_reg_samp(base + id, &r); }
+    for (int id = 0; id < 2 && id < n; id++) { r.aniso = id ? 2.f : 1.f; reg_samp_ord(base + id, &r); }
     return 1;
 }
 NVN(nvnSamplerPoolFinalize, void, NVNsamplerPool *sp) { dpool_finalize(g_spb, g_nspb, sp, 0); }
-NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) { nvn_be_reg_samp(dpool_base(g_spb, g_nspb, sp) + id, &((const samp_t *)s)->p); }
+NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) { reg_samp_ord(dpool_base(g_spb, g_nspb, sp) + id, &((const samp_t *)s)->p); }
 // straight from a builder, without a sampler object (FINAL FANTASY TACTICS - The Ivalice Chronicles registers its samplers this way)
-NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) { nvn_be_reg_samp(dpool_base(g_spb, g_nspb, sp) + id, &((const samp_builder_t *)b)->p); }
+NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) { reg_samp_ord(dpool_base(g_spb, g_nspb, sp) + id, &((const samp_builder_t *)b)->p); }
 // Unreal Engine reads a descriptor pool's size back at device setup (Octopath Traveler 0)
 NVN(nvnTexturePoolGetMemoryPool, const NVNmemoryPool *, const NVNtexturePool *tp) { return (const NVNmemoryPool *)((const dpool_t *)tp)->pool; }
 NVN(nvnTexturePoolGetMemoryOffset, ptrdiff_t, const NVNtexturePool *tp) { return (ptrdiff_t)((const dpool_t *)tp)->off; }
@@ -1952,6 +1960,10 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
 }
 
 // ---------- Sync / events ----------
+static void aq_drain(void);   // 异步回放：跑空到排着的那一项（定义在 g_sub_mu 之后；同步回放为空）
+static void aq_sync_drain_if_deferred(const void *s);   // 异步回放：这个同步对象的发布还挂在排队项后面时先等到它
+static void sync_fence_after(NVNqueue *q, NVNsync *s);   // FenceSync 的发布：异步回放时挂在排着的提交后面按序发布（定义在 g_sub_mu 之后）
+static void sync_publish_last(NVNsync *s);              // 取图的同步对象：按「此前提交」的栅栏发布（同上）
 // 别的队列（GL 层）的栅栏：GPU 上让此后的 NVN 提交等它 / CPU 上等它（is_ext = 0：不是别的队列的栅栏）；定义在 nvnQueueSubmitCommands 前（要 g_sub_mu）
 static void sync_ext_queue_wait(const sync_t *s);
 static int sync_ext_wait(const sync_t *s, uint64_t timeout, int *is_ext);
@@ -1967,7 +1979,7 @@ static void nvn_sync_dropped_note(void) {
     }
 }
 NVN(nvnSyncInitialize, NVNboolean, NVNsync *s, NVNdevice *d) {
-    (void)d; nvn_sync_dropped_note(); *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = 0; sync_reg(s); return 1;
+    (void)d; aq_sync_drain_if_deferred(s); nvn_sync_dropped_note(); *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = 0; sync_reg(s); return 1;
 }
 // S2Arm (10-30, Metroid Dread, census c1029c: "NVN address lookup of an unknown name: nvnSyncInitializeFromNvRmSyncNVX", then a crash in subsdk0 on the null it got): a sync made from
 //   another engine's NvRmSync (on the Switch a host1x syncpoint fence, e.g. the video decoder's). Here those engines are Ryujinx services that finish on the CPU before they hand the
@@ -1985,6 +1997,7 @@ NVN_NOPROTO(nvnSyncInitializeFromNvRmSyncNVX, NVNboolean, NVNsync *s, NVNdevice 
 //   （同 nvnQueueFinish：nvn_be_wait 不设 1 秒上限，只在会话收尾或 1 小时封顶时放弃；GL 栅栏同样等到为止）；没等到（会话收尾）报红、不写 rm、回假，不报完成。
 //   普查 11-04 485 份 host.log 里 6 份调过这个入口，「1 s 没等到」0 次：等得到的调用行为不变
 NVN_NOPROTO(nvnSyncGetNvRmSyncNVX, NVNboolean, const NVNsync *s, void *rm) {
+    aq_drain();   // 异步回放：栅栏可能还挂在排队项后面
     uint64_t fence = 0; int has = s && sync_published((const sync_t *)s, &fence), ext = 0;
     if (has && !sync_ext_wait((const sync_t *)s, UINT64_MAX, &ext) && ext) { static int n; if (n++ < 4) LOG("【红】 SyncGetNvRmSyncNVX: GL fence not reached (session ending); not exported"); return 0; }
     if (has && fence && nvn_be_wait(fence, UINT64_MAX) != 1) { static int n; if (n++ < 4) LOG("【红】 SyncGetNvRmSyncNVX: GPU fence %llu not reached (session ending); not exported", (unsigned long long)fence); return 0; }
@@ -1993,13 +2006,13 @@ NVN_NOPROTO(nvnSyncGetNvRmSyncNVX, NVNboolean, const NVNsync *s, void *rm) {
     return 1;
 }
 // 摘出活表（nvn_obj.h）：此后宿主任何迟到写都拦下；跨队列欠表里还挂着它的一并撤掉（不然同一地址再初始化后，等待会把旧欠账当成新对象的）
-NVN(nvnSyncFinalize, void, NVNsync *s) { sync_unreg(s); nvn_be_xq_sync_forget(s); ((sync_t *)s)->magic = 0; nvn_sync_dropped_note(); }
+NVN(nvnSyncFinalize, void, NVNsync *s) { aq_sync_drain_if_deferred(s); sync_unreg(s); nvn_be_xq_sync_forget(s); ((sync_t *)s)->magic = 0; nvn_sync_dropped_note(); }
 NVN(nvnSyncSetDebugLabel, void, NVNsync *s, const char *l) { (void)s; (void)l; }
 // Fence = "all commands previously submitted to the queue have completed": record the fence value of the most recent submit
 static void xq_lock(void), xq_unlock(void);   // 提交锁 g_sub_mu（定义在 nvnQueueSubmitCommands 前）
 // 这条队列有停在跨队列等待上的工作（nvn_mtl.m nvn_xqueue.inc）时，栅栏要等那部分回放提交后才算：欠着，由后端回放那部分时发布
 NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) {
-    (void)c; (void)f; xq_lock(); int owed = nvn_be_xq_fence(q, s); if (!owed) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_queue_fence(q), NULL, 0, SYNC_SRC_QUEUE); xq_unlock();
+    (void)c; (void)f; sync_fence_after(q, s);
 }
 // A sync object that was never fenced waits until timeout, as on a real device; a fenced one is released only after the GPU has actually completed up to that fence value
 // A GPU-side wait on a sync: the host has a single Metal queue that executes submissions in order, so commands before the fence are always done first and nothing needs waiting. A sync not fenced yet (fenced later by another thread) is not waited for here; logged once
@@ -2008,6 +2021,7 @@ NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f)
 uint64_t g_nvn_qws_n, g_nvn_qws_unfenced;   // 非 static：单测 t_nvn_audit1534_probes 直接读
 NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) {
     __atomic_fetch_add(&g_nvn_qws_n, 1, __ATOMIC_RELAXED);
+    aq_sync_drain_if_deferred(s);   // 异步回放：这个同步对象的发布还挂在排队项后面时先等
     // 审计 #1646 P1-23：没打栅栏的同步对象，宿主不等（单 Metal 队列，等也无从挂到 GPU 上），所以不回成功：回假、报红一次（11-07 质量线：最近约 300 份 host.log
     //   的 P1-23 探针「on a sync not fenced yet」全是 0，没有款走到这一支；不在 CPU 上阻塞等别的线程打栅栏——同一线程「先等后打」会死锁，真机上等的是 GPU）
     if (!sync_published((const sync_t *)s, NULL)) {
@@ -2039,6 +2053,7 @@ static _Atomic uint64_t g_syncwait_blocks;
 uint64_t s2a_nvn_syncwait_blocks(void) { return atomic_load_explicit(&g_syncwait_blocks, memory_order_relaxed); }
 NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     uint64_t fence;
+    aq_sync_drain_if_deferred(s);   // 异步回放：只在这个同步对象的发布还挂在排队项后面时等（按水位：等的是已发布的栅栏就不等排着的回放）
     { void *owner = NULL;
       if (nvn_be_xq_owed(s, &owner)) {
           uint64_t first = timeout < 100000000ull ? timeout : 100000000ull;
@@ -3592,13 +3607,116 @@ __attribute__((weak)) void nvn_be_finish_wait(uint64_t fence) { (void)fence; }
 // 弱链接[host,ios,nvntest]：s2a_android_guest_host_wait_end（同上）
 void s2a_android_guest_host_wait_begin(void) __attribute__((weak));
 void s2a_android_guest_host_wait_end(void) __attribute__((weak));
+// ---------- 异步回放（S2A_NVN_ASYNC_REPLAY：提交只入队，只在游戏同步点按水位等回放）----------
+// 游戏提交线程只把这次提交（队列 + 句柄数组拷贝）入队就返回，回放线程按序回放（队列核心 nvn_aq.inc：环形队列，回放提交时不持提交锁）。
+//   提交点不跑空，队列满才等空位；其余取用点（上屏、Finish、QueueWaitEvent、跨队列、ReadTexels 旁路段）先跑空再进，
+//   所以这些点上持锁的人看到的回放核心状态与同步回放相同，顺序逐项相同；游戏线程与回放的重叠跨过一帧里的多次提交。
+//   nvnSyncWait / QueueWaitSync 只在这个同步对象的发布还排在队列里时，等到发布它的那一项（水位），不等后面排着的提交。
+//   回放线程读游戏内存：登记成宿主参与者（运行时 s2a_android_host_participant_new），取一项回放前 busy、回放完 idle；回放核心的包边界安全点在它身上走参与者确认。
+//   入队那次 gfx_enter 记的「在途调用」交给回放线程，回放完才减，暂停 / 会话停止的排空因此也等到排队中的回放。
+//   上屏也作为一项入队，取图只等到要交出的那张图上一次上屏那项，最多压一帧。
+//   平台构建定义 S2A_NVN_ASYNC_REPLAY=1 才编进来（游戏提交线程上的转译挪到回放线程，与游戏下一帧重叠）；缺省同步回放，下面 #else 的桩与原先同一段代码。
+#if S2A_NVN_ASYNC_REPLAY
+// 弱链接[nvntest]：s2a_android_host_participant_new / _busy / _idle（runtime/fault/thread_android.inc；NVN 单测不链原生层，按这行放行未定义）。
+//   参与者由运行时分配，这里只拿不完整类型的指针：图形层不包含运行时私有头 fault.h（tools/layer_edge.py R-04）
+struct s2a_host_participant;
+struct s2a_host_participant *s2a_android_host_participant_new(const char *name) __attribute__((weak));
+void s2a_android_host_participant_busy(struct s2a_host_participant *p) __attribute__((weak));
+void s2a_android_host_participant_idle(struct s2a_host_participant *p) __attribute__((weak));
+static struct s2a_host_participant *g_aq_part;
+// 队列核心（nvn_aq.inc）要的钩子：开关档位、回放一项、读游戏内存前后、在途调用交还、打一行读数
+static void aq_hook_thread_start(void) {
+    pthread_setname_np(pthread_self(), "s2a-replay");
+    g_aq_part = s2a_android_host_participant_new ? s2a_android_host_participant_new("异步回放线程") : NULL;
+    if (!g_aq_part) LOG("【红】异步回放：回放线程登记宿主参与者失败（%s），停世界不会等它；回放照常", s2a_android_host_participant_new ? "没内存或参与者槽满" : "运行时没有这个接口");
+}
+static void aq_hook_busy(void) { if (g_aq_part && s2a_android_host_participant_busy) s2a_android_host_participant_busy(g_aq_part); }
+static void aq_hook_idle(void) { if (g_aq_part && s2a_android_host_participant_idle) s2a_android_host_participant_idle(g_aq_part); }
+static void aq_hook_replay(void *q, const uint64_t *h, int n) { if (!dm_gfx_session_stopping()) nvn_be_submit((NVNqueue *)q, h, n); }
+static void aq_hook_left(void) { pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }   // 入队时记的在途调用到这里才算完
+static uint64_t aq_hook_now_ns(void) { return now_ns(); }
+static uint64_t aq_hook_cpu_ns(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
+// 弱链接[nvntest]：nvn_plat_safepoint（回放核心平台层；NVN 单测不链平台层，按这行放行未定义）
+void nvn_plat_safepoint(void) __attribute__((weak));
+static void aq_hook_wait_safepoint(void) { if (nvn_plat_safepoint) nvn_plat_safepoint(); }   // 等跑空的游戏线程：有停世界就在这里停驻确认
+// 取提交锁争用时登记「宿主侧安全等待」（nvn_aq.inc aq_lock；同 #2495 nvn_host_wait_lock）。非客体线程上运行时这两个函数是空操作
+static void aq_hook_lock_wait_begin(void) { if (s2a_android_guest_host_wait_begin) s2a_android_guest_host_wait_begin(); }
+static void aq_hook_lock_wait_end(void) { if (s2a_android_guest_host_wait_end) s2a_android_guest_host_wait_end(); }
+#define AQ_LOG(...) LOG(__VA_ARGS__)
+#include "nvn_aq.inc"
+static void xq_lock(void) { sub_lock_at(AQ_SITE_XQ); }   // 跨队列 / 旁路段 / Finish 前冲队列：先跑空（持锁的人看到的回放核心状态与同步回放相同）
+int nvn_aq_peek(uint64_t *out, int cap) { return aq_peek(out, cap); }   // 回放核心 rp_draw.c（rp_peek.inc）弱引用：排在后面的提交（见 aq_peek）
+// 挂着的栅栏发布在回放线程上做：入队时记下同步对象的代号，做的时候代号对得上才写（#3265：之间游戏 Finalize / 重新初始化了它就拦下，不写坏别的数据）
+typedef struct { NVNqueue *q; NVNsync *s; uint32_t gen; } sync_job;
+static void sync_fence_now(void *a, void *b) {
+    (void)b; sync_job *j = a;
+    int owed = nvn_be_xq_fence(j->q, j->s);
+    if (!owed) sync_publish_gen((sync_t *)j->s, j->gen, nvn_be_queue_fence(j->q), NULL, 0, SYNC_SRC_QUEUE);
+    free(j);
+}
+static void sync_publish_now(void *a, void *b) { (void)b; sync_job *j = a; sync_publish_gen((sync_t *)j->s, j->gen, nvn_be_last_fence(), NULL, 0, SYNC_SRC_QUEUE); free(j); }
+static void sync_defer(void (*fn)(void *, void *), NVNqueue *q, NVNsync *s, int site) {
+    sync_job *j = malloc(sizeof *j);
+    if (!j) {   // 分配不到（内存耗尽的出错处理）：跑空后持锁当场做（游戏线程当场发布，同安卓 / 苹果）
+        sub_lock_at(site);
+        if (q) { if (!nvn_be_xq_fence(q, s)) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_queue_fence(q), NULL, 0, SYNC_SRC_QUEUE); }
+        else sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_last_fence(), NULL, 0, SYNC_SRC_QUEUE);
+        pthread_mutex_unlock(&g_sub_mu); return;
+    }
+    j->q = q; j->s = s; j->gen = sync_gen(s);
+    aq_run_after(fn, j, s, site);   // 第二个参数是同步对象：aq_drain_if_deferred 按它找挂着的那一项
+}
+static void sync_fence_after(NVNqueue *q, NVNsync *s) { sync_defer(sync_fence_now, q, s, AQ_SITE_XQ); }
+static void sync_publish_last(NVNsync *s) { sync_defer(sync_publish_now, NULL, s, AQ_SITE_PRESENT); }
+static void aq_sync_drain_if_deferred(const void *s) { aq_drain_if_deferred((void *)s); }
+// 登记按提交顺序生效（见 dpool_finalize 前的说明）：参数按值拷进一项，aq_run_after 排在已入队的提交之后（队列空则当场做）。分配不到：跑空后当场做
+typedef struct { int id, has_v; tex_t t; view_t v; } reg_tex_job;
+static void reg_tex_now(void *a, void *b) { (void)b; reg_tex_job *j = a; nvn_be_reg_tex(j->id, &j->t, j->has_v ? &j->v : NULL); free(j); }
+static void reg_tex_ord(int id, const tex_t *t, const view_t *v) {
+    reg_tex_job *j = t ? malloc(sizeof *j) : NULL;
+    if (!j) { if (t) aq_drain(); nvn_be_reg_tex(id, t, v); return; }
+    j->id = id; j->t = *t; j->has_v = v != NULL; if (v) j->v = *v;
+    aq_run_after(reg_tex_now, j, NULL, AQ_SITE_OTHER);
+}
+typedef struct { int id; samp_par p; } reg_samp_job;
+static void reg_samp_now(void *a, void *b) { (void)b; reg_samp_job *j = a; nvn_be_reg_samp(j->id, &j->p); free(j); }
+static void reg_samp_ord(int id, const samp_par *p) {
+    reg_samp_job *j = p ? malloc(sizeof *j) : NULL;
+    if (!j) { if (p) aq_drain(); nvn_be_reg_samp(id, p); return; }
+    j->id = id; j->p = *p;
+    aq_run_after(reg_samp_now, j, NULL, AQ_SITE_OTHER);
+}
+typedef struct { int base, n; } unreg_job;
+static void unreg_now(void *a, void *b) { (void)b; unreg_job *j = a; nvn_be_unreg_tex_range(j->base, j->n); free(j); }
+static void unreg_tex_range_ord(int base, int n) {
+    unreg_job *j = malloc(sizeof *j);
+    if (!j) { aq_drain(); nvn_be_unreg_tex_range(base, n); return; }
+    j->base = base; j->n = n;
+    aq_run_after(unreg_now, j, NULL, AQ_SITE_OTHER);
+}
+#else
 static void xq_lock(void) { nvn_host_wait_lock(&g_sub_mu, s2a_android_guest_host_wait_begin, s2a_android_guest_host_wait_end); }   // nvn_host_wait_lock.h
+#define sub_lock_at(site) xq_lock()
+static void aq_drain(void) {}
+static void aq_sync_drain_if_deferred(const void *s) { (void)s; }
+static void sync_fence_after(NVNqueue *q, NVNsync *s) { xq_lock(); int owed = nvn_be_xq_fence(q, s); if (!owed) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_queue_fence(q), NULL, 0, SYNC_SRC_QUEUE); pthread_mutex_unlock(&g_sub_mu); }
+__attribute__((always_inline)) static inline void sync_publish_last(NVNsync *s) { sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_last_fence(), NULL, 0, SYNC_SRC_QUEUE); }   // 强制内联：安卓 / 苹果的机器码与原先当场发布逐字相同
+static void reg_tex_ord(int id, const tex_t *t, const view_t *v) { nvn_be_reg_tex(id, t, v); }   // 同步回放：当场生效即提交顺序
+static void reg_samp_ord(int id, const samp_par *p) { nvn_be_reg_samp(id, p); }
+static void unreg_tex_range_ord(int base, int n) { nvn_be_unreg_tex_range(base, n); }
+#endif
 static void xq_unlock(void) { pthread_mutex_unlock(&g_sub_mu); }
 // 提交锁给回放核心（graphics/nvn/replay/rp_entry.c）：ReadTexels 读 GPU 内容要开一段旁路段，开段 / 交段与栅栏值分配都归提交线程，
 //   和 nvnQueueSubmitCommands 串行。苹果后端不调它（nvn_mtl.m 的读回走自己的旧队列），对苹果没有行为变化
 void nvn_hle_submit_lock(void) { xq_lock(); }
 void nvn_hle_submit_unlock(void) { xq_unlock(); }
+#if S2A_NVN_ASYNC_REPLAY
+// Finish 交回放线程做（aq_call，排在已入队的回放之后）：冲上传 / 取栅栏在回放线程上、不持提交锁做，游戏线程放锁后再等 GPU
+static void finish_publish_now(void *a, void *b) { (void)b; *(uint64_t *)a = nvn_be_finish_publish(); }
+static void queue_finish(void) { uint64_t f = 0; aq_call(finish_publish_now, &f, NULL, AQ_SITE_FINISH); nvn_be_finish_wait(f); }
+#else
 static void queue_finish(void) { xq_lock(); uint64_t f = nvn_be_finish_publish(); pthread_mutex_unlock(&g_sub_mu); nvn_be_finish_wait(f); }
+#endif
 int nvn_frec_on(void); void nvn_frec_submit(const uint64_t *h, int n); void nvn_frec_present(const tex_t *t, double period, const int crop[4]);   // 帧录（nvn_frame_rec.inc）
 static NVNqueue *g_err_queue;   // 最近一次提交的队列（nvnDeviceWaitForError 报错时填进错误信息）
 // ---------- NVN ⇄ GL 同步对象（火影忍者 终极风暴羁绊 0100D010190A8000：GL 画、NVN 读，双向栅栏） ----------
@@ -3907,7 +4025,7 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
     gfx_enter();
     rt_work_tick(1);
     if (dm_gfx_session_stopping()) { gfx_leave(); return; }
-    xq_lock();
+    sub_lock_at(AQ_SITE_SUBMIT);
     if (dm_gfx_session_stopping()) { pthread_mutex_unlock(&g_sub_mu); gfx_leave(); return; }
     render_thread_qos();
     thsc_lv lv0[2]; thr_counts_lv(lv0);
@@ -3930,7 +4048,12 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
     }
     nvn_frec_submit((const uint64_t *)h, n);
     // 按 NVN 跨队列事件顺序回放（nvn_mtl.m nvn_xqueue.inc）：等别的队列还没回放的信号时，这条队列余下的命令停住，信号回放后再接着回放；每段回放前走 nvn_hle_queue_enter / nvn_hle_piece_begun
-    nvn_be_submit(q, (const uint64_t *)h, n);
+    int queued = 0;
+#if S2A_NVN_ASYNC_REPLAY
+    aq_on(); queued = aq_enqueue(q, (const uint64_t *)h, n);   // 拷句柄数组、入队、叫醒回放线程就返回（提交点不跑空，见 nvn_aq.inc）
+    if (!queued) aq_wait_drained_locked(AQ_SITE_SUBMIT);   // 分配不到（内存耗尽的出错处理）：先跑空，再在本线程按序回放这一次
+#endif
+    if (!queued) nvn_be_submit(q, (const uint64_t *)h, n);
     if (handles && handles != local) free(handles);
     pthread_mutex_unlock(&g_sub_mu);
     uint64_t dw = now_ns() - t0;
@@ -3941,7 +4064,8 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
     atomic_fetch_add(&g_sub_instr, di); atomic_fetch_add(&g_cum_sub_instr, di);
     { thsc_lv lv1[2]; thr_counts_lv(lv1);
       for (int k = 0; k < 2; k++) { atomic_fetch_add(&g_cum_sub_lv_t[k], (lv1[k].ut + lv1[k].st) - (lv0[k].ut + lv0[k].st)); atomic_fetch_add(&g_cum_sub_lv_cyc[k], lv1[k].cyc - lv0[k].cyc); } }
-    gfx_leave();
+    if (queued) dm_host_work--;   // 入队了：在途调用交给回放线程，回放完由它减（aq_hook_left）
+    else gfx_leave();
 }
 
 // Commands that only affect GPU state / only execute on the GPU: the null device only counts them (the thunk has already counted)
@@ -4345,6 +4469,7 @@ static void win_clock_fresh(win_t *o) {
     }
     pthread_mutex_unlock(&g_win_clock_mu);
 }
+static void aq_present_wait_tex(const win_t *o, int idx);   // 异步回放：等到这张图上一次上屏那项做完（定义在 nvnQueuePresentTexture 前）
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
     win_clock_fresh(o);   // 读档后第一次取图前清
@@ -4364,8 +4489,8 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         atomic_fetch_add_explicit(&g_acq_cnt[1], 1, memory_order_relaxed);
         { static _Atomic uint64_t bn; uint64_t bk = atomic_fetch_add(&bn, 1) + 1;
           if (bk <= 8 || !(bk & (bk - 1))) LOG("[nvn] WindowAcquireTexture：非出帧线程借一帧，立即交出图 %d（%s），累计 %llu 次", *idx, sh && *idx == sh - 1 ? "是屏上那张" : "不在屏上", (unsigned long long)bk); }
-        if (s) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_last_fence(), NULL, 0, SYNC_SRC_QUEUE);
-        return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
+        if (s) sync_publish_last(s);
+        return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;   // 异步回放也不等回放：往这张图画的命令在回放队列里排在它上一次上屏那项后面
     }
     {   // #141（伊苏 8 闪退）：真机只交已归还的图——最近一次呈现的那张还在屏上（等下一次呈现翻走才归还），绝不会被取到。
         //   撞上就等下一次呈现把它翻走再交（真机的取图阻塞点：全链在等显示时等下一张放还，与下面的节拍等待、ticket 等待各管一段）。
@@ -4410,6 +4535,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
             acq_lease_force(o, *idx);
         } else *idx = pick;
     } else acq_lease_force(o, *idx);
+    aq_present_wait_tex(o, *idx);   // 异步回放：下面读这张图的票，先等它上一次上屏那项做完（同步回放为空）
     if (*idx >= 0 && *idx < 4) atomic_store_explicit(&g_acq_thr[*idx], (uintptr_t)pthread_self(), memory_order_relaxed);
     // Vsync blocks here (real-device NVN: when all textures in the swapchain are waiting for display, wait for the next one to be released), not in present -- the game often calls present while holding a lock
     uint64_t at = *idx < 4 ? o->avail[*idx] : 0, now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0;
@@ -4440,7 +4566,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
     if (tk) { uint64_t w0 = now_ns(); nvn_be_present_wait(tk); g_pq_wait_ns += now_ns() - w0; }
-    if (s) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_last_fence(), NULL, 0, SYNC_SRC_QUEUE);   // The swapchain texture becomes available once the commits before this point have completed
+    if (s) sync_publish_last(s);   // The swapchain texture becomes available once the commits before this point have completed
     if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; }   // the frame starts when the first acquire after a present returns: on a display-link tick when on time
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
 }
@@ -5069,13 +5195,67 @@ static void fstep_tick(const win_t *o) {
 //   梯子在上屏回调里取，现编可能落在这次上屏之前或之后一帧，记两次上屏覆盖这一前一后
 static _Atomic int g_frame_hitch;
 int s2a_frame_hitch_take(void) { int v = atomic_load(&g_frame_hitch); while (v > 0 && !atomic_compare_exchange_weak(&g_frame_hitch, &v, v - 1)) {} return v > 0; }
+// ---------- 异步回放：上屏挂在排队项后面 ----------
+// 上屏里要回放结果的几步（停住的跨队列放行、设备跟随、交图准备、帧录、交给上屏线程、记票）整段挂在排着的提交后面，
+//   由回放线程回放完按序做；游戏线程算好的东西（裁切、节拍周期、交换间隔）当场拍进任务。没排着的项就当场做（同 1 档）。
+//   「屏上那张」（o->shown）与放翻走租约在游戏线程入队上屏时就记（同同步回放）：上屏是把窗口图合成到交换链图上的一次 GPU 拷贝，
+//   之后往这张图画的命令在回放队列、GPU 队列里都排在它后面，窗口图本身不挂在显示上。取图只等到要交出的那张图上一次上屏那项（aq_present_wait_tex）；
+//   入队上屏时上一次上屏没做完先等（aq_run_present），队列最多压一帧。
+#if S2A_NVN_ASYNC_REPLAY
+typedef struct { NVNqueue *q; win_t *o; int idx, crop[4]; double period; int interval; uint64_t itv_set; int heap; } aq_present_job;
+static void present_run(void *a, void *unused) {   // 持提交锁（回放线程回放完后，或当场）
+    (void)unused; aq_present_job *j = a; win_t *o = j->o; NVNqueue *q = j->q; int idx = j->idx;
+    if (q) nvn_be_xq_flush(q, "a present on it");
+    if (q && dev_ok(((queue_t *)q)->dev) && atomic_load(&g_cur_dev) != ((queue_t *)q)->dev) dev_follow(((queue_t *)q)->dev);
+    if (idx >= 0 && idx < o->ntex && idx < 4 && !dm_gfx_session_stopping()) {
+        nvn_be_present_prepare(CTX(o->tex[idx]));
+        if (nvn_frec_on()) nvn_frec_present(CTX(o->tex[idx]), j->period, j->crop);
+    }
+    nvn_be_present_target(j->interval, j->itv_set);
+    if (idx >= 0 && idx < o->ntex && idx < 4) o->ticket[idx] = nvn_be_present(CTX(o->tex[idx]), j->period, j->crop);
+    if (j->heap) free(j);   // 「屏上那张」和租约：游戏线程入队上屏时已记（nvnQueuePresentTexture），这里不再改
+}
+static int aq_present_deferred(void) { return 1; }   // 异步回放：上屏总是作为一项入队（同步回放走下面 #else）
+// 每扇窗口每张图上一次上屏那项的序号（取图按它等，aq_wait_present_seq）。旁挂小表、按窗口地址直接映射，理由同 g_pace_follow
+//   （win_t 在游戏内存里、登记了即时存档的布局指纹，不加字段）。只在提交锁外由上屏 / 取图的游戏线程读写：上屏线程与取图线程不是同一条时，
+//   序号用原子量；查不到（撞槽、读档后表空）按旧做法等到最近一次上屏（保守）
+static struct { _Atomic(const void *) w; _Atomic uint64_t seq[4]; } g_pres_seq[8];
+static void pres_seq_note(const win_t *o, int idx, uint64_t seq) {
+    if (idx < 0 || idx >= 4) return;
+    const unsigned k = (unsigned)(((uintptr_t)o >> 4) & 7);
+    if (atomic_load_explicit(&g_pres_seq[k].w, memory_order_acquire) != (const void *)o) {   // 换主：先清、再换窗口（读方先读窗口再读序号）
+        for (int i = 0; i < 4; i++) atomic_store_explicit(&g_pres_seq[k].seq[i], 0, memory_order_relaxed);
+        atomic_store_explicit(&g_pres_seq[k].w, (const void *)o, memory_order_release);
+    }
+    atomic_store_explicit(&g_pres_seq[k].seq[idx], seq, memory_order_release);
+}
+static void aq_present_wait_tex(const win_t *o, int idx) {
+    const unsigned k = (unsigned)(((uintptr_t)o >> 4) & 7);
+    if (idx < 0 || idx >= 4 || atomic_load_explicit(&g_pres_seq[k].w, memory_order_acquire) != (const void *)o) { aq_drain_present(); return; }
+    aq_wait_present_seq(atomic_load_explicit(&g_pres_seq[k].seq[idx], memory_order_acquire));
+}
+static uint64_t aq_present_defer(NVNqueue *q, win_t *o, int idx, const int crop[4], double period, int interval, uint64_t itv_set) {
+    const aq_present_job k = {q, o, idx, {crop[0], crop[1], crop[2], crop[3]}, period, interval, itv_set, 1};
+    aq_present_job *j = malloc(sizeof *j);
+    if (j) { *j = k; return aq_run_present(present_run, j); }
+    aq_present_job st = k; st.heap = 0;   // 分配不到：跑空后持锁当场做（内存耗尽的出错处理），不丢这次上屏
+    sub_lock_at(AQ_SITE_PRESENT); present_run(&st, NULL); pthread_mutex_unlock(&g_sub_mu);
+    return 0;
+}
+#else
+static int aq_present_deferred(void) { return 0; }
+static uint64_t aq_present_defer(NVNqueue *q, win_t *o, int idx, const int crop[4], double period, int interval, uint64_t itv_set) { (void)q; (void)o; (void)idx; (void)crop; (void)period; (void)interval; (void)itv_set; return 0; }
+static void pres_seq_note(const win_t *o, int idx, uint64_t seq) { (void)o; (void)idx; (void)seq; }
+static void aq_present_wait_tex(const win_t *o, int idx) { (void)o; (void)idx; }
+#endif
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (dm_gfx_session_stopping()) return;
     win_t *o = (win_t *)w; o->presents++; nat_itv_sync(o);
     win_clock_fresh(o);   // 读档后没取图先上屏（读档前已取在手里的那张）同样先清，不然节拍器拿旧目标排槽
-    if (q) { xq_lock(); nvn_be_xq_flush(q, "a present on it"); pthread_mutex_unlock(&g_sub_mu); }   // 上屏排在这条队列的工作后面：停在跨队列等待上的部分先放行（nvn_xqueue.inc）
+    const int aq2 = aq_present_deferred();   // 异步回放：下面「按回放结果交图」的几步挂在排队项后面（present_run），游戏线程不等
+    if (q && !aq2) { sub_lock_at(AQ_SITE_PRESENT); nvn_be_xq_flush(q, "a present on it"); pthread_mutex_unlock(&g_sub_mu); }   // 上屏排在这条队列的工作后面：停在跨队列等待上的部分先放行（nvn_xqueue.inc）
     nvn_be_set_present_lower_left(o->present_ll);   // 这扇窗口建时的原点定上屏翻转（见 nvnWindowInitialize）
-    if (q && dev_ok(((queue_t *)q)->dev) && atomic_load(&g_cur_dev) != ((queue_t *)q)->dev) { xq_lock(); dev_follow(((queue_t *)q)->dev); pthread_mutex_unlock(&g_sub_mu); }   // 上屏翻转跟上屏队列的设备
+    if (!aq2 && q && dev_ok(((queue_t *)q)->dev) && atomic_load(&g_cur_dev) != ((queue_t *)q)->dev) { sub_lock_at(AQ_SITE_PRESENT); dev_follow(((queue_t *)q)->dev); pthread_mutex_unlock(&g_sub_mu); }   // 上屏翻转跟上屏队列的设备
     {   // 节拍主人：被上屏这张的取图线程（取图线程未知 = 上屏线程自己）；连续 PACE_SWITCH 次同一个才换
         uintptr_t by = idx >= 0 && idx < 4 ? atomic_load_explicit(&g_acq_thr[idx], memory_order_relaxed) : 0; if (!by) by = (uintptr_t)pthread_self();
         if (by == g_pace_cand) { if (g_pace_run < PACE_SWITCH) g_pace_run++; } else { g_pace_cand = by; g_pace_run = 1; }
@@ -5109,8 +5289,16 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t t0 = now_ns();
     int crop[4]; dm_vi_layer_crop(crop); if (!crop[2] || !crop[3]) memcpy(crop, o->crop, sizeof crop);   // 上屏区域 = 系统窗口裁切：游戏最后设的显示层裁切，没设就是窗口自己的
     nvn_wide_present_crop(wide_w(), atomic_exchange(&g_wide_video_frame, 0), crop);   // 宽画布视频帧：按 16:9 原比例居中
+    if (aq2) {
+        if (dm_gfx_session_stopping()) { gfx_leave(); return; }
+        pres_seq_note(o, idx, aq_present_defer(q, o, idx, crop, present_period(o) / 1e9, o->interval, atomic_load(&g_itv_set_ns)));
+        // 「屏上那张」和租约在游戏线程这里记（同同步回放）：取图按游戏的上屏次序判在屏，不用先等回放做完这一项
+        if (idx >= 0 && idx < o->ntex) __atomic_store_n(&o->shown, idx + 1, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&g_flip_mu); acq_lease_release_locked(o, idx); pthread_cond_broadcast(&g_flip_cv); pthread_mutex_unlock(&g_flip_mu);
+        goto presented;
+    }
     if (idx >= 0 && idx < o->ntex && idx < 4) {
-        xq_lock();
+        sub_lock_at(AQ_SITE_PRESENT);
         if (dm_gfx_session_stopping()) { pthread_mutex_unlock(&g_sub_mu); gfx_leave(); return; }
         if (q && dev_ok(((queue_t *)q)->dev) && atomic_load(&g_cur_dev) != ((queue_t *)q)->dev) dev_follow(((queue_t *)q)->dev);
         nvn_be_present_prepare(CTX(o->tex[idx]));
@@ -5121,6 +5309,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (idx >= 0 && idx < o->ntex && idx < 4) o->ticket[idx] = nvn_be_present(CTX(o->tex[idx]), present_period(o) / 1e9, crop);   // enqueue only, return immediately
     if (idx >= 0 && idx < o->ntex) __atomic_store_n(&o->shown, idx + 1, __ATOMIC_RELAXED);   // 屏上换成这张：上一张归还（AcquireTexture 的 #141 报红看它）
     pthread_mutex_lock(&g_flip_mu); acq_lease_release_locked(o, idx); pthread_cond_broadcast(&g_flip_cv); pthread_mutex_unlock(&g_flip_mu);   // 撞上还在屏上那张的取图（#141）等这次呈现翻走；每帧一次锁内广播，无等者时开销可不计
+presented:
     gfx_leave();
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
     uint64_t f = g_frame, ps, dr; nvn_be_stats(&ps, &dr);

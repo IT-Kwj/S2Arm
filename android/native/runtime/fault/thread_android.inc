@@ -509,6 +509,15 @@ int s2a_android_host_participant_register(struct s2a_host_participant *p) {
     }
     return ENOSPC;
 }
+// 给不能包含本头文件的层（图形层，tools/layer_edge.py R-04）用：参与者由这里分配并登记，调用方只拿不完整类型的指针用 busy / idle。
+//   失败（没内存 / 槽满）返回 NULL；分配的对象随进程，不回收（每个调用方进程内只登记一次）。
+struct s2a_host_participant *s2a_android_host_participant_new(const char *name) {
+    struct s2a_host_participant *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->name = name;
+    if (s2a_android_host_participant_register(p)) { free(p); return NULL; }
+    return p;
+}
 void s2a_android_host_participant_unregister(struct s2a_host_participant *p) {
     for (int h = 0; h < ANDROID_VM_HOSTS; h++) {
         struct s2a_host_participant *q = p;
@@ -525,7 +534,11 @@ static void android_vm_host_park(struct s2a_host_participant *p) {
     }
     __atomic_store_n(&p->ack, 0u, __ATOMIC_SEQ_CST);
 }
+// 本线程当前以哪个宿主参与者身份在读客体内存（busy 设、idle 清）：回放核心的包边界安全点在宿主线程上经它确认停驻
+//   （s2a_android_guest_host_safepoint*：本线程不是客体线程时走参与者路径）。
+static __thread struct s2a_host_participant *android_vm_self_host;
 void s2a_android_host_participant_busy(struct s2a_host_participant *p) {
+    android_vm_self_host = p;
     __atomic_store_n(&p->busy, 1, __ATOMIC_SEQ_CST);   // 先标忙、再看 epoch（见 android_vm_hosts 的次序说明）
     if (atomic_load(&android_vm_epoch)) android_vm_host_park(p);
 }
@@ -534,6 +547,7 @@ void s2a_android_host_participant_safepoint(struct s2a_host_participant *p) {
 }
 void s2a_android_host_participant_idle(struct s2a_host_participant *p) {
     __atomic_store_n(&p->busy, 0, __ATOMIC_SEQ_CST);
+    if (android_vm_self_host == p) android_vm_self_host = NULL;
 }
 int s2a_android_guest_writers_begin(void) {
     if (!s2a_android_guest_writers_ready()) return ENOTSUP;
@@ -822,7 +836,9 @@ void s2a_android_guest_host_poll(void) {
 // 有 epoch 时在这里按当前 epoch 停驻（同正常返回屏障），没有 epoch 只是一次原子读。非客体线程是空操作。
 void s2a_android_guest_host_safepoint(void) {
     if (!atomic_load_explicit(&android_vm_epoch, memory_order_acquire)) return;
-    android_vm_barrier(pthread_getspecific(g_keythr));
+    thr_t *thread = pthread_getspecific(g_keythr);
+    if (!thread && android_vm_self_host) { android_vm_host_park(android_vm_self_host); return; }   // 宿主参与者（异步回放线程）：确认并停到事务结束
+    android_vm_barrier(thread);
 }
 // 同上，另带「停驻前收尾」：本线程交给别的宿主线程、还在读客体内存的异步活（图形回放交给录制线程的常量缓冲拷贝），
 //   停世界不等那些线程（它们不是客体线程）。真要停驻时先调 quiesce 把这些活做完或收回，再确认停驻——之后事务改映射时
@@ -831,6 +847,11 @@ void s2a_android_guest_host_safepoint(void) {
 void s2a_android_guest_host_safepoint_quiesce(void (*quiesce)(void)) {
     if (!atomic_load_explicit(&android_vm_epoch, memory_order_acquire) || atomic_load(&android_vm_current_serial_only)) return;
     thr_t *thread = pthread_getspecific(g_keythr);
+    if (!thread && android_vm_self_host) {   // 宿主参与者（异步回放线程）：先收尾，再确认并停到事务结束
+        if (quiesce) quiesce();
+        android_vm_host_park(android_vm_self_host);
+        return;
+    }
     if (!thread || atomic_load(&android_vm_owner) == thread) return;
     if (quiesce) quiesce();
     android_vm_barrier(thread);
