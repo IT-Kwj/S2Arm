@@ -50,7 +50,7 @@ static int child(const char *self, const char *dir, const char *end, unsigned lo
     return pclose(f);
 }
 // ⑥b / ⑥d：一条装进新归档、按一批写（同落盘的那一步）
-static void write1(NSString *k, id d) { id<MTLBinaryArchive> a = [g_dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil]; REQUIRE(a && par_add_to_e(a, d, NULL)); par_batch_write(a, @[@[k, d]], 1); }
+static void write1(NSString *k, id d) { id<MTLBinaryArchive> a = [g_dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil]; REQUIRE(a && par_add_to_e(a, d, NULL)); pthread_mutex_lock(&g_par_wmu); par_write_archive(a, @[@[k, d]]); pthread_mutex_unlock(&g_par_wmu); }   // 不是池里取出的批：不经 par_batch_write（那里给取出计数减一）
 // 在当前线程以预热身份经 par_compute_ 编一条（key 新、没进过归档）
 static id build1(NSString *k, MTLComputePipelineDescriptor *d, int in_place) { par_write_in_place = in_place; NSError *e = nil; id ps = par_compute_(d.computeFunction, k, &e); par_write_in_place = 0; return ps; }
 int main(int argc, char **argv) { @autoreleasepool {
@@ -258,6 +258,23 @@ int main(int argc, char **argv) { @autoreleasepool {
              "㉘ 批在写时同键再来：同一个对象 %s（期望是）；现编 +%llu、复用 +%llu、晚了 +%llu（期望 1、1、0）；写完后对象还留着 %s（期望否）",
              p2 == p1 ? "是" : "否", (unsigned long long)dm, (unsigned long long)dr, (unsigned long long)dl, held ? "是" : "否");
       par_seal_all(0); REQUIRE(par_left() == 0); }
+    // ㉚ 全部落盘要等别的线程已取走、还在写的批（12-23 门禁定因：补随包时定时落盘在负载高时先取走一批、慢慢写，补编线程的 par_seal_all 见池空就返回，
+    //   「补完」时键还不在归档里）。按那个时序走：另一线程占住写锁 300 ms → 定时落盘那一步取走这一批、等写锁 → 本线程 par_seal_all(0) → 返回时键已在归档。
+    //   判的是返回时的状态、不量墙钟；改前：池空即返回，键不在（写锁 300 ms 后才放）
+    { REQUIRE(par_left() == 0);
+      REQUIRE(build1(@"t-flight", descs[28], 1));
+      ParBatch *b = NULL; uint64_t gen = 0;
+      for (int i = 0; i < PAR_POOL; i++) { pthread_mutex_lock(&g_par_pool[i].mu); if (g_par_pool[i].items.count) { b = &g_par_pool[i]; gen = b->gen; } pthread_mutex_unlock(&g_par_pool[i].mu); }
+      REQUIRE(b);
+      dispatch_semaphore_t locked = dispatch_semaphore_create(0); dispatch_group_t g = dispatch_group_create();
+      dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ pthread_mutex_lock(&g_par_wmu); dispatch_semaphore_signal(locked); usleep(300000); pthread_mutex_unlock(&g_par_wmu); });
+      dispatch_semaphore_wait(locked, DISPATCH_TIME_FOREVER);
+      dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ par_batch_seal_gen(b, gen); });
+      while (par_left()) usleep(1000);   // 定时落盘那一步已取走（取走时内存条数减掉），在等写锁
+      par_seal_all(0);
+      pthread_mutex_lock(&g_par_mu); int have = [g_par_have containsObject:@"t-flight"]; pthread_mutex_unlock(&g_par_mu);
+      dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+      VERIFY(have, "㉚ 别的线程取走、还在写的批：par_seal_all(0) 返回时键在归档 %d（期望 1）", have); }
     // ㉙ 建归档也在跨进程锁里（12-18 门禁 Mac 定因：编即进批把建归档挪到编译线程，只拿了进程内锁；别的进程写批的列目录窗口里本进程建的目录被删，
     //   序列化失败、⑳ 少一条、㉓b 满批没落盘；两个进程并发跑本单测 10 局 9 局红）。
     //   a：本进程持锁（同写批的那一方）→ 子进程走建归档的那一步，必须等到这边放锁才拿到。改前：子进程不等，拿到的时刻早于放锁。

@@ -29,16 +29,17 @@ static void env_for(NSString *root) {   // 开局同一组路径（宿主 direct
     setenv("DM_PSO_USER", [root stringByAppendingPathComponent:@"wire/G/pso_user.tsv"].fileSystemRepresentation, 1);
     setenv("DM_PSO_PREPARE_MAX_MS", "0", 1); unsetenv("DM_PSO_MANIFEST"); unsetenv("DM_PSO_ARCHIVE"); unsetenv("DM_SAVE"); unsetenv("DM_BUNDLE_FILL");
 }
-static int wait_state(int want, int ms) { for (int i = 0; i < ms / 10 && atomic_load(&g_bf_state) != want; i++) usleep(10000); return atomic_load(&g_bf_state) == want; }
+// 等补编结束（补完或不补）再判是不是 want：按事件等、不设单步时限（补编在后台优先级上，门禁机负载高时一等几十秒；12-20 / 12-21 / 12-23 三次 60 s 时限误红）。卡死由 alarm 与门禁外层兜
+static int wait_state(int want) { while (atomic_load(&g_bf_state) < 2) usleep(10000); return atomic_load(&g_bf_state) == want; }   // 2 补完 / 3 不补：走到其一即结束
 static int next_run(NSString *root, int mode) {   // 子进程：下一次起局。mode 0 = ④，1 = ⑤
     env_for(root);
     mtl_init(); shmap_load(); nvn_be_set_frame(1);
     if (mode == 1) {
-        int ok = wait_state(3, 10000);
+        int ok = wait_state(3);
         printf("  子进程（随包有 1 支）：状态 %d、随包 %lu 支、真现编 %llu\n", atomic_load(&g_bf_state), (unsigned long)g_par_bhave.count, (unsigned long long)atomic_load(&g_par_compiled));
         return ok && g_par_bhave.count == 1 && atomic_load(&g_par_compiled) == 0 ? 0 : 1;
     }
-    int ok = wait_state(2, 60000);
+    int ok = wait_state(2);
     uint64_t todo = atomic_load(&g_bf_todo), comp = atomic_load(&g_bf_compiled), c0 = atomic_load(&g_par_compiled), h0 = atomic_load(&g_par_hits);
     NvShader *cs = warm_shader([C[0] stringByAppendingString:@"_b"], 5); NSError *e = nil;
     id ps = cs && cs->fn ? par_compute(cs->fn, par_ckey(cs, 0), &e) : nil;
@@ -98,7 +99,7 @@ int main(int argc, char **argv) { @autoreleasepool {
            atomic_load(&g_bf_state), (unsigned long long)atomic_load(&g_bf_compiled), (unsigned long long)atomic_load(&g_par_compiled));
 
     nvn_be_set_frame(1);
-    int done = wait_state(2, 60000);
+    int done = wait_state(2);
     int have3 = 1; for (int i = 0; i < 3; i++) have3 &= [g_par_have containsObject:par_ckey_pc([C[i] stringByAppendingString:@"_b"])];
     VERIFY(done && atomic_load(&g_bf_compiled) == 3 && atomic_load(&g_bf_skip) == 1 && atomic_load(&g_bf_fail) == 0 && have3,
            "③ 首帧之后补完 %d：真现编 %llu、跳过 %llu、失败 %llu，本机归档里有 C1–C3 的键 %d；期望 1 / 3 / 1 / 0 / 1", done,
