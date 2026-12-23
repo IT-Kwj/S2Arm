@@ -8361,15 +8361,9 @@ void CompilerMSL::emit_custom_functions()
 			// S2A: see emit_atomic_func_op
 			statement("static inline __attribute__((always_inline)) float spvS2AFAddBits(device uint* p, float v)");
 			begin_scope();
-			// 12-23: the Metal compiler (32023.928, offline and at run time) defines no __METAL_MACOS__ for metal3.x / 4.0, which left the Mac on the loop below;
-			//   the deployment target macro is defined for macOS on both routes and never for iOS
-			statement_no_indent("#if defined(__METAL_MACOS__) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)");
+			// device memory: native on every platform. The direct path needs the Metal 3 GPU family (A14 / M1 and later, s2a_direct_device_ok), and those GPUs have device
+			//   float atomics; no platform macro, so a platform cannot silently fall back to a loop
 			statement("return atomic_fetch_add_explicit((device atomic_float*)p, v, memory_order_relaxed);");
-			statement_no_indent("#else");
-			statement("uint e = atomic_load_explicit((device atomic_uint*)p, memory_order_relaxed);");
-			statement("while (!atomic_compare_exchange_weak_explicit((device atomic_uint*)p, &e, as_type<uint>(as_type<float>(e) + v), memory_order_relaxed, memory_order_relaxed)) {}");
-			statement("return as_type<float>(e);");
-			statement_no_indent("#endif");
 			end_scope();
 			statement("");
 			statement("static inline __attribute__((always_inline)) float spvS2AFAddBits(threadgroup uint* p, float v)");
@@ -11504,8 +11498,8 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	/* S2A-FADD{ */
 	// S2A: OpAtomicFAddEXT on a 32-bit integer word. The S2Arm shader translator keeps storage buffers and shared memory as arrays of uint and
 	//   adds a float into a word (RED / ATOM .F32.ADD) through this op, in compute shaders only. spvS2AFAddBits takes the word's address: native
-	//   atomic<float> on macOS device memory (every Apple GPU a Mac runs Metal 3 on), a compare-and-swap loop on the bits elsewhere (iOS still
-	//   supports GPUs without device float atomics; threadgroup memory always). Returns the value before the add, as the atomic does.
+	//   atomic<float> in device memory (every GPU the direct path runs on has it: Metal 3 family, A14 / M1 and later), a compare-and-swap loop on
+	//   the bits in threadgroup memory. Returns the value before the add, as the atomic does.
 	if (opcode == OpAtomicFAddEXT && type.width == 32 && (type.basetype == SPIRType::UInt || type.basetype == SPIRType::Int) &&
 	    ptr_type.storage != StorageClassImage)
 	{
