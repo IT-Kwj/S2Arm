@@ -161,7 +161,6 @@ int plat_thread_self(plat_thread_t *out) {
 // The standalone V0 VM probe compiles a copy of this file without the direct tree: it gets none of this section.
 #if __has_include("direct/selection.h")
 #include "direct/selection.h"
-#include "gfx_plat/gles_host.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -196,6 +195,7 @@ uint64_t s2a_direct_lookup(const char *name) {
         }
     }
     {   // B′ GL 直通：egl* / gl* 交 GLES 层（同安卓 direct_session.c，规则见 android/native/gfx_plat/gles_host.c）
+        extern uint64_t s2a_gles_direct_lookup(const char *name);   // gfx_plat/gles_host.c（平台壳不引图形内部头，同上面几处就地声明）
         const uint64_t gl = s2a_gles_direct_lookup(name);
         if (gl) return gl;
     }
@@ -214,7 +214,10 @@ uint64_t s2a_direct_lookup(const char *name) {
     return (uint64_t)(uintptr_t)sw_xstack_wrap(name, (void *)h_nvnBootstrapLoader);
 }
 // 装载器找遍之后（runtime/src/loader.c）：GL 直通的 _gl* / _egl* 与 gl* 核心名空实现（同安卓 direct_session.c）
-uint64_t s2a_direct_stub(const char *name) { return s2a_gles_direct_stub(name); }
+uint64_t s2a_direct_stub(const char *name) {
+    extern uint64_t s2a_gles_direct_stub(const char *name);   // gfx_plat/gles_host.c
+    return s2a_gles_direct_stub(name);
+}
 // No Apple tail region on OHOS: callers fall back to their own anonymous mappings.
 void *s2a_tail_map(uint64_t len, int user, int prot) { (void)len; (void)user; (void)prot; return NULL; }
 void s2a_tail_unmap(void *p, uint64_t len, int user) { (void)user; if (p) munmap(p, len); }
