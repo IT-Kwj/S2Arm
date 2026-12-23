@@ -625,6 +625,22 @@ namespace S2A.DirectCompiler
                     binding.UboSamplerSid = false;
                     continue;
                 }
+                if (binding.Kind == "texture" && !resolved.Separate &&
+                    entry.accessor.TrySeparateC2Ubo(resolved.HandleIndex, resolved.CbufSlot, out int mixTexWord, out int mixSampWord, out int mixSampCbuf, out bool mixSid))
+                {
+                    // #3457：类型 1 / 2 句柄，贴图半在 c2 分离贴图表、采样器半在游戏 UBO（DirectGpuAccessor.TrySeparateC2Ubo）。结果给 slot = 贴图字
+                    //   （宿主取分离贴图槽 128 + (字 − 90) / 2）+ sampler {source: ubo, handle {slot = 采样器 NVN UBO 号, offset = 字 × 4, sid}}；
+                    //   回放读 UBO 那个字当采样器半（类型 2 左移 20），与贴图字相或取高 12 位 = 采样器号（Ryujinx ReadPackedId）。数组具名报未接。
+                    if (binding.Count != 1 || resolved.ArrayLength > 1)
+                        throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                            WithHandleDetail(binding.Stage + ": texture handle from cbuf slot " + resolved.CbufSlot + " is not implemented (separate sampler array)",
+                                HandleDetailFields(allocator, binding, resolved, messageHasShape: false)));
+                    binding.Slot = mixTexWord;
+                    binding.UboSamplerSlot = mixSampCbuf - UserUboFirstCbuf;
+                    binding.UboSamplerOffset = mixSampWord * 4;
+                    binding.UboSamplerSid = mixSid;
+                    continue;
+                }
                 if (resolved.CbufSlot >= 0)
                 {
                     (int w0, int w1, TextureHandleType hType) = TextureHandle.UnpackOffsets(resolved.HandleIndex);
@@ -907,6 +923,22 @@ namespace S2A.DirectCompiler
                         writer.WriteString("source", "ubo");
                         writer.WriteStartObject("handle");
                         Handle();
+                        writer.WriteEndObject();
+                        writer.WriteEndObject();
+                    }
+                }
+                else if (binding.Kind == "texture" && binding.Slot >= 0 && binding.UboSamplerSlot >= 0)
+                {
+                    // #3457：贴图在 c2 分离贴图表（上面已写 slot）、采样器半在游戏 UBO：只多一个 sampler 对象（同 uboHandle 写法里的 sampler），
+                    //   宿主（nvn_vk_program_result.c ubo_texture_parse）收成「贴图槽 128 + k、采样器取 UBO 字」；纹素缓冲不用采样器，不写
+                    if (binding.Source != "buffer-texture")
+                    {
+                        writer.WriteStartObject("sampler");
+                        writer.WriteString("source", "ubo");
+                        writer.WriteStartObject("handle");
+                        writer.WriteNumber("slot", binding.UboSamplerSlot);
+                        writer.WriteNumber("offset", binding.UboSamplerOffset);
+                        writer.WriteBoolean("sid", binding.UboSamplerSid);
                         writer.WriteEndObject();
                         writer.WriteEndObject();
                     }

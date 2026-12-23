@@ -432,6 +432,22 @@ static uint32_t lp_texture_handle(const char *name) {
     return digits && digits <= 8 && !hex[digits] ? (uint32_t)strtoul(hex, NULL, 16) : 0;
 }
 
+// 与 DirectGpuAccessor.TrySeparateC2Ubo 同口径（#3457）：类型 1 / 2 句柄，贴图字在 c2 分离贴图表（= tex_word）、采样器半在游戏 UBO。
+//   名字里的 cb<slots>：贴图缓冲 = 2、采样器缓冲 = (slots >> 16) − 1 落在 c3..c16（UBO 槽 0..13）；采样器半边成员（samp_ubo）的 reg / off / sid
+//   必须与名字解出的一致（采样器槽、第二个字 × 4、类型 2 才是采样器号），任何一处对不上就不认，贴图照旧不挂槽（消费端如实拒）。
+static int lp_c2_ubo_sampler(const char *name, uint32_t handle, uint32_t tex_word, const struct lp_uword *sw) {
+    const uint32_t ty = handle >> 28;
+    if ((ty != 1 && ty != 2) || (handle & 0x3fff) != tex_word || sw->pair) return 0;
+    const char *end = strrchr(name, '_');
+    if (!end) return 0;
+    const char *start = end;
+    while (start > name && start[-1] != '_') start--;
+    if (end - start < 3 || memcmp(start, "cb", 2) || start + 2 + strspn(start + 2, "0123456789") != end) return 0;
+    const unsigned long slots = strtoul(start + 2, NULL, 10), hi = slots >> 16;
+    if ((slots & 0xffff) != 2 || hi < 4 || hi > 17) return 0;   // 采样器缓冲 hi − 1 在 3..16
+    return sw->reg == hi - 4 && sw->off == ((handle >> 14) & 0x3fff) * 4 && sw->sid == (ty == 2);
+}
+
 // 与 DirectGpuAccessor.TrySeparateC2 同口径：两个操作数字可以互换，来源必须各落在 c2 的两张表。
 static int lp_separate_c2(const char *name, uint32_t handle, uint32_t tex_word, uint32_t sampler_slot) {
     if (handle >> 28 != 1 || sampler_slot >= 128) return 0;
@@ -624,6 +640,15 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
                     if (arg_id > (UINT32_MAX - (uint32_t)stage_no) / 6 || !s2a_libpack_single_combined(spv, spv_size, 0, binding))
                         return lp_fail_reflect(why, why_size, "%s %s: expected a single combined image sampler at set 0 binding %u", lib_stage, msl, binding);
                     emitted->uses_v2 = has_sampler_slot = 1;
+                } else if (!half && !strcmp(sk, "samp_ubo")) {
+                    // #3457：贴图在 c2 分离贴图表、采样器半在游戏 UBO：slot 照出，另带 sampler {source: ubo, handle}（同 tex_ubo 的采样器写法）
+                    struct lp_uword sw; struct jw u = {0};
+                    if (lp_uword_read(sb, sn, 1, &sw) || !lp_c2_ubo_sampler(msl, handle, slot, &sw)) has_slot = 0;
+                    else {
+                        jw_str(&u, ",\"sampler\":{\"source\":\"ubo\",\"handle\":"); lp_uword_emit(&u, &sw); jw_str(&u, "}");
+                        if (u.oom || !u.b || u.n >= sizeof provenance) { free(u.b); return lp_fail(why, why_size, "%s %s: sampler source too long", lib_stage, msl); }
+                        memcpy(provenance, u.b, u.n + 1); free(u.b);
+                    }
                 } else if (handle >> 28 || (!half && strcmp(sk, "samp_tex"))) has_slot = 0;
             }
         } else if (!strcmp(kind, "tex_ubo") || !strcmp(kind, "tbuf_ubo")) {

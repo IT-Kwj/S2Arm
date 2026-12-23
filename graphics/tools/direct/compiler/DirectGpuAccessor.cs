@@ -396,6 +396,8 @@ namespace S2A.DirectCompiler
                     fact = FindTexture(uboWord, uboCbuf);
                 else if (TrySeparateUbo(handle, cbufSlot, out int sepWord, out int sepCbuf, out _, out _))
                     fact = FindTexture(sepWord, sepCbuf);
+                else if (TrySeparateC2Ubo(handle, cbufSlot, out int mixWord, out _, out _, out _))
+                    fact = FindTexture(mixWord, HandleTableCbuf);
             }
             return fact;
         }
@@ -488,6 +490,27 @@ namespace S2A.DirectCompiler
             if (fact != null && !fact.Separate && !fact.IsBuffer) return true;
             texWord = texCbuf = samplerWord = samplerCbuf = -1;
             return false;
+        }
+
+        // #3457：类型 1 / 2 句柄的贴图半在 c2 分离贴图表、采样器半在游戏自己的 UBO（c3..c18）。翻译器给 PackOffsets(贴图字, 采样器字, 类型)、
+        //   PackSlots(2, 采样器所在 cbuf)；运行时句柄 = 贴图字 | 采样器字（类型 2 = 采样器号，先左移 20；Ryujinx TextureBindingsManager.ReadPackedId），
+        //   低 20 位贴图号、高 12 位采样器号。真机（一款大型 3D 游戏，Mali-G720）：handle 0x2000005A / 0x2000405A / 0x2000405C / 0x20028078 / 0x2002807C、
+        //   cbufSlot 0xB0002 = 贴图 c2 字 90 / 92 / 120 / 124、采样器号 c10 字 0 / 1 / 10。原先没有这一支：取事实落空、MISSING_FACT 坐标是打包的，宿主学不到，整支拒编。
+        //   事实就是那个 c2 分离贴图字的事实（宿主按绑定的分离贴图槽给，cbuf 2、separate）；采样器半只决定采样器号，不参与取事实。
+        //   形态全对、事实不在 / 不是分离事实：返回 false，仍按缺事实拒。
+        public bool TrySeparateC2Ubo(int handle, int cbufSlot, out int texWord, out int samplerWord, out int samplerCbuf, out bool samplerId)
+        {
+            texWord = samplerWord = samplerCbuf = -1; samplerId = false;
+            if (cbufSlot < 0) return false;
+            (int tex, int sampler, TextureHandleType type) = TextureHandle.UnpackOffsets(handle);
+            if (type != TextureHandleType.SeparateSamplerHandle && type != TextureHandleType.SeparateSamplerId) return false;
+            (int tc, int sc) = TextureHandle.UnpackSlots(cbufSlot, -1);
+            if (tc != HandleTableCbuf || !IsSeparateTextureWord(tex) ||
+                sc < DirectShaderCompiler.UserUboFirstCbuf || sc > DirectShaderCompiler.UserUboLastCbuf) return false;
+            DirectTextureFact fact = FindTexture(tex, HandleTableCbuf);
+            if (fact == null || !fact.Separate) return false;
+            texWord = tex; samplerWord = sampler; samplerCbuf = sc; samplerId = type == TextureHandleType.SeparateSamplerId;
+            return true;
         }
 
         // The packed operands can occur in either order; require one from each c2 table

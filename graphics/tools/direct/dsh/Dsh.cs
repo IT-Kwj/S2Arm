@@ -2153,7 +2153,9 @@ namespace S2A.Dsh
                 foreach (var x in words) if (IMG_BASE <= x * 4 && x * 4 < IMG_BASE + 8 * IMG_SLOTS && Slot(x, IMG_BASE, tb) != null) { r = Slot(x, IMG_BASE, tb); break; }
                 return (r, null, ty);
             }
-            var tw = ty == 3 ? new[] { o0 } : words;
+            // 贴图字只在贴图缓冲里找：两半不在同一个缓冲时（#3457：贴图 c2、采样器号在游戏 UBO c10），第二个字属于采样器缓冲，
+            //   拿它按 c2 表解会把采样器字 10 当成组合槽 1 的贴图（PackOffsets / PackSlots 第一个字配第一个缓冲）
+            var tw = ty == 3 || sb != tb ? new[] { o0 } : words;
             long? t = null;
             foreach (var x in tw) if (Slot(x, TEX_BASE, tb) != null && x * 4 < SEPTEX_BASE) { t = Slot(x, TEX_BASE, tb); break; }
             if (t == null) foreach (var x in tw) if (Slot(x, SEPTEX_BASE, tb) != null && x * 4 < SAMP_BASE) { t = SEPTEX_SLOT0 + Slot(x, SEPTEX_BASE, tb); break; }

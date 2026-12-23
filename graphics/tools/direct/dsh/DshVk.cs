@@ -121,7 +121,8 @@ namespace S2A.Dsh
             var words = ty != 0 ? new[] { o0, o1 } : new[] { o0 };
             if (image) return (words.Select(w => ImgBase <= w * 4 && w * 4 < TexBase ? SlotOf(w, ImgBase, tb) : null).FirstOrDefault(s => s != null), null, ty);
             int? t = null;
-            foreach (uint w in words)
+            // 两半不在同一个缓冲时（#3457），第二个字属于采样器缓冲，不当贴图字（同 Dsh.cs DecodeTex）
+            foreach (uint w in sb != tb ? new[] { o0 } : words)
             {
                 int? s = SlotOf(w, TexBase, tb);
                 if (s != null && w * 4 < SampBase) { t = s; break; }

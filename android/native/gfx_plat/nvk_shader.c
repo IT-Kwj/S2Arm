@@ -1570,7 +1570,7 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
         else if (b->samp_src == FD_SAMP_ID) {
             if (b->samp_val > NVN_GPU_SAMP2_ID_MASK) return 0;   // 解析器已限 0..4095；越界不截断成别的下标，当作不支持的项
             e->src_reg2 = (uint16_t)(NVN_GPU_SAMP2_CONST | b->samp_val);
-        }
+        } else if (b->samp_src == FD_SAMP_UBO) e->src_reg2 = (uint16_t)NVN_GPU_SAMP2_UBO;   // #3457：采样器半在游戏 UBO，usrc_put 补表下标
         return 1;
     }
     // 存储缓冲：NVN 存储槽（反射里的 nvnSlot）。
@@ -1654,8 +1654,12 @@ static int usrc_put(struct rp_prog *pg, const struct fd_binding *b, nvn_gpu_layo
     if (b->samp_src == FD_SAMP_UBO) { u->samp_kind = NVN_RB_SAMPU; u->samp = uword_of(&b->samp_u); }
     else if (b->samp_src == FD_SAMP_ID) { u->samp_kind = NVN_RB_SAMPI; u->samp_reg = b->samp_val; u->samp_pool = b->samp_pool; }   // samp_pool：立即数采样器池下标（#1594 片 3）
     else if (b->samp_src == FD_SAMP_SLOT) { u->samp_kind = NVN_RB_SAMP; u->samp_reg = b->samp_val; }
-    e->src_reg2 = (uint16_t)pg->nusrc++;
+    // NVN_RB_TEX 项（#3457，c2 贴图 + UBO 采样器）：只用 samp 那一半，src_reg2 = 标记 | 下标；TEXU / TBUFU 项 src_reg2 = 下标
+    e->src_reg2 = (uint16_t)((e->src_kind == NVN_RB_TEX ? NVN_GPU_SAMP2_UBO : 0u) | pg->nusrc++);
     return 1;
+}
+static int needs_usrc(const nvn_gpu_layout_ent *e) {
+    return e->src_kind == NVN_RB_TEXU || e->src_kind == NVN_RB_TBUFU || (e->src_kind == NVN_RB_TEX && e->src_reg2 == NVN_GPU_SAMP2_UBO);
 }
 
 // 组合采样贴图与存储图像的声明；无法识别时保留 0，不根据绑定对象猜类型。
@@ -1849,7 +1853,7 @@ static struct rp_vac *build_vac(struct fd_vertex_compute *vc, uint32_t support_b
             char nm[56], wy[96]; snprintf(nm, sizeof nm, "vertex_compute_binding_kind_%d_slot_%d", b->kind, b->slot);
             with_program_key(wy, sizeof wy, "vs", k); red1(nm, wy); goto fail;
         }
-        if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(p, b, le)) { red1("too_many_uniform_handles", "vs"); goto fail; }
+        if (needs_usrc(le) && !usrc_put(p, b, le)) { red1("too_many_uniform_handles", "vs"); goto fail; }
         if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && !(le->src_kind == NVN_RB_TEXP && le->count > 1)) { red1("texture_buffer_replay_unsupported", "vs"); goto fail; }
         le->stages = 1u << NVN_GPU_SH_CS;
         const uint32_t n = p->nent[0];
@@ -2106,7 +2110,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
                 with_program_key(wy, sizeof wy, b->stage[0] ? b->stage : "?", k);
                 red1(nm, wy); e->failed = 1; break;
             }
-            if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", b->stage); e->failed = 1; break; }
+            if (needs_usrc(le) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", b->stage); e->failed = 1; break; }
             if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU && !(le->src_kind == NVN_RB_TEXP && le->count > 1)) { red1("texture_buffer_replay_unsupported", b->stage); e->failed = 1; break; }
             le->stages = b->is_support ? stages : 1u << st;
             if (opt && opt->fixed && !lp_fixed_binding(le, &fp.stage[st], opt->v2)) opt->fixed = 0;
@@ -4950,7 +4954,7 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
             red1(nm, wy); e->failed = 1; break; }
         // 贴图字在游戏用户常量缓冲里的类型 3 句柄（#1594 片 10）：同图形阶段，贴图字所在的常量槽 / 偏移和常量采样器来源进程序的 usrc 表（src_reg2 = 表下标），
         //   回放派发时从计算阶段绑的常量缓冲读贴图字（rp_draw.c rp_dispatch）
-        if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }
+        if (needs_usrc(le) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }
         if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU && !(le->src_kind == NVN_RB_TEXP && le->count > 1)) { red1("texture_buffer_replay_unsupported", "cs"); e->failed = 1; break; }
         le->stages = 1u << NVN_GPU_SH_CS;
         if (b->kind == 2 || b->kind == 3) sampled_decl(&cp.stage, (uint32_t)b->set, (uint32_t)b->binding,   // 3 = 存储图像：数值类与声明格式给回放选视图格式

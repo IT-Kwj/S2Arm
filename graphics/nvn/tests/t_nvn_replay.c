@@ -14505,6 +14505,70 @@ static void t_ubo_texture(void) {
     nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 
+// #3457：贴图在 c2 分离贴图表那一槽（槽 130，句柄字 7 | 9 << 20）、采样器半是游戏常量缓冲里的一个字（布局项 src_reg2 = NVN_GPU_SAMP2_UBO | usrc 下标，
+//   usrc 表项 samp = 常量槽 7 +0x4，sid = 类型 2「采样器号」字）。Ryujinx ReadPackedId：句柄 = 贴图字 | 采样器号 << 20，采样器号 = 句柄 >> 20；
+//   登记号 = 采样器号 + 当前采样器池起点（同 SAMPU / 类型 3）。手算：字高位 9 | 采样器号 3 = 11（标记 5），不是只取 UBO 的 3（标记 1）、只取字高位的 9（标记 7）；
+//   字高位 0 时就是 UBO 里的号；UBO 字在编码这一刻读（改成 9 下一笔就取 9）；池起点 5：11 → 16（标记 6）；sid = 0（类型 1 句柄字）：字本身左移过（3 << 20）也取到 3。
+//   下标越过 usrc 表、表项不是 SAMPU：具名跳过（uniform_handle_shape），不画。计算阶段同一份合同。
+static void t_c2_ubo_sampler(void) {
+    pass_fresh(); g_resolve_rc = 0; g_gdraws = 0; nvn_unimpl_reset();
+    memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    stream s = {0}; q_env(&s);
+    tex_t t = mk_tex(7050, 0x4000, NVN_FORMAT_RGBA8, 4, 4, 1, 0);
+    samp_par sp = {0}; nvn_be_reg_tex(7, &t, NULL);
+    sp.ws = 1; nvn_be_reg_samp(3, &sp); sp.ws = 7; nvn_be_reg_samp(9, &sp); sp.ws = 5; nvn_be_reg_samp(11, &sp); sp.ws = 6; nvn_be_reg_samp(16, &sp);
+    uint32_t sw = 3; memcpy(g_pmem + PG + 0x4, &sw, 4);
+    g_fprog.nent[1] = 1; nvn_gpu_layout_ent *e = &g_fprog.ent[1][0];
+    e->cls = NVN_GPU_RES_TEX_SAMP; e->src_kind = NVN_RB_TEX; e->src_reg = 130; e->count = 1; e->src_reg2 = NVN_GPU_SAMP2_UBO | 0;
+    g_fprog.nusrc = 1;
+    g_fprog.usrc[0] = (struct rp_usrc){ .samp_kind = NVN_RB_SAMPU, .samp = { .reg = 7, .off = 0x4, .sid = 1 } };
+    p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 1; ub->index = 7; ub->addr = base + PG; ub->size = 64;
+    p_bind_handles *b = put(&s, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 130; b->n = 1; b->h[0] = 7 | (uint64_t)9 << 20;
+    q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 1 && g_fb[1][0].u.ts.view && g_fb[1][0].u.ts.view->of->d.d.width == 4 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 5);   // 9 | 3 = 11
+    CHECK(nvn_unimpl_kinds() == 0);
+    stream hi0 = {0}; b = put(&hi0, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 130; b->n = 1; b->h[0] = 7;
+    q_draw(&hi0); end(&hi0); submit1(&hi0); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 2 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 1);   // 0 | 3 = 3
+    sw = 9; memcpy(g_pmem + PG + 0x4, &sw, 4);
+    stream live = {0}; q_draw(&live); end(&live); submit1(&live); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 3 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 7);   // 游戏改了常量缓冲：下一笔取 9
+    sw = 11; memcpy(g_pmem + PG + 0x4, &sw, 4); rp_S.samp_base = 5; rp_dirty_all();
+    stream based = {0}; q_draw(&based); end(&based); submit1(&based); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 4 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 6);   // 11 + 池起点 5 = 16
+    rp_S.samp_base = 0;
+    sw = 3u << 20; memcpy(g_pmem + PG + 0x4, &sw, 4); g_fprog.usrc[0].samp.sid = 0; rp_dirty_all();
+    stream type1 = {0}; q_draw(&type1); end(&type1); submit1(&type1); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 5 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 1);   // 类型 1：字本身就是句柄，高 12 位 3
+    g_fprog.usrc[0].samp.sid = 1; sw = 3; memcpy(g_pmem + PG + 0x4, &sw, 4);
+    e->src_reg2 = NVN_GPU_SAMP2_UBO | 1; rp_dirty_all();
+    stream past = {0}; q_draw(&past); end(&past); submit1(&past); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 5 && nvn_unimpl_count("draw", "uniform_handle_shape") == 1);
+    e->src_reg2 = NVN_GPU_SAMP2_UBO | 0; g_fprog.usrc[0].samp_kind = NVN_RB_SAMPI; rp_dirty_all();
+    stream kind = {0}; q_draw(&kind); end(&kind); submit1(&kind); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 5 && nvn_unimpl_count("draw", "uniform_handle_shape") == 2);
+    g_fprog.usrc[0].samp_kind = NVN_RB_SAMPU;
+    e->src_reg2 = NVN_GPU_SAMP2_UBO | 0x100u; rp_dirty_all();   // 下标位之外多一位：形状认不出
+    stream shape = {0}; q_draw(&shape); end(&shape); submit1(&shape); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 5 && nvn_unimpl_count("draw", "separate_texture_shape") == 1);
+    // 计算阶段：同一份合同（贴图槽 130 = 7 | 9 << 20、常量槽 7 +0x4 = 3 → 11，标记 5）
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.nent[0] = 1; g_cprog.ent[0][0] = (nvn_gpu_layout_ent){ .cls = NVN_GPU_RES_TEX_SAMP, .src_kind = NVN_RB_TEX, .src_reg = 130, .count = 1,
+                                                                    .src_reg2 = NVN_GPU_SAMP2_UBO | 0, .access = NVN_GPU_ACC_R };
+    g_cprog.nusrc = 1; g_cprog.usrc[0] = (struct rp_usrc){ .samp_kind = NVN_RB_SAMPU, .samp = { .reg = 7, .off = 0x4, .sid = 1 } };
+    const int dispatch_before = g_ndisp; g_ncb = 0;
+    stream cs = {0}; ub = put(&cs, OP_BIND_UBO, sizeof *ub); ub->stage = 5; ub->index = 7; ub->addr = base + PG; ub->size = 64;
+    b = put(&cs, OP_BIND_TEX, sizeof *b); b->stage = 5; b->first = 130; b->n = 1; b->h[0] = 7 | (uint64_t)9 << 20;
+    put_dispatch1(&cs); end(&cs); submit1(&cs); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_ndisp == dispatch_before + 1 && g_ncb == 1 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 5);
+    g_cprog.usrc[0].samp_kind = NVN_RB_SAMPI; rp_dirty_all();
+    stream cbad = {0}; put_dispatch1(&cbad); end(&cbad); submit1(&cbad); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_ndisp == dispatch_before + 1 && nvn_unimpl_count("draw", "uniform_handle_shape") == 3);
+    nvn_be_tex_release(&t); pass_fresh();
+    nvn_be_pool_del(g_pmem);
+}
+
 // #1594 片 3：类型 3 句柄、贴图字在游戏常量缓冲里（NVN_RB_TEXU）+ 采样器是着色器里的立即数池下标（usrc 表项 SAMPI + samp_pool = 1）。
 //   贴图字在编码这一刻从游戏内存读（常量槽 2 +0x10，同 t_ubo_texture）；采样器号 = 贴图字高 12 位 | 池下标（同 c2 常量采样器、Ryujinx ReadPackedId，
 //   字高位为 0 时就是池下标），登记号 = 采样器号 + 当前采样器池起点；下标 0 是真下标；没登记的号（片 6）绑默认采样器、整笔照画，
@@ -17298,6 +17362,7 @@ int main(int argc, char **argv) {
     CASE(t_const_sampler);
     CASE(t_ubo_texture);
     CASE(t_ubo_const_sampler);
+    CASE(t_c2_ubo_sampler);
     CASE(t_cs_ubo_const_sampler);
     CASE(t_const_sampler_default);
     CASE(t_const_sampler_default_sites);
