@@ -21,7 +21,7 @@
 #   <输出>/zstd-bin/            静态 zstd 1.5.7 + LICENSE（给 bundle_runtime_linux.py --zstd）
 #   <输出>/manifest.json        各产物 glibc 门槛与 SHA-256
 #
-# 环境变量：S2A_BUILD_IMAGE（默认 almalinux:9）、S2A_RUSTC（默认 1.99.1）、
+# 环境变量：S2A_BUILD_IMAGE（默认 almalinux:9）、
 #   S2A_BUILD_CACHE（下载与工具链缓存根，默认 ~/.cache/s2arm-build；构建机本地目录，不进仓库）
 #
 # 说明：源码先 rsync 到 <输出>/src 再在容器里编（容器里是 root，直接挂仓库会留下 root 的 build 产物）；
@@ -33,7 +33,11 @@ OUT=${1:-$ROOT/build/linux/portable}
 mkdir -p "$OUT"
 OUT=$(realpath "$OUT")
 IMAGE=${S2A_BUILD_IMAGE:-almalinux:9}
-RUSTC_WANT=${S2A_RUSTC:-1.99.1}
+# Rust 版本唯一出处 tools/rust_pin.py 的 linux 钉值，按组件分（12-23：原先这里另写一份 1.99.1、还能用 S2A_RUSTC 改，与 plumesign_build 的钉值两处）：
+#   RUSTC_WANT = 引擎组件（devpush，Prepare 里编）；RUSTC_PLUMESIGN = plumesign（plumesign_build.py 自己设 RUSTUP_TOOLCHAIN）。两个都装
+rust_pin_of() { sed -n "s/^ *\"$1\": {.*\"linux\": \"\([0-9.]*\)\".*/\1/p" "$ROOT/tools/rust_pin.py"; }
+RUSTC_WANT=$(rust_pin_of engine); RUSTC_PLUMESIGN=$(rust_pin_of plumesign)
+[ -n "$RUSTC_WANT" ] && [ -n "$RUSTC_PLUMESIGN" ] || { echo "[portable] 【红】从 tools/rust_pin.py 读不出 linux 钉的 Rust 版本（engine「${RUSTC_WANT}」plumesign「${RUSTC_PLUMESIGN}」）"; exit 1; }
 ZSTD_WANT=1.5.7
 ZSTD_SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3   # 同 launchers/macos/runtime_sources.py 的钉值
 UID_=$(id -u)
@@ -109,7 +113,7 @@ docker run --rm -v "$OUT:$OUT" -w "$OUT/src" \
     -v "$CACHE/nuget:/root/.nuget/packages" -v "$CACHE/dnf:/var/cache/dnf" \
     -e FONT_SRC="$FONT_SRC" -e OFL_SRC="$OFL_SRC" -e USBMUXD_SRC="$USBMUXD_SRC" -e IMPACTOR_TREE="$IMPACTOR_TREE" \
     -e CAPSTONE_SRC="$CAPSTONE_SRC" -e LZ4_SRC="$LZ4_SRC" \
-    -e OUT="$OUT" -e RUSTC_WANT="$RUSTC_WANT" -e HOST_UID="$UID_" -e HOST_GID="$GID_" \
+    -e OUT="$OUT" -e RUSTC_WANT="$RUSTC_WANT" -e RUSTC_PLUMESIGN="$RUSTC_PLUMESIGN" -e HOST_UID="$UID_" -e HOST_GID="$GID_" \
     -e S2A_DNF_MIRROR -e RUSTUP_DIST_SERVER -e RUSTUP_UPDATE_ROOT \
     -e S2A_VER="$VER" -e S2A_SHA="$SHA" -e S2A_SOURCE_ID="$SOURCE_ID" -e S2A_RELEASE="$RELEASE" "$IMAGE" bash -lc '
 set -euo pipefail
@@ -151,7 +155,9 @@ if [ ! -x "$HOME/.cargo/bin/rustup" ]; then   # ~/.cargo、~/.rustup 是挂进�
 fi
 . "$HOME/.cargo/env"
 rustup toolchain install "$RUSTC_WANT" --profile minimal >/dev/null 2>&1   # 缓存里已有就是空操作
+rustup toolchain install "$RUSTC_PLUMESIGN" --profile minimal >/dev/null 2>&1   # plumesign 的钉值（与引擎组件相同时空操作）
 rustup default "$RUSTC_WANT" >/dev/null
+export RUSTUP_TOOLCHAIN="$RUSTC_WANT"   # 12-23：后面的 cargo（devpush）显式按引擎组件钉的版本走，不靠缺省；plumesign_build.py 自己改设成 plumesign 的钉值
 say "rustc $(rustc --version)"
 
 # 2) 预编工具（Prepare）：iPhone 包和安卓包要的都在一份里，清单见 bundle_prepare_linux.py

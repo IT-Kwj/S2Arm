@@ -384,11 +384,16 @@ def bundle(destination, developer_dir):
     # 推资源包流式写手机（pack/devpush，Rust，只依赖 idevice MIT；11-06 维护者：玩家 Mac / Windows 两端都要）：tools/push_pack.py 见 S2A_PREBUILT_TOOLS/devpush/s2a-devpush 就用，
     #   不在就退回 devicectl copy。--locked：按仓库里的 Cargo.lock 取依赖，发版间不漂
     cargo = find_cargo() or str(Path.home() / ".cargo/bin/cargo")   # PATH → $HOME → 真实用户家目录（门禁步 HOME 是沙箱家目录；12-12）
+    # 12-23：显式按钉的 Rust 版本编（tools/rust_pin.py；RUSTUP_TOOLCHAIN 优先于机器的 rustup default），对不上就红，不吃缺省工具链
+    sys.path.insert(0, str(ROOT / "tools")); import rust_pin
+    rust_env = rust_pin.env()
+    if (why := rust_pin.verify(cargo, rust_env)):
+        raise SystemExit(f"【红】编 devpush / selfsign：{why}")
     c.run([cargo, "build", "--release", "--locked", "--manifest-path", ROOT / "pack/devpush/Cargo.toml", "--target-dir", ROOT / "build/devpush"],
-          c.logs / "devpush.log")
+          c.logs / "devpush.log", env=rust_env)
     # 电脑侧签程序库（pack/selfsign，Rust，只依赖 ring；0.6.0 通用壳：免费团队认的 dylib 签名系统 codesign 签不出，program_pack 用它签）
     c.run([cargo, "build", "--release", "--locked", "--manifest-path", ROOT / "pack/selfsign/Cargo.toml", "--target-dir", ROOT / "build/selfsign"],
-          c.logs / "selfsign.log")
+          c.logs / "selfsign.log", env=rust_env)
     c.run(["clang", "-ffile-prefix-map=%s=." % ROOT, "-fobjc-arc", "-O1", ROOT / "graphics/tools/shbake/gpu_arch.m", "-o", prepare / "gpu_arch",
            "-framework", "Metal", "-framework", "Foundation"], c.logs / "gpu-arch.log")
     destination.mkdir(parents=True)

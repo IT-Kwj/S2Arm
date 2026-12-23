@@ -30,7 +30,7 @@ PATCHES = ROOT / "launchers/windows/third_party/impactor/patches"
 UPSTREAM = "https://github.com/claration/Impactor"
 TAG = "v2.7.3"
 UPSTREAM_TREE = "7e4416b8e8ca942c305c8172b3f887a0c12fad10"   # 上游 v2.7.3 提交 2ba32ea4 的源码树
-RUSTC = {"win32": "1.99.1", "darwin": "1.94.0", "linux": "1.99.1"}   # 各平台钉的 Rust 版本（换版本要重核产物、改这里和 impactor.BUNDLED）
+from rust_pin import RUSTC   # noqa: E402  各平台钉的 Rust 版本，唯一出处 tools/rust_pin.py（换版本要重核产物、改那里和 impactor.BUNDLED）
 EPOCH = "1794960000"   # SOURCE_DATE_EPOCH
 # 编译目录固定成同一个绝对路径（macOS）：苹果链接器算 LC_UUID 时把各目标文件的绝对路径算进去，--remap-path-prefix 管不到
 #   （11-18 实测：两个工作目录各编一次只差 48 字节——UUID 与随之变的签名哈希）。Windows 用工作目录下的 target（加 /Brepro 后已逐字节相同）
@@ -169,6 +169,9 @@ def main():
     a = ap.parse_args()
     plat = "win32" if os.name == "nt" else sys.platform
     want = RUSTC.get(plat)
+    # 12-23：显式按钉的版本走（RUSTUP_TOOLCHAIN 优先于 rustup default / rust-toolchain 文件），本进程起的 cargo / rustc 全继承；
+    #   不再吃机器缺省工具链（一台发版机缺省成了 1.100.0）。不是 rustup 管的 rustc 认不了它，下面照旧核版本、不符就红
+    os.environ["RUSTUP_TOOLCHAIN"] = want
     have = out(["rustc", "--version"]).split()[1]
     if have != want:
         sys.exit(f"【红】Rust 版本 {have}，这个平台钉的是 {want}（tools/plumesign_build.py RUSTC）")
