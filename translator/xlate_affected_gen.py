@@ -151,7 +151,7 @@ def main():
     ap.add_argument("--old", required=True); ap.add_argument("--new"); ap.add_argument("--work", required=True)
     ap.add_argument("-j", type=int, default=4); ap.add_argument("--append", action="store_true"); ap.add_argument("--note", default="")
     ap.add_argument("--platform", type=_platforms, help="--append 时给每个键标上只算哪几端（xlate_affected.PLATFORMS，逗号分隔）："
-                    "本工具比的是 Metal 产物，只扫了这一端、另一端没证过变不变时标 mac,ios；产物变了但那端没有收益（例 #2436 iOS 仍走 CAS）的不标那端")
+                    "本工具比的是 Metal 产物，只扫了这一端、另一端没证过变不变时标 mac,ios；产物变了但那端没有收益（例 #2436 合入时 iOS 仍走 CAS）的不标那端")
     ap.add_argument("--self-check", action="store_true", help="改前那棵翻两遍，比出的变了应为 0")
     ap.add_argument("packs", nargs="+")
     a = ap.parse_args()
