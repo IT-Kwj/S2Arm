@@ -7,6 +7,7 @@
 # 12-20 第三批 +6 组（共 160）：ap_host / direct_prompt / gate / dsh_salvage 链接时导出动态符号（Linux 上 dlsym 才取得到单测桩）；
 #   dirty_chunk 写 A 改 volatile（gcc 会把普通写挪到判据读之后）；pack_apply 权限类两例 root 下降到 nobody 真测、stat 先 GNU 后 BSD
 #   留在 Mac 的（代码 / 设计只认苹果）：energy（mach）、touch_compat（xcrun）、logcap（只苹果滚日志）、snapsw（非苹果快照恒关）
+# 12-22 +nvn_tm（共 161）：t_nvn_tm 用假时钟（插桩 clock_gettime）数非采样帧取时钟次数，只在 Linux 生效；在 Mac 跑判不出（610813f41 那次取时钟回归绿着进了 main）
 alias_rcu
 ap_host
 ask_pick
@@ -109,6 +110,7 @@ nvn_tex_core
 nvn_tex_memo
 nvn_tex_pre
 nvn_timing
+nvn_tm
 nvn_wait_sync
 nvn_warm
 oodle_tool
