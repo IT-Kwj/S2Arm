@@ -14,7 +14,6 @@
 #include "gles_entry.h"
 #include "nvn_backend.h"
 #include "nvn_fps.h"
-#include "../../replay/rp_exec.h"
 #include <errno.h>
 #include <math.h>
 #include <poll.h>
