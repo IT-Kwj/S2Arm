@@ -4,6 +4,7 @@
 use plume_core::Error;
 use plume_core::auth::account::{LoginSteps, REPEAT_2FA_MARKER, drive_login};
 use plume_core::auth::anisette_data::{AnisetteData, apple_client_info, apple_user_agent};
+use omnisette::identity::normalize_client_info;
 use plume_core::auth::{LoginState, TrustedPhoneNumber, TwoFactorAction, TwoFactorRequest, VerifyBody};
 use std::cell::Cell;
 
@@ -70,7 +71,9 @@ fn main() {
         println!("双重认证状态机 6 项全过");
     });
 
-    // ⑦ 身份一致：anisette 服务器报旧身份，发给 Apple 的每种请求头都换成同一个身份
+    // ⑦ 身份一致（(b) 后语义）：anisette 源即便报旧身份，同一次登录发给 Apple 的每种请求头都用同一份——
+    //    (b) 起这份身份跟源走（只把 OS 名 token 规整成 "Mac OS X"，防 GsService2 503），不再覆盖成本机。
+    //    0002 的“同一次登录不换身份、避免 2FA 死循环”仍在：三头必须彼此一致（都等于规整后的源身份）。
     let stale = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>";
     let d = AnisetteData {
         base_headers: [("X-Mme-Client-Info".to_string(), stale.to_string()), ("X-Apple-I-MD".to_string(), "x".to_string())].into(),
@@ -83,7 +86,8 @@ fn main() {
         d.generate_headers(false, true, true)["X-Mme-Client-Info"].clone(),              // 双重认证、开发者服务（two_factor_auth.rs / session.rs）
         d.generate_headers(true, true, false)["X-Mme-Client-Info"].clone(),
     ];
-    assert!(seen.iter().all(|v| v == ci), "{seen:?} vs {ci}");
+    let want = normalize_client_info(stale);   // (b) 的 generate_headers 原样保留 provider 的 X-Mme-Client-Info（=规整后的源身份），不再钉死覆盖
+    assert!(seen.iter().all(|v| *v == want), "三头须彼此一致且=规整后的源身份（(b) 跟源走、不覆盖本机）: {seen:?} vs {want}");
     // 身份三段齐全、是当代 macOS，UA 的 Darwin 与身份出自同一台机器
     let f: Vec<&str> = ci.split(['<', '>']).filter(|x| !x.trim().is_empty()).collect();
     assert!(f.len() == 3 && f[0].starts_with("Mac") && f[1].starts_with("Mac OS X;") && f[1].split(';').count() == 3, "{ci}");
