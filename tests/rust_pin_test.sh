@@ -42,9 +42,11 @@ scan() {   # scan <根> → 起 cargo 却不引用 rust_pin 的文件
 n=$( { git ls-files '*.py' | grep -vE '(^|/)(tests|Tests)/|_test\.py$' | xargs grep -lE "$PYRX"; git ls-files '*.sh' | grep -vx 'tests/rust_pin_test.sh' | xargs grep -lE "$SHRX"; } 2> /dev/null | wc -l | tr -d ' ')
 miss=$(scan .)
 ck "④ 起 cargo 的 ${n} 个文件都引用 rust_pin（漏的：${miss:-无}）" '[ "$n" -ge 6 ] && [ -z "$miss" ]'
+echo "【负对照开始】"
 git init -q "$T/neg" && printf 'import subprocess\nsubprocess.run(["cargo", "build", "--release"])\n' > "$T/neg/b.py" && printf 'cargo build --release\n' > "$T/neg/b.sh" && git -C "$T/neg" add -A
 neg=$(scan "$T/neg" | sort | tr '\n' ' ')
 ck "④ 负对照：不引用 rust_pin 的 b.py / b.sh 被认出（${neg}）" '[ "$neg" = "b.py b.sh " ]'
+echo "【负对照结束】"
 
 for row in "engine darwin 1.100.0" "engine win32 1.99.1" "engine linux 1.99.1" "plumesign darwin 1.94.0" "plumesign win32 1.99.1" "plumesign linux 1.99.1"; do
     read -r cp pl real <<< "$row"; g=$(python3 tools/rust_pin.py "$cp" "$pl")

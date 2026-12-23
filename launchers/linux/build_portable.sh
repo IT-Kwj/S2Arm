@@ -37,7 +37,7 @@ IMAGE=${S2A_BUILD_IMAGE:-almalinux:9}
 #   RUSTC_WANT = 引擎组件（devpush，Prepare 里编）；RUSTC_PLUMESIGN = plumesign（plumesign_build.py 自己设 RUSTUP_TOOLCHAIN）。两个都装
 rust_pin_of() { sed -n "s/^ *\"$1\": {.*\"linux\": \"\([0-9.]*\)\".*/\1/p" "$ROOT/tools/rust_pin.py"; }
 RUSTC_WANT=$(rust_pin_of engine); RUSTC_PLUMESIGN=$(rust_pin_of plumesign)
-[ -n "$RUSTC_WANT" ] && [ -n "$RUSTC_PLUMESIGN" ] || { echo "[portable] 【红】从 tools/rust_pin.py 读不出 linux 钉的 Rust 版本（engine「$RUSTC_WANT」plumesign「$RUSTC_PLUMESIGN」）"; exit 1; }
+[ -n "$RUSTC_WANT" ] && [ -n "$RUSTC_PLUMESIGN" ] || { echo "[portable] 【红】从 tools/rust_pin.py 读不出 linux 钉的 Rust 版本（engine「${RUSTC_WANT}」plumesign「${RUSTC_PLUMESIGN}」）"; exit 1; }
 ZSTD_WANT=1.5.7
 ZSTD_SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3   # 同 launchers/macos/runtime_sources.py 的钉值
 UID_=$(id -u)
