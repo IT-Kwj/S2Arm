@@ -65,6 +65,6 @@ int main(int argc, char **argv) {
     EXPECT("有名函数里的地址：起点表也给出它自己", 1, s2a_func_start(dn.dli_fbase, nam + 4, &s) && s == nam);
     EXPECT("起点：函数第一条指令就是它自己", 1, s2a_func_start(di.dli_fbase, hid, &s) && s == hid);
     EXPECT("映像头不认得：查不到（不乱读）", 0, s2a_func_start("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", a, &s));
-    printf("%s：%d 项，红 %d\n", fail ? "【红】" : "【绿】", count, fail);
+    printf("%s t_funcstart：%d 项，红 %d\n", fail ? "✗" : "✓", count, fail);
     return fail != 0;
 }
