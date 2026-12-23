@@ -66,6 +66,39 @@ def die(msg=None, code=1):
 RED_LINES, RED_BYTES = 20, 1600   # 报红行里带的子命令原文：至多 20 行、按字节封顶（UTF-8 按字节截、不截半个字）
 
 
+def vk_fail_notes(tsv, pkg, smap, top=5):
+    """安卓 Vulkan 库翻译失败的诊断行（12-23 D-784W：一款 10723 键全失败，诊断只有总数，没有逐键原因、没有原件，定不了因）：
+    ① 失败原因按类计数（地址 / 16 位键 / 记录序号抹成占位，同一原因不因地址不同拆成上万类），取前 top 类；
+    ② 第一支失败的着色器（vk_build.tsv 按键名排序的第一个 failed）：shader_map.tsv 来源列里抽取认出的容器类型（「/路径#BNSH@0x2000#var0」取 BNSH）
+       与来源，加机器码前 32 字节十六进制——只取格式头、不取着色器内容，判抽取格式没认出（11-30 D-ASSQ「0x0 读到像头部的数据」）不用原件。
+    只读、只出文字：读不到哪样就写哪样读不到，不报红、不挡出包。不放 vklib/ 里：那个目录整个进 Vulkan 指纹 VkFp，改了玩家旧包的离线库全失效"""
+    out = []
+    try: rows = [l.split('\t') for l in lines_of(tsv) or []]
+    except Exception as e: return [f'Vulkan 失败诊断：vk_build.tsv 读不了（{type(e).__name__}）']
+    bad = [r for r in rows if len(r) > 2 and r[2] == 'failed']
+    if not bad: return out
+    norm = lambda w: re.sub(r'#\d+', '#…', re.sub(r'\b[0-9a-f]{16}\b', '<键>', re.sub(r'0x[0-9A-Fa-f]+', '0x…', w)))[:160]
+    for why, n in collections.Counter(norm(r[3] if len(r) > 3 else '') for r in bad).most_common(top):
+        out.append(f'Vulkan 失败原因 ×{n}：{why or "（没写原因）"}')
+    key = bad[0][0]
+    try:
+        loc = next((c for c in (l.split('\t') for l in lines_of(smap) or [] if not l.startswith('#')) if len(c) > 3 and c[3] == key), None)
+        if loc is None: return out + [f'Vulkan 第一支失败 {key}：shader_map.tsv 里没有这个键']
+        src = loc[4] if len(loc) > 4 else ''
+        m = re.search(r'#([A-Za-z0-9_]+)@', src)
+        kind = m.group(1) if m else '没认出'
+        head = '读不了'
+        try:
+            sys.path.insert(0, HERE)
+            import merge_extract as mx
+            code, _ = mx.split_rec(mx.Pack(os.path.join(pkg, loc[0]))[int(loc[1])])
+            head = f'{len(code)} 字节，前 32 字节 {code[:32].hex()}'
+        except Exception as e: head = f'读不了（{type(e).__name__}: {str(e)[:80]}）'
+        out.append(f'Vulkan 第一支失败 {key}（{loc[2]}，{loc[0]}#{loc[1]}）：容器 {kind}，来源 {src[:160]}；机器码 {head}')
+    except Exception as e: out.append(f'Vulkan 第一支失败 {key}：查不到位置（{type(e).__name__}: {str(e)[:80]}）')
+    return out
+
+
 def tail_of(text, n=RED_LINES, cap=RED_BYTES):
     """子命令输出末尾的非空行（至多 n 行）连成一行（行间「 ⏎ 」），超过 cap 字节只留最后 cap 字节"""
     ls = [l.rstrip() for l in (text or '').replace('\r\n', '\n').replace('\r', '\n').split('\n') if l.strip()][-n:]
@@ -840,8 +873,10 @@ class Lib:
         brc = self.nostall([W + '/vk', OS], vcmd := [PY, R + '/graphics/tools/direct/vklib/dsh_vklib.py', 'build', '--pkg', W + '/merged/pkg', '--profile', P, '--out', K,
                                              '--lib', L, '--chain', V, '--dsx', os.environ.get('DSX_LIB') or R + '/build/dsx/libdsx.dylib', '--work', W + '/vk/work',
                                              '--cas', self.cache_dir() + '/store', '--jobs', self.J], W + '/build.log')
+        notes = vk_fail_notes(K + '/vk_build.tsv', W + '/merged/pkg', P + '/shader_map.tsv')
+        for n in notes: say(n)
         if not (brc == 0 and os.path.isfile(K + '/vk_build.tsv') and nonempty(L + '/lib.idx')):
-            red(f'安卓 Vulkan 库出库失败 rc={brc}', vcmd, brc, log_text(W + '/build.log'), W + '/build.log')
+            red(f'安卓 Vulkan 库出库失败 rc={brc}' + ''.join('；' + n for n in notes), vcmd, brc, log_text(W + '/build.log'), W + '/build.log')
         try: shutil.copy(K + '/vk_build.tsv', OS + '/vk_build.tsv')
         except OSError as e: red('vk_build.tsv 拷不进输出目录', text=str(e))
         rows = [l.split('\t') for l in lines_of(K + '/vk_build.tsv') or []]
