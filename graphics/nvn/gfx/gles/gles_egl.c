@@ -52,7 +52,8 @@ enum {
 #define NCTX 32
 #define NWIN 8
 
-void s2a_sleep_ns(int64_t ns);   // runtime/src/thread.c：按时睡（游戏线程的定时器余量放宽时 nanosleep 会多睡上百毫秒）
+// runtime/src/thread.c：按时睡（游戏线程的定时器余量放宽时 nanosleep 会多睡上百毫秒）。安卓诊断构建链本文件但不链运行时：弱引用，没有就 EGL 层不可用
+void s2a_sleep_ns(int64_t ns) __attribute__((weak));
 
 // ---------- 宿主函数 ----------
 static struct {
@@ -102,6 +103,7 @@ static int load(void) {
     if (__atomic_load_n(&g_ok, __ATOMIC_ACQUIRE)) return 1;
     g_host = s2a_gles_host_current();
     if (!g_host) return 0;
+    if (!s2a_sleep_ns) { say("【红】 本构建没链运行时的 s2a_sleep_ns：EGL 层不可用"); return 0; }
     SYM(GetDisplay, "eglGetDisplay"); SYM(Initialize, "eglInitialize"); SYM(Terminate, "eglTerminate"); SYM(ReleaseThread, "eglReleaseThread");
     SYM(BindAPI, "eglBindAPI"); SYM(ChooseConfig, "eglChooseConfig"); SYM(CreateContext, "eglCreateContext"); SYM(DestroyContext, "eglDestroyContext");
     SYM(MakeCurrent, "eglMakeCurrent"); SYM(CreatePbufferSurface, "eglCreatePbufferSurface"); SYM(DestroySurface, "eglDestroySurface");

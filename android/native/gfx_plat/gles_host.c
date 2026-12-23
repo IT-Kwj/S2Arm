@@ -19,7 +19,8 @@
 #endif
 
 #define TAG "S2Arm"
-void *sw_xstack_wrap(const char *name, void *fn);
+// 切栈桩在运行时侧（游戏构建才链）；诊断构建也链本文件但走不到 GL 直通，弱引用免得它链不上，装宿主时没有就报不支持
+void *sw_xstack_wrap(const char *name, void *fn) __attribute__((weak));
 
 static void *g_egl, *g_gles;
 static void *(*g_get_proc)(const char *);
@@ -96,6 +97,7 @@ static const char *plat_init(void) { return "本平台没有原生缓冲（只�
 
 int s2a_gles_host_install(char *why, size_t why_size) {
     if (s2a_gles_host_current()) return 0;   // 一进程只有一种会话（选择是进程级冻结），配过就是配好了
+    if (!sw_xstack_wrap) { snprintf(why, why_size, "GL direct: this build has no guest stack switch (sw_xstack_wrap not linked)"); return ENOTSUP; }
     g_egl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
     g_gles = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
     if (!g_egl || !g_gles) { snprintf(why, why_size, "GL direct: dlopen %s failed", !g_egl ? "libEGL.so" : "libGLESv3.so"); return ENOENT; }
