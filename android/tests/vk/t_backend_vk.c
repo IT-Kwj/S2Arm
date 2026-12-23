@@ -4544,6 +4544,18 @@ static void c47_logic(const char *dir) {
     VkBool32 saved=g_dev.core_features.logicOp;g_dev.core_features.logicOp=VK_FALSE;
     pd.color.logic_op=6;CHECK(nvn_gpu_pipe_get(&pd,NVN_GPU_PIPE_SYNC,&pipe,&e).code==NVN_GPU_E_UNSUPPORTED,"C47 disabled feature must UNSUPPORTED");
     pd.color.logic_op=3;CHECK(OK(nvn_gpu_pipe_get(&pd,NVN_GPU_PIPE_SYNC,&pipe,&e)),"C47 COPY without logicOp remains supported");
+    // 逻辑运算碰不到任何目标时，设备没有 logicOp 也要能建：写掩码 0、零颜色附件、浮点目标、sRGB 目标
+    pd.color.logic_op=6;pd.chmask.mask=0;
+    e.why[0]=0;CHECK(OK(nvn_gpu_pipe_get(&pd,NVN_GPU_PIPE_SYNC,&pipe,&e)),"C47 不写颜色的管线没有 logicOp 也要能建：%s",e.why);
+    pd.cfmt[0]=0;
+    e.why[0]=0;CHECK(OK(nvn_gpu_pipe_get(&pd,NVN_GPU_PIPE_SYNC,&pipe,&e)),"C47 零颜色附件的管线没有 logicOp 也要能建：%s",e.why);
+    pd.chmask.mask=15;pd.cfmt[0]=NVN_FORMAT_RGBA32F;
+    e.why[0]=0;CHECK(OK(nvn_gpu_pipe_get(&pd,NVN_GPU_PIPE_SYNC,&pipe,&e)),"C47 只挂浮点目标的管线没有 logicOp 也要能建：%s",e.why);
+    pd.cfmt[0]=NVN_FORMAT_RGBA8;pd.cfmt[1]=NVN_FORMAT_RGBA32F;pd.chmask.mask=0xf0;
+    e.why[0]=0;CHECK(OK(nvn_gpu_pipe_get(&pd,NVN_GPU_PIPE_SYNC,&pipe,&e)),"C47 定点目标写掩码 0、浮点目标照写：没有 logicOp 也要能建：%s",e.why);
+    pd.chmask.mask=0xff;CHECK(nvn_gpu_pipe_get(&pd,NVN_GPU_PIPE_SYNC,&pipe,&e).code==NVN_GPU_E_UNSUPPORTED,"C47 定点目标照写时没有 logicOp 必须 UNSUPPORTED");
+    // 出图：sRGB 目标逻辑运算原样通过、混合仍关，设备没有 logicOp 时结果与有时相同（线性 150/255 → sRGB 202）
+    c47_case(dir,6,NVN_FORMAT_RGBA8_SRGB,15,0,202,1);
     g_dev.core_features.logicOp=saved;
     nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);free(vm);free(fm);
     CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS,&reset)),"C47 close after capability negative");

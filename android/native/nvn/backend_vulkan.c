@@ -10241,7 +10241,17 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         destroy_pipe_objects(p);
         return bad;
     }
-    int logic_enabled = d->color.logic_op != NVN_LOGIC_OP_COPY;
+    // 逻辑运算只作用于写了分量的整数 / 定点（UNORM、SNORM）目标，浮点、sRGB 目标原样通过（Vulkan 与 NVN 同规则）。
+    //   一个这样的目标都没有（零颜色附件、只写深度、写掩码全 0、只挂浮点 / sRGB）时开不开结果相同：不开，
+    //   设备没有 logicOp 也照建。混合仍按「请求了逻辑运算」整条关掉（logic_req），与开着逻辑运算时一致。
+    const int logic_req = d->color.logic_op != NVN_LOGIC_OP_COPY;
+    int logic_enabled = 0;
+    for (uint32_t i = 0; logic_req && !logic_enabled && i < 8; i++) {
+        nvn_fmt_info lfi;
+        if (d->cfmt[i] && ((d->chmask.mask >> (i * 4)) & 0xF) &&
+            (!nvn_fmt_info_of(d->cfmt[i], &lfi) || (lfi.kind != NVN_FMT_FLOAT && !lfi.srgb)))
+            logic_enabled = 1;   // 认不出的格式按受影响算
+    }
     if (logic_enabled && !g.dev->core_features.logicOp) {
         nvn_gpu_rc bad = fail(err, NVN_GPU_E_UNSUPPORTED, "逻辑操作 %u：设备未启用 logicOp", d->color.logic_op);
         destroy_pipe_objects(p);
@@ -10255,7 +10265,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         if (!d->cfmt[i]) { ncb++; continue; }   // 空槽：占一个位置，不混合、不写
         // 整数格式的目标从不混合（硬件忽略它的混合状态；Vulkan 上整数附件开混合非法）
         nvn_fmt_info cfi; int is_int = nvn_fmt_info_of(d->cfmt[i], &cfi) && (cfi.kind == NVN_FMT_UINT || cfi.kind == NVN_FMT_SINT);
-        if (!logic_enabled && ((d->color.blend_en >> i) & 1u) && !is_int) {
+        if (!logic_req && ((d->color.blend_en >> i) & 1u) && !is_int) {
             const blend_st *b = &d->blend[i];
             if (b->adv_mode) {
                 nvn_gpu_rc bad = fail(err, NVN_GPU_E_UNSUPPORTED, "高级混合（adv_mode）：本段未实现（target %u）", i);
