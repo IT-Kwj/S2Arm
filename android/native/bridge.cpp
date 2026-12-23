@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <unwind.h>
 #include <dlfcn.h>
+#include "../../runtime/include/s2a_funcstart.h"   // 越过最近有名符号时给真正所在的无符号函数（不然这一帧挂到前面那个导出名上）
 #include <sys/system_properties.h>
 #include <malloc.h>   // mallopt：:game 进程的堆分配器策略（JNI_OnLoad 前的 s2a_tune_heap_for_game）
 #ifndef M_CACHE_COUNT_MAX
@@ -1816,10 +1817,11 @@ static void s2a_log_exit(const char *why, int code) {
         // dladdr 只依赖动态符号表：即使 so 被 strip，也能看出这一帧属于哪个模块
         // （我们的 libs2arm_android.so / libart.so / libc.so / 驱动），从而判断是谁调的 exit。
         Dl_info di;
-        const char *mod = "?", *sym = "?";
+        const char *mod = "?", *sym = "?"; char fn[96];
         if (dladdr(u.p[i], &di) && di.dli_fname) {
             mod = di.dli_fname;
-            if (di.dli_sname) sym = di.dli_sname;
+            const char *nm = s2a_func_name(&di, (uintptr_t)u.p[i], fn, sizeof fn, nullptr);
+            if (nm) sym = nm;
         }
         len = snprintf(buf, sizeof buf, "#%02d %p %s %s\n", i, u.p[i], sym, mod);
         if (len > (int)sizeof buf - 1) len = (int)sizeof buf - 1;   // dladdr 的模块/符号名可能很长

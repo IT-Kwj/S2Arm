@@ -5,6 +5,7 @@
 #include "../../platform/plat.h"
 #include <signal.h>
 #include <dlfcn.h>
+#include "s2a_funcstart.h"   // 地址越过最近有名符号时找真正所在的无符号函数（12-21 treg_sweep_gone+0x7b0 之鉴）
 #include <sys/ucontext.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -29,7 +30,9 @@ static void where(uint64_t a, char *b, size_t n) {   // 地址 → 「模块+偏
         snprintf(b, n, "%s%s%#llx%s", m->name, off < 0 ? "-" : "+", (unsigned long long)(off < 0 ? -off : off), patch ? "（补丁区）" : "");
         return;
     }
-    Dl_info di; if (dladdr((void *)a, &di) && di.dli_sname) { snprintf(b, n, "%s+%#llx（宿主）", di.dli_sname, (unsigned long long)(a - (uint64_t)di.dli_saddr)); return; }
+    Dl_info di; uintptr_t fs; int ok = dladdr((void *)a, &di) != 0;
+    if (ok && s2a_func_unnamed(&di, (uintptr_t)a, &fs)) { s2a_func_unnamed_text(&di, (uintptr_t)a, fs, "宿主", b, n); return; }   // 不在 dladdr 给的有名函数里：标真正所在函数
+    if (ok && di.dli_sname) { snprintf(b, n, "%s+%#llx（宿主）", di.dli_sname, (unsigned long long)(a - (uint64_t)di.dli_saddr)); return; }
     snprintf(b, n, "%#llx", (unsigned long long)a);
 }
 void s2a_where(uint64_t a, char *b, size_t n) { where(a, b, n); }
@@ -244,8 +247,9 @@ static void android_sigabrt_scan(const ucontext_t *context) {
         Dl_info di;
         if (!dladdr((void *)(uintptr_t)v, &di) || !di.dli_fname || !di.dli_fbase) continue;
         const char *base = strrchr(di.dli_fname, '/'); base = base ? base + 1 : di.dli_fname;
+        char fn[96]; const char *nm = s2a_func_name(&di, (uintptr_t)v, fn, sizeof fn, NULL);   // 越过最近有名符号时给真正所在的无符号函数
         LOG("[s2a] abort 栈扫描 sp+%#zx: %s+%#llx %s", i * 8, base, (unsigned long long)(v - (uint64_t)(uintptr_t)di.dli_fbase),
-            di.dli_sname ? di.dli_sname : "");
+            nm ? nm : "");
         shown++;
     }
 #else
