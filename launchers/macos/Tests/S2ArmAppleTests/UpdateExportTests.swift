@@ -571,7 +571,7 @@ import TestPixels
         host.appearance = NSAppearance(named: .darkAqua)
         host.frame = NSRect(x: 0, y: 0, width: width, height: height)
         host.layoutSubtreeIfNeeded()
-        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds)); host.cacheDisplay(in: host.bounds, to: rep)
+        let rep = try XCTUnwrap(TestPixels.render(host, scale: 2))   // 固定 2×：墨量阈值按像素数，不能随这台机器接的屏幕倍率变
         var ink = 0; let px = try XCTUnwrap(TestPixels(rep))
         for y in stride(from: 0, to: px.height, by: 4) { for x in stride(from: 0, to: px.width, by: 4) {
             if let c = px[x, y], c.red + c.green + c.blue > 0.9 { ink += 1 } } }
