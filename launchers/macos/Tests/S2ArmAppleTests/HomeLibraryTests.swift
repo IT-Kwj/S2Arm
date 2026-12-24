@@ -77,8 +77,7 @@ import LauncherPadBridge
         XCTAssertEqual(model.games.filter(\.integritySkipped).map(\.id), [2, 3].map { String(format: "%016X", $0) })
         for _ in 0..<20 { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(30)) }
         if let output = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] {
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(host))
             try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output).appendingPathComponent("home-cards.png"))
         }
         window.close()
@@ -163,8 +162,7 @@ import LauncherPadBridge
         try await waitForUI { model.selectedID == String(format: "%016X", 19) }
         XCTAssertEqual(model.selectedID, String(format: "%016X", 19))
         if let output = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] {
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(host))
             try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output).appendingPathComponent("home-console.png"))
         }
         for size in [CGSize(width: 1120, height: 630), CGSize(width: 1000, height: 720), CGSize(width: 1920, height: 1080)] {

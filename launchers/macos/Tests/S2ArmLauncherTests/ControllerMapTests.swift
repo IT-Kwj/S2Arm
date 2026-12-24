@@ -1,6 +1,7 @@
 import XCTest
 import SwiftUI
 @testable import S2ArmLauncher
+import TestPixels
 
 @MainActor final class ControllerMapTests: XCTestCase {
     func testNintendoFacePositionsAndCoverageMatchInputABI() {
@@ -65,8 +66,7 @@ import SwiftUI
                 let view = NSHostingView(rootView: InputEditor(game: nil, initial: .standard, initialTab: tab).environmentObject(store).environment(\.colorScheme, scheme))
                 view.frame = NSRect(x: 0, y: 0, width: 1040, height: 790)
                 view.layoutSubtreeIfNeeded()
-                let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-                view.cacheDisplay(in: view.bounds, to: image)
+                let image = try XCTUnwrap(TestPixels.render(view))
                 XCTAssertGreaterThan(image.pixelsWide, 0)
               }
             }

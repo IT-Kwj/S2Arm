@@ -4,6 +4,7 @@ import AppKit
 import SwiftUI
 import GameController
 import XCTest
+import TestPixels
 @testable import NX2AppleUI
 
 // 手柄弹窗「两只怎么用」（#520 D）：连着两只 Joy-Con 才出这一段，标题 / 选中的那格跟连接程序报的玩家数走。
@@ -993,7 +994,7 @@ import XCTest
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = view; view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.3)); view.layoutSubtreeIfNeeded()
-        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds)); view.cacheDisplay(in: view.bounds, to: bitmap)
+        let bitmap = try XCTUnwrap(TestPixels.render(view))
         if let o = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] {
             try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: o).appendingPathComponent(name + ".png"))
         }

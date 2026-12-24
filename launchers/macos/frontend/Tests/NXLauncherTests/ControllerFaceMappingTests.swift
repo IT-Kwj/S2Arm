@@ -6,6 +6,7 @@ import SwiftUI
 import XCTest
 @testable import NXLauncher
 @testable import NX2AppleUI
+import TestPixels
 
 @MainActor final class ControllerFaceMappingTests: XCTestCase {
     func testAllFourPhysicalKeysMatchTheAgreedDefaultAndSwitchLayouts() throws {
@@ -337,8 +338,7 @@ import XCTest
             XCTAssertEqual(store.mapping(for: family).code, 0xb1)
             if let output = ProcessInfo.processInfo.environment["S2A_SETTINGS_SHOTS"] {
                 host.layoutSubtreeIfNeeded(); try await settledUI(window, navigation)
-                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let bitmap = try XCTUnwrap(TestPixels.render(host))
                 try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output).appendingPathComponent("face-map-" + family.rawValue + ".png"))
             }
             navigation.focus("controller.face.layout"); navigation.handle(.confirm)

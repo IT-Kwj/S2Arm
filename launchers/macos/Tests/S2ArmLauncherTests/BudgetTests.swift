@@ -2,6 +2,7 @@ import XCTest
 import SwiftUI
 import AppKit
 @testable import S2ArmLauncher
+import TestPixels
 
 @MainActor final class BudgetTests: XCTestCase {
     // Same fields/units as #138; bytes and unknown overhead never become a total estimate.
@@ -157,8 +158,7 @@ import AppKit
                     .environment(\.colorScheme,dark ? .dark : .light))
                 view.appearance=NSAppearance(named:dark ? .accessibilityHighContrastDarkAqua : .accessibilityHighContrastAqua)
                 view.frame=NSRect(x:0,y:0,width:560,height:880);view.layoutSubtreeIfNeeded()
-                let bitmap=try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds))
-                view.cacheDisplay(in:view.bounds,to:bitmap)
+                let bitmap=try XCTUnwrap(TestPixels.render(view))
                 let data=try XCTUnwrap(bitmap.representation(using:.png,properties:[:]))
                 if let directory=ProcessInfo.processInfo.environment["S2ARM_BUDGET_PREVIEWS"] {
                     let path=URL(fileURLWithPath:directory)

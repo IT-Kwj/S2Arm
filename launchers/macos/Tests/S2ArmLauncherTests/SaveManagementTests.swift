@@ -2,6 +2,7 @@ import XCTest
 import SwiftUI
 import AppKit
 @testable import S2ArmLauncher
+import TestPixels
 
 @MainActor final class SaveManagementTests: XCTestCase {
     func waitForSave(_ store: Store) async throws {
@@ -148,8 +149,7 @@ import AppKit
             Localization.preference=language
             let view=NSHostingView(rootView:SaveManagementView(game:game).environmentObject(store))
             view.frame=NSRect(x:0,y:0,width:680,height:680);view.layoutSubtreeIfNeeded()
-            let bitmap=try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds))
-            view.cacheDisplay(in:view.bounds,to:bitmap)
+            let bitmap=try XCTUnwrap(TestPixels.render(view))
             XCTAssertNotNil(bitmap.representation(using:.png,properties:[:]))
         }
         Localization.preference = .english
@@ -167,8 +167,7 @@ import AppKit
                     let view=NSHostingView(rootView:SaveOwnershipView(users:users).padding().frame(width:400))
                     view.appearance=NSAppearance(named:appearance)
                     view.frame=NSRect(x:0,y:0,width:400,height:120);view.layoutSubtreeIfNeeded()
-                    let bitmap=try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds))
-                    view.cacheDisplay(in:view.bounds,to:bitmap)
+                    let bitmap=try XCTUnwrap(TestPixels.render(view))
                     XCTAssertNotNil(bitmap.representation(using:.png,properties:[:]))
                 }
             }

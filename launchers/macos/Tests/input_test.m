@@ -14,6 +14,7 @@
 #include "../../../macos/imu_burst.h"
 #import "../../../macos/input_guide.m"
 #import "../../../macos/controller_view.m"
+#import "../../../macos/tests/offscreen_render.h"
 
 static BOOL guide_preview;
 void s2a_host_shutdown(const char *why) { (void)why; if (guide_preview) exit(0); abort(); }
@@ -1289,8 +1290,7 @@ static void test_controller_face_overlay(void) {
     view.family = @"playstation"; view.mapping = 0xb1; view.hidden = NO;
     NSString *output = NSProcessInfo.processInfo.environment[@"S2A_SETTINGS_SHOTS"];
     if (output) {
-        NSBitmapImageRep *bitmap = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
-        [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
+        NSBitmapImageRep *bitmap = s2a_render_offscreen(view);
         [[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[output stringByAppendingPathComponent:@"game-face-overlay.png"] atomically:YES];
     }
     puts("Mac controller face overlay: 9 chord timing cases, PS/Xbox/default rows and mouse passthrough passed");
@@ -2195,8 +2195,7 @@ int main(int argc, const char **argv) {
                 gameID:@"0100000000000001" mapping:default_config() gameWindow:nil];
             if (argc > 3) [guide selectTarget:@(argv[3])];
             NSView *view=guide.window.contentView; [view layoutSubtreeIfNeeded];
-            NSBitmapImageRep *bitmap=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
-            [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
+            NSBitmapImageRep *bitmap=s2a_render_offscreen(view);
             NSData *png=[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
             expect([png writeToFile:@(argv[2]) atomically:YES], "write native read-only render");
             return 0;

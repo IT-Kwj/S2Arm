@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import S2ArmLauncher
+import TestPixels
 
 // 装机步骤页：中英文都能渲染、每条文案都有英文（漏译会原样显示中文）
 @MainActor final class InstallGuideTests: XCTestCase {
@@ -16,8 +17,7 @@ import XCTest
             Localization.preference=language
             let view=NSHostingView(rootView:InstallGuideView().environmentObject(store))
             view.frame=NSRect(x:0,y:0,width:560,height:640);view.layoutSubtreeIfNeeded()
-            let bitmap=try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds))
-            view.cacheDisplay(in:view.bounds,to:bitmap)
+            let bitmap=try XCTUnwrap(TestPixels.render(view))
             XCTAssertNotNil(bitmap.representation(using:.png,properties:[:]))
         }
         Localization.preference = .english

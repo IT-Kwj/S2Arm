@@ -6,6 +6,7 @@ import SwiftUI
 import XCTest
 import NXLauncher
 @testable import NX2AppleUI
+import TestPixels
 
 @MainActor final class ControllerPopoverLayoutTests: XCTestCase {
     /// 按条件等界面状态到位：满足立刻返回，30 秒兜底（同 SettingsLayoutTests.waitUntil；不按固定毫秒等，门禁机高负载下渲染慢于固定时长会假红）
@@ -85,8 +86,7 @@ import NXLauncher
             window.setContentSize(host.fittingSize); host.layoutSubtreeIfNeeded()
             try await settledUI(window, navigation)
             if let output = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"], let cap {
-                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let bitmap = try XCTUnwrap(TestPixels.render(host))
                 try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                     .write(to: URL(fileURLWithPath: output).appendingPathComponent("controller-popover-capped-\(Int(cap)).png"))
             }
@@ -183,8 +183,7 @@ import NXLauncher
                     XCTAssertLessThanOrEqual(frame.maxX, 360.5, "\(name): 内容右侧必须保留 20 pt")
                 }
                 if let output = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"], name == "DualSense Wireless Controller", zh {
-                    let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                    let bitmap = try XCTUnwrap(TestPixels.render(host))
                     try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                         .write(to: URL(fileURLWithPath: output).appendingPathComponent("controller-popover.png"))
                 }
@@ -201,8 +200,7 @@ import NXLauncher
                                    "浮层开着只能在四键编辑里移动")
                     XCTAssertEqual(host.fittingSize.height, panelHeight, accuracy: 0.5, "浮层不改面板高度")
                     if let output = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] {
-                        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-                        host.cacheDisplay(in: host.bounds, to: bitmap)
+                        let bitmap = try XCTUnwrap(TestPixels.render(host))
                         try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                             .write(to: URL(fileURLWithPath: output).appendingPathComponent("controller-popover-facemap-\(zh ? "zh" : "en").png"))
                     }
@@ -334,8 +332,7 @@ import NXLauncher
     }
     private func shot(_ host: NSView, _ name: String) throws {
         guard let output = ProcessInfo.processInfo.environment["S2A_SETTINGS_SHOTS"] else { return }
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let bitmap = try XCTUnwrap(TestPixels.render(host))
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: output).appendingPathComponent(name + ".png"))
     }
 
