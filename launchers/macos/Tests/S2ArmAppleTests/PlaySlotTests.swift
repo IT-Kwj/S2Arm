@@ -36,8 +36,11 @@ import S2ArmAppleAdapter
     //   12-23：只看执行器的在途数会漏掉「模型已发起、还没到执行器」的作业——启动读完游戏库后另起 Task 读建议更新 / 安卓手机，
     //   经非主线程的 provider 才调到执行器；用例跑得快时这两单正在路上，等待循环看到 0 就过，断言那一刻它们到了（在途 1、列出 2）。
     //   所以等「模型这边全落地」：游戏库不在读（loading）、附带只读刷新都处理完（backgroundReads，发起时同步加一），且执行器没有在途
+    /// 模型这边没有没落地的作业：tearDown 与 testReadInTransitIsNotQuiet 共用同一个判据
+    private func quiet() -> Bool { !model.loading && model.backgroundReads == 0 && runner.inflight == 0 }
+
     override func tearDown() async throws {
-        func quiet() -> Bool { !model.loading && model.backgroundReads == 0 && runner.inflight == 0 }
+        runner.openGate()   // 只有回归用例会拦；它中途失败也别把那一单扣死在路上
         for _ in 0..<1500 {
             if quiet() { break }
             try await Task.sleep(for: .milliseconds(20))
@@ -146,6 +149,21 @@ import S2ArmAppleAdapter
         try await waitOp("delete:" + a.id)
         XCTAssertEqual(model.libraryNotice?.key, "s2arm.notice.delete"); XCTAssertNotEqual(model.libraryNotice?.kind, .queued, "提示换成删除的进行中 / 结果")
         XCTAssertEqual(model.queuedDeletes.count, 0)
+    }
+
+    // 回归（12-23 收尾偶发红）：把「模型已发起、执行器还没收到」这段窗口撑住不放——假执行器在读到建议更新这单之后、记进在途之前停住，
+    //   确定性复现当时的时序（不靠延时碰运气）。窗口里执行器在途是 0，判据必须仍判「不安静」；放行后这单照常到达、落地，判据回到安静
+    func testReadInTransitIsNotQuiet() async throws {
+        runner.gate(["updateHints"])
+        model.refreshUpdateHints()
+        for _ in 0..<1500 where runner.atGate == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertGreaterThan(runner.atGate, 0, "建议更新这单没走到假执行器门口")
+        XCTAssertFalse(runner.openOps.contains("updateHints:"), "窗口里：执行器还没把这单记进在途")
+        XCTAssertFalse(quiet(), "已发起、还没到执行器的作业也算在途：此刻不能判安静（附带刷新未落地：\(model.backgroundReads)；执行器在途：\(runner.openOps)）")
+        runner.openGate()
+        for _ in 0..<1500 { if quiet() { break }; try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(quiet(), "放行后这单落地，判据回到安静")
+        XCTAssertTrue(runner.ops.contains("updateHints:"), "放行后这单到了执行器（收到的：\(runner.ops)）")
     }
 
     func testCancelledQueuedDeleteNeverRuns() async throws {   // 排队 ③
@@ -307,6 +325,14 @@ private final class PlaySlotRunner: JobProcessRunner {
     /// 用例收尾：之后再起的作业不读请求文件（目录要删了），当场按空结果结束
     func close() { lock.withLock { closed = true } }
 
+    /// 回归用例用：这些操作读到请求后、记进在途前停住，直到 openGate（模拟「已发起、还没到执行器」的窗口；30 秒兜底自己放行）
+    private var gated: Set<String> = []
+    private var waiting = 0
+    private let gateSem = DispatchSemaphore(value: 0)
+    var atGate: Int { lock.withLock { waiting } }
+    func gate(_ ops: Set<String>) { lock.withLock { gated = ops } }
+    func openGate() { let n = lock.withLock { () -> Int in gated = []; return waiting }; for _ in 0..<n { gateSem.signal() } }
+
     func endLaunch() { let f = lock.withLock { () -> (() -> Void)? in let f = held; held = nil; return f }; f?() }
 
     func start(executable: URL, arguments: [String], environment: [String: String],
@@ -321,6 +347,10 @@ private final class PlaySlotRunner: JobProcessRunner {
         func line(_ e: [String: Any]) { onLine(try! JSONSerialization.data(withJSONObject: e)) }
         let op = request["operation"] as? String ?? ""
         let key = op + ":" + (request["gameId"] as? String ?? "")
+        if lock.withLock({ () -> Bool in guard gated.contains(op) else { return false }; waiting += 1; return true }) {
+            _ = gateSem.wait(timeout: .now() + 30)
+            lock.withLock { waiting -= 1 }
+        }
         lock.withLock { running.append(key); seen.append(key) }
         if hold.contains(op) {
             DispatchQueue.main.async { line(["schema": 1, "taskId": task, "type": "stage", "state": "running", "stage": "搬到新位置", "message": "搬到新位置"]) }
