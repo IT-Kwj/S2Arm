@@ -259,6 +259,7 @@ struct nvn_gpu_buf_s {
     nvn_gpu_mirror_snapshot_fn mirror_snapshot;
     const void *mirror_snapshot_user;
     VkBuffer buffer;
+    VkBuffer texel_alias[2];   // 同一段显存上只声明一种纹素用途的别名（0 = 只采样纹素、1 = 只存储纹素），见 texel_alias_locked
     VkDeviceMemory memory;
     uint8_t *mapped;
     uint64_t bytes;
@@ -15601,6 +15602,32 @@ nvn_gpu_rc nvn_gpu_view_create_color_attachment(nvn_gpu_tex th, const view_t *v,
     return view_create(th, v, 1, out, err);
 }
 
+// 只声明一种纹素用途的别名缓冲（#3515）：绑在原缓冲同一段显存、同一偏移上（显存别名，Vulkan 1.0 起合法，零拷贝），按缓冲缓存、
+//   随原缓冲一起销毁（buffer_destroy_storage）。i：0 = 只采样纹素，1 = 只存储纹素。可绑与否逐项核：别名能用的显存类型覆盖原缓冲的、
+//   原绑定偏移满足别名对齐、别名要的大小不超过原缓冲的，否则不建、在 why 里写明。视图级用途（VK_KHR_maintenance5）要整条依赖链，
+//   本设备按 1.1 建、不开，不走。持 g_mu 调
+static VkBuffer texel_alias_locked(struct nvn_gpu_buf_s *b, int i, char *why, size_t n) {
+    if (b->texel_alias[i]) return b->texel_alias[i];
+    VkBufferCreateInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = b->bytes;
+    bi.usage = i ? VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT : VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer a = VK_NULL_HANDLE;
+    VkResult r = vkCreateBuffer(g.d, &bi, NULL, &a);
+    if (r != VK_SUCCESS) { snprintf(why, n, "vkCreateBuffer 失败（%d）", (int)r); return VK_NULL_HANDLE; }
+    VkMemoryRequirements ra, ro;
+    vkGetBufferMemoryRequirements(g.d, a, &ra);
+    vkGetBufferMemoryRequirements(g.d, b->buffer, &ro);
+    if ((ra.memoryTypeBits & ro.memoryTypeBits) != ro.memoryTypeBits) snprintf(why, n, "显存类型不兼容（别名 %#x，原 %#x）", ra.memoryTypeBits, ro.memoryTypeBits);
+    else if (ra.alignment && b->sub_off % ra.alignment) snprintf(why, n, "绑定偏移 %llu 不满足别名对齐 %llu", (unsigned long long)b->sub_off, (unsigned long long)ra.alignment);
+    else if (ra.size > ro.size) snprintf(why, n, "别名要 %llu 字节，超过原缓冲的 %llu", (unsigned long long)ra.size, (unsigned long long)ro.size);
+    else if ((r = vkBindBufferMemory(g.d, a, b->memory, b->sub_off)) != VK_SUCCESS) snprintf(why, n, "vkBindBufferMemory 失败（%d）", (int)r);
+    if (why[0]) { vkDestroyBuffer(g.d, a, NULL); return VK_NULL_HANDLE; }
+    b->texel_alias[i] = a;
+    return a;
+}
+
 nvn_gpu_rc nvn_gpu_view_create_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes, uint32_t fmt, nvn_gpu_view *out, nvn_gpu_err *err) {
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
     *out = NULL;
@@ -15615,9 +15642,12 @@ nvn_gpu_rc nvn_gpu_view_create_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes, 
     VkFormatFeatureFlags features = fp.bufferFeatures &
         (VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT);
     uint32_t caps = nvn_gpu_format_caps(fmt);
-    // 底层 VkBuffer 同时声明两种 texel 用途；视图必须满足两项格式特性。
-    if (features != (VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT))
-        return fail(err, NVN_GPU_E_UNSUPPORTED, "格式 0x%x 不支持缓冲声明的全部 texel 用途", fmt);
+    // 底层 VkBuffer 同时声明两种 texel 用途，视图格式要两项特性都有（VUID-VkBufferViewCreateInfo-buffer-00933 / 00934）。
+    //   只有一项的（Adreno 830：R32G32B32 / R8G8B8 只有采样纹素）建在只声明那一种用途的别名缓冲上（texel_alias_locked），
+    //   视图记下实有的那一项，绑定时 cmd_ref_texel_view 按用途核对，另一种用途照旧具名拒
+    if (!features) return fail(err, NVN_GPU_E_UNSUPPORTED, "格式 0x%x 不支持纹素缓冲", fmt);
+    const int both = features == (VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT);
+    const int alias_i = (features & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) ? 0 : 1;
     if (!((features & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) && (caps & NVN_GPU_FMT_SAMPLE)) &&
         !((features & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) && (caps & NVN_GPU_FMT_STORAGE)))
         return fail(err, NVN_GPU_E_UNSUPPORTED, "格式 0x%x 不支持纹素缓冲", fmt);
@@ -15636,9 +15666,19 @@ nvn_gpu_rc nvn_gpu_view_create_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes, 
         free(v);
         return fail(err, closing ? NVN_GPU_E_STOPPED : NVN_GPU_E_ARG, "缓冲无效或视图范围越界");
     }
+    VkBuffer vb = found->buffer;
+    if (!both) {
+        char why[160] = "";
+        vb = texel_alias_locked(found, alias_i, why, sizeof why);
+        if (!vb) {
+            pthread_mutex_unlock(&g_mu);
+            free(v);
+            return fail(err, NVN_GPU_E_UNSUPPORTED, "格式 0x%x 只有%s纹素特性，别名缓冲不可用：%s", fmt, alias_i ? "存储" : "采样", why);
+        }
+    }
     VkBufferViewCreateInfo ci = {0};
     ci.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
-    ci.buffer = found->buffer; ci.format = f; ci.offset = off; ci.range = bytes;
+    ci.buffer = vb; ci.format = f; ci.offset = off; ci.range = bytes;
     VkResult result = vkCreateBufferView(g.d, &ci, NULL, &v->buffer_view);
     if (result != VK_SUCCESS) {
         pthread_mutex_unlock(&g_mu);
