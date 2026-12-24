@@ -392,6 +392,35 @@ cp $T/repo/graphics/tools/shbake/frostbite_cas.py $T/fbcas.keep; echo 'raise Sys
 o=$(S 2>&1); r=$?
 ck "⑰ 判不了（frostbite_cas.py need 退 2）→ 报红退出（rc=${r}），不当没有" '[ $r != 0 ] && [[ "$o" == *判\ Frostbite\ 数据卷失败* ]]'
 cp $T/fbcas.keep $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam fb-back)
+# ⑱ 12-23 条件等价（pack/stage_inputs/equiv.tsv 第 6 列「全成功」，pack/stage_extract.sh）：期望按规则手写——
+#   改 shader_split.py（末尾加一行注释再提交）并登记「新内容 ≡ 旧版本、全成功」：
+#   上次抽取全成功（根上没有 degrade.extract.tsv）的款 → 键不变、跳过；上次有降级行（这里用 S2Arm 抽取失败造 partial 行）的款 → 重抽，修复落到它身上；
+#   重抽后同代码再出（不论新根全成功与否）→ 跳过，不反复重抽；只算键模式（S2A_STAGE_KEYS）给的键与判跳过用的同一把
+EQ=$T/repo/pack/stage_inputs/equiv.tsv; SP=translator/shader_split.py
+gc() { (cd $T/repo && git add -A && git -c user.email=t@t -c user.name=t commit -qm "$1"); }
+# 登记：当前提交里的 shader_split.py 为旧版本，加一行注释为新内容；$2 = 第 6 列（空 = 旧逻辑：无条件等价）
+speq() { local obj old new; obj=$(git -C $T/repo rev-parse HEAD:$SP); old=$(shasum -a 256 < $T/repo/$SP | cut -c1-16)
+  local ch; ch=$(awk -F'\t' -v h=$old '$2 == h { print $3, $4 }' $EQ 2> /dev/null | tail -1); [ -z "$ch" ] || read -r obj old <<< "$ch"   # 顺着链取最早一版（同 tools/stage_equiv.py add）
+  echo "# $1" >> $T/repo/$SP; new=$(shasum -a 256 < $T/repo/$SP | cut -c1-16)
+  printf '%s\t%s\t%s\t%s\t%s%s\n' $SP $new $obj $old "单测 ⑱ $1：全成功的款新旧产物逐键相同（夹具）" "${2:+	$2}" >> $EQ; gc "sp-$1"; }
+rin 'echo e1 > romfs/eq1'; o=$(S 2>&1); c=$(cur); kc=$(cat $c/.stage_extract)
+ck "⑱ 起点：全成功的根（没有 degrade.extract.tsv）" '[ -n "$kc" ] && [ ! -e $c/degrade.extract.tsv ]'
+n0=$(n split); speq a 全成功; o=$(S 2>&1); r=$?
+ck "⑱ 全成功的款：改 shader_split.py + 条件等价 → 跳过、不重抽（split $n0 → $(n split) 次，键 $kc → $(cat $(cur)/.stage_extract)）" '[ $r = 0 ] && [ "$(n split)" = "$n0" ] && [[ "$o" == *跳过* ]] && [ "$(cat $(cur)/.stage_extract)" = "$kc" ]'
+: > $KS; S2A_STAGE_KEYS=$KS S > /dev/null 2>&1
+ck "⑱ 全成功的款：只算键模式给的键 = 根上记的键（实 $(cut -f2 $KS)）" '[ "$(cut -f2 $KS)" = "$kc" ]'
+rin 'echo e2 > romfs/eq2'; o=$(FAKE_FAIL=s2x S 2>&1); c=$(cur); kd=$(cat $c/.stage_extract)
+ck "⑱ 造带降级行的根（S2Arm 抽取失败 → degrade.extract.tsv）" '[ -s $c/degrade.extract.tsv ] && [ -n "$kd" ]'
+n1=$(n split); speq b 全成功; : > $KS; S2A_STAGE_KEYS=$KS S > /dev/null 2>&1; kq=$(cut -f2 $KS)
+ck "⑱ 带降级行的款：只算键模式给的键 ≠ 根上记的键（$kd → ${kq}）" '[ -n "$kq" ] && [ "$kq" != "$kd" ]'
+o=$(S 2>&1); r=$?; c=$(cur)
+ck "⑱ 带降级行的款：同样的改动 + 条件等价 → 重抽（split $n1 → $(n split) 次），新根全成功" '[ $r = 0 ] && [ "$(n split)" = "$((n1 + 1))" ] && [ ! -e $c/degrade.extract.tsv ]'
+n2=$(n split); o=$(S 2>&1); r=$?
+ck "⑱ 重抽后（新根全成功）同代码再出 → 跳过（split $n2 → $(n split) 次）" '[ $r = 0 ] && [ "$(n split)" = "$n2" ] && [[ "$o" == *跳过* ]]'
+rin 'echo e3 > romfs/eq3'; o=$(FAKE_FAIL=s2x S 2>&1); speq c 全成功; o=$(FAKE_FAIL=s2x S 2>&1); n3=$(n split); c=$(cur)
+ck "⑱ 带降级行的款重抽后仍有降级行（S2Arm 抽取照旧失败）" '[ -s $c/degrade.extract.tsv ]'
+o=$(FAKE_FAIL=s2x S 2>&1); r=$?
+ck "⑱ 仍有降级行、同代码再出 → 跳过，不反复重抽（split $n3 → $(n split) 次）" '[ $r = 0 ] && [ "$(n split)" = "$n3" ] && [[ "$o" == *跳过* ]]'
 [ -n "${KEEP:-}" ] || _root_rm $T   # 现行 RomFS 存储整棵只读，裸 rm -rf 删不掉（pack/roots.sh）
 # 「抽取代码键里的文件都在仓库里」由 tests/stage_keys_test.sh ① 核（表里每个文件都在 HEAD）。这里原有一项按 KF="…" 切清单，
 #   10-26 键改由 pack/stage_inputs/extract.tsv 声明后脚本里不再有 KF，切到空清单、缺件判空照绿，空转两个月（12-21 删）

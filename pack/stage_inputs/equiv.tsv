@@ -3,7 +3,9 @@
 # 没登记的改动照旧让键变（宁可重跑，不用错旧产物）。登记前必须实测：同根换代码各阶段跳过、冷跑产物逐字节同基线；
 #   「理由」列必须写可复核的证据（读数 + 在哪：提交说明 / 单测名），登错一行老玩家会一直拿旧产物且没人发现，登记的人负责。
 #   行用 python3 tools/stage_equiv.py add <路径> <基线提交> <证据> 生成（证据不够拒绝）。
-# 格式：路径<TAB>新内容 sha256 前 16 位<TAB>等价的旧版本 git 对象号<TAB>旧版本内容 sha256 前 16 位<TAB>理由
+# 格式：路径<TAB>新内容 sha256 前 16 位<TAB>等价的旧版本 git 对象号<TAB>旧版本内容 sha256 前 16 位<TAB>理由[<TAB>全成功]
+#   第 6 列「全成功」= 条件等价（12-23，stage_equiv.py add --clean-only）：只对上次抽取全部成功（产物根没有 degrade.extract.tsv）的款成立，
+#   上次有降级行的款按真实代码算键、照常重抽（pack/stage_extract.sh）——修读错 / 抽不出的改动，老游戏不整批重出，修复照样落到出错的款
 graphics/tools/shbake/nxsh_extract.py	c4b0d07ee95679b6	02096b55f9cdb2e62a02f3f87d598e6eef1223b1	c9928df9f385fff6	#606 实测（11-11，一款已出过的游戏）：main 出过后同根换修后代码，抽取 / 直连两阶段都跳过、现行版本不变；修后冷抽 extract/ 15 个产物文件内容逐字节同 main（仅 src/p<进程号>.pk 文件名随进程号不同），读数见提交说明
 graphics/tools/shbake/kitpak.py	2e11665908f3c584	f77158ac47aa536cc6a45c53c4f85b6094847752	d45f1975be4ba99d	#606 实测（11-11，一款已出过的游戏）：main 出过后同根换修后代码，抽取 / 直连两阶段都跳过、现行版本不变；修后冷抽 extract/ 15 个产物文件内容逐字节同 main（仅 src/p<进程号>.pk 文件名随进程号不同），读数见提交说明
 graphics/tools/shbake/hgpak.py	03fc3afef415b29e	5b1071bf2d35a4a0920d9d64b9de8f955f5a7960	9f4cc77ba8aa521a	#606 实测（11-11，一款已出过的游戏）：main 出过后同根换修后代码，抽取 / 直连两阶段都跳过、现行版本不变；修后冷抽 extract/ 15 个产物文件内容逐字节同 main（仅 src/p<进程号>.pk 文件名随进程号不同），读数见提交说明
@@ -17,3 +19,6 @@ pack/stage_extract.sh	55317ba5dcbb3e2e	87007bec82f76feddd3fb59e4a63ea6decb0b252	
 pack/stage_direct.sh	9816511ddde287d0	2c07eb32aba0ffd8f75cf99c22e9e5f6ec05570d	1acc01b8a6b524e2	12-21 #3315 实测（Mac 实机）：两款没有 Frostbite 数据卷的游戏 main 7d479be8db 与本支冷跑 nxsh_extract 输出逐文件同（5/5、5/5 个文件）；三款已出过的游戏同根只算键（pack/stage_keys.sh）登记后各阶段键与 main 逐行同；读数见提交说明。行为差只在 frostbite_cas.need 判中的款，由 stage_extract.sh 的 frostbite_cas 键行带进
 pack/gamedec/Guest.cs	5b687d107f9866d8	99f06dbf5d396d50261f5e1ad89871059b2d6476	c9d0b719bfdd62fa	12-21 #3315：只新增解码器模式里 fputs 的处理——原先这里是未实现导入、服务整体退出（【红】），能解出产物的调用一条不走这里；GLSLC 模式的 fputs 由 Glslc.cs 的宿主表先接走、不进这个分支。单测 tests/gamedec_test.sh ①–⑥ 照过、⑦ 新加；三款已出过的游戏同根只算键（pack/stage_keys.sh）登记后各阶段键与 main 逐行同，读数见提交说明
 graphics/tools/shbake/nxsh_extract.py	53814b6ef2b99873	c8ae5277e9514b23563b171063ef3f56db08d29f	2264a03019ced873	12-21 #3315 实测（Mac 实机）：两款没有 Frostbite 数据卷的游戏 main 7d479be8db 与本支冷跑 nxsh_extract 输出逐文件同（5/5、5/5 个文件）；三款已出过的游戏同根只算键（pack/stage_keys.sh）登记后各阶段键与 main 逐行同；读数见提交说明。行为差只在 frostbite_cas.need 判中的款，由 stage_extract.sh 的 frostbite_cas 键行带进
+translator/shader_split.py	6474f4b336e10ef8	69cde9a2bd383df0f526fe03fdb5cc5a7c739871	106d929c980d77fb	#3494 实测（12-23）：main 88ceb70e6 与 #3494 逐文件 scan_file 比键——四款 Switch 2（98909 / 20347 / 27149 / 12522 键）与一款 Switch 1 NVN 款（12727 键）键与阶段逐行相同、出错文件 0；只有裸 NVN2 代码前置布局读错 / 整库抽不出的款产物变，按条件等价只让上次抽取有降级的款重抽；分界见 tests/stage_extract_test.sh ⑱	全成功
+translator/ns2_shaders.py	5d86d82ea4cac560	c75b68066dfc517536d9735659d71be8938b7d8a	a926179bce2e5b3c	#3494 实测（12-23）：main 88ceb70e6 与 #3494 逐文件 scan_file 比键——四款 Switch 2（98909 / 20347 / 27149 / 12522 键）与一款 Switch 1 NVN 款（12727 键）键与阶段逐行相同、出错文件 0；只有裸 NVN2 代码前置布局读错 / 整库抽不出的款产物变，按条件等价只让上次抽取有降级的款重抽；分界见 tests/stage_extract_test.sh ⑱	全成功
+pack/stage_extract.sh	8cc214752bfcf15d	5b2399a53135a571728ab92e53c432eb0bc99475	70cda6cc0c8aa15e	12-23 条件等价接入：本支只改抽取阶段选哪把键（上次有降级的款用 raw 键）与记哪把键，不碰抽取产物；tests/stage_extract_test.sh 全通（含 ⑱ 9 项），同根换代码全成功的款跳过、键不变（a2b86836b3a0efa3）

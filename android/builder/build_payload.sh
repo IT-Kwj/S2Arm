@@ -762,6 +762,8 @@ STAGE_KEYS=$(
         [ "$st" = equiv ] && continue
         k=$(bash -c "source pack/stage_keyfiles.sh; stage_files_key $st" 2>/dev/null) && printf '%s %s\n' "$st" "$k"
     done
+    # 抽取阶段还按 raw 取键（不认条件等价行：上次抽取有降级的款，pack/stage_extract.sh）
+    k=$(bash -c "source pack/stage_keyfiles.sh; stage_files_key extract . raw" 2>/dev/null) && printf 'raw:extract %s\n' "$k"
 )
 python3 - "$REFREPO" "$STAGE_KEYS" > "$work/tool/s2a/engine.json" <<'PY'
 import json, subprocess, sys
@@ -769,16 +771,18 @@ repo, stage_keys = sys.argv[1], sys.argv[2]
 def rev(*args):
     return subprocess.run(["git", "-C", repo, "rev-parse", *args],
                           check=True, capture_output=True, text=True).stdout.split()
-sfk = {}
+sfk, raw = {}, {}
 for line in stage_keys.strip().splitlines():
     st, k = line.split()
-    sfk[st] = k
+    if st.startswith("raw:"): raw[st[4:]] = k
+    else: sfk[st] = k
 print(json.dumps({
     "commit": rev("HEAD")[0],
     "scanTree": rev("HEAD:graphics/widen/scan")[0],
     "romfsIndexOids": rev("HEAD:services/S2A.Services/RomFsIndex.cs", "HEAD:services/romfs_index",
                           "HEAD:services/romfs_index.sh", "HEAD:compat/tree/Directory.Packages.props"),
     "stageFilesKeys": sfk,
+    "stageFilesRawKeys": raw,
 }, indent=2))
 PY
 mkdir -p "$work/tool/s2a/Binaries/Android/engine"

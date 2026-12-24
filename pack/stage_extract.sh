@@ -48,6 +48,11 @@ PK=$("$PY" -c 'import json,sys;print(json.loads(sys.argv[1])["profile_key"])' "$
 source "$H/srcs.sh"; TID=$(prog_id "$CUR"); [ -n "$TID" ] || { echo "【红】$G 取不到程序号"; exit 1; }
 # 抽取代码键（10-26 维护者收窄）：只算 pack/stage_inputs/extract.tsv「入」的文件（两个抽取器与它们的依赖闭包）；原先手列 KF 含整棵 graphics/tools/shbake（C# 烘焙器也进键）
 source "$H/stage_keyfiles.sh"; KT=$(stage_files_key extract "$R") || exit 1
+# 条件等价（equiv.tsv 第 6 列「全成功」，12-23）：修复只改「上次读错 / 抽不出」那部分产物时，上次抽取全部成功（现行根没有 degrade.extract.tsv）的款
+#   按旧版本算键、照旧跳过；上次有降级行的款按真实代码算键（raw）→ 键变、重抽，修复才生效。重抽后记哪把键看新根是否全成功（下面 stage_deps_save 那行），
+#   之后同代码再出包两种款都判跳过，不反复重抽。没有条件等价行时两把键相同，行为不变
+KTC=$KT; KTR=$(stage_files_key extract "$R" raw) || exit 1
+[ -e "$CUR/degrade.extract.tsv" ] && KT=$KTR
 KV=$("$VPY" -c 'import sys, lz4, numpy; print(sys.version.split()[0], lz4.__version__, numpy.__version__)' 2>&1)
 # 图形接口只按判出的类别进键（gfx_api.py 本身在 extract.tsv 归「外」）：类别变了才重抽
 # 试跑开关 S2A_DIRECT_RUNTIME_ONLY=1（普查第②层：不抽不预编，全部着色器运行时首遇现编，9.9 万支的款几分钟起局）：开了才进键，不开时键与原先逐字节相同
@@ -74,7 +79,8 @@ ${VN}-$VS";;
     *) echo "【红】$G 判 ${VW}失败（graphics/tools/shbake/${VN}.py need）"; exit 1;;
   esac
 done
-K=$(printf '%s\n%s\n%s\n%s\n%s%s%s\n' "$KR" "$KT" "$KV" "$PK" "${API%%	*}" "$RTO" "$U3" | shasum -a 256 | cut -c1-16)
+ekey() { printf '%s\n%s\n%s\n%s\n%s%s%s\n' "$KR" "$1" "$KV" "$PK" "${API%%	*}" "$RTO" "$U3" | shasum -a 256 | cut -c1-16; }
+K=$(ekey "$KT")
 KB=$K; K=$(stage_deps_key "$CUR" extract "$KB" "$SELF") || exit 1
 root_stage_done "$CUR" extract "$K" && { echo "🟢 $G 现行已是抽取 ${K}，跳过"; exit 0; }
 TAG=$(root_tag "$G" "ex-${K:0:8}"); W=$(root_begin "$G" "$TAG") || { root_abort "$G" "$TAG"; exit 1; }
@@ -144,6 +150,7 @@ if [ $xrc != 0 ]; then mkdir -p "$S2A_ROOTS/.failed" && cp "$W/extract.log" "$S2
 $rows"
     printf '# 阶段\t类别\t处数\t玩家提示\t说明\n%s\n' "$rows" > "$W/degrade.extract.tsv" || { root_abort "$G" "$TAG"; exit 1; }
   else rm -f "$W/degrade.extract.tsv"; fi; }
+if [ "$KTC" != "$KTR" ]; then if [ -e "$W/degrade.extract.tsv" ]; then KB=$(ekey "$KTR"); else KB=$(ekey "$KTC"); fi; fi   # 条件等价：按新根是否全成功记键
 K=$(stage_deps_save "$W" extract "$KB" "$SELF") || { root_abort "$G" "$TAG"; exit 1; }; echo "$K" > "$W/.stage_extract"
 # 与改写 / 能力表 / RomFS 索引并行（refresh.sh 快路，11-06）：本阶段只写这些，提交时现行被别的阶段改过就重放到新现行
 ROOT_REPLAY='extract extract.log host_build.log degrade.extract.tsv .stage_extract .stage_extract.deps' root_commit "$G" "$TAG" || exit 1

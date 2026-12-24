@@ -24,8 +24,11 @@ romfs_writer_oids() {
   engine_snap "$1" romfsIndexOids \
     || git -C "$1" rev-parse HEAD:services/S2A.Services/RomFsIndex.cs HEAD:services/romfs_index HEAD:services/romfs_index.sh HEAD:compat/tree/Directory.Packages.props 2> /dev/null
 }
+# stage_files_key <阶段> [<仓库根>] [raw]：raw = 不认 equiv.tsv 里第 6 列为「全成功」的条件等价行（pack/stage_extract.sh 给上次抽取有降级的款算键用）；
+#   快照里取 stageFilesRawKeys，旧快照没有这个字段 = 打包时还没有条件等价行，两把键相同，退回 stageFilesKeys
 stage_files_key() {
-  local st=${1:?阶段} r=${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)} t f out
+  local st=${1:?阶段} r=${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)} raw=${3:-} t f out
+  [ "$raw" = raw ] && engine_snap "$r" "stageFilesRawKeys.$st" && return 0
   engine_snap "$r" "stageFilesKeys.$st" && return 0
   local -a sha256
   if command -v shasum > /dev/null 2>&1; then
@@ -45,13 +48,14 @@ stage_files_key() {
   [ "$(printf '%s\n' "$out" | grep -c .)" = "$(printf '%s\n' "$f" | grep -c .)" ] \
     || { echo "【红】$t 里有文件不在 HEAD：$(printf '%s\n' "$f" | while read -r p; do grep -qF "	$p" < <(printf '%s\n' "$out") || printf '%s ' "$p"; done)（改名 / 删除要同笔改本表）" >&2; return 1; }
   # 产物等价（pack/stage_inputs/equiv.tsv，11-11）：「入」文件当前内容登记过「≡ 旧版本」就按旧版本的对象号进键——只提速 / 重构、不改产物的改动不让老游戏重跑
+  #   第 6 列「全成功」= 条件等价（12-23）：只对上次抽取全部成功的款成立（修的是读错 / 抽不出的情形），raw 模式不认它们
   local eq=$r/pack/stage_inputs/equiv.tsv mode typ obj path h
   out=$(
     set -o pipefail
     printf '%s\n' "$out" | while IFS=$' \t' read -r mode typ obj path; do
       if [ -f "$eq" ] && grep -q "^$path	" "$eq"; then
         h=$("${sha256[@]}" < "$r/$path" | cut -c1-16) || exit 1
-        obj=$(LC_ALL=C awk -F'\t' -v p="$path" -v h="$h" -v o="$obj" '$1 == p && $2 == h { o = $3 } END { print o }' "$eq")
+        obj=$(LC_ALL=C awk -F'\t' -v p="$path" -v h="$h" -v o="$obj" -v raw="$raw" '$1 == p && $2 == h && !(raw == "raw" && $6 == "全成功") { o = $3 } END { print o }' "$eq")
       fi
       printf '%s %s\n' "$obj" "$path"
     done | "${sha256[@]}" | cut -c1-16
