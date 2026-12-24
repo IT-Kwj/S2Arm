@@ -183,6 +183,10 @@ public final class S2ArmLauncherModel: ObservableObject {
     var playSessionActive: Bool { playBusy }
     @Published private(set) var games: [GameSummary] = []
     @Published private(set) var loading = false
+    /// 已发出、还没处理完结果的附带只读刷新（建议更新 / 总控台 / 安卓手机）。这几个是另起的 Task，经非主线程的 provider 才到执行器：
+    ///   从发起到执行器收到请求之间，执行器的在途数看不见它们。发起时（主线程同步）加一，结果处理完减一，
+    ///   「模型这边还有没有没落地的作业」就以它为准（12-23 PlaySlotTests 收尾偶发红：启动读的 updateHints / androidDevices 正在路上）
+    var backgroundReads = 0
     /// 游戏库读回来过（成功或失败）：之前库是空的只说明还没读完，不能显示「还没有游戏」。
     @Published private(set) var libraryLoaded = false
     @Published private(set) var libraryError: String?

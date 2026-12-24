@@ -7,7 +7,8 @@ extension S2ArmLauncherModel {
     /// 问一次作业层：安卓出包开没开（开关只在后端读）、连着哪些手机；选过的那台不在了就清掉选择
     /// games：每台再列装了哪些游戏（只总控台要；出包页、批量页不带，省得每次都去列每台手机的游戏）
     func loadAndroidPhones(games: Bool = false) {
-        Task { @MainActor [weak self] in await self?.refreshAndroidPhones(games: games) }
+        backgroundReads += 1
+        Task { @MainActor [weak self] in await self?.refreshAndroidPhones(games: games); self?.backgroundReads -= 1 }
     }
 
     /// 本机已经有 adb 了没有，不下载：同作业层 android_export.find_adb 的找法——~/.s2arm/android/platform-tools/adb、

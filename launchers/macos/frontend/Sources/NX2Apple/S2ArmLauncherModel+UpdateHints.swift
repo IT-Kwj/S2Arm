@@ -28,7 +28,9 @@ enum UpdateButtonState: Equatable { case hidden, upToDate, update([String]) }
 /// 0.6.4「更新这款」只在电脑上做（作业 updateGame）：按原因做齐这一款，不找设备、不推、不二次确认；推到设备只走「导出」（S2ArmLauncherModel+ExportSheet）
 extension S2ArmLauncherModel {
     func refreshUpdateHints() {
+        backgroundReads += 1
         Task {
+            defer { backgroundReads -= 1 }
             // 读不到不弹框（附带的提示，不是玩家点的操作），但不吞：原因记日志，提示清空、界面照旧
             do { updateHints = try await provider.updateHints() ?? [:] }
             catch { updateHints = [:]; NSLog("S2Arm updateHints: %@", String(describing: error)) }
