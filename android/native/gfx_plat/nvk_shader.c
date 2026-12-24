@@ -3459,6 +3459,20 @@ static int capture_warm_request(const struct work_snap *s, const char *json, siz
     return 0;
 }
 #endif
+// 数值类核对证出不符时打一行具名原因（身份前 8 字节、哪一道核对、是不是预热建成的、哪个绑定 / 输出、事实与声明各是什么）。
+//   拒收后退回现编，这一行是定位「哪个程序、哪个槽、哪边错」的唯一读数（12-23 vivo 整屏发白时日志只有身份前 4 字节）；每局前 64 条
+__attribute__((format(printf, 4, 5)))
+static void lib_numeric_why(const struct rp_prog *p, const char *what, int warm, const char *fmt, ...) {
+    static _Atomic unsigned n;
+    if (atomic_fetch_add(&n, 1) >= 64) return;
+    char detail[200], b[320];
+    va_list ap; va_start(ap, fmt); vsnprintf(detail, sizeof detail, fmt, ap); va_end(ap);
+    snprintf(b, sizeof b, "出库程序%s数值类不符（身份 %02x%02x%02x%02x%02x%02x%02x%02x，%s，%s）：%s", what,
+             p->identity[0], p->identity[1], p->identity[2], p->identity[3], p->identity[4], p->identity[5], p->identity[6], p->identity[7],
+             p->is_compute ? "计算" : "图形", warm ? "预热建成" : "取库建成", detail);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b);
+}
+
 static int lib_check_outputs(const struct entry *e, uint32_t writes, const char *const types[8], int report) {
     if (e->outputs_unknown && writes) {
         if (report) nvn_unimpl("shader", "lib_output_numeric_unproven", NULL);
@@ -3472,7 +3486,10 @@ static int lib_check_outputs(const struct entry *e, uint32_t writes, const char 
                                e->outputs.sint_locations & bit ? "Sint" : "Float";
         const char *required = types[location];
         if (!required || strcmp(declared, required)) {
-            if (report) nvn_unimpl("shader", "lib_output_numeric_mismatch", NULL);
+            if (report) {
+                nvn_unimpl("shader", "lib_output_numeric_mismatch", NULL);
+                lib_numeric_why(&e->prog, "输出", e->warm, "颜色输出 location %u：库里声明 %s，附件要 %s", location, declared, required ? required : "（未知）");
+            }
             return 0;
         }
     }
@@ -3529,6 +3546,11 @@ static int lib_sampled_numeric(struct entry *e, const struct s2a_compile_texture
             const uint8_t declared = rp_prog_dcls(p, st)[i];
             if (cls != (declared == 3 ? 1 : declared + 1)) {
                 nvn_unimpl("shader", "lib_sampled_numeric_mismatch", NULL);
+                static const char *const cname[] = {"?", "Float", "Uint", "Sint"};
+                const unsigned dc = declared == 3 ? 1 : declared + 1u;
+                lib_numeric_why(p, "采样", e->warm, "%s 阶段 %s 槽 %u（表 %d 字 %u）：事实格式 %s（%s），库里声明 %s",
+                                p->is_compute ? "cs" : ubo_st_name(st), b->src_kind == NVN_RB_IMG ? "图像" : "贴图", (unsigned)b->src_reg,
+                                bank, word, format, cname[cls < 4 ? cls : 0], cname[dc < 4 ? dc : 0]);
                 return 0;
             }
             continue;

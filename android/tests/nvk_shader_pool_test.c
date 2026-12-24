@@ -170,7 +170,9 @@ static int link_map_lines; static char last_link_map[700];   // 配对接口表�
 static int lp_missing_lines, lp_open_lines, lp_unref_lines, lp_stale_lines;   // 出包预编库「不在」（黄）/「已打开」/计算对齐闸拒查 /「旧版」（黄）四种行各打了几次
 static char last_unref[256], last_unref_sum[256]; static int lp_unref_sums;   // 计算对齐闸拒查的「累计」汇总行（每 64 次一行）
 static char last_fupar[640];   // 「首遇并行」读数行（--peek-live）
+static int numeric_why_lines; static char last_numeric_why[400];   // 出库程序数值类不符的具名原因行（lib_numeric_why）
 void nvn_plat_log(int level, const char *cls, const char *text) {
+    if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && strstr(text, "数值类不符（身份 ")) { numeric_why_lines++; snprintf(last_numeric_why, sizeof last_numeric_why, "%s", text); }
     if (!strcmp(cls, "shader") && strstr(text, "首遇并行：")) snprintf(last_fupar, sizeof last_fupar, "%s", text);
     if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && !strncmp(text, "nvk_lp_prep ", 12)) {
         prep_diag_lines++;
@@ -3128,11 +3130,18 @@ static void test_libpack_outputs(const uint8_t keys[3][8]) {
     rc = rp_shader_resolve(&q, &p);
     CHECK(!rc && p && p->lib_sourced, "masked MRT locations allow either module");
     rp_S.chmask.mask = 0xffffffffu;
+    const int why_before = numeric_why_lines;
     for (int repeat = 0; repeat < 2; repeat++) {
         rc = rp_shader_resolve(&q, &p);
         CHECK(!rc && p && p->lib_sourced == (output_fixture_class == 1),
               "integer MRT resolves matching output class after float pass (repeat=%d)", repeat);
     }
+    // Float 库件被 Uint 附件拒收时带一行具名原因：哪一道核对（输出）、图形、哪个 location、库里声明 Float、附件要 Uint
+    if (output_fixture_class == 0)
+        CHECK(numeric_why_lines > why_before && strstr(last_numeric_why, "出库程序输出数值类不符（身份 ") &&
+              strstr(last_numeric_why, "，图形，") && strstr(last_numeric_why, "颜色输出 location ") &&
+              strstr(last_numeric_why, "：库里声明 Float，附件要 Uint"),
+              "integer MRT output reject logs a named reason line: %s", numeric_why_lines > why_before ? last_numeric_why : "(none)");
     q.rt_format[1] = q.rt_format[2] = NVN_FORMAT_RGBA8I;
     q.rt_format[3] = NVN_FORMAT_RG16I;
     rc = rp_shader_resolve(&q, &p);
@@ -3743,11 +3752,22 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
             setenv("S2A_SHADER_REVISION_ROOT", root, 1);
             struct rp_shader_req q = {0}; q.prim = 4;
             const struct rp_prog *pg = NULL;
+            int why_before = numeric_why_lines;
             int rc = rp_shader_resolve(&q, &pg);
             const int accept = numeric == 2 || i == 0;
             CHECK(!rc && pg && pg->lib_sourced == accept && compiler_calls == !accept &&
                   (!accept || pg->dcls[1][1] == i),
                   "cold sampled numeric admission format %u, rc=%d translations=%d", formats[i], rc, compiler_calls);
+            // 拒收带一行具名原因：身份前 8 字节、图形、取库建成、事实数值类（RGBA8UI → Uint、RGBA8I → Sint）、库里声明 Float；接收不打
+            if (!rc && pg) {
+                char id[32]; for (int b = 0; b < 8; b++) snprintf(id + 2 * b, 3, "%02x", pg->identity[b]);
+                char head[192]; snprintf(head, sizeof head, "出库程序采样数值类不符（身份 %s，图形，取库建成）：", id);
+                const char *tail = i == 1 ? "（Uint），库里声明 Float" : "（Sint），库里声明 Float";
+                CHECK(accept ? numeric_why_lines == why_before :
+                      numeric_why_lines == why_before + 1 && strstr(last_numeric_why, head) &&
+                      strstr(last_numeric_why, " 槽 ") && strstr(last_numeric_why, "事实格式 ") && strstr(last_numeric_why, tail),
+                      "cold sampled numeric reject reason line format %u: %s", formats[i], numeric_why_lines == why_before ? "(none)" : last_numeric_why);
+            }
             // 旧清单从一次普通编译取得；独立池长让它不会命中上面冷路径刚写的拒收表。
             bind_pools(101); rp_shader_reset(); fixture_no_libpack = 1;
             rc = rp_shader_resolve(&q, &pg); fixture_no_libpack = 0;
@@ -3757,10 +3777,17 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
             rec.stage_mask = 3; rec.lp_ok = 2; memcpy(rec.keys, k, 16);
             rp_shader_reset(); compiler_calls = 0;
             CHECK(!nvk_prog_warm_build(&rec), "warm candidate built before request facts");
+            why_before = numeric_why_lines;
             pg = NULL; rc = rp_shader_resolve(&q, &pg);
             CHECK(!rc && pg && pg->lib_sourced == accept && compiler_calls == !accept &&
                   (!accept || pg->dcls[1][1] == i),
                   "warm sampled numeric admission format %u, rc=%d translations=%d", formats[i], rc, compiler_calls);
+            // 预热件（事实到之前按 Float 建）被拒后还会重取库再核一次，可能两条；改写开着时重取能接收，但预热件那一条照打。
+            //   所以只在最终拒收时要求：至少一条、最后一条字段齐
+            if (!accept) CHECK(numeric_why_lines > why_before && strstr(last_numeric_why, "出库程序采样数值类不符（身份 ") &&
+                  (strstr(last_numeric_why, "，图形，预热建成）：") || strstr(last_numeric_why, "，图形，取库建成）：")) &&
+                  strstr(last_numeric_why, i == 1 ? "（Uint），库里声明 Float" : "（Sint），库里声明 Float"),
+                  "warm sampled numeric reject reason line format %u: %s", formats[i], numeric_why_lines == why_before ? "(none)" : last_numeric_why);
         }
         goto cleanup_gs;
     }
