@@ -893,9 +893,12 @@ void main() {{
         path.write_text(code.replace(guard, 'if (e->prog.lib_sourced || e->numeric_checked) return 1;'))
         result = run('gs-libpack-sampled-numeric', path, args=('--lp-numeric',))
         failures = [line for line in result.stderr.splitlines() if line.startswith('FAIL:')]
+        # 核对整个跳过：整数格式不再被拒（准入 4 红），拒收具名原因行也一条不打（原因行 4 红）
         expected = {f'FAIL: {path_kind} sampled numeric admission format {fmt}'
+                    for path_kind in ('cold', 'warm') for fmt in (39, 40)} | {
+                    f'FAIL: {path_kind} sampled numeric reject reason line format {fmt}: (none)'
                     for path_kind in ('cold', 'warm') for fmt in (39, 40)}
-        assert result.returncode == 1 and len(failures) == 4 and {
+        assert result.returncode == 1 and len(failures) == 8 and {
             line.split(',')[0] for line in failures} == expected, (f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
         print('PASS: 7 libpack graphics negative controls, including cold and warm integer admission')
         return 0
