@@ -140,8 +140,8 @@
     "en": "① Mac: Settings → Signing identity → **Sign In with Apple ID**. ② Connect the phone, click **Update S2Arm** (saves back up first). ③ Click **Update these N games**, 1–2 min each."
    },
    "where": {
-    "zh-Hans": "第 ③ 步前这些游戏显示「**需要导入一次 .s2arm**」，存档都在。自签玩家：点「安装 S2Arm」，在未登录那页点「**改为导出自签包（不用连手机）**」得到 S2Arm.ipa，用 AltStore 装上。",
-    "en": "Until ③, these games show **Needs its .s2arm once**; saves are safe. Self-signers: Install S2Arm → **Export for self-signing instead (no iPhone needed)** → install S2Arm.ipa with AltStore."
+    "zh-Hans": "第 ③ 步前这些游戏显示「**需要导入一次 .s2arm**」，存档都在。自签玩家：点「安装 S2Arm」，在未登录那页点「**导出自签包**」得到 S2Arm.ipa，用 AltStore 装上。",
+    "en": "Until ③, these games show **Needs its .s2arm once**; saves are safe. Self-signers: Install S2Arm → **Export for self-signing** → install S2Arm.ipa with AltStore."
    }
   },
   {

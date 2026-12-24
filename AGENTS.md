@@ -8,6 +8,7 @@
 4. [skills/s2arm-rootfix/SKILL.md](skills/s2arm-rootfix/SKILL.md)：**修任何问题前先加载**——先量再猜、修机制不修症状、对齐 Ryujinx 真值、先红后绿、负对照、报射程；按症状再加载 `skills/gfx-triage/` 或 `skills/native-triage/`。
 5. 改手柄（一代 Joy-Con 的按键 / 摇杆 / 体感 / 颜色）：没有实物也能测，用真机录制重播，读 [runtime/tests/fixtures/joycon1/README.md](runtime/tests/fixtures/joycon1/README.md)，跑 `make native-test-joycon1_replay`。
 6. 改 `android/` 下的文件：再读 [android/AGENTS.md](android/AGENTS.md)（安卓只做直连、尽量不与 iOS 分叉）。
+7. 改任何面向玩家的界面、动画或文案：先读 [skills/macos-launcher-theme-ui/SKILL.md](skills/macos-launcher-theme-ui/SKILL.md) 第 0 节「审美与产品标准」（各平台通用）；改 Mac 启动器再照其余各节做。
 
 玩家操作原则（不做防御性拦截；适用于启动器、App、安装程序、更新器里所有面向玩家的流程）：
 - 玩家主动发起的操作，只有**物理上做不下去**才停；停下时说人话，并给出下一步怎么办。
