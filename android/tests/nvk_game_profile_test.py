@@ -5,6 +5,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -61,4 +62,8 @@ class ProfileTest(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     self.assertIn(diagnosis, proc.stderr)
 
-if __name__ == '__main__': unittest.main()
+if __name__ == '__main__':
+    if sys.platform != 'linux':   # plat_nvn.c 用 <link.h> 的 dl_iterate_phdr，只在 Linux 上编得过（门禁也只在 Linux 块跑它）
+        print(f'环境未就绪：缺 Linux 宿主（本机 {sys.platform}）')
+        sys.exit(75)
+    unittest.main()
