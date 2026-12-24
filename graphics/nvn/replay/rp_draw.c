@@ -152,6 +152,15 @@ static uint32_t ubo_packed_at(int st, const struct rp_uword *w, unsigned add) {
 //   采样器号取 handle >> 20，即 贴图字高 12 位 | 立即数池下标。贴图字高 12 位为 0 时就是立即数；c2 分离贴图表的槽与游戏 UBO 里的字两种来源共用这一处。
 //   imm 不再掩：合同内 ≤ 4095（解析与库校验都拒更大的），越界的值落到没登记的号（片 6 起绑默认采样器），不折回低位去绑别的采样器。
 static inline int const_samp_id(uint32_t tex_word, unsigned imm) { return (int)(((tex_word >> 20) & NVN_GPU_SAMP2_ID_MASK) | imm); }
+// #3457：c2 分离贴图字 + 游戏 UBO 里的采样器半（布局项 src_reg2 = NVN_GPU_SAMP2_UBO | usrc 下标）。Ryujinx ReadPackedId：句柄 = 贴图字 | 采样器半
+//   （类型 2 采样器号左移 20，ubo_packed_at 按 sid 已移好），采样器号 = 句柄高 12 位；登记号 = 采样器号 + 当前采样器池起点（同 SAMPU / 类型 3 口径）。
+//   NULL = 取到；否则是跳过这笔的原因
+static const char *c2_ubo_samp_id(const struct rp_prog *pg, int st, uint16_t r, uint32_t tex_word, int *sid) {
+    const unsigned ui = r & NVN_GPU_SAMP2_UBO_IDX;
+    if (!pg || ui >= pg->nusrc || pg->usrc[ui].samp_kind != NVN_RB_SAMPU) return "uniform_handle_shape";
+    *sid = (int)(((tex_word | ubo_packed_at(st, &pg->usrc[ui].samp, 0)) >> 20) & NVN_GPU_SAMP2_ID_MASK) + rp_S.samp_base;
+    return NULL;
+}
 // add = 数组元素在常量缓冲里的字节偏移（NVN_RB_TEXU 数组第 k 项在 UBO 基础偏移 + 8k，句柄 8 字节一项）；单值句柄传 0。
 static const char *usrc_ids_at(int st, const struct rp_usrc *u, unsigned add, int *tid, int *sid) {
     *tid = (int)(ubo_packed_at(st, &u->tex, add) & 0xFFFFF) + rp_S.tex_base;
@@ -170,6 +179,7 @@ static const char *usrc_ids(int st, const struct rp_usrc *u, int *tid, int *sid)
 static int samp2_shape_ok(uint16_t r) {
     if (r == UINT16_MAX) return 1;
     if (r & NVN_GPU_SAMP2_CONST) return !(r & ~(NVN_GPU_SAMP2_CONST | NVN_GPU_SAMP2_ID_MASK));
+    if (r & NVN_GPU_SAMP2_UBO) return !(r & ~(NVN_GPU_SAMP2_UBO | NVN_GPU_SAMP2_UBO_IDX));   // 下标在用的地方对 nusrc 核
     return r < 128;
 }
 
@@ -3864,6 +3874,11 @@ afbc_draw_rebind:;
             ts[st][i] = rp_samp_for_const_handle(const_samp_id((uint32_t)h, e->src_reg2 & NVN_GPU_SAMP2_ID_MASK) + rp_S.samp_base, h ? (int)(h & 0xFFFFF) : rp_S.tex_base,
                                                  rp_S.samp_base, rp_S.samp_pool_n);
             if (!ts[st][i]) { skip("const_sampler_unresolved", rec); goto draw_done; }
+        } else if (e->src_reg2 != UINT16_MAX && (e->src_reg2 & NVN_GPU_SAMP2_UBO)) {
+            int sid = 0; const char *bad = c2_ubo_samp_id(g_prog, st, e->src_reg2, (uint32_t)h, &sid);
+            if (bad) { skip(bad, rec); goto draw_done; }
+            ts[st][i] = rp_samp_or_default_ctx(res_ctx, sid, h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
+            if (!ts[st][i]) { skip("separate_sampler_unresolved", rec); goto draw_done; }
         } else if (e->src_reg2 != UINT16_MAX) {
             if (!rp_S.samp_bound[st][e->src_reg2]) { skip("separate_sampler_unbound", rec); goto draw_done; }
             uint64_t sh = rp_S.samp[st][e->src_reg2];
@@ -4821,6 +4836,11 @@ static const char *compute_views(nvn_gpu_cmd c, const struct rp_prog **pgp, int 
             ts[i] = rp_samp_for_const_handle(const_samp_id((uint32_t)h, e->src_reg2 & NVN_GPU_SAMP2_ID_MASK) + rp_S.samp_base, h ? (int)(h & 0xFFFFF) : rp_S.tex_base,
                                              rp_S.samp_base, rp_S.samp_pool_n);
             if (!ts[i]) return "const_sampler_unresolved";
+        } else if (e->src_reg2 != UINT16_MAX && (e->src_reg2 & NVN_GPU_SAMP2_UBO)) {
+            int sid = 0; const char *bad = c2_ubo_samp_id(pg, st, e->src_reg2, (uint32_t)h, &sid);
+            if (bad) return bad;
+            ts[i] = rp_samp_or_default(sid, h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
+            if (!ts[i]) return "separate_sampler_unresolved";
         } else if (e->src_reg2 != UINT16_MAX) {
             if (!rp_S.samp_bound[st][e->src_reg2]) return "separate_sampler_unbound";
             ts[i] = rp_samp_or_default((int)(rp_S.samp[st][e->src_reg2] >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base);

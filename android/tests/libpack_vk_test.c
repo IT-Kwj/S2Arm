@@ -109,6 +109,14 @@ static const char *PS_SEPSAMP_C2_JSON =
     "{\"msl_name\":\"fp_t_cb196610_1056805A\",\"kind\":\"tex\",\"reg\":128,\"arg_id\":1},"
     "{\"msl_name\":\"fp_t_cb196610_1056805ASmplr\",\"kind\":\"samp\",\"reg\":0,\"arg_id\":3},"
     "{\"msl_name\":\"fp_i0\",\"kind\":\"img\",\"reg\":2,\"arg_id\":2}]}";
+// #3457：0x2000405A = 类型 2，贴图 c2 字 90（分离贴图 #128）、采样器号在 c10 字 1；cb720898 = 2 | (10 + 1) << 16。
+//   采样器半边 samp_ubo：UBO 槽 7（c10 − 3）、字节偏移 4（字 1 × 4）、sid（类型 2 = 采样器号）。
+static const char *PS_C2UBO_JSON =
+    "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+    "{\"msl_name\":\"fp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
+    "{\"msl_name\":\"fp_t_cb720898_2000405A\",\"kind\":\"tex\",\"reg\":128,\"arg_id\":1},"
+    "{\"msl_name\":\"fp_t_cb720898_2000405ASmplr\",\"kind\":\"samp_ubo\",\"reg\":7,\"off\":4,\"sid\":true,\"arg_id\":3},"
+    "{\"msl_name\":\"fp_i0\",\"kind\":\"img\",\"reg\":2,\"arg_id\":2}]}";
 
 static const char *VS_BUFFER_JSON =
     "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
@@ -1069,11 +1077,19 @@ int main(void) {
     // 同字采样器仍是 v1；有真类型/来源/声明证明的独立采样器才是 v2。
     enum { SAME_WORD, UNKNOWN_HANDLE, SEPARATE_C2, TYPE_2, MISSING_HALF, DUP_HALF, WRONG_HALF_SLOT,
            WRONG_SET, WRONG_BINDING, DESCRIPTOR_ARRAY, EXTRA_SAMPLER, SKIPPED_KIND,
-           SUPPORT_FROM_SPV, SUPPORT_LISTED, SUPPORT_WRONG_OWNER, MIXED_V2, MIXED_V2_WRONG_SET, MIXED_V1, SUPPORT_ON_IMAGE, UNNAMED_SUPPORT_UBO, NAMED_SUPPORT_IMAGE, SEP_CASES };
+           SUPPORT_FROM_SPV, SUPPORT_LISTED, SUPPORT_WRONG_OWNER, MIXED_V2, MIXED_V2_WRONG_SET, MIXED_V1, SUPPORT_ON_IMAGE, UNNAMED_SUPPORT_UBO, NAMED_SUPPORT_IMAGE,
+           C2_UBO, C2_UBO_WRONG_OFF, C2_UBO_NO_SID, C2_UBO_WRONG_REG, SEP_CASES };
     for (int variant = SAME_WORD; variant < SEP_CASES; variant++) {
         char reflection[1024];
         snprintf(reflection, sizeof reflection, "%s", (variant == SAME_WORD || variant == MIXED_V1) ? PS_SAMPTEX_JSON :
                  variant == UNKNOWN_HANDLE ? PS_SEPSAMP_JSON : PS_SEPSAMP_C2_JSON);
+        if (variant >= C2_UBO) {
+            snprintf(reflection, sizeof reflection, "%s", PS_C2UBO_JSON);
+            char *half = strstr(reflection, "\"kind\":\"samp_ubo\"");
+            if (variant == C2_UBO_WRONG_OFF) strstr(half, "\"off\":4")[6] = '8';            // 与名字里的字 1 不符
+            else if (variant == C2_UBO_NO_SID) memcpy(strstr(half, "\"sid\""), "\"sxd\"", 5);   // 没有 sid：与名字里的类型 2 不符
+            else if (variant == C2_UBO_WRONG_REG) strstr(half, "\"reg\":7")[6] = '6';       // 与名字里的 c10 不符
+        }
         uint32_t mutated[sizeof libpack_frag_spv / sizeof(uint32_t)];
         const uint8_t *fragment = libpack_frag_spv;
         size_t fragment_bytes = sizeof libpack_frag_spv;
@@ -1182,7 +1198,25 @@ int main(void) {
         memcpy(keys[0], kv, 8); memcpy(keys[1], kp, 8);
         CHECK(s2a_libpack_open(&slp, g_dir) == 1 && slp, "open separate-sampler pack");
         int rc = slp ? s2a_libpack_program_v1(slp, keys, 3, NULL, 1, "h", "c", &j, &jl, w, sizeof w) : -1;
-        if (variant == SEPARATE_C2 || variant == SUPPORT_FROM_SPV || variant == SUPPORT_LISTED) {
+        if (variant == C2_UBO) {
+            // 手算期望：slot 90 + sampler{source:ubo, handle{slot 7, offset 4, sid}}；解析后分离贴图槽 128、采样器来源 UBO 槽 7 +4、sid
+            CHECK(rc == 0 && j && has(j, "\"binding\":10,\"slot\":90,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":4,\"sid\":true}}"),
+                  "c2 texture + UBO sampler id → slot 90 and a ubo sampler on slot 7 +4 (sid)");
+            struct fd_program parsed = {0}; char why[192] = "";
+            int parsed_rc = j ? nvn_vk_program_parse_graphics(j, jl, &parsed, why, sizeof why) : -1;
+            const struct fd_binding *t10 = NULL; int halves = 0;
+            for (int i = 0; i < parsed.binding_count; i++) { if (parsed.bindings[i].binding == 10) t10 = &parsed.bindings[i]; halves += parsed.bindings[i].binding == 22; }
+            if (parsed_rc) fprintf(stderr, "c2 + UBO sampler parse: %s\n", why);
+            CHECK(parsed_rc == 0 && t10 && t10->kind == 2 && t10->tex_slot == 128 && t10->samp_slot == -1 && !t10->tex_ubo &&
+                  t10->samp_src == FD_SAMP_UBO && t10->samp_u.slot == 7 && t10->samp_u.offset == 4 && t10->samp_u.sid == 1 && !t10->samp_u.pair && !halves,
+                  "c2 + UBO sampler parses to separate texture slot 128 with the sampler from UBO 7 +4 (sid)");
+            nvn_vk_program_free(&parsed);
+        } else if (variant > C2_UBO) {
+            if (rc != S2A_LIBPACK_REJECT || j || !strstr(w, "no consumable guest source"))
+                fprintf(stderr, "c2 + UBO sampler variant %d returned %d: %s\n", variant, rc, w);
+            CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(w, "no consumable guest source"),
+                  "a c2 + UBO sampler half that disagrees with the handle name (offset / sid / slot) is not bound");
+        } else if (variant == SEPARATE_C2 || variant == SUPPORT_FROM_SPV || variant == SUPPORT_LISTED) {
             struct fd_program parsed = {0}; char why[192] = "";
             CHECK(rc == 0 && j && has(j, "\"schema\":\"s2a-direct-program-v2\""),
                   "type-1 c2 separate sampler produces a v2 program");

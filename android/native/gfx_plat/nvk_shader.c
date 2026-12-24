@@ -984,6 +984,7 @@ struct facts {
     uint32_t ubo_use[6];
     uint32_t ubo_bytes[RP_PROG_STAGES][16];   // 用户常量缓冲绑定字节数（0 = 没绑）；QueryTextureArrayLengthFromBuffer 的按阶段长度来源
     struct img_miss img[RP_PROG_STAGES][8];   // [阶段][高槽]：why = IMGF_*（0 = 事实给了）
+    struct img_miss sep[RP_PROG_STAGES][128];   // [阶段][c2 分离槽 0..127，字 90 + 2×槽]：同上，供 sep_fact_reject 说清缺事实是哪一种
     struct s2a_compile_texture_src tex[S2A_COMPILE_TEXTURE_MAX];
     char tfmt[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_FORMAT_MAX], tsmp[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_SAMPLER_MAX];
 };
@@ -1453,7 +1454,11 @@ static void fill_facts(const struct rp_state *S, const struct rp_shader_req *q, 
         uint64_t h = S->tex[st][128 + slot];
         long id = h ? (long)(h & 0xFFFFF) : (long)S->tex_base;
         const struct gfx_slot_fact *m = gfx_slot_fact(S, &cache, st, 40 + slot, (int)id, memo, registry, &tmp);
-        if (!m->valid) continue;
+        struct img_miss *miss = &f->sep[st][slot];
+        *miss = (struct img_miss){IMGF_GIVEN, (int32_t)id, (uint32_t)h, 0, 0, 0};
+        if (!m->snap.present) { miss->why = h ? IMGF_NO_TEXTURE : IMGF_UNBOUND; continue; }
+        miss->fmt = m->snap.format; miss->target = m->snap.target; miss->layers = m->snap.layers;
+        if (!m->valid) { miss->why = (uint8_t)IMGF_NO_FACT; continue; }
         const struct s2a_nvn_texture_fact *nf = &m->fact;
         int n = f->ntex++;
         memcpy(f->tfmt[n], nf->format, sizeof f->tfmt[n]); memcpy(f->tsmp[n], nf->sampler_type, sizeof f->tsmp[n]);
@@ -1570,7 +1575,7 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
         else if (b->samp_src == FD_SAMP_ID) {
             if (b->samp_val > NVN_GPU_SAMP2_ID_MASK) return 0;   // 解析器已限 0..4095；越界不截断成别的下标，当作不支持的项
             e->src_reg2 = (uint16_t)(NVN_GPU_SAMP2_CONST | b->samp_val);
-        }
+        } else if (b->samp_src == FD_SAMP_UBO) e->src_reg2 = (uint16_t)NVN_GPU_SAMP2_UBO;   // #3457：采样器半在游戏 UBO，usrc_put 补表下标
         return 1;
     }
     // 存储缓冲：NVN 存储槽（反射里的 nvnSlot）。
@@ -1654,8 +1659,12 @@ static int usrc_put(struct rp_prog *pg, const struct fd_binding *b, nvn_gpu_layo
     if (b->samp_src == FD_SAMP_UBO) { u->samp_kind = NVN_RB_SAMPU; u->samp = uword_of(&b->samp_u); }
     else if (b->samp_src == FD_SAMP_ID) { u->samp_kind = NVN_RB_SAMPI; u->samp_reg = b->samp_val; u->samp_pool = b->samp_pool; }   // samp_pool：立即数采样器池下标（#1594 片 3）
     else if (b->samp_src == FD_SAMP_SLOT) { u->samp_kind = NVN_RB_SAMP; u->samp_reg = b->samp_val; }
-    e->src_reg2 = (uint16_t)pg->nusrc++;
+    // NVN_RB_TEX 项（#3457，c2 贴图 + UBO 采样器）：只用 samp 那一半，src_reg2 = 标记 | 下标；TEXU / TBUFU 项 src_reg2 = 下标
+    e->src_reg2 = (uint16_t)((e->src_kind == NVN_RB_TEX ? NVN_GPU_SAMP2_UBO : 0u) | pg->nusrc++);
     return 1;
+}
+static int needs_usrc(const nvn_gpu_layout_ent *e) {
+    return e->src_kind == NVN_RB_TEXU || e->src_kind == NVN_RB_TBUFU || (e->src_kind == NVN_RB_TEX && e->src_reg2 == NVN_GPU_SAMP2_UBO);
 }
 
 // 组合采样贴图与存储图像的声明；无法识别时保留 0，不根据绑定对象猜类型。
@@ -1849,7 +1858,7 @@ static struct rp_vac *build_vac(struct fd_vertex_compute *vc, uint32_t support_b
             char nm[56], wy[96]; snprintf(nm, sizeof nm, "vertex_compute_binding_kind_%d_slot_%d", b->kind, b->slot);
             with_program_key(wy, sizeof wy, "vs", k); red1(nm, wy); goto fail;
         }
-        if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(p, b, le)) { red1("too_many_uniform_handles", "vs"); goto fail; }
+        if (needs_usrc(le) && !usrc_put(p, b, le)) { red1("too_many_uniform_handles", "vs"); goto fail; }
         if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && !(le->src_kind == NVN_RB_TEXP && le->count > 1)) { red1("texture_buffer_replay_unsupported", "vs"); goto fail; }
         le->stages = 1u << NVN_GPU_SH_CS;
         const uint32_t n = p->nent[0];
@@ -2106,7 +2115,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
                 with_program_key(wy, sizeof wy, b->stage[0] ? b->stage : "?", k);
                 red1(nm, wy); e->failed = 1; break;
             }
-            if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", b->stage); e->failed = 1; break; }
+            if (needs_usrc(le) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", b->stage); e->failed = 1; break; }
             if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU && !(le->src_kind == NVN_RB_TEXP && le->count > 1)) { red1("texture_buffer_replay_unsupported", b->stage); e->failed = 1; break; }
             le->stages = b->is_support ? stages : 1u << st;
             if (opt && opt->fixed && !lp_fixed_binding(le, &fp.stage[st], opt->v2)) opt->fixed = 0;
@@ -3268,6 +3277,35 @@ void nvk_shader_test_alias_probe(uint64_t out[3]) {
 //    image_fact_cbuf_other      其它常量缓冲槽的 image 句柄；行里 cbuf=<槽号>、slot=-1
 // 所有 image_fact_reject 行都带 cbuf=<槽号>。计数的含义是「被拒的编译次数」：同一份程序身份被拒后按身份缓存（fe->failed），只记第一次的原因，
 // 不是逐绘制的分布。
+// 采样贴图事实缺在 c2 分离表（#3457 真机：一款大型 3D 游戏 fs 常量句柄 handle=126 cbufSlot=-1，两臂都有、每局 100+ 次）：
+//   编译器按 (字, -1) 与 (字, 2) 都查不到事实才报 MISSING_FACT。分离槽循环对「槽没登记 / 登记号查不到贴图 / 查到了出不了事实」三种都静默跳过，
+//   这里按这份请求当时记下的原因说清是哪一种（同 image_fact_reject）：sep_fact_reject reason=<unbound|no_texture|no_fact|given> 带字、句柄、贴图号。
+//   只记录，不改行为；只认 c2 分离字（90..344 偶数，cbufSlot -1 或 2），别的坐标不在这张表里。
+static void sep_reject_context(const struct work_snap *s, const char *reason, const char *message, const char *key) {
+    if (strncmp(reason, "MISSING_FACT.Query", 18)) return;
+    const char *p = strstr(message, "(stage=");
+    if (!p) return;
+    char sn[8] = ""; long word = 0, cbuf = 0;
+    if (sscanf(p, "(stage=%7[a-z],handle=%ld,cbufSlot=%ld)", sn, &word, &cbuf) != 3) return;
+    if ((cbuf != -1 && cbuf != 2) || word < 90 || word > 344 || (word & 1)) return;
+    int st = -1; for (int k = 0; k < RP_PROG_STAGES; k++) if (!strcmp(sn, ubo_st_name(k))) { st = k; break; }
+    const int slot = (int)((word - 90) / 2);
+    const struct img_miss *m = st >= 0 && st < RP_PROG_STAGES && (s->stages & (1u << st)) ? &s->f.sep[st][slot] : NULL;
+    const char *name = !m ? "sep_fact_stage_unexpected" : m->why == IMGF_UNBOUND ? "sep_fact_unbound" : m->why == IMGF_NO_TEXTURE ? "sep_fact_no_texture" :
+                       m->why == IMGF_NO_FACT ? "sep_fact_no_fact" : "sep_fact_given";
+    nvn_unimpl("shader", name, NULL);
+    static int lines;
+    if (lines >= REJECT_LINES_MAX) return;
+    lines++;
+    char line[400];
+    int n = snprintf(line, sizeof line, "sep_fact_reject reason=%s stage=%s word=%ld cbuf=%ld slot=%d key=%s", name + strlen("sep_fact_"), sn, word, cbuf, slot, key);
+    if (m && n > 0 && (size_t)n < sizeof line) {
+        n += snprintf(line + n, sizeof line - (size_t)n, " handle=0x%x texture=%d", m->handle, (int)m->id);
+        if ((m->why == IMGF_NO_FACT || m->why == IMGF_GIVEN) && n > 0 && (size_t)n < sizeof line)
+            snprintf(line + n, sizeof line - (size_t)n, " format=0x%x target=%u layers=%u", m->fmt, m->target, m->layers);
+    }
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
+}
 static void reject_context(const struct work_snap *s, const char *reason, const char *message) {
     char key[RP_PROG_STAGES * 16 + 1] = "", line[400];
     int o = 0;
@@ -3279,6 +3317,7 @@ static void reject_context(const struct work_snap *s, const char *reason, const 
         snprintf(line, sizeof line, "texture_pool_reject_program reason=%.79s stages=%d key=%s", reason, s->nst, key);
         nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
     }
+    sep_reject_context(s, reason, message, key);
     const char *img = strstr(message, "[kind=image ");
     if (!img || strcmp(reason, "cbuf_handle_unsupported")) return;
     const int st = !strncmp(message, "vs:", 3) ? 0 : !strncmp(message, "fs:", 3) ? 1 : !strncmp(message, "gs:", 3) ? 2 : -1;   // 消息以阶段名开头
@@ -4950,7 +4989,7 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
             red1(nm, wy); e->failed = 1; break; }
         // 贴图字在游戏用户常量缓冲里的类型 3 句柄（#1594 片 10）：同图形阶段，贴图字所在的常量槽 / 偏移和常量采样器来源进程序的 usrc 表（src_reg2 = 表下标），
         //   回放派发时从计算阶段绑的常量缓冲读贴图字（rp_draw.c rp_dispatch）
-        if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }
+        if (needs_usrc(le) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }
         if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF && le->src_kind != NVN_RB_TBUFU && !(le->src_kind == NVN_RB_TEXP && le->count > 1)) { red1("texture_buffer_replay_unsupported", "cs"); e->failed = 1; break; }
         le->stages = 1u << NVN_GPU_SH_CS;
         if (b->kind == 2 || b->kind == 3) sampled_decl(&cp.stage, (uint32_t)b->set, (uint32_t)b->binding,   // 3 = 存储图像：数值类与声明格式给回放选视图格式

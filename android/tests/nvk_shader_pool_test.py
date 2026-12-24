@@ -1118,7 +1118,7 @@ void main() {{
     if sys.argv[1:] == ['--cs-ubo-sampler-mutants']:
         # 负对照（#1594 片 10）：计算程序装载时把游戏 UBO 形态的类型 3 句柄放进程序的 usrc 表（build_compute 的 usrc_put），撤掉 / 改成对所有项都放，默认流程里的用例必红
         code = original.read_text()
-        guard = '        if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }\n'
+        guard = '        if (needs_usrc(le) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }\n'
         for name, new, expected in (
             ('no-usrc-put', '', 'compute UBO constant sampler layout entry'),
             ('usrc-put-for-all', '        if (!usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }\n',
@@ -1390,6 +1390,20 @@ void main() {{
              'a texture-kind rejection prints only the program line'),
             ('image-counter-not-recorded', '    nvn_unimpl("shader", name, NULL);\n    g_img_reject_total++;',
              '    (void)0;\n    g_img_reject_total++;', 1, 'slot unbound, pool entry 0 not registered: counter image_fact_unbound'),
+            # c2 分离表采样事实缺失（#3457 sep_fact_reject）：分类、坐标换算、坐标过滤、接线各撤一次，对应用例必须变红
+            ('sep-unbound-as-no-texture', 'miss->why = h ? IMGF_NO_TEXTURE : IMGF_UNBOUND; continue;', 'miss->why = IMGF_NO_TEXTURE; continue;', 1,
+             'slot 18 unbound, pool entry 0 not registered: counter sep_fact_unbound'),
+            ('sep-no-fact-dropped', '{ miss->why = (uint8_t)IMGF_NO_FACT; continue; }', '{ continue; }', 1,
+             'slot 18 registered texture whose format has no fact: counter sep_fact_no_fact'),
+            ('sep-slot-offset', 'const int slot = (int)((word - 90) / 2);', 'const int slot = (int)((word - 88) / 2);', 1,
+             'constant handle 126, slot 18 handle names an unregistered texture: counter'),
+            ('sep-word-range-widened', 'word < 90 || word > 344', 'word < 90 || word > 346', 1, 'word 346 above the table: no separate-fact line'),
+            ('sep-cbuf-ignored', '(cbuf != -1 && cbuf != 2) || ', '', 1, 'cbuf slot 1: no separate-fact line'),
+            ('sep-odd-word-accepted', 'word > 344 || (word & 1)) return;', 'word > 344) return;', 1, 'odd word 127: no separate-fact line'),
+            ('sep-never-called', '    sep_reject_context(s, reason, message, key);\n', '    if (0) sep_reject_context(s, reason, message, key);\n', 1,
+             'constant handle 126, slot 18 handle names an unregistered texture: counter'),
+            ('sep-texture-not-printed', '" handle=0x%x texture=%d", m->handle, (int)m->id', '" handle=0x%x texture=%d", m->handle, 0', 1,
+             'constant handle 126, slot 18 handle names an unregistered texture: one separate-fact line that says why'),
         ]
         for name, before, after, count, expected, *more in changes:
             assert text.count(before) == count, (name, 'mutation anchor')

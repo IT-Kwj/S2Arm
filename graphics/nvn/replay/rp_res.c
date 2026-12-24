@@ -1497,12 +1497,15 @@ const uint8_t *rp_tex_src(const tex_t *t, uint8_t **part) {
 //   （01007EF00011E000 的 256² R16 地形高度图块，flags=0x40）在那边天然可见；这里是私有图像，要显式上传初始内容，否则图块全零、地形成平面。
 //   初始上传与持续跟踪两种口径都收，只收行距说得清、存储就是池里这一段的颜色格式；被当目标写过之后归 GPU（rp_tex_mark_gpu_written）。=0 回到「内容归 GPU、不传」。
 static int linear_rt_upload_on(void) { return nvn_plat_flag("nvk_linear_upload", 1) != 0; }
-static int linear_rt_only(const tex_t *t) { return (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) && !(t->d.flags & NVN_TEXTURE_FLAGS_LINEAR); }
+// 带 LINEAR_RENDER_TARGET 的线性目标，不论是否另带 LINEAR（#3457：一款大型 3D 游戏主菜单的视频面是 R8 1280x720 / 640x360、LINEAR | LINEAR_RENDER_TARGET，
+//   在 CPU_CACHED 池里由 CPU 逐帧解码写入、再由 GPU 拷进别的目标；同池的目标被 GPU 写过，原先按「池被 GPU 写过」判不是 CPU 内容、
+//   又在跟踪准入处按「LINEAR 加 LINEAR_RENDER_TARGET」拒，视频面一次都没传上去，主菜单背景整屏单色）。排布与只带 LINEAR_RENDER_TARGET 的同一套
+static int linear_rt(const tex_t *t) { return (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) != 0; }
 static int alias_gpu_last(const alias_key *a, const uint8_t *mem, uint64_t size);
 static int linear_class(const tex_t *t, const char **why, int initial) {
     *why = NULL;
     if (!(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE))) return 0;
-    const int rt_upload = linear_rt_only(t) && linear_rt_upload_on();
+    const int rt_upload = linear_rt(t) && linear_rt_upload_on();
     if (rt_upload) {
         // SPARSE 只说驻留、不改排布，照线性逐行拷（同下面 initial 分支与苹果端 lin 口径）；真在虚拟池 / CPU 不可访问池里的由下面
         //   「linear_pool_not_cpu_accessible」拦下
@@ -1623,9 +1626,9 @@ static int sparse_clean(struct rp_tex *x, const tex_t *t) {
 static int cpu_content(const tex_t *t, int *sparse) {
     *sparse = 0;
     if (!t->mem || !t->pool || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return 0;
-    // 只有 LINEAR_RENDER_TARGET 的线性目标：初始内容按 CPU 的传；同池里别的贴图被 GPU 写过不能把它的初始数据判没。
+    // 线性目标（linear_rt：带 LINEAR_RENDER_TARGET，另带不带 LINEAR 都算）：初始内容按 CPU 的传；同池里别的贴图被 GPU 写过不能把它的初始数据判没。
     // 它自己被当渲染目标写了之后归 GPU（rp_tex_mark_gpu_written），不再重传。
-    if ((t->d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) && !(t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) && linear_rt_upload_on()) {
+    if (linear_rt(t) && linear_rt_upload_on()) {
         const char *why = NULL; int lc = linear_class(t, &why, 0);
         if (lc > 0) return 1;
         if (why) nvn_unimpl("tex", why, t);
@@ -1636,7 +1639,7 @@ static int cpu_content(const tex_t *t, int *sparse) {
     if (t->has_layout) return 1;   // 随包贴图
     // 只有 LINEAR_RENDER_TARGET 的线性目标（nvk_linear_upload）：初始内容按 CPU 的传；同池里别的贴图被 GPU 写过不能把它的初始数据判没。
     //   它自己被当渲染目标写了之后归 GPU（rp_tex_mark_gpu_written），不再重传。WriteTexels 写过 / 随包的照上面走。
-    if (linear_rt_only(t) && linear_rt_upload_on()) {
+    if (linear_rt(t) && linear_rt_upload_on()) {
         const char *why = NULL; int lc = linear_class(t, &why, 0);
         if (lc > 0) return 1;
         if (why) nvn_unimpl("tex", why, t);
@@ -2024,6 +2027,20 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
             grc = nvn_gpu_tex_upload_blocklinear(c, x->g, l, y, &t->L, src, t->L.size);   // 每次只拷 (l, y) 那一段子资源
         if (nvn_gpu_ok(grc)) { up_bytes_add(t->L.size); goto done; }   // 各级各层合起来 = 整张一次 L.size（逐级逐层记整张会乘上级数 × 层数）
         nvn_unimpl("tex", "gpu_deswizzle_backend_fail", t);
+    }
+    // 线性单级二维（字体图集 / 视频面，#3457）：游戏内存里本来就是按行距 sp 排好的行，直接交后端按行距拷进暂存
+    //   （后端 bufferRowLength 按行距折纹素），不经中间缓冲。旧路每次 realloc 一整张再逐行拷一遍、用完 free：
+    //   视频面每帧 3 张共 1.3 MB，单块过分配器大块门槛走 mmap / munmap（拿进程地址空间写锁、全核刷 TLB），白多一遍拷贝。
+    //   条件同 move_linear（单级、0 层、二维、单采样）；行距不是块字节整数倍的照旧走下面的逐行拷。
+    if (!x->sparse && (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) && levels == 1 && layers == 1 &&
+        t->d.target == NVN_TEXTURE_TARGET_2D && t->d.samples <= 1) {
+        const uint64_t row = (uint64_t)((t->d.width + (uint32_t)bw - 1) / (uint32_t)bw) * (uint64_t)bpb, rows = (t->d.height + (uint32_t)bh - 1) / (uint32_t)bh;
+        const uint64_t sp = rows ? t->L.size / rows : 0;
+        if (rows && sp >= row && !(sp % (uint64_t)bpb)) {
+            NVNcopyRegion r = {0, 0, 0, (int)t->d.width, (int)t->d.height, 1};
+            nvn_gpu_tex_upload(c, x->g, 0, 0, &r, src, sp, sp * rows); up_bytes_add(sp * rows);
+            goto done;
+        }
     }
     for (uint32_t l = 0; l < levels && !rc; l++) {
         uint32_t w = t->d.width >> l, h = one_d ? 1 : t->d.height >> l, dp = is3d ? t->d.depth >> l : 1;
@@ -2715,7 +2732,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
         if (!tl->res_frec_gpu && nvn_hm_del(&g_evicted, &t->serial)) { cpu = 1; sp = 0; g_evict_rebuilt++; }   // 回收前就是 CPU 贴图（非虚拟池）：照原样建，不再按内容猜
         // 线性目标（nvk_linear_upload）：既被 CPU 填、又被当目标写，同存储同描述的对象照旧共用一张后端图
         const char *lin_why = NULL;
-        const int share = !cpu || (linear_rt_only(t) && linear_rt_upload_on() && linear_class(t, &lin_why, 0) > 0);
+        const int share = !cpu || (linear_rt(t) && linear_rt_upload_on() && linear_class(t, &lin_why, 0) > 0);
         alias_key k; alias_key_of(&k, t);
         live_key lk;
         int live = live_key_of(&lk, t);

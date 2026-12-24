@@ -149,7 +149,20 @@ static int ubo_texture_parse(struct s2a_jv b, struct fd_binding *dst, char *why,
         dst->tex_ubo = 1; dst->samp_src = FD_SAMP_UBO; dst->samp_u = dst->tex_u;
         return 0;
     }
-    if (!has_u) return has_s ? fail(why, why_size, "texture sampler source without uboHandle") : 0;
+    // #3457：贴图字在 c2 分离贴图表（slot 90..344 偶，单个采样贴图）、采样器半在游戏 UBO（编译器 TrySeparateC2Ubo；离线库 tex + <名>Smplr samp_ubo）：
+    //   只收 sampler {source: ubo, handle {slot, offset[, sid]}}，不带 pair；贴图槽仍由调用方按 slot 定（128 + k），tex_ubo 不置位。
+    //   回放把 UBO 那个字当采样器半（sid 左移 20），与 c2 贴图字相或取高 12 位（Ryujinx ReadPackedId）。别的形态照旧拒
+    if (!has_u && has_s) {
+        char src[8] = "";
+        if (dst->kind != 2 || dst->count != 1 || dst->slot < 90 || dst->slot >= 346 || (dst->slot & 1))
+            return fail(why, why_size, "texture sampler source without uboHandle");
+        if (compute_unique_fields(sm) || s2a_jv_obj_find(sm, "source", &f) || s2a_jv_str(f, src, sizeof src) || strcmp(src, "ubo") ||
+            s2a_jv_obj_find(sm, "handle", &f) || ubo_word_parse(f, &dst->samp_u) || dst->samp_u.pair)
+            return fail(why, why_size, "c2 texture with a uniform-buffer sampler: sampler source invalid");
+        dst->samp_src = FD_SAMP_UBO;
+        return 0;
+    }
+    if (!has_u) return 0;
     if (dst->kind != 2 || dst->slot >= 0 || dst->count != 1) return fail(why, why_size, "uboHandle only on a single texture without slot");
     if (ubo_word_parse(u, &dst->tex_u) || dst->tex_u.sid) return fail(why, why_size, "texture uboHandle invalid");
     dst->tex_ubo = 1; dst->samp_src = FD_SAMP_NONE;
@@ -413,14 +426,14 @@ static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *s
             struct s2a_jv uh = { NULL, 0 };
             int ubo_flat = dst->tex_ubo && s2a_jv_obj_find(b, "uboHandle", &uh);   // 找不到 uboHandle = 平铺写法
             int c2_form = !dst->tex_ubo && dst->slot >= 90 && dst->slot < 346 && !(dst->slot & 1);
-            if (!v2 || dst->kind != 2 || has_samp || s2a_jv_u32(csamp, &csamp_v) || csamp_v > 4095 ||
+            if (!v2 || dst->kind != 2 || has_samp || (!dst->tex_ubo && dst->samp_src == FD_SAMP_UBO) || s2a_jv_u32(csamp, &csamp_v) || csamp_v > 4095 ||
                 dst->count != 1 || !(c2_form || ubo_flat))
                 return fail(why, why_size, "invalid constant sampler source");
             if (c2_form) dst->tex_slot = (int16_t)(128 + (dst->slot - 90) / 2);
             else memset(&dst->samp_u, 0, sizeof dst->samp_u);   // 平铺写法把采样器字默认成贴图字本身；常量采样器不读任何字
             dst->samp_src = FD_SAMP_ID; dst->samp_val = (uint16_t)csamp_v; dst->samp_pool = 1;
         } else if (has_samp) {
-            if (!v2 || dst->kind != 2 || s2a_jv_u32(samp, &samp_v) || samp_v >= 128 ||
+            if (!v2 || dst->kind != 2 || dst->samp_src == FD_SAMP_UBO || s2a_jv_u32(samp, &samp_v) || samp_v >= 128 ||
                 dst->count != 1 || dst->slot < 90 || dst->slot >= 346 || (dst->slot & 1))
                 return fail(why, why_size, "invalid separate sampler source");
             dst->tex_slot = (int16_t)(128 + (dst->slot - 90) / 2);
@@ -1052,10 +1065,11 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
             // 游戏 UBO 里的贴图句柄：平铺写法（uboSlot/uboOffset，可带 constSampler 由 compute_const_sampler 核）或
             //   uboHandle 对象写法（D-H78E 分离句柄，另带 sampler 对象；同图形阶段 ubo_texture_parse）。实际 Switch 2 计算着色器
             //   给的是后者，之前没调 ubo_texture_parse，整份被「no reflected guest slot」拒、每帧计算派发全跳过。
-            const int has_ubo_handle = !s2a_jv_obj_find(b, "uboHandle", &tmp);
             const int has_sampler = !s2a_jv_obj_find(b, "sampler", &tmp);
             //   对象写法只接带 sampler 的采样贴图（编译器对 buffer-texture 不写 sampler，那种组合仍按未接拒）。
-            if (dst->kind == 2 && !has_csamp && !has_samp_key && (has_ubo_flat || (has_ubo_handle && has_sampler))) {
+            //   #3457：c2 分离贴图字 + UBO 采样器（只有 sampler、没有 uboHandle / 平铺字段）同图形，由 ubo_texture_parse 收
+            if (dst->kind == 2 && has_sampler && has_samp_key) CS_FAIL("compute texture carries both samp_slot and a sampler object");
+            if (dst->kind == 2 && !has_csamp && !has_samp_key && (has_ubo_flat || has_sampler)) {
                 if (ubo_texture_parse(b, dst, why, why_size)) CS_FAIL("compute texture ubo source is invalid");
             }
             const int c2_array = dst->kind == 2 && !dst->tex_ubo && !has_csamp && !has_samp_key && dst->slot == 0 && count_v > 1;

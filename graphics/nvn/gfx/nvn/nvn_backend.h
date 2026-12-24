@@ -318,6 +318,10 @@ typedef struct {
 // 标记位在采样器槽范围（0..127）之外：不认这种编码的旧消费方会落进「src_reg2 >= 128」的形状检查具名跳过，不会把它当槽号静默绑错。
 #define NVN_GPU_SAMP2_CONST   0x8000u
 #define NVN_GPU_SAMP2_ID_MASK 0x0FFFu
+// src_reg2 的「采样器半在游戏 UBO」编码（#3457）：贴图在 c2 分离贴图槽（src_reg 128..255）、采样器半是游戏 UBO 里的一个字（类型 1 句柄字 / 类型 2 采样器号）。
+//   标记位 | 程序 usrc 表下标（低 8 位，< RP_PROG_USRC_MAX），那一项的 samp 是采样器字来源（NVN_RB_SAMPU）。同样在 0..127 之外：旧消费方具名跳过。
+#define NVN_GPU_SAMP2_UBO     0x4000u
+#define NVN_GPU_SAMP2_UBO_IDX 0x00FFu
 typedef struct {
     const nvn_gpu_layout_ent *ent; uint32_t nent;
     uint32_t push_off, push_bytes;   // 本阶段 push 常量范围（0 字节 = 不用）；nvn_gpu_push 只许写进这个范围

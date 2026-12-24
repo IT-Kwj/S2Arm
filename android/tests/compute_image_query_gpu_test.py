@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
-# 门禁间接：tests/android_vk_extra_test.sh 调它（Linux 原生 lavapipe + Khronos validation；缺环境时调用方退 75）
+# 门禁间接：tests/android_vk_extra_test.sh 调它（Linux 原生 lavapipe + Khronos validation；缺环境时调用方退 75）；入队预检会按改动单独挑本文件直接跑，所以本文件自己缺环境也退 75
 """Run the original SPIR-V image-size fixture with lavapipe and Vulkan validation."""
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -15,23 +16,31 @@ import link_symbols
 import host_link
 
 
+def unready(what):
+    # 缺环境按项目惯例退 75（环境未就绪，不判红）：列车路由会单独挑本文件直接跑，不一定经 tests/android_vk_extra_test.sh 的环境检查
+    print(f'环境未就绪：缺 {what}')
+    sys.exit(75)
+
+
 def main():
+    if platform.system() != 'Linux':
+        unready(f'Linux 宿主（本机 {platform.system()}）')
     ndk = link_symbols.find_ndk()
     if not ndk:
-        raise RuntimeError('requires pinned NDK 29 Vulkan headers')
+        unready('固定 NDK 29 的 Vulkan 头')
     # Same lookup order as android/tests/vk/run.sh (find_layer / find_icd): explicit env, then ~/.local, then /usr.
     home = Path.home() / '.local/share/vulkan'
     layers = next((d for d in ([Path(os.environ['S2A_VK_LAYER_DIR'])] if os.environ.get('S2A_VK_LAYER_DIR') else
                                [home / 'explicit_layer.d', Path('/usr/share/vulkan/explicit_layer.d')])
                    if (d / 'VkLayer_khronos_validation.json').is_file()), None)
     if layers is None:
-        raise RuntimeError('requires Khronos validation layer')
+        unready('Khronos validation 层')
     icd = next((f for f in ([Path(os.environ['S2A_LAVAPIPE_ICD'])] if os.environ.get('S2A_LAVAPIPE_ICD') else
                             [home / 'icd.d/lvp_icd.json', *sorted(home.glob('icd.d/lvp_icd.*.json')),
                              Path('/usr/share/vulkan/icd.d/lvp_icd.json'), *sorted(Path('/usr/share/vulkan/icd.d').glob('lvp_icd.*.json'))])
                 if f.is_file()), None)
     if icd is None:
-        raise RuntimeError('requires lavapipe ICD')
+        unready('lavapipe ICD')
     with tempfile.TemporaryDirectory(prefix='s2a-image-query-') as tmp:
         out = Path(tmp)
         for name in ('vulkan', 'vk_video'):

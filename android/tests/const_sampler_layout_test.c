@@ -37,7 +37,7 @@ static int map_json(const char *fields, nvn_gpu_layout_ent *e, struct rp_prog *p
     if (n <= 0 || (size_t)n >= sizeof json) return 0;
     int rc = nvn_vk_program_parse_graphics((const uint8_t *)json, (size_t)n, &p, why, cap);
     int ok = !rc && p.binding_count == 1 && layout_ent(&p.bindings[0], e);
-    if (ok && pg && (e->src_kind == NVN_RB_TEXU || e->src_kind == NVN_RB_TBUFU)) ok = usrc_put(pg, &p.bindings[0], e);
+    if (ok && pg && needs_usrc(e)) ok = usrc_put(pg, &p.bindings[0], e);   // 生产判据（#3457 起 c2 贴图 + UBO 采样器的 TEX 项也进表）
     nvn_vk_program_free(&p);
     return ok;
 }
@@ -59,7 +59,7 @@ static int map_cs_pg(const char *fields, nvn_gpu_layout_ent *e, struct rp_prog *
     if (n <= 0 || (size_t)n >= sizeof json) return 0;
     int rc = nvn_vk_program_parse_compute((const uint8_t *)json, (size_t)n, &p, why, cap);
     int ok = !rc && p.binding_count == 1 && layout_ent(&p.bindings[0], e);
-    if (ok && pg && e->src_kind == NVN_RB_TEXU) ok = usrc_put(pg, &p.bindings[0], e);
+    if (ok && pg && needs_usrc(e)) ok = usrc_put(pg, &p.bindings[0], e);
     nvn_vk_program_free_compute(&p);
     return ok;
 }
@@ -206,6 +206,51 @@ int main(void) {
         memset(&pg, 0, sizeof pg);
         CHECK(map_json("\"uboSlot\":1,\"uboOffset\":1024", &e, &pg, why, sizeof why) &&
               pg.usrc[0].samp_kind == NVN_RB_SAMPU && pg.usrc[0].samp_pool == 0, "a flat UBO texture without constSampler keeps 'sampler from the same word' (SAMPU)");
+    }
+
+    // #3457：贴图字在 c2 分离贴图表、采样器半在游戏 UBO（编译器 TrySeparateC2Ubo / 离线库 tex + samp_ubo）。手算期望：
+    //   slot 90 → 分离贴图槽 128（(90 − 90) / 2）、slot 120 → 143、slot 344 → 255；布局项 NVN_RB_TEX + src_reg2 = NVN_GPU_SAMP2_UBO | usrc 下标；
+    //   usrc 表项 samp_kind = SAMPU、samp = {reg = 结果的 slot，off，sid}，tex 半边不用（全 0）。图形与计算两条解析一字不差。
+    {
+        static const struct { const char *f; int tex, reg, off, sid; } mx[] = {
+            {"\"slot\":90,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":4,\"sid\":true}}", 128, 7, 4, 1},
+            {"\"slot\":120,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":40,\"sid\":true}}", 143, 7, 40, 1},
+            {"\"slot\":344,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":0,\"offset\":65532}}", 255, 0, 65532, 0} };
+        for (int cs_side = 0; cs_side < 2; cs_side++) for (unsigned k = 0; k < sizeof mx / sizeof mx[0]; k++) {
+            struct rp_prog pg; memset(&pg, 0, sizeof pg);
+            char what[320];
+            int ok = cs_side ? map_cs_pg(mx[k].f, &e, &pg, why, sizeof why) : map_json(mx[k].f, &e, &pg, why, sizeof why);
+            const struct rp_usrc *u = &pg.usrc[0];
+            snprintf(what, sizeof what, "%s c2 texture + UBO sampler #%u maps to TEX %d + SAMP2_UBO|0 and a SAMPU usrc entry (why=%s src_reg=%u src_reg2=%#x)",
+                     cs_side ? "cs" : "fs", k, mx[k].tex, why, (unsigned)e.src_reg, (unsigned)e.src_reg2);
+            CHECK(ok && e.cls == NVN_GPU_RES_TEX_SAMP && e.src_kind == NVN_RB_TEX && e.src_reg == mx[k].tex && e.count == 1 &&
+                  e.src_reg2 == (uint16_t)NVN_GPU_SAMP2_UBO && pg.nusrc == 1 && u->samp_kind == NVN_RB_SAMPU &&
+                  u->samp.reg == mx[k].reg && u->samp.off == mx[k].off && u->samp.sid == mx[k].sid && !u->samp.pair &&
+                  !u->tex.reg && !u->tex.off && !u->tex.sid && !u->tex.pair, what);
+        }
+        // 同一程序第二条：下标 1（标记位不变）
+        struct rp_prog two; memset(&two, 0, sizeof two);
+        nvn_gpu_layout_ent e0, e1;
+        CHECK(map_json("\"uboHandle\":{\"slot\":1,\"offset\":1024}", &e0, &two, why, sizeof why) &&
+              map_json(mx[0].f, &e1, &two, why, sizeof why) && e0.src_reg2 == 0 && e1.src_reg2 == (uint16_t)(NVN_GPU_SAMP2_UBO | 1u) && two.nusrc == 2,
+              "a c2 texture + UBO sampler after a TEXU entry takes usrc index 1 with the flag");
+        // 负控：形态不对一律整份拒，不退化成「采样器取同字」
+        static const char *const bad[] = {
+            "\"slot\":91,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":4,\"sid\":true}}",     // 奇字
+            "\"slot\":346,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":4,\"sid\":true}}",    // 采样器表的字
+            "\"slot\":8,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":4,\"sid\":true}}",      // 组合槽
+            "\"slot\":90,\"sampler\":{\"source\":\"id\",\"id\":3}",                                               // 不是 ubo 来源
+            "\"slot\":90,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":16,\"offset\":4}}",                 // 槽越界
+            "\"slot\":90,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":4,\"pair\":{\"slot\":8,\"offset\":0,\"sid\":false}}}",   // 带 pair
+            "\"slot\":90,\"samp_slot\":0,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":4}}", // 与 samp_slot 并存
+            "\"slot\":90,\"constSampler\":3,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":4}}" };   // 与 constSampler 并存
+        for (unsigned k = 0; k < sizeof bad / sizeof bad[0]; k++) for (int cs_side = 0; cs_side < 2; cs_side++) {
+            char what[320];
+            snprintf(what, sizeof what, "%s c2 + UBO sampler negative #%u is rejected", cs_side ? "cs" : "fs", k);
+            CHECK(!(cs_side ? map_cs(bad[k], &e, why, sizeof why) : map_one(bad[k], &e, why, sizeof why)), what);
+        }
+        _Static_assert((NVN_GPU_SAMP2_UBO & (NVN_GPU_SAMP2_CONST | NVN_GPU_SAMP2_UBO_IDX)) == 0 && NVN_GPU_SAMP2_UBO >= 128 &&
+                       RP_PROG_USRC_MAX - 1 <= NVN_GPU_SAMP2_UBO_IDX, "UBO-sampler flag sits apart from the const flag, the slot range and the usrc index");
     }
 
     if (fails) { fprintf(stderr, "const-sampler layout: %d FAILED\n", fails); return 1; }

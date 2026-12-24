@@ -45,11 +45,10 @@ if r.returncode or '，0 项红' not in last or 'runtime error' in r.stderr: die
 print('ASan / UBSan：' + last, flush=True)
 RES, EXEC = 'graphics/nvn/replay/rp_res.c', 'graphics/nvn/replay/rp_exec.c'
 FLUSH = '    rp_tex_flush_linear_writes(g_cmd);'   # 合并后 g_sub 留到线性回写之后（S2Harmony 收尾结构），回写这一行单独一句
-LRT_IF1 = '    if ((t->d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) && !(t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) && linear_rt_upload_on()) {'
-LRT_IF2 = '    if (linear_rt_only(t) && linear_rt_upload_on()) {'
-_res = open(RES, encoding='utf-8').read(); _i = _res.find(LRT_IF1); _j = _res.find(LRT_IF2, _i)
-if _i < 0 or _j < 0 or _res.count(LRT_IF1) != 1: die('负对照锚点变了：首用不按 CPU 内容（cpu_content 线性目标判断）')
-LRT_CPU = _res[_i:_j + len(LRT_IF2)]   # 从开头那次判断到原 S2Arm 那次判断（含两者之间的 WriteTexels / 稀疏 / 随包三句）
+LRT_IF = '    if (linear_rt(t) && linear_rt_upload_on()) {'   # cpu_content 里两次判断同一句（#3457 起 linear_rt：带 LINEAR_RENDER_TARGET、另带不带 LINEAR 都算）
+_res = open(RES, encoding='utf-8').read(); _i = _res.find(LRT_IF); _j = _res.find(LRT_IF, _i + 1)
+if _i < 0 or _j < 0 or _res.count(LRT_IF) != 2: die('负对照锚点变了：首用不按 CPU 内容（cpu_content 线性目标判断）')
+LRT_CPU = _res[_i:_j + len(LRT_IF)]   # 从开头那次判断到原 S2Arm 那次判断（含两者之间的 WriteTexels / 稀疏 / 随包三句）
 MUT = [# ① 回写
        ('GPU 写不登记回写', RES, '    if (lwb_on) linear_wb_note(t, x);', ''),
        ('回写缺省关', RES, 'nvn_plat_flag("nvk_linear_wb", 1)', 'nvn_plat_flag("nvk_linear_wb", 0)'),
@@ -64,10 +63,10 @@ MUT = [# ① 回写
        ('取消不删表里的项', RES, '        if (q->pool == t->pool && (addr <= q->addr ? q->addr - addr < t->L.size : addr - q->addr < q->size)) linear_wb_remove(i);\n        else i++;', '        i++;'),
        # ② 上传
        ('上传缺省关', RES, 'nvn_plat_flag("nvk_linear_upload", 1)', 'nvn_plat_flag("nvk_linear_upload", 0)'),
-       ('线性准入不收线性目标', RES, '    const int rt_upload = linear_rt_only(t) && linear_rt_upload_on();', '    const int rt_upload = 0;'),
+       ('线性准入不收线性目标', RES, '    const int rt_upload = linear_rt(t) && linear_rt_upload_on();', '    const int rt_upload = 0;'),
        # 合并后 cpu_content 开头（WriteTexels / 随包判断之前）先判一次线性目标，原 S2Arm 那段（随包之后）同条件、到不了：两处一起关才是「首用不按 CPU 内容」
-       ('首用不按 CPU 内容（走内容启发）', RES, LRT_CPU, LRT_CPU.replace(LRT_IF1, '    if (0) {').replace(LRT_IF2, '    if (0) {')),
-       ('同存储同描述不共用', RES, '        const int share = !cpu || (linear_rt_only(t) && linear_rt_upload_on() && linear_class(t, &lin_why, 0) > 0);', '        const int share = !cpu; (void)lin_why;')]
+       ('首用不按 CPU 内容（走内容启发）', RES, LRT_CPU, LRT_CPU.replace(LRT_IF, '    if (0) {')),
+       ('同存储同描述不共用', RES, '        const int share = !cpu || (linear_rt(t) && linear_rt_upload_on() && linear_class(t, &lin_why, 0) > 0);', '        const int share = !cpu; (void)lin_why;')]
 print('【负对照开始】', flush=True)
 for name, f, a, b in MUT:
     src = open(f, encoding='utf-8').read()
