@@ -19,19 +19,17 @@ struct FeatureSpotlightView: View {
     static let size = CGSize(width: 1040, height: 690)
     static let footer: CGFloat = 72
     private static var content: CGSize { CGSize(width: size.width, height: size.height - footer) }
-    private static let gold = Color(red: 0.91, green: 0.72, blue: 0.36)
-    private static let gold2 = Color(red: 0.96, green: 0.83, blue: 0.55)
-    private static let card = Color(red: 0.125, green: 0.125, blue: 0.14)
+    private static let gold = LauncherPalette.gold
 
     private func t(_ id: String) -> String { BackendText.launcherText(id, language: language) }
     private var popup: [String: Any] { model.updatePopup ?? [:] }
     private var pages: [[String: Any]] { popup["pages"] as? [[String: Any]] ?? [] }
     private var last: Bool { index >= pages.count - 1 }
 
-    /// 一段中英文字：{zh-Hans, en}，「**…**」加粗
+    /// 一段中英文字：{zh-Hans, en}，「**…**」加粗；繁中由简中转，其他语言用英文
     private func text(_ value: Any?) -> AttributedString {
         let item = value as? [String: Any] ?? [:]
-        let raw = (language == "en" ? item["en"] as? String : nil) ?? item["zh-Hans"] as? String ?? ""
+        let raw = LauncherCopy.released(item, language: language)
         return (try? AttributedString(markdown: raw)) ?? AttributedString(raw)
     }
 
@@ -57,11 +55,11 @@ struct FeatureSpotlightView: View {
                 closeButton
             }
             .frame(width: Self.content.width, height: Self.content.height).clipped()
-            Divider().overlay(Color.white.opacity(0.08))
+            Rectangle().fill(LauncherTheme.Colors.border).frame(height: 1)
             footer.padding(.horizontal, 32).frame(height: Self.footer - 1)
         }
         .frame(width: Self.size.width, height: Self.size.height)
-        .background(LauncherPalette.surface)
+        .launcherText().background(LauncherWindowMaterial(raised: true))
         .environment(\.colorScheme, .dark)
         .accessibilityIdentifier("feature.popup")
         .onAppear(perform: watchInput)
@@ -91,23 +89,22 @@ struct FeatureSpotlightView: View {
         } else {
             VStack(spacing: 0) {
                 ZStack(alignment: .topLeading) {
-                    picture(page).frame(width: Self.content.width, height: 392).clipped()
-                    badges.padding(.horizontal, 24).padding(.top, 18)
+                    picture(page).frame(width: Self.content.width).frame(minHeight: 280, maxHeight: .infinity).clipped()   // 下面的文字先占够高度（长语言三张卡更高），图用剩下的
+                    badges.padding(.horizontal, 32).padding(.top, 20)
                 }
                 VStack(alignment: .leading, spacing: 0) {
+                    let kicker = text(page["kicker"])
                     LauncherHeadingLine {
-                        Text(text(page["title"])).font(.manrope(26, .heavy))
+                        Text(text(page["title"])).font(LauncherTheme.TypeStyle.page)
                     } subtitle: {
-                        Text(text(page["kicker"])).font(.manrope(12.5, .bold)).tracking(0.8).foregroundStyle(Self.gold)
-                            .help(Text(text(page["kicker"])))
+                        if !kicker.characters.isEmpty { Text(kicker).font(LauncherTheme.TypeStyle.detailStrong).foregroundStyle(LauncherTheme.Colors.secondary).help(Text(kicker)) }
                     }
-                    HStack(alignment: .top, spacing: 14) {
+                    HStack(alignment: .top, spacing: LauncherTheme.Space.section) {
                         cell("feature.what", page["what"], page, "what"); cell("feature.how", page["how"], page, "how"); cell("feature.where", page["where"], page, "where")
                     }
-                    .padding(.top, 12).fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 16).fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.horizontal, 32).padding(.top, 20).frame(maxWidth: .infinity, alignment: .leading)
-                Spacer(minLength: 0)
+                .padding(.horizontal, 32).padding(.vertical, 20).frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
             }
         }
     }
@@ -122,16 +119,16 @@ struct FeatureSpotlightView: View {
 
     /// 这一页的图跟界面语言走：updater.py 给 {zh-Hans, en}（英文缺了已退回中文）；旧格式单个路径照用
     private func imagePath(_ page: [String: Any]) -> String? {
-        if let paths = page["image"] as? [String: Any] { return (language == "en" ? paths["en"] as? String : nil) ?? paths["zh-Hans"] as? String }
+        if let paths = page["image"] as? [String: Any] { return (language.hasPrefix("zh") ? nil : paths["en"] as? String) ?? paths["zh-Hans"] as? String }
         return page["image"] as? String
     }
 
     private var badges: some View {
         HStack(spacing: 8) {
-            Text(text(popup["badge"])).font(.manrope(12, .bold)).foregroundStyle(LauncherPalette.cream)
-                .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(Color.black.opacity(0.45), in: Capsule()).overlay(Capsule().stroke(Color(red: 0.35, green: 0.33, blue: 0.27)))
-            Text("BETA").font(.manrope(12, .heavy)).foregroundStyle(.black).padding(.horizontal, 10).padding(.vertical, 4).background(Self.gold2, in: Capsule())
+            // 主次：版本新功能是主角用实心；BETA 只是附注，用细框
+            let badge = String(text(popup["badge"]).characters)
+            if !badge.isEmpty { LauncherBadge(badge, foreground: .black, background: LauncherTheme.Colors.focus, border: .clear, font: LauncherTheme.TypeStyle.captionStrong) }
+            LauncherBadge("BETA", background: .black.opacity(0.35), font: LauncherTheme.TypeStyle.micro, tracking: 1, horizontalPadding: 5, height: 16)
         }
     }
 
@@ -143,42 +140,41 @@ struct FeatureSpotlightView: View {
             }
             .controllerButtonStyle(ConsoleIconButtonStyle(size: 32)).help(t("feature.close")).controllerID("feature.close")
         }
-        .padding(16)
+        .padding(.horizontal, 32).padding(.top, 16)
     }
 
     /// 三栏标题：这一页写了 labels（如快照页 where 换成「要知道」）就用它，否则用通用的是什么 / 怎么用 / 在哪用
     private func cell(_ label: String, _ value: Any?, _ page: [String: Any], _ key: String) -> some View {
         let custom = (page["labels"] as? [String: Any])?[key]
         return VStack(alignment: .leading, spacing: 4) {
-            Text(custom != nil ? String(text(custom).characters) : t(label)).font(.manrope(12, .bold)).foregroundStyle(Self.gold2)
-            Text(text(value)).font(.manrope(13.5)).foregroundStyle(Color(white: 0.86)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            Text(custom != nil ? String(text(custom).characters) : t(label)).font(LauncherTheme.TypeStyle.section).foregroundStyle(LauncherTheme.Colors.text)
+            Text(text(value)).font(LauncherTheme.TypeStyle.body).foregroundStyle(LauncherTheme.Colors.secondary).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 13).padding(.vertical, 11).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Self.card, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.07)))
+        .padding(.top, LauncherTheme.Space.medium).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .overlay(alignment: .top) { Rectangle().fill(LauncherTheme.Colors.border).frame(height: 1) }   // 三栏各一条细线，不画三个框
     }
 
     private var footer: some View {
         HStack(spacing: 12) {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 ForEach(pages.indices, id: \.self) { i in
-                    Capsule().fill(i == index ? LauncherPalette.cream : Color.white.opacity(0.2)).frame(width: i == index ? 24 : 8, height: 8)
+                    Capsule(style: .circular).fill(i == index ? LauncherPalette.cream : LauncherTheme.Colors.disabled).frame(width: i == index ? 24 : 8, height: 8)
                         .contentShape(Rectangle().inset(by: -6)).onTapGesture { go(i) }
                         .accessibilityLabel("\(i + 1) / \(pages.count)").accessibilityAddTraits(.isButton)
                 }
             }
             if let link = (popup["url"] as? String).flatMap(URL.init(string:)) {
-                Button { NSWorkspace.shared.open(link) } label: { Text(t("feature.more")).font(.manrope(13)).underline() }
-                    .controllerButtonStyle(.plain).foregroundStyle(LauncherPalette.cream).padding(.leading, 10).accessibilityIdentifier("feature.more").controllerShortcut(.secondary)
+                Button { NSWorkspace.shared.open(link) } label: { Text(t("feature.more")).font(LauncherTheme.TypeStyle.detail).underline() }
+                    .controllerButtonStyle(.plain).foregroundStyle(LauncherPalette.cream).padding(.leading, 12).accessibilityIdentifier("feature.more").controllerShortcut(.secondary)
             }
             Spacer()
             Button(index == 0 ? t("feature.skip") : t("feature.back")) {
                 if index == 0 { model.closeUpdatePopup() } else { go(index - 1) }
             }
-            .controllerButtonStyle(.plain).font(.manrope(14.5, .semibold)).foregroundStyle(.secondary).padding(.horizontal, 8).controllerShortcut(.back)
+            .controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerShortcut(.back)
             .keyboardShortcut(.cancelAction).accessibilityIdentifier("feature.back")
             Button { if last { model.closeFeatureAndExport() } else { go(index + 1) } } label: {
-                Text(last ? t("feature.go") : t("feature.next")).font(.manrope(14.5, .bold))
+                Text(last ? t("feature.go") : t("feature.next"))
             }
             .controllerButtonStyle(LauncherPrimaryButtonStyle()).keyboardShortcut(.defaultAction).accessibilityIdentifier("feature.next").controllerShortcut(.rightTrigger)
         }

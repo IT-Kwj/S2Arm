@@ -160,7 +160,7 @@ import TestPixels
         let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("frontend/Sources/NX2Apple")
         let view = try String(contentsOf: dir.appendingPathComponent("LauncherView+Library.swift"), encoding: .utf8)
-        XCTAssertTrue(view.contains("Button(txt(\"update.repackButton\")) { model.repackWholeGame(game) }"), "建议下的「重新出包」按钮调整款重出")
+        XCTAssertTrue(view.contains("Button { model.repackWholeGame(game) } label: { HeroFitLabel(title: txt(\"update.repackButton\")"), "详情区的「重新出包」按钮调整款重出")
         var calls = 0
         for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where name.hasSuffix(".swift") {
             let src = try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)
@@ -174,6 +174,7 @@ import TestPixels
         let g = try game("0100A")
         model.updateHints = ["0100A": ["shader"]]
         XCTAssertFalse(model.repackNoteNeeded(g), "只缺着色器链：换库就够，不写要整款重出")
+        XCTAssertFalse(model.rebuildInsteadOfUpdate(g), "只缺着色器链：给「更新」")
         model.updateHints = ["0100A": ["hostAbi", "shader"]]
         XCTAssertTrue(model.repackNoteNeeded(g), "宿主约定号变了：按钮下写「要整款重新出包」")
         model.updateHints = [:]
@@ -213,12 +214,14 @@ import TestPixels
         runner.hints = ["0100A": ["hostAbi"]]
         model.updateHints = ["0100A": ["hostAbi"]]
         XCTAssertTrue(model.repackNoteNeeded(g))
-        XCTAssertEqual(model.updateButton(g), .update(["hostAbi"]), "C 原因带 hostAbi、没点过更新：主色「更新这款」")
+        XCTAssertEqual(model.updateButton(g), .update(["hostAbi"]), "C 原因带 hostAbi、没点过更新：有事要做")
+        XCTAssertEqual(model.rebuildInsteadOfUpdate(g), g.buildable, "C 还没点过：原件在就直接给「重新出包」，不全就先给「更新」去找原件")
         // A：reasons 非空（hostAbi 换库消不掉，真作业里留着）
         runner.updateDiagnostics = diag(Self.repackHostAbiLine, "repack", why: "hostAbi"); runner.updateLeft = ["hostAbi"]
         await runUpdate(g)
         XCTAssertEqual(model.gameUpdate(g)?.repack, true)
         XCTAssertTrue(model.repackNoteNeeded(g), "A 作业回 repack：下方写要整款重新出包")
+        XCTAssertTrue(model.rebuildInsteadOfUpdate(g), "A 作业说原件在、只有重出有用：那颗按钮换成「重新出包」")
         XCTAssertEqual(model.updateButton(g), .update(["hostAbi"]), "A reasons 非空 + repack：主色「更新这款」")
         // B：reasons 空（夹具 / 读不到约定号时作业层不报 hostAbi）
         runner.hints = [:]; runner.updateLeft = []
@@ -599,13 +602,15 @@ import TestPixels
         try shot(detail(try game("0100B")), "1a_详情区_没做过iPhone版_不显示更新", width: 720, height: 260)
         try shot(detail(try game("0100A")), "1b_详情区_无需更新", width: 720, height: 260)
         model.updateHints = ["0100A": ["shader", "hostAbi", "libGen"]]
-        try shot(detail(try game("0100A")), "1c_详情区_更新这款_橙色原因", width: 720, height: 260)
+        try shot(detail(try game("0100A")), "1c_详情区_更新这款_橙色原因", width: 720, height: 300)
+        model.updateHints = ["0100A": ["shader", "libGen"]]
+        try shot(detail(try game("0100A")), "1c2_详情区_只换有变的部分_更新", width: 720, height: 260)
         model.gameUpdates["0100A"] = GameUpdateRun()
         try shot(detail(try game("0100A")), "1d_详情区_更新中", width: 720, height: 260)
         model.updateHints = [:]
         model.gameUpdates["0100A"] = GameUpdateRun(running: false, incomplete: ["缺原件，这一项没更新：重新添加这款的游戏文件"])
         try shot(detail(try game("0100A")), "1e_详情区_更新完成带黄字", width: 720, height: 260)
-        model.gameUpdates["0100A"] = GameUpdateRun(running: false, incomplete: ["这款要整款重新出包才能更新完"], repack: true)
+        model.gameUpdates["0100A"] = GameUpdateRun(running: false, incomplete: ["这款要整款重新出包才能更新完"], repack: true, actionLine: "这款要整款重新出包才能更新完")
         try shot(detail(try game("0100A")), "1f_详情区_建议重新出包_带按钮", width: 720, height: 320)
         // 建议重新出包按真实原因各一句（作业层原句照抄，黄字那条由建议句代替、不重复）：运行环境约定变了 / 重编原料不在 / 原因不明
         model.updateHints = ["0100A": ["hostAbi"]]

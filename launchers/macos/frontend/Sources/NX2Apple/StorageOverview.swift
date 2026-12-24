@@ -12,7 +12,6 @@ private func size(_ bytes: Int64) -> String { FreeSpaceView.size(bytes) }
 struct GameSizesList: View {
     @EnvironmentObject var loc: Localizer
     let sizes: GameSizes
-    var compact = false
 
     private func t(_ id: String) -> String { BackendText.launcherText("library.sizes." + id, language: loc.lang.sharedCode) }
 
@@ -29,7 +28,7 @@ struct GameSizesList: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 3 : 6) {
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.xSmall) {
             ForEach(Self.rows(sizes), id: \.id) { row in
                 HStack {
                     Text(t(row.id)).foregroundStyle(.secondary)
@@ -39,10 +38,35 @@ struct GameSizesList: View {
                 .help(note(row.id))
             }
             if !sizes.measured {
-                Text(t("unmeasured")).font(.manrope(11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(t("unmeasured")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .font(.manrope(compact ? 12 : 13))
+        .font(LauncherTheme.TypeStyle.caption)
+    }
+}
+
+/// 一组里没有内容：写淡色「-」，看得出是没有，不是没画出来
+struct EmptyValueRow: View {
+    var body: some View {
+        Text("-").font(LauncherTheme.TypeStyle.body).foregroundStyle(LauncherTheme.Colors.tertiary).frame(maxWidth: .infinity, alignment: .leading)
+            .launcherRow()
+    }
+}
+
+/// 总览里的一款：名字和合计一行，下面一行小字列各项（名称和数字挨着，不左右拉开）；悬停看每项删了会怎样
+struct GameUsageRow: View {
+    @EnvironmentObject var loc: Localizer
+    let name: String
+    let sizes: GameSizes
+    private func t(_ id: String) -> String { BackendText.launcherText("library.sizes." + id, language: loc.lang.sharedCode) }
+
+    var body: some View {
+        let rows = GameSizesList.rows(sizes)
+        CardRow(name, detail: sizes.measured ? rows.map { t($0.id) + " " + size($0.bytes) }.joined(separator: " · ") : t("unmeasured")) {
+            Text(sizes.measured ? size(rows.reduce(0) { $0 + $1.bytes }) : "-").font(LauncherTheme.TypeStyle.detailStrong).monospacedDigit()
+                .foregroundStyle(sizes.measured ? LauncherTheme.Colors.text : LauncherTheme.Colors.tertiary)
+        }
+        .help(sizes.categories == nil ? "" : GameSizes.categoryOrder.map { t($0) + "\n" + t($0 + "Note") }.joined(separator: "\n\n"))
     }
 }
 
@@ -54,45 +78,41 @@ struct StorageOverviewSection: View {
     private func t(_ id: String) -> String { BackendText.launcherText("storage." + id, language: loc.lang.sharedCode) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.section) {
             if let error = model.overviewError {
-                Text(loc.backend(error)).font(.manrope(12)).foregroundStyle(LauncherPalette.danger).fixedSize(horizontal: false, vertical: true)
+                Text(loc.backend(error)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.danger).fixedSize(horizontal: false, vertical: true)
             }
             if let o = model.overview {
                 CardGroup(t("locations")) {
+                    if o.locations.isEmpty { EmptyValueRow() }
                     ForEach(o.locations) { l in
                         // 行首给具体路径（不再给卷名、路径缩到副行）：几行都叫「系统盘」分不清（名字同出包页下拉框 locationName）
-                        CardRow(S2ArmLauncherModel.locationName(path: l.path, volume: l.volume), detail: detail(l), dot: l.connected ? LauncherPalette.ready : LauncherPalette.unbuilt) {
-                            Text(l.isDefault ? t("location.default") : "").font(.manrope(12)).foregroundStyle(.secondary)
+                        CardRow(S2ArmLauncherModel.locationName(path: l.path, volume: l.volume), detail: detail(l)) {
+                            Text(l.isDefault ? t("location.default") : "").font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                         }
                         if l.id != o.locations.last?.id { CardDivider() }
                     }
                 }
                 CardGroup(t("shared")) {
+                    if o.shared.isEmpty { EmptyValueRow() }
                     ForEach(o.shared) { part in
                         CardRow(t("shared." + part.id)) {
-                            Text(size(part.bytes)).font(.manrope(13, .semibold)).monospacedDigit()
+                            Text(size(part.bytes)).font(LauncherTheme.TypeStyle.detailStrong).monospacedDigit()
                         }
                         if part.id != o.shared.last?.id { CardDivider() }
                     }
                 }
                 // 0.6.0 四类时多一句：这里是盘上真实占用，访达显示逻辑大小（克隆、硬链接不额外占盘）
-                CardGroup(t("games"), footnote: BackendText.launcherText("library.sizes.sourcesNote", language: loc.lang.sharedCode)
+                CardGroup(t("games"), footnote: o.games.isEmpty ? "" : BackendText.launcherText("library.sizes.sourcesNote", language: loc.lang.sharedCode)
                           + (o.games.contains { $0.sizes.categories != nil } ? "\n" + t("finderNote") : "")) {
+                    if o.games.isEmpty { EmptyValueRow() }
                     ForEach(o.games) { g in
-                        // 游戏名和设置行共用同一条文字起始线。
-                        HStack(alignment: .top, spacing: LauncherTheme.Space.medium) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(g.name).font(.manrope(14, .semibold)).fixedSize(horizontal: false, vertical: true)
-                                GameSizesList(sizes: g.sizes, compact: true)
-                            }
-                        }
-                        .padding(.horizontal, LauncherTheme.Metrics.cardInset).padding(.vertical, LauncherTheme.Space.large)
+                        GameUsageRow(name: g.name, sizes: g.sizes)
                         if g.id != o.games.last?.id { CardDivider() }
                     }
                 }
-            } else if model.overviewLoading {
-                HStack(spacing: 10) { ProgressView().controlSize(.small); Text(t("loading")).foregroundStyle(.secondary) }
+            } else if model.overviewError == nil {   // 还在读：说在统计，不留一片空白
+                HStack(spacing: 8) { LauncherSpinner(); Text(t("loading")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary) }
             }
         }
         .onAppear { model.loadOverview() }

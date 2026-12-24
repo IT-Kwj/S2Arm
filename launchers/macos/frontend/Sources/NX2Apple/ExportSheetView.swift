@@ -65,14 +65,9 @@ struct ExportSheetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             LauncherSheetHeading(t("exportsheet.title").replacingOccurrences(of: "{0}", with: game?.name ?? ""))
-                .padding(.horizontal, LauncherTheme.Space.page).padding(.top, LauncherTheme.Space.page).padding(.bottom, 16)
-            ScrollView {
-                Group { if showsResults { results } else { form } }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.section)
-            }
-            Divider().opacity(0.3)
-            footer.padding(.horizontal, LauncherTheme.Space.page).padding(.vertical, LauncherTheme.Space.large)
+                .launcherSheetHeader()
+            LauncherSheetScroll { if showsResults { results } else { form } }
+            LauncherSheetFooter { footer }
         }
         .onAppear {
             if model.phoneResult?.gameID == id { model.phoneResult = nil }   // 回来看过结果，顶部胶囊收起
@@ -85,7 +80,7 @@ struct ExportSheetView: View {
         .appleLoginSheet(model, host: "exportSheet")   // ① 选了 Apple ID 还没登录：就地登录，不离开这页
         .sheet(isPresented: $importCert) { DevCertSheet(model: model).environmentObject(loc) }   // ① 选我的证书还没导入：就地导入
         .onChange(of: importCert) { open in if !open { model.refreshDevCert() } }
-        .launcherSheet()
+        .launcherSheet(.form, height: showsResults && flow?.folder == false ? min(520, 280 + CGFloat(flow?.rows.count ?? 1) * 80) : LauncherTheme.Metrics.settingsHeight)   // 结果只有几张卡，不留半屏空白
         .font(LauncherTheme.TypeStyle.detail)
         .preferredColorScheme(.dark)
         .tint(LauncherPalette.cream)
@@ -101,55 +96,69 @@ struct ExportSheetView: View {
 
     // ---- 确认页 ----
 
+    /// 「登录」「导入…」靠右、同宽（取两句里长的那句），左右边都对齐
+    private func signButtonLabel(_ key: String) -> some View {
+        ZStack {
+            ForEach(["exportsheet.sign.login", "exportsheet.sign.importCert"], id: \.self) { Text(t($0)).opacity($0 == key ? 1 : 0).accessibilityHidden($0 != key) }
+        }
+    }
+
     private var form: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            section(t("exportsheet.sign.title")) {
-                let account = model.appleAccount?.account ?? ""
-                radio("appleId", account.isEmpty ? t("exportsheet.sign.appleId") : t("exportsheet.sign.appleIdAccount").replacingOccurrences(of: "{0}", with: account))
-                if sign == "appleId", account.isEmpty {   // 没登录：装到设备会失败（apple_not_signed_in）。就地给登录，不等开始后才报
-                    HStack(spacing: 10) {
-                        Text(t("exportsheet.sign.notSignedIn")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                        Button(t("exportsheet.sign.login")) { model.openAppleLogin(host: "exportSheet") }.controllerButtonStyle(.link).font(LauncherTheme.TypeStyle.caption)
-                            .controllerID("exportsheet.sign.login")
-                    }.padding(.leading, 25)
-                }
-                HStack(spacing: 10) {
-                    radio("devCert", t("exportsheet.sign.devCert"), note: model.devCert?.imported == true ? nil : t("exportsheet.sign.devCertMissing"),
-                          enabled: model.devCert?.imported == true)
-                    if model.devCert?.imported != true {   // 买了证书还没导入：就地导入，导好这一项就能选
-                        Button(t("exportsheet.sign.importCert")) { importCert = true }.controllerButtonStyle(.link).font(LauncherTheme.TypeStyle.caption)
-                            .controllerID("exportsheet.sign.importCert")
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.xLarge) {
+            VStack(alignment: .leading, spacing: 0) {
+            LauncherFormStep(t("exportsheet.sign.title")) {
+                let account = model.appleAccount?.account ?? "", certMissing = model.devCert?.imported != true
+                let needsLogin = sign == "appleId" && account.isEmpty   // 没登录：装到设备会失败（apple_not_signed_in）。就地给登录，不等开始后才报
+                VStack(alignment: .leading, spacing: LauncherTheme.Space.large) {
+                    signOption("appleId", account.isEmpty ? t("exportsheet.sign.appleId") : t("exportsheet.sign.appleIdAccount").replacingOccurrences(of: "{0}", with: account),
+                               note: needsLogin ? t("exportsheet.sign.notSignedIn") : nil, warning: true) {
+                        if needsLogin {
+                            Button { model.openAppleLogin(host: "exportSheet") } label: { signButtonLabel("exportsheet.sign.login") }
+                                .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact)).controllerID("exportsheet.sign.login")
+                        }
                     }
+                    signOption("devCert", t("exportsheet.sign.devCert"), note: certMissing ? t("exportsheet.sign.devCertMissing") : nil, enabled: !certMissing) {
+                        if certMissing {   // 买了证书还没导入：就地导入，导好这一项就能选
+                            Button { importCert = true } label: { signButtonLabel("exportsheet.sign.importCert") }.controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact))
+                                .controllerID("exportsheet.sign.importCert")
+                        }
+                    }
+                    signOption("none", t("exportsheet.sign.none")) { EmptyView() }
                 }
-                radio("none", t("exportsheet.sign.none"))
             }
-            section(t("exportsheet.layout.title")) {
-                InstallLayoutRow(model: model, gameId: id, refreshOnAppear: false, selection: $layout, exportSign: sign)
-            }
-            section(t("exportsheet.devices.title")) {
+            InstallLayoutRow(model: model, gameId: id, refreshOnAppear: false, selection: $layout, exportSign: sign, title: t("exportsheet.layout.title"))
+            LauncherFormStep(t("exportsheet.devices.title"), last: true) {
                 if model.exportPhones == nil {
-                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text(t("exportsheet.devices.loading")).foregroundStyle(.secondary) }
+                    HStack(spacing: 8) { LauncherSpinner(); Text(t("exportsheet.devices.loading")).foregroundStyle(.secondary) }
                 } else if rows.isEmpty {
-                    Text(t("exportsheet.devices.none")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
+                    Text(t("exportsheet.devices.none")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
                 } else {
-                    VStack(alignment: .leading, spacing: 8) { ForEach(rows) { deviceRow($0) } }
+                    VStack(spacing: 0) { ForEach(rows) { row in if row.id != rows.first?.id { CardDivider() }; deviceRow(row) } }.launcherList()
                 }
-                Text(t("exportsheet.devices.hint")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
+            }
             }
             if let game, !game.iphoneExportable {   // 没做好 iPhone 版：开始后先在电脑上做好再导出，按钮不擅自开始
                 Label(t("exportsheet.prepare"), systemImage: "hammer")
-                    .font(.manrope(13, .medium)).foregroundStyle(LauncherPalette.building).fixedSize(horizontal: false, vertical: true)
+                    .font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.warning).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("exportsheet.prepare")
             }
             if model.androidEnabled {   // 安卓（Beta）：签名、出法只管 iPhone；选手机（可选）+「出安卓包」起一单只出安卓（exportAndroidOnly）
-                section(t("exportgame.android.title")) {
-                    Text(t("exportgame.android.note")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    AndroidPhoneRow(model: model, language: loc.lang.sharedCode, id: "exportsheet.android.phone")
-                    Button(t("exportgame.android.start")) {
-                        Task { await model.exportAndroid(id) }   // 同游戏页「更新这款」：点下时现读手机列表再定推不推
-                        dismiss()
+                VStack(alignment: .leading, spacing: 12) {
+                    Rectangle().fill(LauncherTheme.Colors.divider).frame(height: 1).padding(.bottom, LauncherTheme.Space.xSmall)
+                    HStack(alignment: .center, spacing: 16) {   // 按钮和它管的这一区同一行，不单独掉在下面
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(t("exportgame.android.title")).font(LauncherTheme.TypeStyle.card)
+                            Text(t("exportgame.android.note")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                        Button(t("exportgame.android.start")) {
+                            Task { await model.exportAndroid(id) }   // 同游戏页「更新这款」：点下时现读手机列表再定推不推
+                            dismiss()
+                        }
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerID("exportsheet.android.start").disabled(model.androidUpdating.contains(id))
                     }
-                    .controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerID("exportsheet.android.start").disabled(model.androidUpdating.contains(id))
+                    AndroidPhoneRow(model: model, language: loc.lang.sharedCode, id: "exportsheet.android.phone")
+                        .launcherRow().launcherList()
                 }
                 .accessibilityIdentifier("exportsheet.android")
                 .onAppear { model.loadAndroidPhones() }
@@ -157,21 +166,20 @@ struct ExportSheetView: View {
         }
     }
 
-    private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.manrope(14, .semibold)).foregroundStyle(.secondary)
-            content()
+    /// 一种签名方式：名字在上，说明在它下面、和名字的字对齐，按钮在右
+    private func signOption<Action: View>(_ value: String, _ title: String, note: String? = nil, warning: Bool = false, enabled: Bool = true,
+                                          @ViewBuilder action: () -> Action) -> some View {
+        HStack(spacing: LauncherTheme.Space.medium) {
+            VStack(alignment: .leading, spacing: LauncherTheme.Space.xSmall) {
+                LauncherRadioRow(selected: sign == value, action: { sign = value; seeded = true }) { Text(title).font(LauncherTheme.TypeStyle.body) }
+                    .disabled(!enabled).controllerID("exportsheet.sign." + value)
+                if let note {
+                    Text(note).font(LauncherTheme.TypeStyle.caption).foregroundStyle(warning ? LauncherPalette.warning : enabled ? LauncherTheme.Colors.secondary : LauncherTheme.Colors.tertiary)
+                        .fixedSize(horizontal: false, vertical: true).padding(.leading, 16 + LauncherTheme.Space.small)
+                }
+            }
+            action()
         }
-    }
-
-    private func radio(_ value: String, _ title: String, note: String? = nil, enabled: Bool = true) -> some View {
-        let on = sign == value
-        return LauncherRadioRow(selected: on, action: { sign = value; seeded = true }) {
-            Text(title).font(.manrope(14, .semibold))
-            if let note { Text(note).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary) }
-        }
-        .disabled(!enabled)
-        .controllerID("exportsheet.sign." + value)
     }
 
     private func gameStateText(_ s: ExportDeviceRow.GameState) -> String {
@@ -211,36 +219,33 @@ struct ExportSheetView: View {
 
     private func deviceRow(_ row: ExportDeviceRow) -> some View {
         let on = row.selectable && picked.contains(row.device)
-        return HStack(alignment: .top, spacing: 10) {
+        return HStack(alignment: .top, spacing: 8) {
             Button { if on { picked.remove(row.device) } else { picked.insert(row.device) } } label: {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: on ? "checkmark.square.fill" : "square").font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(on ? LauncherPalette.cream : .secondary)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 10) {
-                            Text(Self.deviceLabel(kind: row.kind, name: row.name, language: loc.lang.sharedCode)).font(.manrope(14, .semibold))
+                HStack(alignment: .top, spacing: 12) {
+                    LauncherCheckmark(on).padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(Self.deviceLabel(kind: row.kind, name: row.name, language: loc.lang.sharedCode)).font(LauncherTheme.TypeStyle.section)
                             Text(gameStateText(row.game)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                         }
                         if let note = row.note {
                             Text(noteText(note)).font(LauncherTheme.TypeStyle.caption)
-                                .foregroundStyle(row.selectable ? Color.orange : Color.secondary).fixedSize(horizontal: false, vertical: true)
+                                .foregroundStyle(row.selectable ? LauncherPalette.warning : Color.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
-            .controllerButtonStyle(.plain).controllerRingRadius(8).disabled(!row.selectable).opacity(row.selectable ? 1 : 0.5)
+            .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Radius.control).disabled(!row.selectable).opacity(row.selectable ? 1 : 0.7)
             .controllerID("exportsheet.device." + row.device).accessibilityIdentifier("exportsheet.device." + row.device)
             .accessibilityAddTraits(on ? .isSelected : [])
             if row.hasLink {
                 Button(linkTitle(row.note)) { openConsole(row.device) }
-                    .controllerButtonStyle(.link).font(LauncherTheme.TypeStyle.caption).controllerID("exportsheet.link." + row.device)
+                    .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact)).controllerID("exportsheet.link." + row.device)
             }
         }
-        .padding(12)
-        .background(Color.white.opacity(on ? 0.07 : 0.03), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(on ? LauncherPalette.cream.opacity(0.7) : Color.white.opacity(0.12)))
+        .launcherRow(interactive: row.selectable)
     }
 
     // ---- 开始之后 ----
@@ -261,15 +266,16 @@ struct ExportSheetView: View {
     @ViewBuilder private var saveCarry: some View {
         if Self.showsSaveCarry(flow, folderDone: phoneJob?.phase == .finished(.completed)) {
             Text(t("export.done.standaloneSaveCarry")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("exportsheet.saveCarry")
+                .fixedSize(horizontal: false, vertical: true).padding(.top, LauncherTheme.Space.small).accessibilityIdentifier("exportsheet.saveCarry")
         }
     }
 
     @ViewBuilder private var results: some View {
         if let flow, !flow.folder {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(t("exportsheet.results.title")).font(.manrope(14, .semibold)).foregroundStyle(.secondary)
-                ForEach(flow.rows) { resultRow($0) }
+            VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+                Text(t("exportsheet.results.title")).launcherLabel()
+                Rectangle().fill(LauncherTheme.Colors.divider).frame(height: 1).accessibilityHidden(true)
+                VStack(spacing: 0) { ForEach(flow.rows) { row in if row.id != flow.rows.first?.id { CardDivider() }; resultRow(row) } }.launcherList()
                 saveCarry
             }
         } else if let job = phoneJob, flow?.folder == true {
@@ -278,25 +284,25 @@ struct ExportSheetView: View {
                 saveCarry
             }
         } else {
-            HStack(spacing: 8) { ProgressView().controlSize(.small); Text(t("install.queued")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            HStack(spacing: 8) { LauncherSpinner(); Text(t("install.queued")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         }
     }
 
     private func resultRow(_ row: ExportFlow.Row) -> some View {
         let label = Self.deviceLabel(kind: row.kind, name: row.name, language: loc.lang.sharedCode)
         let live = model.phoneSession.flatMap { $0.kind == .install && $0.gameID == id ? $0 : nil }
-        return HStack(alignment: .top, spacing: 10) {
+        return HStack(alignment: .top, spacing: 12) {
             Group {
                 switch row.state {
                 case .queued: Image(systemName: "clock").foregroundStyle(.secondary)
-                case .running: ProgressView().controlSize(.small)
+                case .running: LauncherSpinner()
                 case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(LauncherPalette.ready)
                 case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LauncherPalette.danger)
                 case .cancelled: Image(systemName: "minus.circle").foregroundStyle(.secondary)
                 }
-            }.frame(width: 18)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(label).font(.manrope(14, .semibold))
+            }.font(.system(size: LauncherTheme.IconSize.button)).frame(width: 18, height: 20)   // 和设备名第一行居中
+            VStack(alignment: .leading, spacing: 4) {
+                Text(label).font(LauncherTheme.TypeStyle.section)
                 switch row.state {
                 case .queued: Text(t("exportsheet.row.queued")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                 case .running:
@@ -307,13 +313,13 @@ struct ExportSheetView: View {
                     if !row.next.isEmpty {   // 装好后手机上还要做的几步（打开 S2Arm / 信任开发者 / 7 天到期）：没这几句玩家会以为点开就能玩
                         Text(t("exportsheet.phone.next")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).padding(.top, 4)
                         ForEach(Array(row.next.enumerated()), id: \.offset) { _, step in
-                            Label(stepText(step), systemImage: "iphone").font(LauncherTheme.TypeStyle.caption).foregroundStyle(.primary.opacity(0.85))
+                            Label(stepText(step), systemImage: "iphone").font(LauncherTheme.TypeStyle.detail).labelStyle(LauncherLabelStyle(iconSize: LauncherTheme.IconSize.small)).foregroundStyle(LauncherTheme.Colors.text)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 case .cancelled: Text(t("exportsheet.row.cancelled")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                 case .failed:
-                    Text(loc.backend(row.message)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.danger).fixedSize(horizontal: false, vertical: true)
+                    Text(loc.backend(row.message)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherTheme.Colors.text).fixedSize(horizontal: false, vertical: true)
                     if let choice = model.exportRowChoice(row) {
                         chooser(choice)   // #1966：就在这一行选用哪个 S2Arm，选好自动接着推这一台（原先只给「重试」，点了必然再失败）
                     } else if !row.suggestion.isEmpty {
@@ -325,17 +331,16 @@ struct ExportSheetView: View {
             if row.state == .failed || row.state == .cancelled {
                 if let key = Self.shellLinkKey(row.code) {   // 这台没装 / 不是本版 S2Arm：去首位 S2Arm 卡装 / 更新，不挡别的设备
                     Button(t(key)) { openConsole(row.device) }
-                        .controllerButtonStyle(LauncherSecondaryButtonStyle())
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact))
                 }
                 let confirm = row.code.flatMap { S2ArmLauncherModel.confirmCodes[$0] } != nil
                 if model.exportRowChoice(row) == nil {   // 要选用哪个 S2Arm 时不给「重试」：没选之前重试必然再失败
                     Button(t(confirm ? S2ArmLauncherModel.confirmAcceptLabel(row.code) : "phone.retry")) { model.retryExportRow(id, device: row.device) }
-                        .controllerButtonStyle(LauncherSecondaryButtonStyle()).accessibilityIdentifier("exportsheet.retry." + row.device)
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact)).accessibilityIdentifier("exportsheet.retry." + row.device)
                 }
             }
         }
-        .padding(12)
-        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+        .launcherRow()
         .accessibilityElement(children: .contain).accessibilityIdentifier("exportsheet.row." + row.device)
     }
 
@@ -347,11 +352,11 @@ struct ExportSheetView: View {
             ForEach(choice.candidates, id: \.bundleId) { c in
                 Button { model.chooseApp(device: choice.device, bundleId: c.bundleId) } label: {
                     HStack(spacing: 8) {
-                        if model.consoleChoosing == c.bundleId { ProgressView().controlSize(.small) } else { Image(systemName: "app.badge.checkmark") }
+                        if model.consoleChoosing == c.bundleId { LauncherSpinner() } else { Image(systemName: "app.badge.checkmark") }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(S2ArmLauncherModel.candidateLabelKeys(c).map { t($0) }.joined(separator: " · ")).font(LauncherTheme.TypeStyle.caption)
                             Text(c.bundleId + (c.team.isEmpty ? "" : " · " + t("console.choose.team").replacingOccurrences(of: "{0}", with: c.team)))
-                                .font(.manrope(11)).foregroundStyle(.secondary)
+                                .font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -359,7 +364,7 @@ struct ExportSheetView: View {
                 .accessibilityIdentifier("exportsheet.chooseApp." + c.bundleId)
             }
             if let why = model.consoleChooseError {
-                Text(loc.backend(why)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                Text(loc.backend(why)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.warning).fixedSize(horizontal: false, vertical: true)
             }
         }.accessibilityIdentifier("exportsheet.chooseApp." + choice.device)
     }
@@ -367,16 +372,20 @@ struct ExportSheetView: View {
     // ---- 底栏 ----
 
     @ViewBuilder private var footer: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
+            if !showsResults, picked.isEmpty { LauncherSheetNote(t("exportsheet.devices.hint")) }
             Spacer(minLength: 8)
             if showsResults {
                 if flow?.running == true || (flow?.folder == true && model.phoneBusy && model.phoneSession?.gameID == id) {
-                    Button(t("install.background")) { dismiss() }.controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerShortcut(.back)
                     Button(t("exportsheet.stop")) { model.stopPhone() }.controllerButtonStyle(LauncherSecondaryButtonStyle())
                         .disabled(!(model.phoneBusy && model.phoneSession?.gameID == id))
+                    Button(t("install.background")) { dismiss() }.controllerButtonStyle(LauncherPrimaryButtonStyle()).controllerShortcut(.back)
                 } else {
-                    Button(t("install.close")) { dismiss() }.controllerButtonStyle(LauncherSecondaryButtonStyle()).keyboardShortcut(.defaultAction)
-                        .controllerShortcut(.rightTrigger, .back)
+                    let close = Button(t("install.close")) { dismiss() }
+                    Group {   // 导出到文件夹：结果里已有一颗主按钮（打开文件夹 / 登录 / 重试），这里就用次要样式
+                        if flow?.folder == true { close.controllerButtonStyle(LauncherSecondaryButtonStyle()) } else { close.controllerButtonStyle(LauncherPrimaryButtonStyle()) }
+                    }
+                    .keyboardShortcut(.defaultAction).controllerShortcut(.rightTrigger, .back)
                 }
             } else {
                 Button(t("exportsheet.cancel")) { dismiss() }.controllerButtonStyle(LauncherSecondaryButtonStyle())

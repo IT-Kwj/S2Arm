@@ -162,8 +162,8 @@ struct CommunitySection: View {
         Text(verified ? L("已验证") : L("社区未验证")).font(.caption2.weight(.semibold))
             .padding(.horizontal,7).padding(.vertical,2)
             .foregroundStyle(verified ? Color.white : Color.secondary)
-            .background(verified ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(Color.clear), in:Capsule())
-            .overlay(Capsule().strokeBorder(verified ? Color.clear : Color.secondary.opacity(0.5)))
+            .background(verified ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(Color.clear), in:Capsule(style: .circular))
+            .overlay(Capsule(style: .circular).strokeBorder(verified ? Color.clear : Color.secondary.opacity(0.5)))
     }
 
     private var info: some View {

@@ -204,9 +204,9 @@ static class UpdateExportProbe
             shownRows["BARE-000000000000000000000000000000BBB222"] = ("failed", "手机上还没装 S2Arm：先点「安装 S2Arm」装好 App，再推游戏。", (string?)"shell_install_required");
             runs[stale.Id] = shown;
             Set(w, "selectedGame", stale.Id); Navigate(w, "exportgame"); Settle(w);
-            Check(fails, "逐台结果：成功那台「已装到这台」、失败那台有原因 + 重试 + 去 S2Arm 卡",
+            Check(fails, "逐台结果：成功那台「已装到这台」、失败那台有原因 + 重试 + 先装 S2Arm",
                 Texts(w).Contains("✓ 已装到这台") && Ids(w).Contains("exportgame.retry.BARE-000000000000000000000000000000BBB222")
-                && !Ids(w).Contains("exportgame.retry.OWN-0000000000000000000000000000000AAA111") && Texts(w).Contains("去 S2Arm 卡"));
+                && !Ids(w).Contains("exportgame.retry.OWN-0000000000000000000000000000000AAA111") && Texts(w).Contains("先装 S2Arm"));
             Save(w, Path.Combine(outDir, "export_4_per_device_results.png"));
             Check(fails, "通用 S2Arm 成功页：不写旧独立 App 存档怎么搬", !Ids(w).Contains("exportgame.saveCarry"));
             // 独立 App：逐台成功 / 导出到文件夹成功都写「之前用独立 App 装过的游戏，存档在旧 App 里……」
@@ -274,7 +274,7 @@ static class UpdateExportProbe
                 Check(fails, "更新回了 repack：不自动排整款重出、不跳出包页", !fake.Created(stale.Id, "iphone") && repackFlag[stale.Id]
                     && (string?)Get(w, "page") != "batch");
                 Check(fails, "更新回了 repack（没说原因）：按钮下给通用建议句 +「重新出包」，那条黄字不重复列", ButtonShown()
-                    && Texts(w).Contains("建议重新出包：这款要从原件重新出整个包才能更新完。时间较长。")
+                    && Texts(w).Contains("要从原件重新出整个包才能更新完，时间较长。")
                     && !Texts(w).Any(t => t.Contains("要整款重新出包")));
                 Check(fails, "更新回了 repack、原因清空：按钮不出灰色「无需更新」", Buttons(w).Any(b => Id(b) == "library.hero.update" && Text(b) == "更新这款") && !Buttons(w).Any(b => Text(b) == "无需更新"));
                 Check(fails, "点「重新出包」：这款排进整款重出（只出 iPhone、不装设备、不连手机）",
@@ -297,7 +297,7 @@ static class UpdateExportProbe
             Check(fails, "repackNote：只缺着色器链、上次没回 repack → 不显示", !NoteShown() && !Ids(w).Contains("update.repackButton"));
             hintMap[stale.Id] = ["hostAbi", "shader"];
             Check(fails, "repackNote：原因含 hostAbi → 显示运行环境约定那句 +「重新出包」", ButtonShown()
-                && Texts(w).Contains("建议重新出包：运行环境的约定变了，只换着色器库不够，要从原件重新出整个包。时间较长。"));
+                && Texts(w).Contains("运行环境变了，只换着色器库不够：要从原件重新出整个包，时间较长。"));
             hintMap.Remove(stale.Id); repackFlag[stale.Id] = true;
             Check(fails, "repackNote：上次更新回了 repack → 原因清空后照样显示", ButtonShown());
             Save(w, Path.Combine(outDir, "hero_6_repack_note.png"));

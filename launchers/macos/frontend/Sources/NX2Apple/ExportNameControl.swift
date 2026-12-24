@@ -25,18 +25,22 @@ struct ExportNameControl: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            // The embedded variable face has different idle/editor baselines in
-            // AppKit's text cell. The native heading font keeps both states aligned.
+        HStack(alignment: .center, spacing: LauncherTheme.Space.small) {
+            // 平时就是一行标题，和别的标题同一种字；点它或铅笔才换成输入框。输入框跟着名字的宽度走，铅笔紧跟在名字后面
+            Text(draft.isEmpty ? loc.t("s2arm.custom.name.placeholder") : draft).font(focused ? LauncherTheme.TypeStyle.heroField : LauncherTheme.TypeStyle.hero).lineLimit(1)
+                .padding(.trailing, focused ? LauncherTheme.Space.medium : 0).opacity(focused ? 0 : 1).accessibilityHidden(true)
+                .contentShape(Rectangle()).onTapGesture { focused = true }
+                .overlay {
             TextField(loc.t("s2arm.custom.name.placeholder"), text: $draft)
-                .textFieldStyle(.plain).font(.system(size: 36, weight: .heavy)).tracking(-1.0)
-                .focused($focused)
+                .textFieldStyle(.plain).font(LauncherTheme.TypeStyle.heroField)
+                .focused($focused).opacity(focused ? 1 : 0)
                 .onSubmit { finish(apply: true) }
                 .onExitCommand { finish(apply: false) }
                 .accessibilityLabel(loc.t("s2arm.custom.name.title"))
                 .accessibilityIdentifier("export.name.field")
+                }
             Button { focused = true } label: {
-                Image(systemName: "pencil").font(.system(size: 15, weight: .semibold))
+                Image(systemName: "pencil").font(.system(size: LauncherTheme.IconSize.row, weight: .medium)).frame(width: 28, height: 28).contentShape(Rectangle())
                     .foregroundStyle(focused || hovered ? LauncherPalette.cream : .secondary)
             }.buttonStyle(.plain).accessibilityLabel(loc.t("s2arm.custom.name.help"))
         }

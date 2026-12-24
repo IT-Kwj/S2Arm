@@ -52,9 +52,9 @@ struct ConsolePlayButtonStyle: ButtonStyle {
             .lineLimit(1)
             .padding(.horizontal, spec.horizontalPadding)
             .frame(minWidth: spec.minWidth, minHeight: spec.height, maxHeight: spec.height)
-            .foregroundStyle(.black.opacity(0.85))
+            .foregroundStyle(LauncherTheme.Colors.onAccent)
             .background(LauncherPalette.cream.opacity(enabled ? (configuration.isPressed ? 0.78 : 1) : 0.4), in: Capsule(style: .circular))
-            .shadow(color: .black.opacity(0.18), radius: 16, y: 5)
+            .launcherArtShadow()
             .scaleEffect(enabled && configuration.isPressed ? 0.985 : (hot ? 1.03 : 1))
             .contentShape(Capsule(style: .circular))
             .animation(.easeOut(duration: 0.14), value: hovered)
@@ -76,13 +76,13 @@ struct ConsolePillButtonStyle: ButtonStyle {
             .lineLimit(1)
             .padding(.horizontal, spec.horizontalPadding)
             .frame(minHeight: spec.height, maxHeight: spec.height)
-            .foregroundStyle(.white.opacity(enabled ? 0.95 : 0.35))
+            .foregroundStyle(enabled ? LauncherTheme.Colors.text : LauncherTheme.Colors.disabled)
             .background {
                 Capsule(style: .circular)
                     .fill(.thinMaterial)
-                    .overlay(Capsule(style: .circular).fill(.white.opacity(configuration.isPressed ? 0.12 : (hot ? 0.06 : 0))))
+                    .overlay(Capsule(style: .circular).fill(configuration.isPressed ? LauncherTheme.Colors.active : (hot ? LauncherTheme.Colors.control : .clear)))
             }
-            .overlay(Capsule(style: .circular).strokeBorder(.white.opacity(hot ? 0.20 : 0.12)))
+            .overlay(Capsule(style: .circular).strokeBorder(hot ? LauncherTheme.Colors.borderStrong : LauncherTheme.Colors.border))
             .contentShape(Capsule(style: .circular))
             .animation(.easeOut(duration: 0.14), value: hovered)
             .onHover { hovered = $0 }
@@ -93,7 +93,7 @@ struct ConsolePillButtonStyle: ButtonStyle {
 struct ConsoleLabelStyle: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 8) {
-            configuration.icon.font(.system(size: 17, weight: .semibold))
+            configuration.icon.font(.system(size: LauncherTheme.IconSize.row, weight: .semibold))
             configuration.title
         }
     }

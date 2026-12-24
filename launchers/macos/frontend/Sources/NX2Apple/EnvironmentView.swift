@@ -10,9 +10,8 @@ import NXModel
 import NXLauncher
 import S2ArmAppleAdapter
 
-private enum SettingsTab: String, CaseIterable, Identifiable {
+private enum SettingsTab: String, CaseIterable {
     case general, iphone, environment, updates
-    var id: String { rawValue }
 
     var symbol: String {
         switch self {
@@ -32,7 +31,6 @@ struct EnvironmentView: View {
     @Environment(\.dismiss) private var dismiss
     var onOpenSpace: (() -> Void)? = nil
     @State private var selectedTab: SettingsTab = .general
-    @State private var hoveredTab: SettingsTab?
     @State private var showPassed: Bool? = nil
 
     private static let installModeID = "env.installMode"
@@ -43,20 +41,21 @@ struct EnvironmentView: View {
         let failing = model.checks.filter { !$0.ok }
         let passed = model.checks.filter(\.ok)
         VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: LauncherTheme.Space.large) {
             HStack(alignment: .center, spacing: LauncherTheme.Space.large) {
-                LauncherSheetHeading(s("nav.settings"), subtitle: LauncherCopy.note(summary))
-                if model.checking { ProgressView().controlSize(.small) }
+                LauncherSheetHeading(s("nav.settings"))
+                if model.checking { LauncherSpinner() }
             }
-            .padding(.horizontal, LauncherTheme.Space.page).padding(.top, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.large)
             tabBar(failing: failing)
-                .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.large)
+            }
+            .launcherSheetHeader()
             if let error = model.environmentError ?? (model.inlineFailure?.kind == .keys ? model.inlineFailure?.message : nil) {
                 Text(loc.backend(error)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.danger)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.medium)
+                    .launcherSheetBanner()
             }
             ScrollViewReader { proxy in
-            ScrollView {
+            LauncherSheetScroll {
                 VStack(alignment: .leading, spacing: LauncherTheme.Space.section) {
                     switch selectedTab {
                     case .general:
@@ -70,7 +69,6 @@ struct EnvironmentView: View {
                     }
                 }
                 .id(selectedTab)
-                .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.section)
             }
             // 装机清单「去设置」（证书一栏，devCertSettings）点过来：滚到签名身份那张卡、亮边框
             // 签名身份那张卡在「iPhone」标签：先切过去再滚，停在别的标签时卡片没渲染、滚不到
@@ -78,10 +76,13 @@ struct EnvironmentView: View {
             .onChange(of: model.settingsFocus) { f in if f != nil { selectedTab = .iphone; DispatchQueue.main.async { withAnimation { proxy.scrollTo(Self.installModeID, anchor: .top) } } } }
             }
             LauncherSheetFooter {
-                Text(loc.t("s2arm.env.note")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-                Button(loc.t("s2arm.env.recheck")) { model.checkEnvironment() }
-                    .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(model.checking || model.busy).controllerShortcut(.secondary)
+                if selectedTab == .environment {
+                    LauncherSheetNote(failing.isEmpty ? "" : loc.t("s2arm.env.note"))
+                    Button(loc.t("s2arm.env.recheck")) { model.checkEnvironment() }
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(model.checking || model.busy).controllerShortcut(.secondary)
+                } else {
+                    Spacer()
+                }
                 Button(loc.t("launch.done")) { dismiss() }
                     .controllerButtonStyle(LauncherPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
                     .controllerID("settings.done").controllerShortcut(.rightTrigger, .back)
@@ -95,47 +96,23 @@ struct EnvironmentView: View {
             if model.inlineFailure?.kind == .keys { model.clearInlineFailure() }
             if model.showKeys { model.showKeys = false }
         }
-        .launcherSheet(.settings, height: 580)
+        .launcherSheet(.settings)
         .onExitCommand { dismiss() }
     }
 
     private func tabBar(failing: [ToolCheck]) -> some View {
-        HStack(spacing: LauncherTheme.Space.small) {
-            ForEach(SettingsTab.allCases) { tab in
-                let active = selectedTab == tab
-                let hovered = hoveredTab == tab
-                Button { selectedTab = tab } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: tab.symbol).font(.system(size: 12.5, weight: .semibold))
-                        Text(loc.t(tab.titleKey)).font(.manrope(13, active ? .bold : .medium)).lineLimit(1).fixedSize()
-                        if tab == .environment, !failing.isEmpty {
-                            Circle()
-                                .fill(model.environmentState == .missing ? LauncherPalette.danger : LauncherPalette.building)
-                                .frame(width: 6, height: 6)
-                        }
-                    }
-                    .foregroundStyle(active ? Color.black : (hovered ? LauncherTheme.Colors.text : LauncherTheme.Colors.secondary))
-                    .padding(.horizontal, 14).frame(height: 32)
-                    .background(active ? LauncherPalette.cream : (hovered ? LauncherTheme.Colors.hover : LauncherTheme.Colors.control), in: Capsule(style: .circular))
-                    .overlay(Capsule(style: .circular).strokeBorder(active ? Color.clear : LauncherTheme.Colors.border, lineWidth: 1))
-                    .contentShape(Capsule(style: .circular))
-                }
-                .controllerButtonStyle(.plain)
-                .controllerRingRadius(.infinity, outset: active ? LauncherTheme.Focus.creamOutset : 0)
-                .controllerID("settings.tab." + tab.rawValue)
-                .accessibilityIdentifier("settings.tab." + tab.rawValue)
-                .accessibilityAddTraits(active ? .isSelected : [])
-                .onHover { hoveredTab = $0 ? tab : (hoveredTab == tab ? nil : hoveredTab) }
-            }
-            Spacer(minLength: 0)
+        LauncherTabs(options: SettingsTab.allCases.map { ($0.rawValue, loc.t($0.titleKey)) }, selection: selectedTab.rawValue, idPrefix: "settings.tab.",
+                          symbols: Dictionary(uniqueKeysWithValues: SettingsTab.allCases.map { ($0.rawValue, $0.symbol) }),
+                          dots: failing.isEmpty ? [:] : [SettingsTab.environment.rawValue: model.environmentState == .missing ? LauncherPalette.danger : LauncherPalette.warning]) {
+            if let tab = SettingsTab(rawValue: $0) { selectedTab = tab }
         }
     }
 
     @ViewBuilder private var generalTabContent: some View {
         // 界面语言（原在顶栏，入口整理收进设置）：一键切到另一种，当场生效、记住选择
-        CardGroup(s("settings.language")) {
+        CardGroup("") {
             // 跟随系统 / 简体中文 / English：选了某种就记住（以后不再跟系统），选「跟随系统」回到按系统首选语言（11-13）
-            CardRow(s("settings.language"), detail: Lang.saved == nil ? loc.t("settings.language.system") + " · " + loc.lang.name : loc.lang.name) {
+            CardRow(s("settings.language"), detail: Lang.saved == nil ? loc.lang.name : "") {
                 LauncherDropdown(options: [("", loc.t("settings.language.system"))] + Lang.all.map { ($0.code, $0.name) },
                                  selection: Lang.saved?.code ?? "", label: s("settings.language")) { loc.choose($0) }
                     .controllerID("settings.language")
@@ -144,7 +121,7 @@ struct EnvironmentView: View {
         // 存放位置（社区贡献者补丁 #10）：游戏库、iPhone 包、磁盘空间集中在这一处；单款游戏放在哪看出包页的「存放位置」
         CardGroup(s("settings.locations")) {
             let library = model.provider.client.environment.library
-            CardRow(s("settings.locations.library"), detail: loc.t("s2arm.env.library.detail"), detail2: library, stacked: true) {
+            CardRow(s("settings.locations.library"), detail: loc.t("s2arm.env.library.detail"), detail2: library) {
                 LauncherRowActions {
                     Button(s("settings.open")) { NSWorkspace.shared.open(URL(fileURLWithPath: library)) }
                         .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(library.isEmpty)
@@ -249,6 +226,8 @@ struct EnvironmentView: View {
     }
 
     @ViewBuilder private func environmentTabContent(failing: [ToolCheck], passed: [ToolCheck]) -> some View {
+        Text(LauncherCopy.note(summary)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)   // 说的是运行环境，放在这一页里，不放在每一页的头上
+            .fixedSize(horizontal: false, vertical: true)
         // Xcode：现在用的是哪一份，可自己选（装在扩展硬盘等自动找不到的位置）；选过的优先用，可改回自动查找
         CardGroup(loc.t("s2arm.env.xcode.group")) {
             CardRow(loc.t("s2arm.env.xcode.title"), detail: xcodeDetail) {

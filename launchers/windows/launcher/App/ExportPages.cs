@@ -291,7 +291,7 @@ public sealed partial class EnvironmentWindow
     /// 顶栏胶囊（#308，Mac 同款）：装机在跑 → 「正在推到 iPhone：X · 查看进度」；跑完没回去看 → 「已装到 / 没装完 · 查看」。正看着这款的安装页时不显示
     private Button? PhonePill()
     {
-        if (installGameId is null || (!installBusy && installSeen) || (page == "install" && SelectedGame?.Id == installGameId)) return null;
+        if (installGameId is null || (!installBusy && installSeen) || ((page == "install" || (page == "exportgame" && exportRuns.ContainsKey(installGameId))) && SelectedGame?.Id == installGameId)) return null;
         var key = installBusy ? (installExport ? "install.pill.exporting" : "install.pill.running")
             : installState == "succeeded" ? (installTrack.ExportFolder.Length > 0 ? "install.pill.exported" : "install.pill.done")
             : installState == "needsPlayer" ? "install.pill.needs_player" : installExport ? "install.pill.exportFailed" : "install.pill.failed";
@@ -370,8 +370,8 @@ public sealed partial class EnvironmentWindow
         else RenderInstall(contentBody);
 
         // 底部操作栏：出包选择页、装机页左上角已有同去游戏库的「← 游戏库」，不再在底栏重复一个（11-14 体验梳理）；
-        //   进度页（停止 / 回游戏库）与手机更新页（没有别的返回入口）照旧
-        var bottomBar = page is "build" or "install" or "exportgame" ? null : RenderBottomBar();
+        //   在跑的进度页（停止 / 后台继续）与手机更新页（没有别的返回入口）照旧
+        var bottomBar = page is "build" or "install" or "exportgame" || (page == "progress" && !packRunning) ? null : RenderBottomBar();
 
         // 出包 / 进度 / 装机页没有游戏库页那条顶栏：胶囊放在这些页顶部，在哪页都找得回装机（#308）；装机进度事件只刷新胶囊这一格
         Control? top = PhonePill() is null ? null
@@ -399,18 +399,10 @@ public sealed partial class EnvironmentWindow
             stop.Click += (_, _) => packJob?.Cancellation.Cancel();
             inner.Children.Add(stop);
 
-            var backBtn = new Button { Content = T("export.running.back"), Padding = new Thickness(16, 9),
+            var backBtn = new Button { Content = T("install.background"), Padding = new Thickness(16, 9),
                 Background = Brush.Parse("#29292D"), Foreground = Ink, CornerRadius = new CornerRadius(8) };
             backBtn.Click += (_, _) => { sessionHidden = true; Navigate("library"); };
             inner.Children.Add(backBtn);
-        }
-        else if (page == "progress" && !packRunning)
-        {
-            var backLib = new Button { Content = T("nav.library"), Padding = new Thickness(16, 9),
-                Background = Brush.Parse("#29292D"), Foreground = Ink, CornerRadius = new CornerRadius(8) };
-            Avalonia.Automation.AutomationProperties.SetAutomationId(backLib, "top.library");   // 同游戏库页顶栏（自动化按 id 找，不靠文字）
-            backLib.Click += (_, _) => Navigate("library");
-            inner.Children.Add(backLib);
         }
         else
         {
@@ -471,7 +463,7 @@ public sealed partial class EnvironmentWindow
     private Button Primary(string text, Action handler, bool enabled = true)
     {
         var button = new Button { Content = text, IsEnabled = enabled, Background = Accent, Foreground = Canvas,
-            Padding = new Thickness(26, 12), CornerRadius = new CornerRadius(24), FontSize = 16, FontWeight = FontWeight.SemiBold };
+            Padding = new Thickness(20, 9), CornerRadius = new CornerRadius(8), FontWeight = FontWeight.SemiBold };
         button.Click += (_, _) => handler();
         return button;
     }
@@ -517,7 +509,7 @@ public sealed partial class EnvironmentWindow
     private Control PlatformTiles(Func<string, bool> chosen, Action<string> pick, bool enabled, bool single = false)
     {
         if (!androidProbed) { androidProbed = true; _ = LoadAndroidPhonesAsync(); }   // 安卓卡开不开由作业层回报（开关缺省开，S2A_ANDROID_EXPORT=0 关：关着照旧「即将推出」）
-        var tiles = new UniformGrid { Columns = 5 };
+        var tiles = new UniformGrid { Columns = 5, ColumnSpacing = 12 };
         foreach (var platform in new[] { PlatformIos, PlatformTv, "mac", "android", "ohos" })
         {
             var apple = platform == PlatformIos || platform == PlatformTv;
@@ -542,7 +534,7 @@ public sealed partial class EnvironmentWindow
             })));
             var card = new Button
             {
-                Content = tile, IsEnabled = open && enabled, Margin = new Thickness(0, 0, 12, 0), Padding = new Thickness(18),
+                Content = tile, IsEnabled = open && enabled, Padding = new Thickness(18),
                 HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch, MinHeight = 120, CornerRadius = new CornerRadius(14),
                 Background = on ? Brush.Parse("#2A2722") : Surface, Foreground = Ink, Opacity = open ? 1 : 0.5,
@@ -613,7 +605,7 @@ public sealed partial class EnvironmentWindow
         }
         // 「选择其他文件夹…」选的、或位置表还没读回时这款现在的位置
         if (exportLocation.Length > 0 && !options.Any(o => SameFolder(o.path, exportLocation))) options.Add((exportLocation, exportLocation));
-        var box = new ComboBox { MinWidth = 300, IsEnabled = !BusyFor(game), VerticalAlignment = VerticalAlignment.Center };
+        var box = new ComboBox { MinWidth = 300, IsEnabled = !BusyFor(game), VerticalAlignment = VerticalAlignment.Center, PlaceholderText = T("export.location.other") };
         foreach (var (path, label) in options) box.Items.Add(new ComboBoxItem { Content = label, Tag = path });
         box.Items.Add(new ComboBoxItem { Content = T("export.location.other"), Tag = OtherFolder });
         box.SelectedIndex = options.FindIndex(o => SameFolder(o.path, exportLocation));
@@ -853,12 +845,12 @@ public sealed partial class EnvironmentWindow
     private Control AndroidPhoneRow(LibraryGame? game, bool games = false)
     {
         // 标题 | 提示或下拉（占剩下的宽、长句折行，横排 StackPanel 不给宽度会把整句顶出窗口）| 刷新
-        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 12 };
-        var label = Muted(T("export.android.device"), 14); label.VerticalAlignment = VerticalAlignment.Center;
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions(androidPhones.Count == 0 ? "Auto,*,Auto" : "Auto,Auto,Auto,*"), ColumnSpacing = 12 };
+        var label = Muted(T(game is null ? "export.android.device.required" : "export.android.device"), 14); label.VerticalAlignment = VerticalAlignment.Center;
         row.Children.Add(label);
         if (androidPhones.Count == 0)
         {
-            var none = Muted(T("export.android.none"), 13); none.VerticalAlignment = VerticalAlignment.Center;
+            var none = Muted(T(game is null ? "console.android.connect" : "export.android.none"), 13); none.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(none, 1); row.Children.Add(none);
         }
         else
@@ -1346,10 +1338,9 @@ public sealed partial class EnvironmentWindow
 
         // Top action bar: back button + in-progress capsule
         var topBar = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 12 };
-        topBar.Children.Add(Action("export.back", () =>
-        {
-            if (packRunning) { sessionHidden = true; Navigate("library"); } else Navigate("build");
-        }));
+        var back = Action("export.back", () => { if (packRunning) sessionHidden = true; Navigate("library"); });   // 写着「游戏库」就回游戏库；要改选项点「重新出包」
+        if (!packRunning) AutomationId(back, "top.library");   // 跑完这页只有这一个回库入口（自动化按 id 找）
+        topBar.Children.Add(back);
         if (packRunning && !sessionHidden)
         {
             var hint = Muted(T("export.hint"), 12); hint.VerticalAlignment = VerticalAlignment.Center;
@@ -1388,7 +1379,7 @@ public sealed partial class EnvironmentWindow
         platLabel.Margin = new Thickness(2, 0, 0, 0); statusRow.Children.Add(platLabel);
         rightCol.Children.Add(statusRow);
 
-        if (packRunning || packState == "")
+        if (packRunning || packState is "" or "running")
         {
             // 每秒变的只有这两块：活格子，计时器只换它们（EnsureTicker）
             rightCol.Children.Add(LiveSlot(() => OverallSection(packTrack.Estimate(Clock), packSeconds ?? (DateTime.UtcNow - packStarted).TotalSeconds)));
@@ -1736,13 +1727,13 @@ public sealed partial class EnvironmentWindow
         if (packState == "succeeded")
         {
             // 绿对勾（84 大小）
-            var seal = new Border { Width = 84, Height = 84, CornerRadius = new CornerRadius(42), HorizontalAlignment = HorizontalAlignment.Left,
+            var seal = new Border { Width = 40, Height = 40, CornerRadius = new CornerRadius(20), HorizontalAlignment = HorizontalAlignment.Left,
                 Background = Brush.Parse("#40D678"),
-                Child = new TextBlock { Text = "✓", FontSize = 44, FontWeight = FontWeight.Black,
+                Child = new TextBlock { Text = "✓", FontSize = 22, FontWeight = FontWeight.Black,
                     Foreground = Brushes.Black, HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center } };
             result.Children.Add(seal);
-            result.Children.Add(Label(T("export.done.title"), 40));
+            result.Children.Add(Label(T("export.done.title"), 28));
             var android = AndroidResult.IsAndroid(packPlatform);   // 安卓结果单独一种写法：副标题、大小格、按钮、下一步都不走 iPhone 的「导出…」
             if (android)
             {
@@ -1852,7 +1843,7 @@ public sealed partial class EnvironmentWindow
             }
             else
             {
-                var retry = Action("progress.again", () => Navigate("build"));
+                var retry = Primary(T("progress.again"), () => Navigate("build"));
                 retry.Margin = new Thickness(0, 0, 12, 0); buttons.Children.Add(retry);
             }
             if (packFailureCode == "disk_full")   // 磁盘预算偏保守：和 Mac 一样允许玩家自己决定继续
@@ -1885,7 +1876,7 @@ public sealed partial class EnvironmentWindow
         else if (packState == "cancelled")
         {
             result.Children.Add(Label(T("progress.cancelled"), 18));
-            result.Children.Add(Action("progress.again", () => Navigate("build")));
+            result.Children.Add(Primary(T("progress.again"), () => Navigate("build")));
         }
         return result;
     }
@@ -2257,7 +2248,7 @@ public sealed partial class EnvironmentWindow
         string S(string k) => result.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
         var kind = S("deviceKind"); var name = S("deviceName");
         if (kind.Length == 0) kind = "iPhone / iPad";
-        return name.Length > 0 ? kind + "「" + name + "」" : kind;
+        return name.Length > 0 ? kind + " “" + name + "”" : kind;
     }
 
     private static Dictionary<string, object?>? DeviceExtra(string device) => device.Length > 0 ? new() { ["device"] = device } : null;

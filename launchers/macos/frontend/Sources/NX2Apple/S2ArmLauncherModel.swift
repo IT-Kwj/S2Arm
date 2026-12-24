@@ -686,13 +686,17 @@ public final class S2ArmLauncherModel: ObservableObject {
     ///   之后一段时间盯着它会写的两个文件，内容变了就重读一次，封面不用玩家手动刷新。
     ///   比内容不比修改时间：断网时后台会原样重写 catalog.json，而每次重读又会再起后台，比时间会一直重读
     private(set) var storeMetaWatch: Task<Void, Never>?
-    func watchStoreMeta(every interval: Duration = .seconds(1), times: Int = 45) {   // 后台一轮联网约 10 秒（STORE_BUDGET），留足等锁和慢网
+    /// 刚导入、后台正在抓图：还没有图的款，首页背景用流动的光示意（HomeBackdrop）。启动那次不算：商店没有图的款不该每次打开都像在抓
+    @Published private(set) var fetchingArtwork = false
+    func watchStoreMeta(imported: Bool = false, every interval: Duration = .seconds(1), times: Int = 45) {   // 后台一轮联网约 10 秒（STORE_BUDGET），留足等锁和慢网
         storeMetaWatch?.cancel()
+        fetchingArtwork = imported
         let environment = provider.client.environment
         guard !environment.library.isEmpty else { return }
         let files = [URL(fileURLWithPath: environment.library).appendingPathComponent("catalog.json"),   // 横图放好、英文名记下
                      environment.privateRoot.appendingPathComponent("library-index.json")]   // 文件夹改成英文名（封面路径跟着变）
         storeMetaWatch = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.fetchingArtwork = false } }   // 被新一轮取代的不动它
             var seen = await Self.contents(files)
             for _ in 0..<times {
                 try? await Task.sleep(for: interval)
@@ -2220,7 +2224,7 @@ public final class S2ArmLauncherModel: ObservableObject {
             if state == .completed, !repairQueue.isEmpty { repair(repairQueue.removeFirst()) } else if state != .completed { repairQueue = [] }
         }
         pumpQueuedDeletes()   // 出包结束（成 / 败 / 取消）或占着的库类作业做完：排着删的款接着删
-        if session.kind == .importGames { watchStoreMeta() }
+        if session.kind == .importGames { watchStoreMeta(imported: state == .completed) }
         refresh()   // 运行文件 / 存档 / 游戏库状态可能变了
     }
 

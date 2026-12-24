@@ -15,7 +15,9 @@ import TestPixels
             if ready() { return }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertTrue(ready(), "界面未在 30 秒内完成状态切换", file: file, line: line)
+        guard ready() else {   // 一处等不到就结束这一项，不让后面每个情形各等 30 秒
+            XCTFail("界面未在 30 秒内完成状态切换", file: file, line: line); throw CancellationError()
+        }
     }
     private func ids(_ navigation: LauncherPadNavigation, _ window: NSWindow) -> Set<String> { Set(navigation.controlTargets(in: window).map(\.id)) }
 
@@ -170,13 +172,22 @@ import TestPixels
                     window.close(); defaults.removePersistentDomain(forName: suite)
                     try? FileManager.default.removeItem(at: order)
                 }
-                let panelIDs: Set<String> = ["controller.settings", "controller.system.settings", "controller.player.0.faceMap", "controller.player.0", "controller.assign"]
+                let panelIDs: Set<String> = ["controller.settings", "controller.system.motionHint", "controller.system.settings", "controller.player.0.faceMap", "controller.player.0", "controller.assign"]
                 try await waitUntil { host.layoutSubtreeIfNeeded(); return ids(navigation, window) == panelIDs }
                 let frames = navigation.controlTargets(in: window).map { window.convertFromScreen($0.frame) }
-                XCTAssertEqual(Set(navigation.controlTargets(in: window).map(\.id)), ["controller.settings", "controller.system.settings", "controller.player.0.faceMap", "controller.player.0", "controller.assign"],
-                               "Switch 2 连接 / 断开不给手柄按（只给鼠标）；齿轮、蓝牙设置、玩家选择与它那一行的四键方钮、分配玩家（四键编辑收在子页面）")
+                XCTAssertEqual(Set(navigation.controlTargets(in: window).map(\.id)), ["controller.settings", "controller.system.motionHint", "controller.system.settings", "controller.player.0.faceMap", "controller.player.0", "controller.assign"],
+                               "Switch 2 连接 / 断开不给手柄按（只给鼠标）；齿轮、蓝牙标题旁的 ⓘ、蓝牙设置、玩家选择与它那一行的四键方钮、分配玩家（四键编辑收在子页面）")
                 XCTAssertEqual(host.bounds.width, 380, accuracy: 0.5)
                 XCTAssertGreaterThanOrEqual(frames.count, 2, "必须测到齿轮和蓝牙设置按钮")
+                // 手柄停在 ⓘ 上就显示说明，离开就收起
+                if name != "DualSense Wireless Controller" {
+                    func tip() -> NSWindow? { UIStage.shared.children(of: window).first { $0.identifier?.rawValue == "launcher.tooltip" && UIStage.shared.isShown($0) } }
+                    navigation.source.controllers = { [] }; navigation.attach(window); navigation.focus("controller.system.motionHint")
+                    try await waitUntil { host.layoutSubtreeIfNeeded(); return tip() != nil }
+                    navigation.focus("controller.system.settings")
+                    try await waitUntil { host.layoutSubtreeIfNeeded(); return tip() == nil }
+                    navigation.detach()
+                }
                 print("popover-insets name=\(name) zh=\(zh) width=\(host.bounds.width) frames=\(frames)")
                 for frame in frames {
                     XCTAssertGreaterThanOrEqual(frame.minX, 19.5, "\(name): 内容左侧必须保留 20 pt，不能被长标题挤出")
@@ -193,10 +204,10 @@ import TestPixels
                     // 四键布局：同齿轮选单的浮层，开着时手柄方向键只在浮层里走，面板高度不变；改了立刻生效，B 关浮层回方钮
                     let panelHeight = host.bounds.height
                     navigation.focus("controller.player.0.faceMap"); navigation.handle(.confirm)
-                    let faceIDs: Set<String> = ["controller.face.layout", "controller.face.0", "controller.face.1", "controller.face.2", "controller.face.3"]
+                    let faceIDs: Set<String> = ["controller.face.info", "controller.face.layout", "controller.face.0", "controller.face.1", "controller.face.2", "controller.face.3"]
                     try await waitUntil { host.layoutSubtreeIfNeeded(); return Set(navigation.controlTargets(in: window).map(\.id)) == faceIDs }
                     let sub = Set(navigation.controlTargets(in: window).map(\.id))
-                    XCTAssertEqual(sub, ["controller.face.layout", "controller.face.0", "controller.face.1", "controller.face.2", "controller.face.3"],
+                    XCTAssertEqual(sub, ["controller.face.info", "controller.face.layout", "controller.face.0", "controller.face.1", "controller.face.2", "controller.face.3"],
                                    "浮层开着只能在四键编辑里移动")
                     XCTAssertEqual(host.fittingSize.height, panelHeight, accuracy: 0.5, "浮层不改面板高度")
                     if let output = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] {

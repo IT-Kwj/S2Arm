@@ -44,18 +44,18 @@ public sealed partial class EnvironmentWindow
     private string updateAskCode = "";
 
     /// <summary>更新页（page = "phoneupdate"）：结局卡 + 失败重试 + 挤掉确认（页内）</summary>
-    /// <summary>更新页（page = "phoneupdate"）：结局卡；第一次装 S2Arm 且用 Apple ID 签的，成功时写「先信任再打开」；Apple ID 没登录 / 过期失败时卡下给「打开 Impactor」
+    /// <summary>更新页（page = "phoneupdate"）：结局卡；第一次装 S2Arm 且用 Apple ID 签的，成功时写「先信任再打开」；Apple ID 没登录 / 过期失败时主按钮是「打开 Impactor」
     ///   （走查：失败页的下一步写着去装机页点「打开 Impactor」，改版后这条路上没有装机页，玩家卡住）</summary>
     private Control PhoneUpdateCard()
     {
         var box = new StackPanel { Spacing = 14 };
-        box.Children.Add(PhoneUpdateJobCard());
+        Button? signIn = null;
         if (updateState is "failed" && updateCode is "apple_not_signed_in" or "apple_session_expired" or "apple_team_not_chosen")
         {
-            var impactor = Action(AppleLoginActionKey, () => OpenAppleLoginOrImpactor(expired: true), AppleLoginAvailable);
-            AutomationId(impactor, "phoneupdate.open_impactor");
-            box.Children.Add(impactor);
+            signIn = Primary(T(AppleLoginActionKey), () => OpenAppleLoginOrImpactor(expired: true), AppleLoginAvailable);
+            AutomationId(signIn, "phoneupdate.open_impactor");
         }
+        box.Children.Add(PhoneUpdateJobCard(signIn));
         return box;
     }
 
@@ -67,12 +67,12 @@ public sealed partial class EnvironmentWindow
     private IReadOnlyList<string>? FirstInstallNotes() =>
         updateFirstInstall && updateState == "succeeded" && signChoice == "appleId" ? [T("install.done.trust")] : null;
 
-    private Control PhoneUpdateJobCard() => PhoneJobCard(updateTrack, updateState, updateMessage, updateDiagnostics, null, FirstInstallNotes(),
+    private Control PhoneUpdateJobCard(Button? signIn = null) => PhoneJobCard(updateTrack, updateState, updateMessage, updateDiagnostics, null, FirstInstallNotes(),
         retry: updateState is "failed" or "invalid" or "interrupted" ? () => _ = UpdatePhoneAsync(lastUpdate.AcceptStale, lastUpdate.Repack, lastUpdate.Accept, mode: lastUpdateMode, sgradeUpgrade: lastUpdateSGrade, firstInstall: updateFirstInstall) : null,
         confirmDrop: () => _ = UpdatePhoneAsync(lastUpdate.AcceptStale, lastUpdate.Repack,
             new HashSet<string>(lastUpdate.Accept) { ConfirmCodes.GetValueOrDefault(updateAskCode, "acceptDropped") }, mode: lastUpdateMode, sgradeUpgrade: lastUpdateSGrade),
         dropTitle: ConfirmTitle(updateAskCode),
-        cancelDrop: () => { updateState = ""; updateOutcome = null; Navigate("library"); },
+        signIn: signIn, cancelDrop: () => { updateState = ""; updateOutcome = null; Navigate("library"); },
         alternateDrop: UpdateDropAlternate(),
         switchExport: updateState is "failed" or "invalid" or "interrupted" && lastUpdateMode != "export" && !updateFirstInstall   // 第一次装时不给「改为导出自签包」：新手看不懂，失败原因下面的按钮（打开 Impactor / 重试）才是下一步
             ? () => { _ = UpdatePhoneAsync(lastUpdate.AcceptStale, lastUpdate.Repack, lastUpdate.Accept, mode: "export", sgradeUpgrade: lastUpdateSGrade); } : null);
@@ -127,8 +127,7 @@ public sealed partial class EnvironmentWindow
     private Control InstallModeCard()
     {
         var panel = new StackPanel { Spacing = 10 };
-        panel.Children.Add(Label(T("install.mode.device"), 16));
-        panel.Children.Add(Muted(T("install.mode.device_note"), 12.5));
+        panel.Children.Add(Label(T("install.mode.title"), 16));
         // 签名身份：开发者证书一栏照用出包页原来那套（导入 / 换 / 删、体检明细）；Apple ID 在随包 Impactor 里登录
         var identity = new StackPanel { Spacing = 4 };
         identity.Children.Add(DevCertRow(T("install.mode.identity"), T("install.mode.identity_impactor"), card: false));
@@ -188,11 +187,12 @@ public sealed partial class EnvironmentWindow
         header.Children.Add(title);
         if (gameId is not null && own is not null)
         {
-            var follow = new Button { Content = new TextBlock { Text = T("install.layout.follow").Replace("{0}", Name(layout)), TextDecorations = TextDecorations.Underline,
+            var follow = new Button { Content = new TextBlock { Text = T("install.layout.follow"), TextDecorations = TextDecorations.Underline,
                     Foreground = Brush.Parse("#A8A6A1"), FontSize = 12.5 },
                 Background = Brushes.Transparent, Padding = new Thickness(0, 2), VerticalAlignment = VerticalAlignment.Center };
             follow.Click += (_, _) => _ = SetLayoutAsync(null, gameId);
             AutomationId(follow, "install.layout.follow");
+            ToolTip.SetTip(follow, T("install.layout.follow.tip").Replace("{0}", Name(layout)));
             Grid.SetColumn(follow, 1); header.Children.Add(follow);
         }
         panel.Children.Add(header);

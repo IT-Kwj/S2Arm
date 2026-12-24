@@ -157,7 +157,7 @@
     <string name="pad_face_auto">Automatique (selon les lettres des boutons)</string>
     <string name="pad_face_switch">Disposition Switch (le bouton de droite confirme)</string>
     <string name="pad_face_xbox">Disposition Xbox (le bouton du bas confirme)</string>
-    <string name="pad_face_custom">Disposition personnalisée</string>
+    <string name="pad_face_custom">Personnalisée</string>
     <string name="pad_face_editor_title">Disposition des boutons</string>
     <string name="pad_face_direction">Bouton physique → Switch</string>
     <string name="pad_face_shared_nintendo">Partagée par toutes les manettes Switch Pro / Joy-Con</string>

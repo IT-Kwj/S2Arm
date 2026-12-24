@@ -9,7 +9,7 @@ import NXModel
 @testable import NX2AppleUI
 
 @MainActor final class HeadingLayoutTests: XCTestCase {
-    func testEditableExportTitleKeepsTheVisibleTextOnTheSubtitleBaseline() async throws {
+    func testEditableExportTitleKeepsTheVisibleTextAlignedWithTheSubtitle() async throws {
         _ = NSApplication.shared
         for width: CGFloat in [300, 680] {
             let navigation = LauncherPadNavigation()
@@ -32,26 +32,26 @@ import NXModel
             }
             let scale = CGFloat(bitmap.pixelsWide) / width
             let px = try XCTUnwrap(TestPixels(bitmap, space: .deviceRGB))
-            func glyphBottom(_ id: String) throws -> CGFloat {
+            func glyphLeft(_ id: String) throws -> CGFloat {
                 let target = try XCTUnwrap(navigation.controlTargets(in: window).first { $0.id == id })
                 let rect = host.convert(window.convertFromScreen(target.frame), from: nil)
                 let left = max(0, Int(rect.minX * scale)), right = min(bitmap.pixelsWide, Int(rect.maxX * scale))
-                var bottom: Int?
-                for y in 0..<px.height {
-                    for x in left..<right {
+                let top = max(0, Int(rect.minY * scale)), bottom = min(px.height, Int(rect.maxY * scale))
+                for x in left..<right {
+                    for y in top..<bottom {
                         guard let color = px[x, y] else { continue }
-                        if min(color.red, color.green, color.blue) > 0.9 { bottom = y; break }
+                        if min(color.red, color.green, color.blue) > 0.9 { return CGFloat(x) / scale }
                     }
                 }
-                return CGFloat(try XCTUnwrap(bottom, "H 的白色笔画应真实可见")) / scale
+                XCTFail("H 的白色笔画应真实可见"); return 0
             }
-            let title = try glyphBottom("export.name"), subtitle = try glyphBottom("heading.subtitle")
-            print("editable-heading \(width): titleGlyphBottom=\(title), subtitleGlyphBottom=\(subtitle)")
-            XCTAssertEqual(title, subtitle, accuracy: 1, "输入标题与版本的实际字形基线应对齐，不能只核控件的名义 baseline")
+            let title = try glyphLeft("export.name"), subtitle = try glyphLeft("heading.subtitle")
+            print("editable-heading \(width): titleGlyphLeft=\(title), subtitleGlyphLeft=\(subtitle)")
+            XCTAssertEqual(title, subtitle, accuracy: 3, "输入标题与下面那行说明的实际字形左边应对齐")
         }
     }
 
-    func testTitleAndSubtitleShareABaselineWithoutWrapping() async throws {
+    func testSubtitleSitsBelowTheTitleAndWrapsInsteadOfTruncating() async throws {
         for zh in [false, true] {
             for width: CGFloat in [300, 680] {
                 for selectable in [false, true] {
@@ -66,7 +66,7 @@ import NXModel
         }
     }
 
-    func testInteractiveTitlesKeepLongSubtitlesInsideTheLine() async throws {
+    func testInteractiveTitlesKeepLongSubtitlesInsideTheWindow() async throws {
         for width: CGFloat in [300, 680] {
             try await check(title: String(repeating: "Original title ", count: 20),
                             subtitle: "v123.456.789-dev+original-long-version", width: width,
@@ -77,13 +77,14 @@ import NXModel
         }
     }
 
+    static let height: CGFloat = 640
+
     private func check(title: String, subtitle: String, width: CGFloat, selectable: Bool, button: Bool, subtitleButton: Bool = false, name: String) async throws {
         _ = NSApplication.shared
-        let baselines = HeadingBaselines()
         let navigation = LauncherPadNavigation()
         let host = NSHostingView(rootView: HeadingPreview(title: title, subtitle: subtitle, width: width,
-            selectable: selectable, button: button, subtitleButton: subtitleButton, baselines: baselines).environment(\.padControls, navigation))
-        let window = NSWindow(contentRect: CGRect(x: 80, y: 80, width: width, height: 110),
+            selectable: selectable, button: button, subtitleButton: subtitleButton).environment(\.padControls, navigation))
+        let window = NSWindow(contentRect: CGRect(x: 80, y: 80, width: width, height: Self.height),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; window.contentView = host; UIStage.show(window)
         defer { window.close() }
@@ -92,25 +93,19 @@ import NXModel
         let targets = navigation.controlTargets(in: window)
         let titleFrame = try XCTUnwrap(targets.first { $0.id == "heading.title" }).frame
         let subtitleFrame = try XCTUnwrap(targets.first { $0.id == "heading.subtitle" }).frame
-        let titleBaseline = titleFrame.maxY - (try XCTUnwrap(baselines.values["title"]))
-        let subtitleBaseline = subtitleFrame.maxY - (try XCTUnwrap(baselines.values["subtitle"]))
         let bounds = window.convertToScreen(host.bounds).insetBy(dx: 32, dy: 0)
-        print("heading \(name): baselineDelta=\(titleBaseline - subtitleBaseline), subtitleHeight=\(subtitleFrame.height)")
-        XCTAssertEqual(titleBaseline, subtitleBaseline, accuracy: 0.75)
-        XCTAssertGreaterThanOrEqual(subtitleFrame.minX - titleFrame.maxX, 11.5)
+        print("heading \(name): title=\(titleFrame), subtitle=\(subtitleFrame)")
+        XCTAssertEqual(titleFrame.minX, subtitleFrame.minX, accuracy: 1, "标题和说明左对齐")
+        XCTAssertGreaterThanOrEqual(titleFrame.minY - subtitleFrame.maxY, 4, "说明自成一行，在标题下面")
         XCTAssertTrue(bounds.insetBy(dx: -1, dy: -1).contains(titleFrame.union(subtitleFrame)))
         XCTAssertLessThan(titleFrame.height, 40)
-        XCTAssertLessThan(subtitleFrame.height, 24, "长副标题不能换行或将标题挤成两行")
+        if subtitle.count > 100 { XCTAssertGreaterThan(subtitleFrame.height, 30, "长说明折行，不截断") }
         if let output = ProcessInfo.processInfo.environment["S2A_SETTINGS_SHOTS"] {
             let bitmap = try XCTUnwrap(TestPixels.render(host))
             try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                 .write(to: URL(fileURLWithPath: output).appendingPathComponent(name + ".png"))
         }
     }
-}
-
-private final class HeadingBaselines {
-    var values: [String: CGFloat] = [:]
 }
 
 private struct HeadingPreview: View {
@@ -120,18 +115,11 @@ private struct HeadingPreview: View {
     let selectable: Bool
     let button: Bool
     let subtitleButton: Bool
-    let baselines: HeadingBaselines
     private var titleText: some View {
         Text(title).font(.manrope(26, .heavy))
-            .alignmentGuide(.firstTextBaseline) { dimensions in
-                let value = dimensions[.firstTextBaseline]; baselines.values["title"] = value; return value
-            }
     }
     private var subtitleText: some View {
         Text(subtitle).font(.manrope(14)).help(subtitle)
-            .alignmentGuide(.firstTextBaseline) { dimensions in
-                let value = dimensions[.firstTextBaseline]; baselines.values["subtitle"] = value; return value
-            }
     }
     var body: some View {
         LauncherHeadingLine {
@@ -146,7 +134,7 @@ private struct HeadingPreview: View {
                 subtitleText.textSelection(.enabled).controllerControl(id: "heading.subtitle", activate: {})
             } else { subtitleText.controllerControl(id: "heading.subtitle", activate: {}) }
         }
-        .padding(.horizontal, 32).frame(width: width, height: 110)
+        .padding(.horizontal, 32).frame(width: width, height: HeadingLayoutTests.height)
         .foregroundStyle(.white).background(Color.black)
     }
 }

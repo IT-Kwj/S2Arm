@@ -658,6 +658,6 @@ public sealed class SnapshotApp : Application
     public override void Initialize()
     {
         RequestedThemeVariant = ThemeVariant.Dark;
-        Styles.Add(new FluentTheme());
+        Styles.Add(LauncherTheme.Create());
     }
 }

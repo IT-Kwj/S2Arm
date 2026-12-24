@@ -33,7 +33,7 @@ struct JobSessionView: View {
 
     private var statusColor: Color {
         switch session.phase {
-        case .running, .stopping: return LauncherPalette.building
+        case .running, .stopping: return LauncherTheme.Colors.progress
         case .finished(.completed): return LauncherPalette.ready
         case .finished(.cancelled): return LauncherPalette.unbuilt
         case .finished: return LauncherPalette.danger
@@ -66,19 +66,22 @@ struct JobSessionView: View {
                 PhoneJobPanel(model: model, session: session, notes: shellNotes)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, LauncherTheme.Metrics.libraryInset)
-                    .padding(.top, 30).padding(.bottom, 40)
+                    .padding(.top, 32).padding(.bottom, 48)
             }
-            Divider().opacity(0.3)
-            HStack(spacing: 14) {
+            Rectangle().fill(LauncherTheme.Colors.border).frame(height: 1)
+            HStack(spacing: 12) {
                 Spacer(minLength: 0)
                 if finished == nil {   // 手机作业在手机槽（出包等主槽作业可同时跑）：取消 / 返回只动手机槽
                     Button { model.stopPhone() } label: { Label(loc.t("s2arm.job.cancel"), systemImage: "stop.fill") }
-                        .controllerButtonStyle(LauncherPrimaryButtonStyle(prominent: true))
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle(prominent: true))
                         .disabled(session.phase == .stopping)
                         .keyboardShortcut(".", modifiers: .command)
                 } else {
-                    Button { model.backFromPhone() } label: { Label(loc.t("s2arm.play.back"), systemImage: "chevron.left") }
-                        .controllerButtonStyle(LauncherPrimaryButtonStyle(prominent: true))
+                    let back = Button(loc.t("s2arm.play.back")) { model.backFromPhone() }
+                    Group {   // 上面已有主按钮（登录 / 重试 / 继续 / 更新老款）时，返回是次要按钮
+                        if finished == .cancelled || (finished == .completed && model.phoneOutcome?.legacy.isEmpty != false) { back.controllerButtonStyle(LauncherPrimaryButtonStyle(prominent: true)) }
+                        else { back.controllerButtonStyle(LauncherSecondaryButtonStyle(prominent: true)) }
+                    }
                         .keyboardShortcut(.defaultAction)
                         .controllerShortcut(.rightTrigger, .back)
                 }
@@ -90,23 +93,25 @@ struct JobSessionView: View {
 
     private var generalPage: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {   // 状态和它的标题是一组
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Circle().fill(statusColor).frame(width: 9, height: 9)
-                    Text(statusText.uppercased()).font(.manrope(12, .bold)).tracking(1.3).foregroundStyle(statusColor)
+                    Text(statusText.uppercased()).font(LauncherTheme.TypeStyle.captionStrong).tracking(1.3).foregroundStyle(statusColor)
                     if session.kind != .play {
-                        Text("· " + loc.t("s2arm.job.title." + session.kind.rawValue)).font(.manrope(12, .medium)).foregroundStyle(.secondary)
+                        Group { Text("·"); Text(loc.t("s2arm.job.title." + session.kind.rawValue)) }.font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                     }
                 }
                 .lineLimit(1)
                 LauncherHeadingLine {
                     // 一键处理环境的作业以检查项名为题（作业层原句）；游戏名不过翻译
                     Text([.downloadMetal, .downloadIosPlatform, .installDotnet].contains(session.kind) ? loc.backend(session.name) : session.name)
-                        .font(.manrope(48, .heavy)).tracking(-1.4)
+                        .font(LauncherTheme.TypeStyle.page)
                 } subtitle: {
                     if !session.stage.isEmpty, finished == nil {   // 结束了就不再挂最后一个阶段名（停了还写「游戏运行中」）
-                        Text(loc.backend(session.stage)).font(.manrope(16, .medium)).foregroundStyle(.secondary).help(loc.backend(session.stage))
+                        Text(loc.backend(session.stage)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).lineLimit(1).help(loc.backend(session.stage))   // 阶段会换：固定一行，下面不跟着跳
                     }
+                }
                 }
                 if finished == nil, session.kind != .play { progress }
                 if case .finished(let state) = session.phase, state == .failed || state == .interrupted {
@@ -117,30 +122,31 @@ struct JobSessionView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(Array(session.log.enumerated()), id: \.offset) { index, line in
-                                Text(loc.backendLine(line)).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                                Text(loc.backendLine(line)).font(LauncherTheme.TypeStyle.log).foregroundStyle(.secondary)
                                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).id(index)
                             }
                         }
-                        .padding(16)
+                        .padding(.vertical, LauncherTheme.Space.medium).launcherScrollContent()
                     }
+                    .launcherScrollGutter()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(LauncherPalette.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.06)))
+                    .overlay(alignment: .top) { Rectangle().fill(LauncherTheme.Colors.border).frame(height: 1) }
                     .onChange(of: session.log.count) { count in
                         if count > 0 { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(count - 1, anchor: .bottom) } }
                     }
                 }
             }
-            .padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.top, 30).padding(.bottom, 26)
+            .frame(maxWidth: LauncherTheme.Metrics.pageWidth, alignment: .leading)
+            .padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.top, 32).padding(.bottom, 24)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            Divider().opacity(0.3)
-            HStack(spacing: 14) {
+            Rectangle().fill(LauncherTheme.Colors.border).frame(height: 1)
+            HStack(spacing: 12) {
                 Spacer(minLength: 0)
                 if finished == nil {
                     Button { if session.kind == .play { model.stopPlay() } else { model.stop() } } label: {   // 一局在游戏槽，停它走 stopPlay
                         Label(loc.t(session.kind == .play ? "s2arm.play.stop" : "s2arm.job.cancel"), systemImage: "stop.fill")
                     }
-                    .controllerButtonStyle(LauncherPrimaryButtonStyle(prominent: true))
+                    .controllerButtonStyle(LauncherSecondaryButtonStyle(prominent: true))
                     .disabled(session.phase == .stopping)
                     .keyboardShortcut(".", modifiers: .command)
                 } else {
@@ -148,9 +154,7 @@ struct JobSessionView: View {
                         Button(loc.t("s2arm.job.reveal")) { revealInFinder(reveal) }
                             .controllerButtonStyle(LauncherSecondaryButtonStyle(prominent: true))
                     }
-                    Button { model.backToLibrary() } label: {
-                        Label(loc.t("s2arm.play.back"), systemImage: "chevron.left")
-                    }
+                    Button(loc.t("s2arm.play.back")) { model.backToLibrary() }
                     .controllerButtonStyle(LauncherPrimaryButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
                     .controllerShortcut(.rightTrigger, .back)
@@ -166,7 +170,7 @@ struct JobSessionView: View {
         let p = session.progress
         VStack(alignment: .leading, spacing: 8) {
             if let fraction = p.fraction {
-                ProgressView(value: fraction).progressViewStyle(.linear).tint(LauncherPalette.building)
+                LauncherProgressBar(value: fraction)
             }
             TimelineView(.periodic(from: .now, by: 1)) { timeline in
                 let parts = [p.index.flatMap { i in p.count.flatMap { $0 > 1 ? String(format: loc.t("s2arm.job.step"), i, $0) : nil } },
@@ -174,9 +178,8 @@ struct JobSessionView: View {
                              p.rateText.isEmpty ? nil : p.rateText,
                              p.clock(at: timeline.date, left: loc.t("prog.eta"))]
                 Text(parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.manrope(13, .medium)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)   // 每秒变：不换行，下面不跟着跳
+                    .font(LauncherTheme.TypeStyle.detail).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)   // 每秒变：不换行，下面不跟着跳
             }
         }
-        .frame(maxWidth: 560, alignment: .leading)
     }
 }

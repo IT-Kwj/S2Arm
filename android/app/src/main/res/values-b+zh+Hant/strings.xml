@@ -157,7 +157,7 @@
     <string name="pad_face_auto">自動（依鍵帽字母）</string>
     <string name="pad_face_switch">Switch 配置（右鍵確認）</string>
     <string name="pad_face_xbox">Xbox 配置（下鍵確認）</string>
-    <string name="pad_face_custom">客製佈局</string>
+    <string name="pad_face_custom">自訂</string>
     <string name="pad_face_editor_title">按鍵配置</string>
     <string name="pad_face_direction">實體按鍵 → Switch</string>
     <string name="pad_face_shared_nintendo">所有 Switch Pro / Joy-Con 手把共用</string>

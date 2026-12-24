@@ -63,8 +63,8 @@ private struct PackStageLane: View {
             }
             GeometryReader { geometry in
                 ZStack(alignment:.leading) {
-                    Capsule().fill(Color.secondary.opacity(0.18))
-                    Capsule().fill(tint).frame(width: geometry.size.width * phase.fill)
+                    Capsule(style: .circular).fill(Color.secondary.opacity(0.18))
+                    Capsule(style: .circular).fill(tint).frame(width: geometry.size.width * phase.fill)
                 }
             }.frame(height:4)
         }

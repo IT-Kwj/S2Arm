@@ -112,6 +112,14 @@ extension S2ArmLauncherModel {
         return updateReasons(game).contains("hostAbi") || run?.repack == true || run?.relinked == true
     }
 
+    /// 详情区那颗按钮给「重新出包」还是「更新」：同一时间只给真有用的那一颗，不让玩家在两颗里挑。
+    ///   只有整款重出才更新得完、原件也在 → 「重新出包」。原件不全时仍给「更新」：点了由作业说缺什么，接着给「重新添加原件…」，找回后换成「重新出包」
+    func rebuildInsteadOfUpdate(_ game: GameSummary) -> Bool {
+        guard repackNoteNeeded(game) else { return false }
+        let run = gameUpdate(game)
+        return run?.repack == true || run?.relinked == true || game.buildable
+    }
+
     /// 按钮下的黄字（作业层 update_incomplete 原句，更新中不列）：画了按原因的建议句时，作业层那条带 action 的黄字不再重复列——
     ///   建议句已说清为什么要重出、「重新出包」按钮就在下面，只一处叫玩家点「重新出包」
     func updateIncompleteLines(_ game: GameSummary) -> [String] {

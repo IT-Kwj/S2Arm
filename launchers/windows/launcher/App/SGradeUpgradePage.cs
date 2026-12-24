@@ -145,7 +145,7 @@ public sealed partial class EnvironmentWindow
                     // 每款勾选 +「升级」（11-18 维护者：点了才做；可批量）：点「升级」只升这一款，勾选后「批量升级所选」逐款排队；页面不关（SGradeUpgrade.cs）
                     var id = S(g, "id");
                     var busy = SGradeLocked(id, SGradePending(g));
-                    var pick = new CheckBox { IsChecked = !busy && sgradeSelected.Contains(id), IsEnabled = !busy, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+                    var pick = new CheckBox { IsChecked = !busy && sgradeSelected.Contains(id), IsEnabled = !busy, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0) };
                     pick.Click += (_, _) => { if (pick.IsChecked == true) sgradeSelected.Add(id); else sgradeSelected.Remove(id); Render(); };
                     AutomationId(pick, "sgrade.upgrade.pick." + id);
                     line.Children.Add(pick);
@@ -173,7 +173,8 @@ public sealed partial class EnvironmentWindow
             if (no.Count > 0) Group(X("no.none"), no);
             if (off.Count > 0) Group(X("off"), off);
             if (missing.Count > 0) Group(X("missing"), missing);
-            box.Children.Add(WrappedMuted(X("macNote"), 12));
+            var note = WrappedMuted(X("macNote"), 12); note.Margin = new Thickness(0, 10, 0, 0);
+            box.Children.Add(note);
             var footer = new WrapPanel { Orientation = Orientation.Horizontal };
             if (sgradeBatch is { } batch)
             {

@@ -150,7 +150,8 @@ def bundled_shell(c):
     """随包预编壳（Windows --shell / Mac S2A_SHELL）：请求给的 shellDir > 应用资源 Shell/（发版随包，壳号与引擎相同；Mac 上 pack/shell_build.sh 出）"""
     d = Path(c.r.get("shellDir") or Path(c.r.get("resources") or c.private) / "Shell")
     if not (d / "manifest.json").is_file():
-        raise Failure("应用自带的预编壳缺失，请重新安装完整的 S2Arm。", code="tool_missing")
+        raise Failure("这份 S2Arm 没有附带 iPhone App，没法导出或装到 iPhone。", code="tool_missing",
+                      advice="下载完整版 S2Arm 覆盖安装，然后重试。")
     # 壳和引擎必须是同一版（#1043：0.3.9 → 0.3.10 应用内更新回滚不完整，Engine/engine.json 是新壳号、Shell/manifest.json 还是旧的，
     #   出包到 ship_ext 核壳编号才挂、原因看不懂）。两边都写了壳号且对不上 = 这份 S2Arm 只装了一半：开头就说清、给出路
     #   维护者 11-17：校验不过不再整个拒绝——黄字说清、照常出包（ship_ext 核壳同样只提示），出包 / 起局真失败时这条诊断还在结果里

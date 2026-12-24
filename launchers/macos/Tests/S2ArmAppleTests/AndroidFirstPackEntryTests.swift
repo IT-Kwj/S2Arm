@@ -13,13 +13,14 @@ import TestPixels
 ///   ② 游戏页这款的按钮为什么灰（entry.blocked.*）、右键「出包」为什么灰（存放位置），原因码 → 中文原句
 /// 期望值都手写，不跑被测实现推导。出图全部离屏（NSHostingView 不进窗口），S2A_ANDROID_SHOT=<目录> 时存 PNG。
 /// 负对照：androidFirstPack 恒 false → testFirstPackThenThreeStates 红；entryBlockKey 去掉 playHolds 那行 → testBlockReasons 红；
-///   androidEntry 不认 firstPack → testAndroidEntrySlot 红；「出安卓包」放回 iPhone 那排 → testAndroidSlotDoesNotMove 红；
+///   androidEntry 不认 firstPack → testAndroidEntrySlot 红；安卓那一格放回单独一行 → testAndroidSlotSharesTheActionRow 红；
 ///   cardMenuRows 去掉「还没有游戏文件夹」那行 → testCardMenuRows 红
 @MainActor final class AndroidFirstPackEntryTests: XCTestCase {
     private var root: URL!
     private var savedLanguage: String?
 
     override func setUp() async throws {
+        DriftingGlow.frozenTime = 0
         _ = NSApplication.shared
         savedLanguage = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["appLanguage"] as? String
         setLanguage("zh")
@@ -144,7 +145,6 @@ import TestPixels
     }
 
     /// 出过包前后按钮不跳行：同一款只差安卓状态（没出过 ↔ 出过无需更新）离屏各画一张，详情区（画面下半）不同的像素行只能连成一段（安卓那一格那一行）；
-    ///   「出安卓包」若放在 iPhone 那排、「无需更新」在下一行，就是两段
     func testAndroidSlotDoesNotMove() async throws {
         for width: CGFloat in [1280, 800] {
             let never = try await launch([AndroidLibraryStatusTests.neverPacked(Self.a, "Alpha Probe Game").merging(["ready": true, "iphoneReady": true]) { $1 }])
@@ -163,6 +163,27 @@ import TestPixels
             for y in rows { if y - last > 6 { bands += 1 }; last = y }
             XCTAssertFalse(rows.isEmpty, "\(width)：两种状态画出来一样（安卓那一格没变？）")
             XCTAssertEqual(bands, 1, "\(width)：详情区有 \(bands) 段不同（应只有安卓那一格一段）：\(rows.first ?? -1)…\(rows.last ?? -1)")
+        }
+    }
+
+    /// 安卓那一格不另占一行：安卓出包开 / 关各画一张，标题那些行（详情区靠下对齐，多一行就会整体上移）一个像素都不变，不同处只在按钮那一排
+    func testAndroidSlotSharesTheActionRow() async throws {
+        for width: CGFloat in [1280, 800] {
+            func shot(android: Bool) async throws -> TestPixels {
+                let model = try await launch([AndroidLibraryStatusTests.neverPacked(Self.a, "Alpha Probe Game").merging(["ready": true, "iphoneReady": true]) { $1 }])
+                model.selectedID = Self.a; model.androidEnabled = android
+                return try XCTUnwrap(TestPixels(try render(model, width: width)))
+            }
+            let on = try await shot(android: true), off = try await shot(android: false)
+            let rows = ((on.height * 55 / 100)..<on.height).filter { y in
+                stride(from: 0, to: on.width, by: 2).contains { x in
+                    guard let p = on[x, y], let q = off[x, y] else { return false }
+                    return abs(p.red - q.red) + abs(p.green - q.green) + abs(p.blue - q.blue) > 0.12
+                }
+            }
+            XCTAssertFalse(rows.isEmpty, "\(width)：安卓那一格没画出来")
+            let span = CGFloat((rows.last ?? 0) - (rows.first ?? 0)) * 800 / CGFloat(on.height)
+            XCTAssertLessThan(span, 60, "\(width)：开着安卓时详情区多出一行（不同处高 \(span) 点）")
         }
     }
 
@@ -210,7 +231,7 @@ import TestPixels
         }
     }
 
-    /// 六语 × 两种宽度（1280 / 800 = 窗口最小宽）：最挤一排 = 开始游戏 + iPhone「更新这款」+「导出…」+ … + ♡，下面一行安卓那一格（出安卓包 / 更新这款 · 安卓）
+    /// 六语 × 两种宽度（1280 / 800 = 窗口最小宽）：最挤一排 = 开始游戏 + iPhone「更新这款」+「导出…」+ 安卓那一格（出安卓包 / 更新这款 · 安卓）+ … + ♡，始终一行
     func testShots() async throws {
         for lang in ["zh", "zh-Hant", "en", "ja", "es", "fr"] {
             setLanguage(lang)

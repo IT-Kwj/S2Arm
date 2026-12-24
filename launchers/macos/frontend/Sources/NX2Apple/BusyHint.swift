@@ -101,11 +101,11 @@ struct CardMenuPreview: View {
             ForEach(rows) { row in
                 switch row.kind {
                 case .item(let enabled, let danger):
-                    Label(text(row.title), systemImage: row.symbol).font(.system(size: 13))
+                    Label(text(row.title), systemImage: row.symbol).font(.system(size: LauncherTheme.IconSize.small))
                         .foregroundStyle(!enabled ? Color.secondary.opacity(0.55) : danger ? LauncherPalette.danger : Color.primary)
                         .padding(.horizontal, 12).padding(.vertical, 4)
                 case .note:
-                    Text(text(row.title)).font(.system(size: 13)).foregroundStyle(Color.secondary.opacity(0.55))
+                    Text(text(row.title)).font(.system(size: LauncherTheme.IconSize.small)).foregroundStyle(Color.secondary.opacity(0.55))
                         .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 12).padding(.vertical, 4)
                 case .divider:
                     Divider().padding(.vertical, 4)
@@ -113,7 +113,7 @@ struct CardMenuPreview: View {
             }
         }
         .padding(.vertical, 6).frame(width: 300, alignment: .leading)
-        .background(Color(white: 0.17), in: RoundedRectangle(cornerRadius: 8))
+        .launcherFloatingSurface(radius: LauncherTheme.Radius.control)
     }
 }
 

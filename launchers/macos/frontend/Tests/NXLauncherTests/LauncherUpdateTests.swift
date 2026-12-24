@@ -32,15 +32,17 @@ import S2ArmAppleAdapter
         return S2ArmLauncherModel(client: client, updateDefaults: defaults)
     }
 
-    func testUpdateNotesUseSimplifiedChineseForBothChineseLanguagesAndEnglishOtherwise() {
+    func testUpdateNotesFollowTheInterfaceLanguage() {
         let item = ["zh-Hans": "修复启动问题。", "en": "Fixed startup."]
-        for language in ["zh-Hans", "zh-Hant"] {
-            XCTAssertEqual(UpdateNoteCopy.text(item, language: language), "修复启动问题", language)
-            XCTAssertEqual(UpdateNoteCopy.heading("修复", language: language), "修复", language)
-        }
+        XCTAssertEqual(UpdateNoteCopy.text(item, language: "zh-Hans"), "修复启动问题")
+        XCTAssertEqual(UpdateNoteCopy.heading("修复", language: "zh-Hans"), "修复")
+        XCTAssertEqual(UpdateNoteCopy.text(item, language: "zh-Hant"), "修復啟動問題")
+        XCTAssertEqual(UpdateNoteCopy.heading("修复", language: "zh-Hant"), "修復")
+        XCTAssertEqual(UpdateNoteCopy.text(["zh-Hans": "在设置里导出文件"], language: "zh-Hant"), "在設定裡匯出檔案", "用词跟繁中界面的按钮一致")
         for language in ["en", "ja", "fr", ""] {
             XCTAssertEqual(UpdateNoteCopy.text(item, language: language), "Fixed startup", language)
             XCTAssertEqual(UpdateNoteCopy.heading("修复", language: language), "Fixes", language)
+            XCTAssertEqual(UpdateNoteCopy.heading("升级须知", language: language), "Before You Upgrade", language)
         }
     }
 

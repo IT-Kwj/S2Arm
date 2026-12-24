@@ -121,7 +121,7 @@ struct InstallGuideView: View {
                         .platformButtonStyle(prominent:true).keyboardShortcut(.defaultAction)
                 } else {
                     Label(L("开始装"),systemImage:"iphone.and.arrow.forward").font(.body.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal,14).padding(.vertical,5).background(Color.secondary.opacity(0.14),in:Capsule())
+                        .padding(.horizontal,14).padding(.vertical,5).background(Color.secondary.opacity(0.14),in:Capsule(style: .circular))
                 }
             }
         }.padding(WorkspaceLayout.pageInset).frame(width:600,height:540).controlSize(.small).background(LibraryBackdrop())
@@ -170,6 +170,6 @@ struct InstallCheckRow: View {
 struct VerifyingBadge: View {
     var body: some View {
         Text(L("验证中")).font(.caption.weight(.semibold)).padding(.horizontal,8).padding(.vertical,2)
-            .background(Capsule().fill(Color.orange.opacity(0.18))).foregroundStyle(.orange)
+            .background(Capsule(style: .circular).fill(Color.orange.opacity(0.18))).foregroundStyle(.orange)
     }
 }

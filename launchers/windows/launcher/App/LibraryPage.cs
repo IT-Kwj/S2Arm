@@ -429,7 +429,7 @@ public sealed partial class EnvironmentWindow
         // 未连接给具体路径（同出包页下拉框）：卷名会重名（系统盘都叫「系统盘」），看不出是哪个位置没连上
         else if (game.LocationState == "offline")
         {
-            text = T("library.location.offline").Replace("{0}", game.Location!.Path.Length > 0 ? game.Location.Path : game.Location.Volume); color = "#4A4A50";
+            text = T("library.location.offline").Replace("{0}", game.Location!.Path.Length > 0 ? game.Location.Path : game.Location.Volume); color = "#8C8A85";
         }
         else if (game.LocationState == "missing")
         {
@@ -450,7 +450,7 @@ public sealed partial class EnvironmentWindow
             }
             if (parts.Count == 0)
             {
-                text = T("s2arm.library.notPrepared"); color = "#4A4A50";
+                text = T("s2arm.library.notPrepared"); color = "#8C8A85";
                 goto render;
             }
             text = string.Join(" · ", parts);

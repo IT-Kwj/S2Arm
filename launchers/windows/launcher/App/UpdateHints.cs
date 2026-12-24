@@ -73,8 +73,8 @@ public sealed partial class EnvironmentWindow
         var small = size < 80;   // 列表缩略图（72）：角标缩小一号，照样出、照样能点
         var badge = new Border { Margin = new Thickness(small ? 3 : 6), Padding = small ? new Thickness(4, 1.5) : new Thickness(7, 3), CornerRadius = new CornerRadius(10),
             Background = Brush.Parse("#AD000000"), BorderBrush = Brush.Parse("#99FF9F0A"), BorderThickness = new Thickness(1),
-            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
-            Child = new TextBlock { Text = T("update.hint.badge"), FontSize = small ? 8.5 : 10.5, FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#FF9F0A") } };
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, MaxWidth = size - (small ? 6 : 12),
+            Child = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, Text = T("update.hint.badge"), FontSize = small ? 8.5 : 10.5, FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#FF9F0A") } };
         Avalonia.Automation.AutomationProperties.SetAutomationId(badge, "card.updateHint");
         ToolTip.SetTip(badge, T("update.hint.button"));
         ClickToSelect(badge, game);

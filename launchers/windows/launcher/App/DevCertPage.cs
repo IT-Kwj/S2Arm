@@ -148,7 +148,7 @@ public sealed partial class EnvironmentWindow
             };
             row.Children.Add(copy);
         }
-        var apple = new Button { Content = S("useAppleId"), Padding = new Thickness(14, 8), CornerRadius = new CornerRadius(8), Background = Accent, Foreground = Canvas };
+        var apple = new Button { Content = S("useAppleId"), Padding = new Thickness(14, 8), CornerRadius = new CornerRadius(8), Background = Brush.Parse("#29292D"), Foreground = Ink };
         AutomationId(apple, idPrefix + ".useAppleId");
         apple.Click += async (_, _) =>
         {
@@ -248,19 +248,18 @@ public sealed partial class EnvironmentWindow
                 });
                 if (files.Count > 0 && files[0].TryGetLocalPath() is { } path) { set(path); shown.Text = path; shown.Foreground = Ink; }
             });
-            AutomationId(choose, "export.sign.sheet.choose." + id);
+            AutomationId(choose, "export.sign.sheet.choose." + id); choose.Margin = new Thickness(0);
             Grid.SetColumn(choose, 1); row.Children.Add(choose);
             box.Children.Add(new Border { Child = row, Background = Surface, CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 8) });
             return box;
         }
         body.Children.Add(Pick("sheet.p12", ["*.p12", "*.pfx"], "p12", p => p12 = p));
-        body.Children.Add(Pick("sheet.profile", ["*.mobileprovision"], "profile", p => profile = p));
-        body.Children.Add(Muted(S("sheet.profileNote"), 12));   // #2015：免费 Apple ID 没有描述文件，只选 .p12 也能导入
-        body.Children.Add(Label(S("sheet.password"), 13));
-        var password = new TextBox { PasswordChar = '•', RevealPassword = false };
+        // 每一项自成一组（名称、框、说明间距 6），组与组 14：说明跟着自己那一项走
+        body.Children.Add(new StackPanel { Spacing = 6, Children = { Pick("sheet.profile", ["*.mobileprovision"], "profile", p => profile = p),
+            Muted(S("sheet.profileNote"), 12) } });   // #2015：免费 Apple ID 没有描述文件，只选 .p12 也能导入
+        var password = new TextBox { PasswordChar = '•', RevealPassword = false, Background = Surface, CornerRadius = new CornerRadius(10) };
         AutomationId(password, "export.sign.sheet.password");
-        body.Children.Add(password);
-        body.Children.Add(Muted(S("sheet.passwordNote"), 12));
+        body.Children.Add(new StackPanel { Spacing = 6, Children = { Label(S("sheet.password"), 13), password, Muted(S("sheet.passwordNote"), 12) } });
         var failure = new TextBlock { FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Foreground = Brush.Parse("#E5675F"), IsVisible = false };
         AutomationId(failure, "export.sign.sheet.failure");
         body.Children.Add(failure);

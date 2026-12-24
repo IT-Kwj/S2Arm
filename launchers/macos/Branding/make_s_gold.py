@@ -1,5 +1,6 @@
 # 用法：python3 launchers/macos/Branding/make_s_gold.py launchers/macos/Branding/AppIcon-1024.png launchers/macos/Branding/s-gold.png
 #   生成后同一份拷到 shell/Sources/ShellUI/Resources/s-gold.png（iOS 游戏设置的 S 级优化专区用）
+#   启动器用的那张在生成之后又做过视觉修正，重跑会盖掉：两半玻璃面垫到一样实、下半改琥珀金；上半收窄到 91%、腰线上提 3%（上下一样大的 S 看着头重）
 # 金色 S（毛玻璃 · 双色拼接）：按图标底色把每个像素还原成「半透明颜色 + 透明度」（去掉底色），原图的玻璃质感、亮边、中缝原样保留；
 #   再按原图红 / 蓝两半分别换色（色相、饱和度换成目标两色，明度不动）
 import sys, numpy as np

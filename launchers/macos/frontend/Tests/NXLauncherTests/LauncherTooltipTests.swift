@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 import AppKit
+import SwiftUI
 import XCTest
 @testable import NX2AppleUI
 
 @MainActor final class LauncherTooltipTests: XCTestCase {
+    /// 按钮上字都在：不再弹一样的提示；窄到只剩图标：提示出名称
+    func testHeroNameTipOnlyShowsWhenTheButtonIsIconOnly() throws {
+        for (width, expected) in [(400.0, ""), (70.0, "Build for Android")] {
+            let host = NSHostingView(rootView: Button {} label: { HeroFitLabel(title: "Build for Android") }.buttonStyle(ConsolePillButtonStyle())
+                .modifier(HeroIconTooltip(title: "Build for Android")).frame(width: width, height: 60))
+            host.frame = CGRect(x: 0, y: 0, width: width, height: 60)
+            host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.2)); host.layoutSubtreeIfNeeded()
+            func anchor(_ view: NSView) -> LauncherTooltipAnchor? { view as? LauncherTooltipAnchor ?? view.subviews.lazy.compactMap(anchor).first }
+            XCTAssertEqual(try XCTUnwrap(anchor(host)).text, expected, "宽 \(width)")
+        }
+    }
+
     func testPlacementFlipsAtEdgesAndKeepsThePointerOverTheIcon() {
         let available = CGRect(x: 8, y: 8, width: 784, height: 584)
         let cases: [(CGRect, LauncherTooltipPlacement, Bool, CGFloat)] = [

@@ -24,41 +24,40 @@ struct FreeSpaceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: LauncherTheme.Space.large) {
             HStack(alignment: .firstTextBaseline) {
                 // 总览不针对某一款；单款页的游戏名跟在标题后。
-                LauncherSheetHeading(overviewMode ? storage("title") : loc.t("s2arm.space.title"),
-                                     subtitle: overviewMode ? "" : game?.name ?? space?.name ?? gameID)
+                LauncherSheetHeading(storage("sheet"),   // 两页同一个标题、都有副标题：换页时上面不跳
+                                     subtitle: overviewMode ? loc.t("home.group.all") : game?.name ?? space?.name ?? gameID)
                 Spacer(minLength: 12)
                 if model.spaceFreeing, let note = model.lockWaitNote { Text(loc.backend(note)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary) }
-                if model.spaceLoading || model.spaceFreeing || model.overviewLoading { ProgressView().controlSize(.small) }
+                if model.spaceLoading || model.spaceFreeing || model.overviewLoading { LauncherSpinner() }
             }
-            .padding(.horizontal, LauncherTheme.Space.page).padding(.top, LauncherTheme.Space.page).padding(.bottom, 16)
             // 切换单独一行，与页头和内容左对齐。两段都是固定的短词，不放游戏名。
-            LauncherSegmented(options: [("game", loc.t("s2arm.space.title")), ("overview", storage("title"))],
-                              selection: overviewMode ? "overview" : "game") { overviewMode = $0 == "overview" }
-            .frame(width: LauncherTheme.Metrics.navigationWidth)
-            .accessibilityIdentifier("space.mode")
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, 20)
+            LauncherTabs(options: [("game", loc.t("s2arm.space.title")), ("overview", storage("title"))],
+                              selection: overviewMode ? "overview" : "game", idPrefix: "space.mode.", symbols: ["game": "trash", "overview": "internaldrive"]) { overviewMode = $0 == "overview" }
+            }
+            .launcherSheetHeader()
             if let error = model.spaceError {
                 Text(loc.backend(error)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.danger)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, 12)
+                    .launcherSheetBanner()
             }
             if let freed = model.spaceFreed {
-                Text(String(format: loc.t("s2arm.space.freed"), Self.size(freed))).font(.manrope(12.5, .semibold))
+                Text(String(format: loc.t("s2arm.space.freed"), Self.size(freed))).font(LauncherTheme.TypeStyle.detailStrong)
                     .foregroundStyle(LauncherPalette.ready)
-                    .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, 12)
+                    .launcherSheetBanner()
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+            LauncherSheetScroll {
+                VStack(alignment: .leading, spacing: LauncherTheme.Space.section) {
                     if overviewMode {
                         StorageOverviewSection(model: model)
                     } else if let space {
                         CardGroup(loc.t("s2arm.space.parts"), footnote: space.sharedBytes > 0 ? String(format: loc.t("s2arm.space.sharedNote"), Self.size(space.sharedBytes)) : "") {
+                            if space.parts.isEmpty { EmptyValueRow() }
                             ForEach(space.parts) { part in
                                 CardRow(loc.backend(part.title), detail: loc.backend(part.rebuild)) {
-                                    HStack(spacing: 14) {
+                                    HStack(spacing: 12) {
                                         Text(Self.size(part.bytes)).font(LauncherTheme.TypeStyle.section).monospacedDigit()
                                             .foregroundStyle(part.bytes > 0 ? .primary : .secondary)
                                         Toggle("", isOn: binding(part.id)).toggleStyle(PadToggleStyle(.checkbox)).labelsHidden()
@@ -69,7 +68,8 @@ struct FreeSpaceView: View {
                                 if part.id != space.parts.last?.id { CardDivider() }
                             }
                         }
-                        CardGroup(loc.t("s2arm.space.kept"), footnote: loc.t("s2arm.space.keptNote")) {
+                        CardGroup(loc.t("s2arm.space.kept")) {
+                            if space.kept.isEmpty { EmptyValueRow() }
                             ForEach(space.kept) { item in
                                 CardRow(keptTitle(item.id)) {
                                     Text(Self.size(item.bytes)).font(LauncherTheme.TypeStyle.section).monospacedDigit().foregroundStyle(.secondary)
@@ -79,14 +79,13 @@ struct FreeSpaceView: View {
                         }
                     }
                 }
-                .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.section)
             }
             LauncherSheetFooter {
                 // 总览页没有可删的东西：不显示「已选」与「直接删除」。
                 if !overviewMode {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(String(format: loc.t("s2arm.space.total"), Self.size(total))).font(.manrope(14, .bold)).monospacedDigit()
-                        Text(loc.t("s2arm.space.direct")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.danger)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(String(format: loc.t("s2arm.space.total"), Self.size(total))).font(LauncherTheme.TypeStyle.section).monospacedDigit()
+                        Text(loc.t("s2arm.space.direct")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(chosen.isEmpty ? LauncherTheme.Colors.secondary : LauncherPalette.danger)   // 选了要删的才标红
                         if model.busy { Text(loc.t("s2arm.space.busy")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary) }
                     }
                 }
@@ -94,8 +93,11 @@ struct FreeSpaceView: View {
                 if overviewMode {
                     Button(storage("refresh")) { model.loadOverview() }.controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(model.overviewLoading).controllerShortcut(.secondary)
                 }
-                Button(loc.t("launch.done")) { dismiss() }.controllerButtonStyle(LauncherSecondaryButtonStyle()).keyboardShortcut(.cancelAction)
-                    .controllerShortcut(.rightTrigger, .back, focused: !overviewMode)
+                let done = Button(loc.t("launch.done")) { dismiss() }
+                Group {   // 总览页没有别的动作：「完成」就是主按钮
+                    if overviewMode { done.controllerButtonStyle(LauncherPrimaryButtonStyle()) } else { done.controllerButtonStyle(LauncherSecondaryButtonStyle()) }
+                }
+                    .keyboardShortcut(.cancelAction).controllerShortcut(.rightTrigger, .back, focused: !overviewMode)
                 if !overviewMode {
                     Button(loc.t("s2arm.space.free")) { confirming = true }
                         .controllerButtonStyle(LauncherPrimaryButtonStyle()).disabled(!canFree).controllerShortcut(.rightTrigger)
@@ -113,7 +115,7 @@ struct FreeSpaceView: View {
             Text(confirmMessage)
         }
         .onAppear { model.loadSpace(gameID) }
-        .launcherSheet()
+        .launcherSheet(.form, height: 560)
         .onDisappear { model.clearSpaceFreed() }
         .onExitCommand { dismiss() }
     }

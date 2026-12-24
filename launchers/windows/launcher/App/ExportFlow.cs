@@ -278,7 +278,7 @@ public sealed partial class EnvironmentWindow
         if (GameUpdating(game.Id) || !gameUpdated.TryGetValue(game.Id, out var done)) return null;
         var box = new StackPanel { Spacing = 4, MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Left };
         // 做好了：说清只换了电脑上这份，设备上要换新版走「导出…」（走查：按钮变灰「无需更新」后，玩家以为手机上也更新了）
-        if (done.Ok) box.Children.Add(new TextBlock { Text = "✓ " + T("update.done.next"), Foreground = Brush.Parse("#30D158"), FontSize = 13, TextWrapping = TextWrapping.Wrap });
+        if (done.Ok && done.Warnings.All(w => w == (RepackNoteNeeded(game) ? gameActionLine.GetValueOrDefault(game.Id) : null))) box.Children.Add(new TextBlock { Text = "✓ " + T("update.done.next"), Foreground = Brush.Parse("#30D158"), FontSize = 13, TextWrapping = TextWrapping.Wrap });
         if (!done.Ok) box.Children.Add(new TextBlock { Text = "✕ " + B(done.Message), Foreground = Brush.Parse("#FF9F0A"), FontSize = 13, TextWrapping = TextWrapping.Wrap });
         // 画了按原因的建议句：带 action 的那条黄字不再重复列（建议句已说清为什么、「重新出包」按钮就在那里）
         var actionLine = RepackNoteNeeded(game) ? gameActionLine.GetValueOrDefault(game.Id) : null;
@@ -639,8 +639,8 @@ public sealed partial class EnvironmentWindow
 
     private void RenderExportRun(StackPanel body, LibraryGame game, ExportRun run)
     {
-        var signName = T(run.Sign switch { ExportChoice.DevCert => "export.sign.option.devCert", ExportChoice.SelfSign => "export.sign.option.none", _ => "export.sign.option.appleId" });
-        var layName = T(run.Layout == "standalone" ? "export.layout.option.standalone" : "export.layout.option.shell");
+        var signName = T(run.Sign switch { ExportChoice.DevCert => "export.sign.option.devCert", ExportChoice.SelfSign => "export.sign.option.none", _ => "export.sign.appleId" });
+        var layName = T(run.Layout == "standalone" ? "install.layout.standalone" : "install.layout.shell");
         body.Children.Add(Muted(signName + " · " + layName, 13));
         var box = new StackPanel { Spacing = 12 };
         if (run.Packing || run.PackError.Length > 0)
@@ -662,12 +662,12 @@ public sealed partial class EnvironmentWindow
         // 独立 App 成功了：说清之前独立 App 里的存档怎么搬（普通说明文字，签名方式不论）
         if (ExportChoice.ShowsStandaloneSaveCarry(run.Layout, run.Rows.Values.Select(r => r.State)))
         {
-            var carry = Muted(T("export.done.standaloneSaveCarry"), 13);
+            var carry = WrappedMuted(T("export.done.standaloneSaveCarry"), 13); carry.MaxWidth = 720; carry.HorizontalAlignment = HorizontalAlignment.Left;
             AutomationId(carry, "exportgame.saveCarry");
             body.Children.Add(carry);
         }
         var buttons = new WrapPanel { Orientation = Orientation.Horizontal };
-        var done = Action(run.Active ? "export.running.back" : "export.run.done", () => Navigate("library"));   // 还在做时写「回到游戏库，后台继续」，不写「完成」
+        var done = run.Active ? Action("install.background", () => Navigate("library")) : Primary(T("export.run.done"), () => Navigate("library"));   // 还在做时写「后台继续」，不写「完成」
         done.Margin = new Thickness(0, 0, 12, 0); buttons.Children.Add(done);
         var again = Action("export.run.again", () => OpenExport(game), !run.Active);
         AutomationId(again, "exportgame.again");
@@ -700,7 +700,7 @@ public sealed partial class EnvironmentWindow
             if (state is not ("waiting" or "succeeded" or "needsPlayer"))
             {
                 var acts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-                if (code is "shell_install_required" or "shell_update_required") acts.Children.Add(Action("export.device.openConsole", () => OpenConsoleFor(device)));
+                if (code is "shell_install_required" or "shell_update_required") acts.Children.Add(Action(code == "shell_install_required" ? "exportsheet.link.installShell" : "exportsheet.link.updateShell", () => OpenConsoleFor(device)));
                 // 缺 Apple Devices（#3267）：一键回欢迎页第一步「准备这台电脑」，那里 Apple 设备一项带官方页面按钮（同缺 Metal，ExportPages.cs 那条「去安装」）
                 if (code is "win_apple_devices_missing") acts.Children.Add(Action("export.device.preparePc", () => { welcomeHome = true; Navigate("library"); }));
                 if (code is "apple_not_signed_in" or "apple_session_expired" or "apple_team_not_chosen") acts.Children.Add(Action(AppleLoginActionKey, () => OpenAppleLoginOrImpactor(expired: true), AppleLoginAvailable));   // 登录好点「重试」

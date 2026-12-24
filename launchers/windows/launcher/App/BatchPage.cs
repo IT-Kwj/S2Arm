@@ -172,7 +172,7 @@ public sealed partial class EnvironmentWindow
         foreach (var source in batchUnrecognized)
         {
             var line = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 14 };
-            line.Children.Add(new Border { Width = 64, Height = 36, CornerRadius = new CornerRadius(6), Background = Brush.Parse("#26262A"),
+            line.Children.Add(new Border { Width = 48, Height = 48, CornerRadius = new CornerRadius(6), Background = Brush.Parse("#26262A"),
                 Child = new TextBlock { Text = "?", FontSize = 18, Foreground = Brush.Parse("#8C8A85"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } });
             var name = Label(source.FileName, 15); name.VerticalAlignment = VerticalAlignment.Center; name.TextWrapping = TextWrapping.NoWrap; name.TextTrimming = TextTrimming.CharacterEllipsis;
             Grid.SetColumn(name, 1); line.Children.Add(name);
@@ -229,7 +229,7 @@ public sealed partial class EnvironmentWindow
         var text = BatchPlatformName(platform) + " · " + (unsent ? T("batch.android.unsent") : T("batch.state." + r.State));
         if (running && packTrack.Plan.FirstOrDefault(m => m.Id == packTrack.Current) is { } stage) text += " · " + B(stage.Label);
         if (r.State == "pending" && r.Interrupted) text += " · " + T("batch.interrupted");
-        if (r.State == "failed" && r.Message.Length > 0) text += "：" + B(r.Message);
+        if (r.State == "failed" && r.Message.Length > 0) text += (language is "en" or "es" or "fr" ? ": " : "：") + B(r.Message);
         var (mark, color) = unsent ? ("!", "#FFC857") : r.State switch
         {
             "completed" => ("✓", "#52C87A"), "failed" => ("✕", "#E05C5C"), "running" => ("●", "#FFC857"), "cancelled" => ("–", "#8C8A85"), _ => ("○", "#8C8A85")

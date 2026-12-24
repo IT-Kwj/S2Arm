@@ -240,11 +240,13 @@ public sealed partial class EnvironmentWindow : Window
         var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         var brand = new Button
         {
-            Content = new TextBlock { Text = "S2Arm", FontSize = 22, FontWeight = FontWeight.SemiBold, Foreground = Ink },
+            // 同 Mac 顶栏的图标加字标；窗口窄时整张等比缩小，不会切掉半个字
+            Content = new Image { Source = LoadWordmark(), Stretch = Stretch.Uniform, MaxHeight = 28, HorizontalAlignment = HorizontalAlignment.Left },
             Background = Brushes.Transparent, Padding = new Thickness(0), VerticalAlignment = VerticalAlignment.Center,
             Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
         };
         Avalonia.Automation.AutomationProperties.SetAutomationId(brand, "top.brand");
+        Avalonia.Automation.AutomationProperties.SetName(brand, "S2Arm");
         brand.Click += (_, _) =>   // 社区贡献者补丁 #2：点品牌名回欢迎页（同「游戏库」：出包在跑就留在后台）
         {
             if (packRunning) sessionHidden = true;
@@ -275,7 +277,7 @@ public sealed partial class EnvironmentWindow : Window
         {
             Content = dynamicText ?? T("nav.library"), Padding = new Thickness(14, 8), CornerRadius = new CornerRadius(8),
             Background = page == "library" ? Accent : Brush.Parse("#29292D"),
-            Foreground = dynamicAlert && dynamicText is not null ? Brush.Parse("#FF9F0A") : page == "library" ? Canvas : Ink
+            Foreground = dynamicAlert && dynamicText is not null ? Brush.Parse(page == "library" ? "#9A4D00" : "#FF9F0A") : page == "library" ? Canvas : Ink
         };
         Avalonia.Automation.AutomationProperties.SetAutomationId(libraryBtn, "top.library");
         libraryBtn.Click += (_, _) =>
@@ -467,7 +469,7 @@ public sealed partial class EnvironmentWindow : Window
         // 上一次换游戏库没换成（D-3P26）：原因常驻在这一行下面（同游戏库页「放在程序文件夹里」的提醒样式），不一闪而过；换成功才清
         if (libraryFailure.Length > 0)
             locations.Children.Add(new Border { Background = Brush.Parse("#2A1F14"), CornerRadius = new CornerRadius(12), Padding = new Thickness(16, 12),
-                Child = new TextBlock { Text = libraryFailure, FontSize = 13, Foreground = Ink, TextWrapping = TextWrapping.Wrap } });
+                Child = new TextBlock { Text = B(libraryFailure), FontSize = 13, Foreground = Ink, TextWrapping = TextWrapping.Wrap } });
         // 「安装 S2Arm」装壳后放在游戏库根的通用 S2Arm.ipa（pack/jobs/install.py install_shell → ipa.commit_phone_ipa）
         var ipa = connectedFolder is null ? null : Path.Combine(connectedFolder, "S2Arm.ipa");
         var ipaReady = ipa is not null && File.Exists(ipa);
@@ -485,7 +487,7 @@ public sealed partial class EnvironmentWindow : Window
 
         // 密钥（原在游戏库页状态卡）：状态 + 导入
         if (catalog is not null)
-            body.Children.Add(Card(SettingRow(T("settings.keys"), B(catalog.KeysMessage),
+            body.Children.Add(Card(SettingRow(T("settings.keys"), catalog.KeysReady ? T("welcome.step.keys.done") : B(catalog.KeysMessage),
                 Action("library.import_keys", () => BeginPicker(ChooseKeysAsync), !libraryBusy))));
 
         body.Children.Add(InstallModeCard());   // 装到 iPhone 的方式（v0.3.0，InstallModePage.cs）
@@ -494,7 +496,7 @@ public sealed partial class EnvironmentWindow : Window
         var remindRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };   // 免费签名到期提醒（11-20，缺省开）：游戏库状态行「×」关掉后在这里重新打开
         var remindText = new StackPanel { Spacing = 4 };
         remindText.Children.Add(Label(T("settings.freeSignReminder"), 16));
-        remindText.Children.Add(Label(freeSignReminderError.Length > 0 ? freeSignReminderError : T("settings.freeSignReminder.detail")));
+        remindText.Children.Add(freeSignReminderError.Length > 0 ? Label(freeSignReminderError) : Muted(T("settings.freeSignReminder.detail"), 12.5));
         remindRow.Children.Add(remindText);
         var remindOn = FreeSignReminder.On(privateRoot);
         var remindToggle = new ToggleSwitch { IsChecked = remindOn, OnContent = "", OffContent = "", VerticalAlignment = VerticalAlignment.Center };
@@ -506,7 +508,7 @@ public sealed partial class EnvironmentWindow : Window
         var widgetRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };   // 主屏小组件（11-16，缺省开）
         var widgetText = new StackPanel { Spacing = 4 };
         widgetText.Children.Add(Label(T("environment.widget.title"), 16));
-        widgetText.Children.Add(Label(homeWidgetError.Length > 0 ? homeWidgetError : T("environment.widget.detail")));
+        widgetText.Children.Add(homeWidgetError.Length > 0 ? Label(homeWidgetError) : Muted(T("environment.widget.detail"), 12.5));
         widgetRow.Children.Add(widgetText);
         var widgetToggle = new ToggleSwitch { IsChecked = HomeWidget, OnContent = "", OffContent = "", VerticalAlignment = VerticalAlignment.Center };
         widgetToggle.IsCheckedChanged += (_, _) => { if (widgetToggle.IsChecked != HomeWidget) SetHomeWidget(widgetToggle.IsChecked == true); };
@@ -516,7 +518,7 @@ public sealed partial class EnvironmentWindow : Window
         var aiRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         var aiText = new StackPanel { Spacing = 4 };
         aiText.Children.Add(Label(T("environment.ai.title"), 16));
-        aiText.Children.Add(Label(aiControlError.Length > 0 ? aiControlError : T("environment.ai.detail")));
+        aiText.Children.Add(aiControlError.Length > 0 ? Label(aiControlError) : Muted(T("environment.ai.detail"), 12.5));
         aiRow.Children.Add(aiText);
         var aiToggle = new ToggleSwitch { IsChecked = aiControl, OnContent = "", OffContent = "", VerticalAlignment = VerticalAlignment.Center };
         aiToggle.IsCheckedChanged += (_, _) => { if (aiToggle.IsChecked != aiControl) SetAiControl(aiToggle.IsChecked == true); };
@@ -596,7 +598,7 @@ public sealed partial class EnvironmentWindow : Window
                     TextWrapping = TextWrapping.Wrap, MaxHeight = 260 } });
         }
         // Version: the same number the Mac launcher and the S2Arm on the iPhone show (written into the iPhone app at install).
-        var version = Muted("S2Arm " + AppVersion, 12); version.HorizontalAlignment = HorizontalAlignment.Center;
+        var version = Muted(DisplayVersion, 12); version.HorizontalAlignment = HorizontalAlignment.Center;
         Avalonia.Automation.AutomationProperties.SetAutomationId(version, "env.version");
         body.Children.Add(version);
     }
