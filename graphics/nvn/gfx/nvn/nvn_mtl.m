@@ -3845,7 +3845,7 @@ void nvn_be_drain(void) { if (mtl_gpu_halted()) { MLOG("GPU 安全停中：后�
 
 // ================= Render replay =================
 #include "../../host/front.h"
-static int g_red_once[220];   // RED_ONCE keys 0..219 (219: a buffer-backed texture asked for a format view is not upgraded, tex_upgrade; 218: a tail-mip stand-in for an idle pool texture could not be made, proxy_make; 217: a texture at internal resolution over a window to land could not be drawn back to the game's size, gpu_land (D-AE6B); 215: #674 programmable blending, the blend state for slot 27 could not be staged in the frame arena (enc_r_slot27), the draw keeps the bit map only; 214: 画法拷贝的源级别 / 层超出源贴图（copy_t2t_draw）；213: 同一张贴图挂在两个颜色槽、后一个槽经影子画（rtdup_attach），同一遍里两个槽写了同一通道：遍末按后一个槽并回，两槽之间的先后不保留; 211–212: PR3c 出图 PSO 多槽 — 211 PQ 层目标（RGB10A2Unorm）的出图管线建不出：HDR 槽回退 SDR 基线（红一次 + 死槽负缓存，不 MDIE——基线槽照旧 MDIE，B4 不放宽 SDR 现状）；212 上屏目标像素格式超过 4 种（gal_present.m 同数四槽），本格式本帧不出图；207–208: nvn_present_fsr.inc FSR 1 on the present — 207 the shaders / pipelines could not be made, 208 a slot's textures / buffers / argument tables could not be allocated; either way the present goes on bilinear; 206: a BC texture drawn as blocks on a GPU without BC, its shadow / staging / decode not made, bcdec_attach / bcdec_flush; 205: texture upload / pool-storage synchronization; 202–204: nvn_stex.inc 放置式稀疏贴图块管理 — CPU 写的 / GPU 写的稀疏贴图同步失败（没堆页 / 暂存），稀疏贴图不做 tex_upgrade 整张复制; 198–201: nvn_sparse_tex.inc Metal sparse textures — heap / texture not made, page / level deswizzle failed, map / upload command buffer failed; 195–197: nvn_tensor.inc tensor_fix_in, the tensor stand-in's fixed-size input; 194: #798 a texel buffer's aligned lead view could not be made, tbl_view; 193: a texture outside any memory pool with an unmapped storage tail, #b5a081; 188–192: internal resolution — 188 a draw / dispatch still held scaled image-slot storages after the retry limit, rs_pre_draw / rs_pre_images; 189 a storage past the device texture limit, rs_rescale / tex_widen; 190 a CPU readback of an enlarged storage not scaled back linearly, nvn_be_read_texels; 191 an image-slot storage that could not go back to its own size; 192 a screenshot of the enlarged window texture not scaled back; 187: a multisample count the GPU does not support, stepped down, mtl_samples_supported (#903); 186: a packaged texture's storage runs past the end of its memory pool, pkg_upload_ (#819); 183 / 184 / 185: an incompatible Metal texture format view fell back to the base format in rt_view_fmt / attach / clear_tex; 182: a block-compressed texture whose GPU writer resolved to its own Metal format, bcal_copy; 181: a texture view whose target and layer range Metal cannot express (#199), tex_by_id; 179 / 180: a pass's own depth attachment sampled in it could not be copied / viewed (#387); 178: a slot read on-chip by the first draw of a pass was not opened loaded; 177: a compute dispatch's binding ended the shared encoder again on the retry; 175 / 176: a block-compressed texture's GPU-written bytes not taken: no host texture of the uncompressed writer / no staging buffer, bcal_sync; 174: a converted vertex attribute stream address in no memory pool, vconv_bind; 172 / 173: a pool table for handles traced to no slot could not be allocated / grown, pool_tab_new / pool_tab_put_n; 171: a first-invocation store skipped, dispatch; 170: an sRGB / linear view not made again on its upgraded parent, tex_upgrade; 169: a storage buffer address pushed into an NVN2 push slot the pools do not hold (SBUFQ; until 11-07 a not-loaded color attachment written); 167 / 168: a storage buffer address the pools do not hold, slot / handle in a uniform buffer; 166: a texture turning packaged whose old host texture has another shape, its GPU-written texels not carried over, carry_gpu) (162: a vertex buffer address the pools do not hold, bind_vbufs) (160 / 161 / 163–165: tensor-core network stand-in, nvn_tensor.inc; 147–159 left for the NVN2 task / mesh branch) (143–146: NVN2 DLSS → MetalFX, nvn_dlss.inc) (139–142: folded linear textures: tex_linear, se_want, se_bind, copies / clears into one) (137 / 138: a GL texture an NVN texture is built from has no usable storage / no matching NVN format) (136: a draw's binding ended its pass twice) (134 / 135: alpha test / multisampling off the fragment shader cannot take); same-pass feedback snapshot too large 127, native image atomics use 128/129, same-pass feedback view narrowing 133; 209–210: a vertex stream the draw reads past its bound range not limited — the range is over the staging size / a GPU write on the stream is queued in this submission, bind_vbufs vbuf_limit; 207–208: nvn_present_fsr.inc FSR 1 on the present — 207 the shaders / pipelines could not be made, 208 a slot's textures / buffers / argument tables could not be allocated; either way the present goes on bilinear; 206: a BC texture drawn as blocks on a GPU without BC, its shadow / staging / decode not made, bcdec_attach / bcdec_flush; 205: texture upload / pool-storage synchronization; 202–204: nvn_stex.inc 放置式稀疏贴图块管理 — CPU 写的 / GPU 写的稀疏贴图同步失败（没堆页 / 暂存），稀疏贴图不做 tex_upgrade 整张复制; 198–201: nvn_sparse_tex.inc Metal sparse textures — heap / texture not made, page / level deswizzle failed, map / upload command buffer failed; 195–197: nvn_tensor.inc tensor_fix_in, the tensor stand-in's fixed-size input; 194: #798 a texel buffer's aligned lead view could not be made, tbl_view; 193: a texture outside any memory pool with an unmapped storage tail, #b5a081; 188–192: internal resolution — 188 a draw / dispatch still held scaled image-slot storages after the retry limit, rs_pre_draw / rs_pre_images; 189 a storage past the device texture limit, rs_rescale / tex_widen; 190 a CPU readback of an enlarged storage not scaled back linearly, nvn_be_read_texels; 191 an image-slot storage that could not go back to its own size; 192 a screenshot of the enlarged window texture not scaled back; 187: a multisample count the GPU does not support, stepped down, mtl_samples_supported (#903); 186: a packaged texture's storage runs past the end of its memory pool, pkg_upload_ (#819); 183 / 184 / 185: an incompatible Metal texture format view fell back to the base format in rt_view_fmt / attach / clear_tex; 182: a block-compressed texture whose GPU writer resolved to its own Metal format, bcal_copy; 181: a texture view whose target and layer range Metal cannot express (#199), tex_by_id; 179 / 180: a pass's own depth attachment sampled in it could not be copied / viewed (#387); 178: a slot read on-chip by the first draw of a pass was not opened loaded; 177: a compute dispatch's binding ended the shared encoder again on the retry; 175 / 176: a block-compressed texture's GPU-written bytes not taken: no host texture of the uncompressed writer / no staging buffer, bcal_sync; 174: a converted vertex attribute stream address in no memory pool, vconv_bind; 172 / 173: a pool table for handles traced to no slot could not be allocated / grown, pool_tab_new / pool_tab_put_n; 171: a first-invocation store skipped, dispatch; 170: an sRGB / linear view not made again on its upgraded parent, tex_upgrade; 169: a storage buffer address pushed into an NVN2 push slot the pools do not hold (SBUFQ; until 11-07 a not-loaded color attachment written); 167 / 168: a storage buffer address the pools do not hold, slot / handle in a uniform buffer; 166: a texture turning packaged whose old host texture has another shape, its GPU-written texels not carried over, carry_gpu) (162: a vertex buffer address the pools do not hold, bind_vbufs) (160 / 161 / 163–165: tensor-core network stand-in, nvn_tensor.inc; 147–159 left for the NVN2 task / mesh branch) (143–146: NVN2 DLSS → MetalFX, nvn_dlss.inc) (139–142: folded linear textures: tex_linear, se_want, se_bind, copies / clears into one) (137 / 138: a GL texture an NVN texture is built from has no usable storage / no matching NVN format) (136: a draw's binding ended its pass twice) (134 / 135: alpha test / multisampling off the fragment shader cannot take); same-pass feedback snapshot too large 127, native image atomics use 128/129, same-pass feedback view narrowing 133
+static int g_red_once[221];   // RED_ONCE keys 0..220 (220: a widened storage that could not go back to the game size after a revert to 16:9, tex_shrink_native; 219: a buffer-backed texture asked for a format view is not upgraded, tex_upgrade; 218: a tail-mip stand-in for an idle pool texture could not be made, proxy_make; 217: a texture at internal resolution over a window to land could not be drawn back to the game's size, gpu_land (D-AE6B); 215: #674 programmable blending, the blend state for slot 27 could not be staged in the frame arena (enc_r_slot27), the draw keeps the bit map only; 214: 画法拷贝的源级别 / 层超出源贴图（copy_t2t_draw）；213: 同一张贴图挂在两个颜色槽、后一个槽经影子画（rtdup_attach），同一遍里两个槽写了同一通道：遍末按后一个槽并回，两槽之间的先后不保留; 211–212: PR3c 出图 PSO 多槽 — 211 PQ 层目标（RGB10A2Unorm）的出图管线建不出：HDR 槽回退 SDR 基线（红一次 + 死槽负缓存，不 MDIE——基线槽照旧 MDIE，B4 不放宽 SDR 现状）；212 上屏目标像素格式超过 4 种（gal_present.m 同数四槽），本格式本帧不出图；207–208: nvn_present_fsr.inc FSR 1 on the present — 207 the shaders / pipelines could not be made, 208 a slot's textures / buffers / argument tables could not be allocated; either way the present goes on bilinear; 206: a BC texture drawn as blocks on a GPU without BC, its shadow / staging / decode not made, bcdec_attach / bcdec_flush; 205: texture upload / pool-storage synchronization; 202–204: nvn_stex.inc 放置式稀疏贴图块管理 — CPU 写的 / GPU 写的稀疏贴图同步失败（没堆页 / 暂存），稀疏贴图不做 tex_upgrade 整张复制; 198–201: nvn_sparse_tex.inc Metal sparse textures — heap / texture not made, page / level deswizzle failed, map / upload command buffer failed; 195–197: nvn_tensor.inc tensor_fix_in, the tensor stand-in's fixed-size input; 194: #798 a texel buffer's aligned lead view could not be made, tbl_view; 193: a texture outside any memory pool with an unmapped storage tail, #b5a081; 188–192: internal resolution — 188 a draw / dispatch still held scaled image-slot storages after the retry limit, rs_pre_draw / rs_pre_images; 189 a storage past the device texture limit, rs_rescale / tex_widen; 190 a CPU readback of an enlarged storage not scaled back linearly, nvn_be_read_texels; 191 an image-slot storage that could not go back to its own size; 192 a screenshot of the enlarged window texture not scaled back; 187: a multisample count the GPU does not support, stepped down, mtl_samples_supported (#903); 186: a packaged texture's storage runs past the end of its memory pool, pkg_upload_ (#819); 183 / 184 / 185: an incompatible Metal texture format view fell back to the base format in rt_view_fmt / attach / clear_tex; 182: a block-compressed texture whose GPU writer resolved to its own Metal format, bcal_copy; 181: a texture view whose target and layer range Metal cannot express (#199), tex_by_id; 179 / 180: a pass's own depth attachment sampled in it could not be copied / viewed (#387); 178: a slot read on-chip by the first draw of a pass was not opened loaded; 177: a compute dispatch's binding ended the shared encoder again on the retry; 175 / 176: a block-compressed texture's GPU-written bytes not taken: no host texture of the uncompressed writer / no staging buffer, bcal_sync; 174: a converted vertex attribute stream address in no memory pool, vconv_bind; 172 / 173: a pool table for handles traced to no slot could not be allocated / grown, pool_tab_new / pool_tab_put_n; 171: a first-invocation store skipped, dispatch; 170: an sRGB / linear view not made again on its upgraded parent, tex_upgrade; 169: a storage buffer address pushed into an NVN2 push slot the pools do not hold (SBUFQ; until 11-07 a not-loaded color attachment written); 167 / 168: a storage buffer address the pools do not hold, slot / handle in a uniform buffer; 166: a texture turning packaged whose old host texture has another shape, its GPU-written texels not carried over, carry_gpu) (162: a vertex buffer address the pools do not hold, bind_vbufs) (160 / 161 / 163–165: tensor-core network stand-in, nvn_tensor.inc; 147–159 left for the NVN2 task / mesh branch) (143–146: NVN2 DLSS → MetalFX, nvn_dlss.inc) (139–142: folded linear textures: tex_linear, se_want, se_bind, copies / clears into one) (137 / 138: a GL texture an NVN texture is built from has no usable storage / no matching NVN format) (136: a draw's binding ended its pass twice) (134 / 135: alpha test / multisampling off the fragment shader cannot take); same-pass feedback snapshot too large 127, native image atomics use 128/129, same-pass feedback view narrowing 133; 209–210: a vertex stream the draw reads past its bound range not limited — the range is over the staging size / a GPU write on the stream is queued in this submission, bind_vbufs vbuf_limit; 207–208: nvn_present_fsr.inc FSR 1 on the present — 207 the shaders / pipelines could not be made, 208 a slot's textures / buffers / argument tables could not be allocated; either way the present goes on bilinear; 206: a BC texture drawn as blocks on a GPU without BC, its shadow / staging / decode not made, bcdec_attach / bcdec_flush; 205: texture upload / pool-storage synchronization; 202–204: nvn_stex.inc 放置式稀疏贴图块管理 — CPU 写的 / GPU 写的稀疏贴图同步失败（没堆页 / 暂存），稀疏贴图不做 tex_upgrade 整张复制; 198–201: nvn_sparse_tex.inc Metal sparse textures — heap / texture not made, page / level deswizzle failed, map / upload command buffer failed; 195–197: nvn_tensor.inc tensor_fix_in, the tensor stand-in's fixed-size input; 194: #798 a texel buffer's aligned lead view could not be made, tbl_view; 193: a texture outside any memory pool with an unmapped storage tail, #b5a081; 188–192: internal resolution — 188 a draw / dispatch still held scaled image-slot storages after the retry limit, rs_pre_draw / rs_pre_images; 189 a storage past the device texture limit, rs_rescale / tex_widen; 190 a CPU readback of an enlarged storage not scaled back linearly, nvn_be_read_texels; 191 an image-slot storage that could not go back to its own size; 192 a screenshot of the enlarged window texture not scaled back; 187: a multisample count the GPU does not support, stepped down, mtl_samples_supported (#903); 186: a packaged texture's storage runs past the end of its memory pool, pkg_upload_ (#819); 183 / 184 / 185: an incompatible Metal texture format view fell back to the base format in rt_view_fmt / attach / clear_tex; 182: a block-compressed texture whose GPU writer resolved to its own Metal format, bcal_copy; 181: a texture view whose target and layer range Metal cannot express (#199), tex_by_id; 179 / 180: a pass's own depth attachment sampled in it could not be copied / viewed (#387); 178: a slot read on-chip by the first draw of a pass was not opened loaded; 177: a compute dispatch's binding ended the shared encoder again on the retry; 175 / 176: a block-compressed texture's GPU-written bytes not taken: no host texture of the uncompressed writer / no staging buffer, bcal_sync; 174: a converted vertex attribute stream address in no memory pool, vconv_bind; 172 / 173: a pool table for handles traced to no slot could not be allocated / grown, pool_tab_new / pool_tab_put_n; 171: a first-invocation store skipped, dispatch; 170: an sRGB / linear view not made again on its upgraded parent, tex_upgrade; 169: a storage buffer address pushed into an NVN2 push slot the pools do not hold (SBUFQ; until 11-07 a not-loaded color attachment written); 167 / 168: a storage buffer address the pools do not hold, slot / handle in a uniform buffer; 166: a texture turning packaged whose old host texture has another shape, its GPU-written texels not carried over, carry_gpu) (162: a vertex buffer address the pools do not hold, bind_vbufs) (160 / 161 / 163–165: tensor-core network stand-in, nvn_tensor.inc; 147–159 left for the NVN2 task / mesh branch) (143–146: NVN2 DLSS → MetalFX, nvn_dlss.inc) (139–142: folded linear textures: tex_linear, se_want, se_bind, copies / clears into one) (137 / 138: a GL texture an NVN texture is built from has no usable storage / no matching NVN format) (136: a draw's binding ended its pass twice) (134 / 135: alpha test / multisampling off the fragment shader cannot take); same-pass feedback snapshot too large 127, native image atomics use 128/129, same-pass feedback view narrowing 133
 // The key must be a constant inside the table: a key past the end wrote into the statics next to it (11-05: nvn_tensor.inc used 160 / 161 with 147 slots)
 #define RED_ONCE(k, ...) do { _Static_assert((k) >= 0 && (k) < (int)(sizeof g_red_once / sizeof g_red_once[0]), "RED_ONCE key outside g_red_once"); if (!g_red_once[k]++) MLOG("【红】 " __VA_ARGS__); } while (0)
 
@@ -9885,6 +9885,7 @@ static int tex_swap_storage(id<MTLTexture> base, id<MTLTexture> w) {
 // exact (D-Z5RG #3241 / #2953 ②: a runtime screen change, widen_glue.inc wd_reaspect_to): the storage becomes exactly r × rh, smaller included. Kept capacity
 //   past the new request (portrait 1280×1210 → landscape asks 1564×720 → 1564×1210) holds the old aspect's picture: the core draws only the request, while copies and
 //   samplers span the whole storage, so landscape read stale portrait rows (white, torn) and back in portrait the extra 284 columns (mosaic, never recovering)
+static void tex_grown_note(const tex_t *t);   // S2Arm widen: storages tex_widen grew, for a revert to 16:9 (tex_shrink_native, below)
 static int tex_resize(const tex_t *t, NSUInteger r, NSUInteger rh, int exact) {
     id<MTLTexture> base = tex_mtl(t);
     if (!base) return 0;
@@ -9922,11 +9923,63 @@ static int tex_resize(const tex_t *t, NSUInteger r, NSUInteger rh, int exact) {
         for (NSUInteger sl = 0; sl < slices; sl++)
             enc_b_copy_texture(b, base, sl, l, MTLOriginMake(0, 0, 0), MTLSizeMake(MAX(MIN(base.width, w.width) >> l, 1u), MAX(MIN(base.height, w.height) >> l, 1u), 1), w, sl, l, MTLOriginMake(0, 0, 0));   // exact may shrink: the overlap
     int n = tex_swap_storage(base, w);   // 打包贴图换的是 NvPkg 自己的 tex（tex_swap_storage 里）
+    if (!exact) tex_grown_note(t);   // S2Arm widen: remembered so a revert to 16:9 can shrink it back with its centre region (tex_shrink_native)
     if (g_wd_widened++ < 8) MLOG("widen: render target storage ser=%llu %lux%lu format %lu %s %lux%lu (%d table entries moved)", (unsigned long long)t->serial, (unsigned long)base.width,
                                  (unsigned long)base.height, (unsigned long)base.pixelFormat, exact ? "fitted to" : "widened to", (unsigned long)r, (unsigned long)rh, n);
     return 1;
 }
 static int tex_widen(const tex_t *t, NSUInteger r, NSUInteger rh) { return tex_resize(t, r, rh, 0); }   // 1 = the storage is at least r wide and rh high now (canvas units: a storage the internal resolution scaled is r × s, nvn_rscale.inc)
+// S2Arm widen: a mid-game revert to 16:9 (core All -> Off, widen_glue.inc wd_reaspect_to) gives each storage tex_widen grew back the game size.
+//   With the core off nothing maps viewports or sampling any more, so a storage left taller than the game is written at its top-left and read whole:
+//   12-06 title 01007960049A0000 Duo cutscene, rows read 90 below where they were written, picture shifting up 90 rows per pass.
+//   The widened picture is centred in the larger storage (columns (cw - w) / 2, rows (ch - h) / 2, same as uvx_fill), so the centre region is what the game drew at 16:9.
+static tex_t *g_grown; static int g_grown_n, g_grown_cap; static pthread_mutex_t g_grown_mu = PTHREAD_MUTEX_INITIALIZER;
+static void tex_grown_note(const tex_t *t) {
+    pthread_mutex_lock(&g_grown_mu);
+    for (int i = 0; i < g_grown_n; i++) if (g_grown[i].serial == t->serial) { g_grown[i] = *t; pthread_mutex_unlock(&g_grown_mu); return; }
+    if (g_grown_n == g_grown_cap) {   // drop textures the game has finalized before growing the list
+        int k = 0; for (int i = 0; i < g_grown_n; i++) if (nvn_be_tex_is_live(g_grown[i].serial)) g_grown[k++] = g_grown[i];
+        g_grown_n = k;
+        if (g_grown_n == g_grown_cap) { int c = g_grown_cap ? g_grown_cap * 2 : 64; tex_t *p = realloc(g_grown, sizeof *p * (size_t)c); if (!p) { pthread_mutex_unlock(&g_grown_mu); return; } g_grown = p; g_grown_cap = c; }
+    }
+    g_grown[g_grown_n++] = *t;
+    pthread_mutex_unlock(&g_grown_mu);
+}
+// 1 = the storage was larger than the game and is now the game size with its centre region; 0 = nothing to do or it cannot be replaced
+static int tex_shrink_native(const tex_t *t) {
+    id<MTLTexture> base = tex_mtl(t);
+    if (!base || base.buffer || base.textureType == MTLTextureType3D || !t->d.width || !t->d.height) return 0;
+    tex_extent cur = tex_extent_at(t, base, 0, 0);
+    if (cur.canvas.width <= t->d.width && cur.canvas.height <= t->d.height) return 0;
+    int scaled = rs_state(base) == RS_SCALED; double s = rs_of(base);
+    NSUInteger cw = MIN(cur.canvas.width, (NSUInteger)t->d.width), ch = MIN(cur.canvas.height, (NSUInteger)t->d.height);
+    NSUInteger pw = scaled ? MIN(rs_up(cw, s), base.width) : cw, ph = scaled ? MIN(rs_up(ch, s), base.height) : ch;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+    d.textureType = base.textureType; d.pixelFormat = base.pixelFormat; d.width = pw; d.height = ph; d.depth = base.depth;
+    d.arrayLength = base.arrayLength; d.mipmapLevelCount = base.mipmapLevelCount; d.sampleCount = base.sampleCount;
+    d.storageMode = base.storageMode; d.cpuCacheMode = base.cpuCacheMode; d.hazardTrackingMode = base.hazardTrackingMode; d.resourceOptions = base.resourceOptions; d.usage = base.usage;
+    id<MTLTexture> w = [g_dev newTextureWithDescriptor:d];
+    if (!w) { RED_ONCE(220, "widen: render target ser=%llu %lux%lu could not go back to %lux%lu after the revert to 16:9", (unsigned long long)t->serial, (unsigned long)base.width, (unsigned long)base.height, (unsigned long)pw, (unsigned long)ph); return 0; }
+    res_add(w);
+    if (scaled) rs_set_info(w, RS_SCALED, cw, ch, s); else if (rs_state(base) == RS_BLACK) rs_set_info(w, RS_BLACK, 0, 0, 1.0);
+    id b = blit();   // the blit encoder; plain id keeps direct MTL4 names inside the wrappers (mtl4_ratchet)
+    NSUInteger slices = base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+    for (NSUInteger l = 0; l < base.mipmapLevelCount; l++) {
+        NSUInteger sw = MAX(base.width >> l, 1u), sh = MAX(base.height >> l, 1u), dw = MAX(pw >> l, 1u), dh = MAX(ph >> l, 1u);
+        MTLOrigin o = MTLOriginMake(sw > dw ? (sw - dw) / 2 : 0, sh > dh ? (sh - dh) / 2 : 0, 0);
+        for (NSUInteger sl = 0; sl < slices; sl++) enc_b_copy_texture(b, base, sl, l, o, MTLSizeMake(MIN(sw, dw), MIN(sh, dh), 1), w, sl, l, MTLOriginMake(0, 0, 0));
+    }
+    int n = tex_swap_storage(base, w);
+    static int said; if (said++ < 8) MLOG("widen: render target storage ser=%llu %lux%lu went back to %lux%lu after the revert to 16:9 (centre region kept, %d table entries moved)",
+                                          (unsigned long long)t->serial, (unsigned long)base.width, (unsigned long)base.height, (unsigned long)pw, (unsigned long)ph, n);
+    return 1;
+}
+// Every storage tex_widen grew this session, back to the game size (called once per revert, outside any pass)
+static int tex_shrink_grown(void) {
+    pthread_mutex_lock(&g_grown_mu); int n = g_grown_n; tex_t *c = n ? malloc(sizeof *c * (size_t)n) : NULL; if (c) memcpy(c, g_grown, sizeof *c * (size_t)n); g_grown_n = 0; pthread_mutex_unlock(&g_grown_mu);
+    int k = 0; for (int i = 0; i < n && c; i++) if (nvn_be_tex_is_live(c[i].serial)) k += tex_shrink_native(&c[i]);
+    free(c); return k;
+}
 static tex_size attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v) {
     id<MTLTexture> base = tex_mtl(t); a.texture = base;
     tex_extent extent = tex_extent_at(t, base, has_v && v->set_levels ? v->base_level : 0, has_v && v->set_layers ? v->min_layer : 0);
@@ -10549,7 +10602,7 @@ static void shmap_load_once(void) {
     uint8_t native_lb, lb_bias_only;   // S2A_LBN 可特化为真；lb_bias_only 表示这支着色器不读表后半段的定点深度标志
     id<MTLLibrary> se_lib; NSString *se_name; uint8_t se_fc;   // 12-10：main0 声明了采样模拟开关 S2A_SE（编号 105，S2A.Dsh FsSe）—— 变体 = 它的库里按 se_name 特化 S2A_SE = true（se_packed），不再另有 _se 库
     id se_main; uint8_t se_st, se_fold;   // se_fold: the variant can read folded linear textures (its library has s2a_se_fold; se_lib_fold). S2Arm #800: the reduction variant <key>_se's main0 (se_fn) and where it stands (SE_NONE / SE_BUSY / SE_READY / SE_FAIL, atomic: se_want, se_done)
-    uint8_t nts, size_abi, size_exact, rs_never;   // rs_never: legacy_1x only because it reads kinds the host never scales (never_scaled_*): internal resolution may scale its 2D reads (rs_bind_check)
+    uint8_t nts, size_abi, size_exact, rs_never, wd_fragc_imgw;   // rs_never: legacy_1x only because it reads kinds the host never scales (never_scaled_*): internal resolution may scale its 2D reads (rs_bind_check); wd_fragc_imgw: scale_exact == 0 only because of image_write (+ non-2D/never_scaled), so gl_FragCoord can still be scaled to guest coords
     int8_t exact; struct { uint8_t idx, img, reg; } ts[72];   // S2Arm widen: the scaled fetches (json tex_scales: render_scale index, image?, replay slot) and scale_exact (-1 = library without it); wd_tex_scales
     uint8_t ts_lost;   // S2Arm internal resolution: tex_scales entries not loaded (out of range): the shader counts as not exact for scaled textures (rs_support)
     NSString *posb; NSArray *posu; NSData *pos; int8_t pos_st;   // S2Arm widen geometry (11-06): json pos_slice (base64 SpirvPosSlice.Packed, decoded on first use into pos; pos_st 1 ok / -1 bad) and pos_ubo [[SPIR-V binding, uniform register]]
@@ -11381,6 +11434,31 @@ static inline int shader_fragz_from_json(NSDictionary *j, int fragc) {
 // 弱链接[nvntest]：dm_shader_pkg_retrans（host/dsh_miss.inc 提供；图形单测不链宿主）
 extern int dm_shader_pkg_retrans(const char *k16, int nvn_stage) __attribute__((weak));
 static int fb_loadable(NSString *pc);
+// Widen fragment-coord eligibility when scale_exact == 0 solely because of image_write
+// (plus non-2D / never-scaled / sampler-type reasons). Such shaders have no unscaled
+// integer texelFetch / imageLoad reads; keeping gl_FragCoord in guest coordinates lets
+// normalized sample(gl_FragCoord.xy * inv_res) cover the full widened target (e.g.
+// title 01004A4010FEA000 FilterShaderResolveWithHalf on tall screens, ky = 1.25).
+static uint8_t wd_fragc_imgw_from_reasons(id reasons) {
+    if (![reasons isKindOfClass:[NSArray class]] || ![reasons count]) return 0;
+    int has_imgw = 0;
+    for (id r in reasons) {
+        if (![r isKindOfClass:[NSString class]]) return 0;
+        if ([r isEqual:@"unsupported_scaled_access:image_write"] || [r hasPrefix:@"unsupported_scaled_access:image_write:"]) {
+            has_imgw = 1; continue;
+        }
+        if ([r hasPrefix:@"unsupported_scaled_access:resource_scale_unsupported:"] ||
+            [r isEqual:@"unsupported_scaled_access:non_2d_or_unknown_image_type"] ||
+            [r hasPrefix:@"unsupported_scaled_access:non_2d_resource:"] ||
+            [r hasPrefix:@"unsupported_scaled_access:never_scaled_"] ||
+            [r hasPrefix:@"unknown_missing_fact:sampler_type:"]) continue;
+        return 0;
+    }
+    return (uint8_t)has_imgw;
+}
+static int wd_shader_fragc_ok(const NvShader *sh) {
+    return sh && sh->fragc && (sh->exact != 0 || sh->wd_fragc_imgw);
+}
 static NvShader *shader_build(NSString *pc, int stage, int layer, int depth_zero) {
     NSError *e = nil; NSString *mnote = nil, *msrc = nil;   // #065090 msl_note
     // S2Arm: a key missing from the library is looked up in DM_MSL_FALLBACK (the on-device fallback translation writes <key>_b.metal + .json there; iOS cannot store a metallib built at runtime)
@@ -11536,6 +11614,8 @@ static NvShader *shader_build(NSString *pc, int stage, int layer, int depth_zero
             all &= [r isKindOfClass:[NSString class]] && ([r hasPrefix:@"unsupported_scaled_access:never_scaled_"] || [r hasPrefix:@"unknown_missing_fact:sampler_type:"]);
         o->rs_never = (uint8_t)all;
     }
+    if (o->fragc && o->exact == 0 && o->size_abi)
+        o->wd_fragc_imgw = wd_fragc_imgw_from_reasons(j[@"resolution_scale_reasons"]);
     uint8_t scale_indices[73] = {0};
     for (id e in [j[@"tex_scales"] isKindOfClass:[NSArray class]] ? j[@"tex_scales"] : @[]) {
         if (![e isKindOfClass:[NSArray class]] || [e count] != 3 ||
@@ -12959,6 +13039,8 @@ static void *tex_by_id_ptr(int tid) {   // Caller holds g_rmu
         NSUInteger s0 = extent.layer;
         NSUInteger ns = base.textureType == MTLTextureType3D ? 1 : (r.v.set_layers && r.v.nlayers ? r.v.nlayers : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1) - s0);
         MTLTextureType tt = r.v.set_target ? ttype(r.v.target, base.textureType) : base.textureType;
+        // A non-array cubemap always exposes six faces (Ryujinx TextureCreateInfo.GetLayers).
+        if (tt == MTLTextureTypeCube) ns = 6;
         if (tt == MTLTextureType2D && ns > 1) ns = 1;
         // #199 a view whose target and layers do not fit the texture (FIFA 22 Legacy: a cube view over a one-layer 2D texture): Metal asserts and ends the process
         //   (newSliceRange.length(1) must be a multiple of (6)). Ryujinx binds nothing for a target of other dimensions (Texture.GetTargetTexture returns null), the slot reads 0: the same here
@@ -13364,6 +13446,17 @@ static uint64_t samp_border_rid(int sid, int white) {
         id<MTLSamplerState> s = [g_dev newSamplerStateWithDescriptor:d]; if (!s) return 0; *v = (void *)CFBridgingRetain(s); g_sbrid[2 * sid + white] = s.gpuResourceID._impl; samp_note(&g_sreg[sid], 2 + white); }
     return g_sbrid[2 * sid + white];
 }
+static int g_s2a_aniso = -1;
+static void s2a_aniso_reset_for_test(void) { g_s2a_aniso = -1; }
+static int s2a_aniso_override(void) {
+    if (g_s2a_aniso < 0) {
+        const char *e = getenv("S2A_ANISO");
+        int v = e && *e ? atoi(e) : 0;
+        g_s2a_aniso = v >= 2 ? (v > 16 ? 16 : v) : 0;
+        if (g_s2a_aniso) MLOG("sampler anisotropy override: S2A_ANISO=%d (linear mipmapped non-compare/non-reduction samplers upgraded to %dx + trilinear)", g_s2a_aniso, g_s2a_aniso);
+    }
+    return g_s2a_aniso;
+}
 static MTLSamplerDescriptor *samp_desc(samp_par p) {
     // DM_NVN_SAMP_LOD0=1 (diagnostic): every sampler's minimum LOD and bias at 0, to tell a too-high LOD from the sampler state from one the shader computes
     static int lod0 = -1; if (lod0 < 0) lod0 = getenv("DM_NVN_SAMP_LOD0") != NULL;
@@ -13375,6 +13468,11 @@ static MTLSamplerDescriptor *samp_desc(samp_par p) {
     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
     d.lodMinClamp = p.lod_min < 0 ? 0 : p.lod_min; d.lodMaxClamp = p.lod_max;
     d.maxAnisotropy = p.aniso < 1 ? 1 : p.aniso > 16 ? 16 : (NSUInteger)p.aniso;
+    int aniso_ovr = s2a_aniso_override();
+    if (aniso_ovr && !p.cmp_mode && !p.reduction && p.magf && (p.minf == 3 || p.minf == 5)) {
+        if ((NSUInteger)aniso_ovr > d.maxAnisotropy) d.maxAnisotropy = (NSUInteger)aniso_ovr;
+        d.mipFilter = MTLSamplerMipFilterLinear;
+    }
     if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
     // Reduction (NVN 1 min / 2 max): the minimum or maximum of the texels a filtered sample covers, per channel (Metal 26). Pokémon Legends: Z-A builds its depth pyramid with a min sampler
     // (151607c7a92386cc reads the level above at an explicit LOD) and tests occlusion boxes against it; averaged, the pyramid is nearer than the scene at depth edges.
@@ -19576,7 +19674,7 @@ static int attr_read(int a, const p_draw *dw, const p_draw_idx *di, float P[64][
 //   pools, GPU writes queued in this submission all refused the same way), uniforms from guest memory (the game's own values, not the widen-rewritten copy).
 //   Returns 1 covers (NDC x reaches -1 and +1), 0 part of the canvas, -1 cannot tell, -2 no slice (libraries built before 11-06: unchanged behaviour)
 static const p_draw *g_wdg_dw; static const p_draw_idx *g_wdg_di; static __unsafe_unretained NvProg *g_wdg_pr;
-typedef struct { const p_draw *dw; const p_draw_idx *di; NvShader *vs; int n; uint32_t vid[64]; } wdg_ctx;
+typedef struct { const p_draw *dw; const p_draw_idx *di; NvShader *vs; int n; uint32_t vid[2048]; } wdg_ctx;
 // Vertex attribute formats the geometry check decodes (what the shader sees after the fetch: normalized -> float, integer -> integer bits); packed / RG11B10 are refused
 static int wdg_fmt(MTLVertexFormat f, int *kind, int *comps, int *csz) {   // kind: 0 f32, 1 f16, 2 unorm, 3 snorm, 4 uint, 5 sint
     switch (f) {
@@ -19629,8 +19727,20 @@ static int wdg_ubo(void *u, int binding, int off, uint32_t *bits) {
     if (reg < 0 || reg >= 16 || off < 0) { static uint64_t nl; if (nl++ < 12) MLOG("S2Arm widen geometry: uniform binding %d has no register in pos_ubo (driver slot)", binding); return 0; }
     const p_bind_buf *b = &S.ubo[0][reg];
     if (!b->addr || (uint64_t)off + 4 > b->size) return 0;
-    if (pend_hits(b->addr + (uint64_t)off, 4) || (g_nubd && ubd_hits(b->addr + (uint64_t)off, b->addr + (uint64_t)off + 4))) return 0;   // GPU-side writes in this submission: the CPU sees old values
-    memcpy(bits, (const void *)(uintptr_t)(b->addr + (uint64_t)off), 4); return 1;
+    uint64_t a = b->addr + (uint64_t)off;
+    if (g_nubd && ubd_hits(a, a + 4)) {
+        if (!ubd_covers(a, a + 4)) return 0;
+        ubd_read(a, 4, bits); return 1;
+    }
+    if (pend_hits(a, 4)) {
+        uint64_t g; const uint8_t *cp;
+        if (ubp_get(a, a + 4, &g, &cp)) { ubq_cpu(g_ubp_q); memcpy(bits, cp, 4); return 1; }
+        int kind; if (pend_read(a, 4, bits, &kind)) return 1;
+        return 0;
+    }
+    const uint8_t *hp = nvn_host_ptr(a, 4);
+    if (!hp) return 0;
+    memcpy(bits, hp, 4); return 1;
 }
 static int wd_geom_why(int r, const char *why, const char *key) { static uint64_t n; if (n++ < 24) MLOG("S2Arm widen geometry: vs %s cannot tell (%s)", key ? key : "-", why); return r; }
 static int wd_geom_cb(void) {
@@ -19641,7 +19751,7 @@ static int wd_geom_cb(void) {
     if (vs->pos_st < 0) return wd_geom_why(-1, "bad slice", vs->key);
     if ((dw && dw->ind) || (di && di->ind) || (!dw && !di)) return wd_geom_why(-1, "indirect / no draw", vs->key);   // indirect: the vertex count is on the GPU
     int n = dw ? dw->count : di->count, inst = dw ? dw->instances : di->instances;
-    if (n < 1 || n > 64) return wd_geom_why(-1, "vertex count not 1..64", vs->key);
+    if (n < 1 || n > 2048) return wd_geom_why(-1, "vertex count not 1..2048", vs->key);
     if (inst > 4) return 0;   // instanced scatter (more than 4 instances) is not a canvas-covering quad (same as GeomCoversNow)
     static wdg_ctx c; c.dw = dw; c.di = di; c.vs = vs; c.n = n;
     if (dw) { for (int k = 0; k < n; k++) c.vid[k] = (uint32_t)(dw->first + k); }
@@ -19651,14 +19761,17 @@ static int wd_geom_cb(void) {
         for (int k = 0; k < n; k++) c.vid[k] = (uint32_t)((isz == 2 ? ((const uint16_t *)ib)[k] : ((const uint32_t *)ib)[k]) + di->base_vertex);
     }
     s2a_widen_geom_env env = {wdg_attr, wdg_ubo, &c};
-    float lo = 1e30f, hi = -1e30f;
+    float lox = 1e30f, hix = -1e30f, loy = 1e30f, hiy = -1e30f;
     for (int i = 0; i < (inst < 1 ? 1 : inst); i++) {
-        float mm[2]; int r = s2a_widen_geom(strtoull(vs->key, NULL, 16), vs->pos.bytes, (int)vs->pos.length, c.vid, n, (uint32_t)i, &env, mm);
+        float mm[4]; int r = s2a_widen_geom_xy(strtoull(vs->key, NULL, 16), vs->pos.bytes, (int)vs->pos.length, c.vid, n, (uint32_t)i, &env, mm);
         if (r < 0) return wd_geom_why(-1, s2a_widen_geom_why(), vs->key);
-        if (mm[0] < lo) lo = mm[0]; if (mm[1] > hi) hi = mm[1];
+        if (mm[0] < lox) lox = mm[0]; if (mm[1] > hix) hix = mm[1];
+        if (mm[2] < loy) loy = mm[2]; if (mm[3] > hiy) hiy = mm[3];
     }
-    int r = lo <= -1.0f + 1e-3f && hi >= 1.0f - 1e-3f;
-    static uint64_t nlog; if (nlog++ < 32) MLOG("S2Arm widen geometry: vs %s draw %d vertices x%d instances: NDC x [%.3f, %.3f] -> %s", vs->key, n, inst < 1 ? 1 : inst, lo, hi, r ? "covers the canvas (shrink ok)" : "part of the canvas (no shrink)");
+    int rx = lox <= -1.0f + 1e-3f && hix >= 1.0f - 1e-3f;
+    int ry = loy <= -1.0f + 1e-3f && hiy >= 1.0f - 1e-3f;
+    int r = (rx ? 1 : 0) | (ry ? 2 : 0);
+    static uint64_t nlog; if (nlog++ < 32) MLOG("S2Arm widen geometry: vs %s draw %d vertices x%d instances: NDC x [%.3f, %.3f] y [%.3f, %.3f] -> mask %d", vs->key, n, inst < 1 ? 1 : inst, lox, hix, loy, hiy, r);
     return r;
 }
 static int first_draw_covers(int i, id<MTLTexture> t, NSUInteger level) {
@@ -23651,6 +23764,7 @@ static int wide_draw(id en, NvProg *pr, int prim, const p_draw *dw, const p_draw
     return 1;
 }
 
+static void wd_preblit_draw(id en, id<MTLTexture> sm);
 static void draw(const p_draw *dw, const p_draw_idx *di) {
     memset(g_ind_drv0, 0, sizeof g_ind_drv0); g_ind_binst_ent = NULL;
     // 多边形（9）与四边形条带（8）：Metal 没有这两种图元，按顶点顺序换成等价的三角扇（6）/ 三角条带（5）再画（同 OpenGL 的定义：凸多边形 = 以首顶点为轴的扇，
@@ -23869,6 +23983,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         memset(g_wd_push, 0, sizeof g_wd_push); }
     if (g_vcap_hit) { g_vcap_hit = 0; FILE *vf = fopen(g_vcap_path, "a"); if (vf) { fprintf(vf, "# widen mode %d push d %.6f threshold² %.6f shrink %.6f (vs_push: pushed when t² > threshold², and without shrink t² < threshold² × 1.012)\n", g_wd_mode, g_wd_push[0], g_wd_push[1], g_wd_push[2]); fclose(vf); } }   // DM_NVN_VCAP: this draw's push (vcap_draw)
     if (g_wd_side_on || g_wd_row_on) wd_page_clear(en);   // S2Arm widen: a 16:9 page starts at this draw; its side strips are cleared before any of this draw's state is set (the clear resets it)
+    if (g_wd_pb_sm) { id<MTLTexture> pbs = g_wd_pb_sm; g_wd_pb_sm = nil; wd_preblit_draw(en, pbs); }   // S2Arm widen: seed widened snapshot target 1:1 in-pass (no blit/ubd_flush)
     { uint32_t r5[5]; if (wd_p2_want_self(R.has_rt && R.rt.n > 0 ? R.rt.color[0] : NULL, r5)) wd_p2_self_clear(en, r5); }   // S2Arm widen: fallback sentinel in the world target's side bands when the game did not clear it this frame
     if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; if (fault_enc_on()) fault_enc_mark(en, [NSString stringWithFormat:@"draw vertex %s fragment %s", pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"]); }
     enc_r_slot27(en, cur_ps_round, cur_ps_pb, cur_ps_pbst);
@@ -25532,6 +25647,52 @@ static void wd_page_clear(id<MTL4RenderCommandEncoder> en) {
         if (y1 > (long)g_pass.th) y1 = (long)g_pass.th;
         if (y1 > y0) clr_tri(en, ps, ds, (MTLScissorRect){0, (NSUInteger)y0, g_pass.tw, (NSUInteger)(y1 - y0)}, g_pass.tw, g_pass.th, v, 0, 0);
     }
+    clr_note(0, 0, 0);
+}
+// S2Arm widen: seed a widened snapshot target from its widened source inside the already-open render pass (no rp_end / blit / ubd_flush).
+//   Source and target share the canvas, not always the storage: with internal resolution (S2A_RES_SCALE 1.5) the swapchain target is 1920×1350 while the
+//   snapshot source 976 stays 1280×900 (12-23 Frostpunk Duo save, day 16). Each target pixel reads the source texel at the same canvas position (nearest).
+static void wd_preblit_draw(id en, id<MTLTexture> sm) {
+    if (!en || !sm || !g_pass.cfmt[0] || pf_int_kind((MTLPixelFormat)g_pass.cfmt[0]) != 0 || fmt_int_or_ds(sm.pixelFormat)) return;
+    static id<MTLFunction> vf, ff; static id tab; static NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *psos; static int failed;
+    if (failed) return;
+    if (!vf) {
+        static const char *src =
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct wd_pb_v { float4 p [[position]]; float2 uv; };\n"
+            "vertex wd_pb_v wd_pb_vs(uint id [[vertex_id]]) { float2 q = float2(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f); wd_pb_v o; o.p = float4(q, 0.f, 1.f); o.uv = float2(q.x * .5f + .5f, .5f - q.y * .5f); return o; }\n"
+            "fragment float4 wd_pb_fs(wd_pb_v i [[stage_in]], texture2d<float> t [[texture(0)]]) { uint2 s = uint2(t.get_width(), t.get_height()); return t.read(min(uint2(i.uv * float2(s)), s - 1)); }\n";
+        NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src) options:nil error:&e];
+        vf = [lib newFunctionWithName:@"wd_pb_vs"]; ff = [lib newFunctionWithName:@"wd_pb_fs"];
+        tab = vf && ff ? rec_table(tab_new(0, 1, 0, &e)) : nil;
+        if (!tab) { failed = 1; MLOG("【红】 widen preblit: cannot build shader/table: %s", e.localizedDescription.UTF8String); return; }
+        psos = [NSMutableDictionary dictionary];
+    }
+    clr_key k; memset(&k, 0, sizeof k); k.slot = 0; k.kind = 0; k.mask = 0xf; memcpy(k.cfmt, g_pass.cfmt, sizeof k.cfmt); k.dfmt = g_pass.dfmt; k.sfmt = g_pass.sfmt; k.samples = g_pass.samples;
+    NSData *kd = [NSData dataWithBytes:&k length:sizeof k];
+    id<MTLRenderPipelineState> ps = psos[kd];
+    if (!ps) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = vf; d.fragmentFunction = ff; d.rasterSampleCount = g_pass.samples ? g_pass.samples : 1;
+        for (int i = 0; i < 8; i++) if (g_pass.cfmt[i]) { d.colorAttachments[i].pixelFormat = (MTLPixelFormat)g_pass.cfmt[i]; d.colorAttachments[i].writeMask = i == 0 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone; }
+        if (g_pass.dfmt) d.depthAttachmentPixelFormat = (MTLPixelFormat)g_pass.dfmt;
+        if (g_pass.sfmt) d.stencilAttachmentPixelFormat = (MTLPixelFormat)g_pass.sfmt;
+        NSError *e = nil; ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e];
+        if (!ps) return;
+        psos[kd] = ps;
+    }
+    id<MTLDepthStencilState> ds = clr_dss(0, 0); if (!ds) return;
+    tab_tex(tab, sm, 0);
+    enc_r_table(en, tab, MTLRenderStageFragment);
+    enc_r_pso(en, ps); g_enc_pso = nil; enc_r_dss(en, ds); g_enc_dss = nil;
+    if (g_enc_vis) { enc_r_visibility(en, MTLVisibilityResultModeDisabled, 0); g_enc_vis = 0; }
+    enc_r_viewport(en, (MTLViewport){0, 0, (double)g_pass.tw, (double)g_pass.th, 0, 1});
+    enc_r_scissor(en, (MTLScissorRect){0, 0, g_pass.tw, g_pass.th});
+    enc_r_cull(en, MTLCullModeNone); enc_r_fill(en, MTLTriangleFillModeFill); enc_r_depth_bias(en, 0, 0, 0); enc_r_depth_clip(en, YES);
+    g_ed.ok = 0;
+    g_udc_precise = 1;
+    enc_r_draw(en, MTLPrimitiveTypeTriangle, 0, 3);
+    enc_r_table(en, g_ft, MTLRenderStageFragment);
     clr_note(0, 0, 0);
 }
 // S2Arm widen: write the fallback sentinel (black, alpha WD_P2_DA) into the two side bands of colour target 0 (widen_glue.inc wd_p2_want_self), as wd_page_clear does its strips
