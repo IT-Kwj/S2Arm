@@ -221,12 +221,17 @@ internal unsafe static class Proof
         ft.Start();
         Check(flushDone.Wait(3000), "FlushTo must return bounded when the result never lands");
         Check(!evt.Disposed, "failed consume must keep the event pending, not drop it");
-        Marshal.WriteInt64(w.Map, 0, 11);   // result lands after the bounded flush returned
+        // FlushTo's bound and the consumer's own AwaitResult bound are two independent 500 ms clocks, and the
+        // consumer can enter its wait later than the flusher (thread start, JIT, scheduling). "Flush returned"
+        // does not imply "consumer expired": land the late result only once the consumer's expiry is observed,
+        // otherwise it lands inside the consumer's first window and no timeout is ever counted.
+        Check(SpinWait.SpinUntil(() => w.Gd.QueryTimeouts > 0, 3000),
+              "consumer's bounded wait must expire and count on the renderer summary counter while the result is missing");
+        Marshal.WriteInt64(w.Map, 0, 11);   // result lands after the consumer's counted expiry
         var consumed = new ManualResetEventSlim();
         var wt = new Thread(() => { while (!evt.Disposed) Thread.Sleep(5); consumed.Set(); }) { IsBackground = true };
         wt.Start();
         Check(consumed.Wait(3000), "event still queued must consume once the result lands");
-        Check(w.Gd.QueryTimeouts > 0, "timed-out event must count on the renderer summary counter");
         Set(cq, "<Disposed>k__BackingField", true);
     }
     private static void ResetDeferredCopies()
