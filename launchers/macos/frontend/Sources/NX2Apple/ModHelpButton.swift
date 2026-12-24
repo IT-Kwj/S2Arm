@@ -17,7 +17,7 @@ struct ModHelpButton: View {
                 .foregroundStyle(hovered ? LauncherPalette.cream : .secondary)
                 .contentShape(Rectangle())
         }
-        .controllerButtonStyle(.plain)
+        .controllerButtonStyle(.plain).controllerRingRadius(.infinity, outset: LauncherTheme.Space.xSmall)
         .onHover { hovered = $0 }
         .help(label)
         .popover(isPresented: $shown, arrowEdge: .bottom) {

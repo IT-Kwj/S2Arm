@@ -93,7 +93,7 @@ private struct LauncherPadKeyboardView: View {
                             Button { keyboard.value.append(value) } label: {
                                 Text(value).font(LauncherTheme.TypeStyle.section).frame(width: 50, height: 33).contentShape(Rectangle())
                                     .background(LauncherTheme.Colors.hover, in: RoundedRectangle(cornerRadius: LauncherTheme.Radius.small))
-                            }.controllerButtonStyle(.plain).controllerID("pad.key." + String(char))
+                            }.controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Radius.small).controllerID("pad.key." + String(char))
                         }
                     }.frame(maxWidth: .infinity)
                 }

@@ -109,13 +109,13 @@ struct AppleLoginSheet: View {
             VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
                 Text(lx(loc, "email")).launcherLabel()
                 TextField("", text: $email).textFieldStyle(LauncherTextFieldStyle()).textContentType(.username).focused($field, equals: .email).onSubmit { field = .password }
-                    .disabled(working).accessibilityLabel(lx(loc, "email")).accessibilityIdentifier("appleLogin.email")
+                    .disabled(working).accessibilityLabel(lx(loc, "email")).controllerID("appleLogin.email")
             }
             VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
                 Text(lx(loc, "password")).launcherLabel()
                 SecureField("", text: $password).textFieldStyle(LauncherTextFieldStyle()).textContentType(.password).focused($field, equals: .password)
                     .disabled(working).onSubmit { signIn() }
-                    .accessibilityLabel(lx(loc, "password")).accessibilityIdentifier("appleLogin.password")
+                    .accessibilityLabel(lx(loc, "password")).controllerID("appleLogin.password")
             }
         }
     }
@@ -127,7 +127,7 @@ struct AppleLoginSheet: View {
             HStack(spacing: 8) {
                 TextField("", text: $code).textFieldStyle(LauncherTextFieldStyle()).font(.mono(16)).frame(width: 160)
                     .textContentType(.oneTimeCode).onSubmit { submit(code) }
-                    .accessibilityLabel(lx(loc, prompt.sms ? "codeSms" : "code")).accessibilityIdentifier("appleLogin.code")
+                    .accessibilityLabel(lx(loc, prompt.sms ? "codeSms" : "code")).controllerID("appleLogin.code")
                 Button(lx(loc, "confirm")) { submit(code) }
                     .controllerButtonStyle(LauncherPrimaryButtonStyle()).keyboardShortcut(.defaultAction).controllerShortcut(.rightTrigger)
                     .disabled(code.filter(\.isNumber).count != 6).controllerID("appleLogin.confirm")

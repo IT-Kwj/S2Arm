@@ -212,7 +212,7 @@ struct AppleTVXcodeTeam: View {
                     TextField(loc.t("s2arm.install.teamManualField"), text: $enteredTeamCode,
                               prompt: Text(loc.t("s2arm.install.teamManualField")).foregroundColor(LauncherTheme.Colors.secondary))
                         .textFieldStyle(LauncherTextFieldStyle()).font(.mono(13)).frame(maxWidth: 300)
-                        .accessibilityLabel("Team ID").accessibilityIdentifier("env.teamId")
+                        .accessibilityLabel("Team ID").controllerID("env.teamId")
                 }
             }
             }

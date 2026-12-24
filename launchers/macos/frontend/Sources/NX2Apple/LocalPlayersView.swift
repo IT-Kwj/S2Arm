@@ -54,7 +54,7 @@ struct LocalPlayersPanel: View {
         VStack(alignment: .leading, spacing: LauncherTheme.Space.large) {
             VStack(alignment: .leading, spacing: LauncherTheme.Space.xSmall) {
                 Text(loc.t("s2arm.players.title")).font(LauncherTheme.TypeStyle.panelTitle)
-                HStack(spacing: LauncherTheme.Space.xSmall) {
+                HStack(spacing: LauncherTheme.Space.info) {
                     Text(loc.t("s2arm.players.intro")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     LauncherInfoTip(text: loc.t("s2arm.players.intro.tip"), id: "players.info")

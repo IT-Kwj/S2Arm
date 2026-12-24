@@ -55,7 +55,7 @@ package struct CardGroup<Content: View>: View {
     package var body: some View {
         VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
             if !label.isEmpty {   // 只有一行、行名就是分区名时不重复写标题
-                HStack(spacing: 2) {
+                HStack(spacing: LauncherTheme.Space.info) {
                     Text(label).launcherLabel()
                     accessory
                 }
@@ -165,7 +165,7 @@ package struct PathLink: View {
             } label: {
                 text.underline(hovering).foregroundStyle(hovering ? Color.primary : Color.secondary)
             }
-            .controllerButtonStyle(.plain)
+            .buttonStyle(.plain).controllerExcluded("path.link")   // 只给鼠标点：同一行右边有按钮，手柄不用在路径上多停一下
             .onHover { inside in
                 hovering = inside
                 if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }

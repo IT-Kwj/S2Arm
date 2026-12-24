@@ -342,8 +342,8 @@ struct LaunchSettingsSheet: View {
                 TextField("192.168.1.20", text: Binding(get: { option?.value as? String ?? "" }, set: { value in
                     options[item.id] = LaunchOption(["available": true, "value": value])
                 }))
-                .textFieldStyle(.roundedBorder).frame(width: 150).accessibilityLabel(title)
-                .accessibilityIdentifier("launch." + item.id)
+                .textFieldStyle(LauncherTextFieldStyle()).frame(width: 150).accessibilityLabel(title)
+                .controllerID("launch." + item.id)
                 .onSubmit { submit { await load([item.id: options[item.id]?.value as? String ?? ""]) } }
                 .disabled(held)
                 Button(t("input.save")) {

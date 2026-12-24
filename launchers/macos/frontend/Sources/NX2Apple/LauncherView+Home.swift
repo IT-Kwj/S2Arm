@@ -12,6 +12,9 @@ extension LauncherView {
     /// 选中首位「S2Arm」卡（iPhone 总控台，开关开着才有）时没有选中游戏
     var homeSelected: GameSummary? { consoleEnabled && model.consoleSelected ? nil : homeGames.first { $0.id == model.selectedID } ?? homeGames.first }
 
+    /// 现在选着的那张卡（游戏或总控台）：手柄进首页、按 B、从别处回到卡片这一排，都落在它上面
+    var homeSelectedCard: String? { consoleEnabled && model.consoleSelected ? "card." + S2ArmLauncherModel.consoleID : homeSelected.map { "card." + $0.id } }
+
     func homeLibrary(size: CGSize) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             homeControls(size: size).padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.top, size.height < 740 ? 12 : 22).padding(.bottom, 16)
@@ -213,7 +216,7 @@ extension LauncherView {
                 guard let id, id.hasPrefix("card.") else { return }
                 let gameID = String(id.dropFirst(5))
                 if consoleEnabled, gameID == S2ArmLauncherModel.consoleID {
-                    if model.selectedID != gameID { model.selectedID = gameID; model.refreshPhoneOverview(probe: true) }   // 选中总控台时探一次 USB（几秒）
+                    model.selectConsole()
                     return
                 }
                 guard homeGames.contains(where: { $0.id == gameID }) else { return }
@@ -431,7 +434,7 @@ extension LauncherView {
     func configurePadNavigation() {
         navigation.language = uiLanguage
         navigation.text = { loc.t($0) }
-        navigation.defaultFocus = { showingHome ? homeSelected.map { "card." + $0.id } : nil }
+        navigation.defaultFocus = { showingHome ? homeSelectedCard : nil }
         navigation.context = { showingHome ? "home" : model.showsWelcome ? "welcome" : "job.\((model.playVisible ? "play" : nil) ?? model.exportFor ?? model.session?.kind.rawValue ?? "")" }
         navigation.source.relayPath = { model.controller.phase == .ready && !model.controller.assigning ? model.controller.socketURL.path : nil }
         navigation.source.relayAllowed = { !model.playSessionActive && !model.controller.assigning }
@@ -458,7 +461,7 @@ extension LauncherView {
             case .back:
                 if showHomeSearch { showHomeSearch = false; navigation.focus("home.search") }
                 else if !home.search.isEmpty { home.search = "" }
-                else if let game = homeSelected { navigation.focus("card." + game.id) }
+                else if let card = homeSelectedCard { navigation.focus(card) }
                 return true
             default: break
             }
@@ -467,8 +470,12 @@ extension LauncherView {
             }
             if action == .down, let focused = navigation.focusedID,
                focused == "home.search" || focused == "home.refresh" || focused == "library.sgradeUpgrade" || focused.hasPrefix("home.group."),
-               let game = homeSelected {
-                navigation.focus("card." + game.id); return true
+               let card = homeSelectedCard {
+                navigation.focus(card); return true
+            }
+            if action == .right, consoleEnabled, navigation.focusedID == "card." + S2ArmLauncherModel.consoleID, let first = homeGames.first {
+                model.selectedID = first.id
+                navigation.focus("card." + first.id); return true
             }
             guard let id = navigation.focusedID, id.hasPrefix("card."),
                   let index = homeGames.firstIndex(where: { "card." + $0.id == id }) else { return false }
@@ -478,6 +485,9 @@ extension LauncherView {
                 if homeGames.indices.contains(next) {
                     model.selectedID = homeGames[next].id
                     navigation.focus("card." + homeGames[next].id)
+                } else if next < 0, consoleEnabled {   // 总控台固定在第一款左边
+                    model.selectConsole()
+                    navigation.focus("card." + S2ArmLauncherModel.consoleID)
                 }
                 return true
             case .down:

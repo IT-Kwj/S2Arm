@@ -48,7 +48,7 @@ struct HomeSearchControl: View {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                             .frame(width: 28, height: 36).contentShape(Rectangle())
                     }
-                    .controllerButtonStyle(.plain).controllerID("home.search.clear")
+                    .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Radius.small).controllerID("home.search.clear")
                     .launcherTooltip(loc.t("home.clearSearch"), placement: .below).accessibilityLabel(loc.t("home.clearSearch"))
                 }
             }

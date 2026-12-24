@@ -20,7 +20,7 @@ struct DiagCodeView: View {
                 Text(s("settings.diagCode.hint")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: LauncherTheme.Space.small) {
                     TextField(s("settings.diagCode"), text: $code, prompt: Text(verbatim: "S2A-DIAG1-…").foregroundColor(LauncherTheme.Colors.tertiary)).textFieldStyle(LauncherTextFieldStyle())
-                        .accessibilityLabel(s("settings.diagCode")).accessibilityIdentifier("settings.diagCode.input")
+                        .accessibilityLabel(s("settings.diagCode")).controllerID("settings.diagCode.input")
                     Button(s("settings.diagCode.use")) { use() }
                         .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(working || code.isEmpty)
                         .accessibilityIdentifier("settings.diagCode.use")

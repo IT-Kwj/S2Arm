@@ -15,7 +15,7 @@ extension View {
     }
 }
 
-/// 标题旁的 ⓘ：补充说明平时收起来，鼠标指到、手柄焦点停上去或点一下才显示
+/// 标题旁的 ⓘ（和标题的间距一律 Space.info，图标和小标题的字一样高）：补充说明平时收起来，鼠标指到、手柄焦点停上去或点一下才显示
 struct LauncherInfoTip: View {
     let text: String
     let id: String
@@ -26,11 +26,11 @@ struct LauncherInfoTip: View {
 
     var body: some View {
         Button { clicked.toggle() } label: {
-            Image(systemName: "info.circle").font(.system(size: LauncherTheme.IconSize.button, weight: .semibold))
+            Image(systemName: "info.circle").font(.system(size: LauncherTheme.IconSize.small, weight: .semibold))
                 .foregroundStyle(hovered || focused ? LauncherTheme.Colors.text : LauncherTheme.Colors.secondary)
                 .frame(width: 24, height: 24).contentShape(Rectangle())
         }
-        .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Radius.small)
+        .controllerButtonStyle(.plain).controllerRingRadius(.infinity)
         .onHover { hovered = $0; if !$0 { clicked = false } }
         .launcherTooltip(text, shown: focused || clicked, note: true)
         .background { if let navigation = padControls as? LauncherPadNavigation { FocusWatch(navigation: navigation, id: id, focused: $focused) } }

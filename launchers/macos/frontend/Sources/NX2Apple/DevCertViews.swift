@@ -172,7 +172,7 @@ struct DevCertSheet: View {
             VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
                 Text(sx(loc, "sheet.password")).launcherLabel()
                 SecureField("", text: $password).textFieldStyle(LauncherTextFieldStyle())
-                    .accessibilityLabel(sx(loc, "sheet.password")).accessibilityIdentifier("export.sign.sheet.password")
+                    .accessibilityLabel(sx(loc, "sheet.password")).controllerID("export.sign.sheet.password")
                 Text(sx(loc, "sheet.passwordNote")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let adopted {   // 只选 .p12、交给 Apple ID 签名成了：留在弹窗里说清（不切签名方式）

@@ -35,6 +35,8 @@ package enum LauncherCopy {
 package enum LauncherTheme {
     /// 间距只用这几档；其他数字先归到最近一档（LauncherStyleTests 会查）
     package enum Space {
+        /// 标题和旁边的 ⓘ：点按范围自己已经带了留白
+        package static let info: CGFloat = 2
         package static let xSmall: CGFloat = 4
         package static let small: CGFloat = 8
         package static let medium: CGFloat = 12
@@ -698,6 +700,7 @@ private struct LauncherFocusableField: ViewModifier {
     @FocusState private var focused: Bool
     func body(content: Content) -> some View {
         content.focused($focused).modifier(LauncherFieldChrome(focused: focused))
+            .controllerTextField(radius: LauncherTheme.Metrics.controlRadius)
     }
 }
 
@@ -731,13 +734,13 @@ package struct LauncherSearchField: View {
                 .overlay(alignment: .leading) {   // 自己画提示字：输入框的 prompt 会被外层的文字颜色盖成和正文一样亮
                     if text.isEmpty { Text(title).foregroundStyle(LauncherTheme.Colors.tertiary).lineLimit(1).allowsHitTesting(false).accessibilityHidden(true) }
                 }
-                .textFieldStyle(.plain).focused($focused).accessibilityLabel(title)
+                .textFieldStyle(.plain).focused($focused).accessibilityLabel(title).controllerTextField(radius: LauncherTheme.Radius.small)
             if !text.isEmpty {
                 Button { text = "" } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                         .frame(width: 24, height: 28).contentShape(Rectangle())
                 }
-                .controllerButtonStyle(.plain).accessibilityLabel(clearTitle)
+                .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Radius.small).accessibilityLabel(clearTitle)
             }
         }
         .font(LauncherTheme.TypeStyle.detail).modifier(LauncherFieldChrome(focused: focused))

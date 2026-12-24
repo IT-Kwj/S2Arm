@@ -232,7 +232,7 @@ struct InputSettingsSheet: View {
     /// Switch 2 Pro 背后的 GL / GR：不跟着左边选中的键变，用一条细线和上面隔开；名字紧挨着自己的选单，两个并排一行
     private var backButtons: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 2) {
+            HStack(spacing: LauncherTheme.Space.info) {
                 Text(t("backButtons.title")).launcherLabel()
                 LauncherInfoTip(text: t("backButtons.note"), id: "input.back.info")
             }
@@ -284,12 +284,12 @@ struct InputSettingsSheet: View {
                     .frame(maxWidth: .infinity, minHeight: LauncherControl.height, alignment: .leading)
                     .contentShape(Rectangle())
             }
-            .controllerButtonStyle(.plain).controllerID("input.keyboard.record")
+            .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Metrics.controlRadius).controllerID("input.keyboard.record")
             .accessibilityLabel(t("keyboard")).accessibilityValue(names.key(config.keyboard[selected]))
             Button { config.keyboard[selected] = nil; recording = nil } label: {
                 Image(systemName: "xmark.circle").frame(width: LauncherControl.height, height: LauncherControl.height).contentShape(Rectangle())
             }
-            .controllerButtonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel(t("key.clear"))
+            .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Metrics.controlRadius).foregroundStyle(.secondary).accessibilityLabel(t("key.clear"))
             .controllerID("input.keyboard.clear")
         }
         .background(on ? LauncherTheme.Colors.active : LauncherTheme.Colors.control,
@@ -666,7 +666,7 @@ struct InputControllerMap: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 2) {   // 少用到的限制收进 ⓘ，不在图下面再排两三行小字
+                HStack(spacing: LauncherTheme.Space.info) {   // 少用到的限制收进 ⓘ，不在图下面再排两三行小字
                     Text(text("map.title")).launcherLabel()
                     LauncherInfoTip(text: text("map.note") + "\n" + text("player.note"), id: "input.map.info")
                 }
@@ -747,7 +747,7 @@ struct InputControllerMap: View {
                 .overlay(RoundedRectangle(cornerRadius: LauncherTheme.Radius.small).strokeBorder(active ? LauncherPalette.cream : .clear, lineWidth: 2))
                 .contentShape(Rectangle())
         }
-        .controllerButtonStyle(.plain)
+        .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Radius.small)
         .controllerID("input.map." + target)
         .accessibilityLabel(names.target(target)).accessibilityValue(names.short(config, target))
         .accessibilityAddTraits(active ? [.isSelected] : [])
@@ -760,9 +760,10 @@ struct InputControllerMap: View {
         let symbol: String? = ["UP": "arrow.up", "DOWN": "arrow.down", "LEFT": "arrow.left", "RIGHT": "arrow.right"][target]
         let label = ["MINUS": "−", "PLUS": "+", "LS": "L3", "RS": "R3"][target] ?? target
         let diameter = onStick ? JoyConGeometry.stickDiameter : auxiliary ? 18 : JoyConGeometry.buttonDiameter
-        let shape = RoundedRectangle(cornerRadius: wide ? 7 : diameter / 2, style: .circular)   // 连续曲率的圆角画不出正圆
-        return Button { pick(target) } label: {
-            VStack(spacing: 4) {
+        let shape = RoundedRectangle(cornerRadius: wide ? LauncherTheme.Radius.small : diameter / 2, style: .circular)   // 连续曲率的圆角画不出正圆
+        // 焦点框只圈键帽：绑定的键名放在按钮外面，框不会压到它；点键名一样选中这个键
+        return VStack(spacing: 0) {
+            Button { pick(target) } label: {
                 Group {
                     if let symbol { Image(systemName: symbol).font(.system(size: LauncherTheme.IconSize.small, weight: .semibold)) }
                     else { Text(label).font(.system(size: onStick ? 12 : auxiliary ? 13 : 10.5, weight: .semibold, design: .rounded)) }
@@ -773,19 +774,21 @@ struct InputControllerMap: View {
                 .overlay(shape.strokeBorder(conflict ? LauncherPalette.danger : active ? LauncherPalette.cream : .black.opacity(0.30),
                                             lineWidth: active || conflict ? 2 : 1))
                 .shadow(color: .black.opacity(onStick ? 0.25 : 0.08), radius: onStick ? 3 : 1, y: onStick ? 3 : 1)
-                if wide {
-                    Text(recording == target ? "…" : names.short(config, target))
-                        .font(active ? LauncherTheme.TypeStyle.badge : LauncherTheme.TypeStyle.micro)
-                        .foregroundStyle(conflict ? LauncherPalette.danger : .secondary)
-                        .lineLimit(1).minimumScaleFactor(0.7).frame(width: 54)
-                }
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .controllerButtonStyle(.plain)
+            .controllerRingRadius(wide ? LauncherTheme.Radius.small : .infinity, outset: active ? LauncherTheme.Focus.creamOutset : 0)   // 选中的键自己有奶油边，框让到外面，两样都看得见
+            .controllerID("input.map." + target)
+            .accessibilityLabel(names.target(target)).accessibilityValue(names.short(config, target))
+            .accessibilityAddTraits(active ? [.isSelected] : [])
+            if wide {
+                Text(recording == target ? "…" : names.short(config, target))
+                    .font(active ? LauncherTheme.TypeStyle.badge : LauncherTheme.TypeStyle.micro)
+                    .foregroundStyle(conflict ? LauncherPalette.danger : .secondary)
+                    .lineLimit(1).minimumScaleFactor(0.7).frame(width: 54).padding(.top, LauncherTheme.Space.xSmall)
+                    .contentShape(Rectangle()).onTapGesture { pick(target) }.accessibilityHidden(true)
+            }
         }
-        .controllerButtonStyle(.plain)
-        .controllerID("input.map." + target)
-        .accessibilityLabel(names.target(target)).accessibilityValue(names.short(config, target))
-        .accessibilityAddTraits(active ? [.isSelected] : [])
         .help(names.target(target) + " · " + names.short(config, target))
     }
 }

@@ -60,6 +60,36 @@ import S2ArmAppleAdapter
         return host
     }
 
+    /// 手柄走得到首位的总控台，也走得回来：第一款往左进总控台，总控台往右回第一款；从总控台下面的内容往上，回到总控台而不是换成某款游戏
+    func testDpadReachesTheConsoleCardAndComesBack() async throws {
+        let model = try await makeModel(games: 3)
+        model.phoneOverview = phone(model.games.map(\.id))
+        let navigation = model.gamepad
+        navigation.source.controllers = { [] }
+        let host = NSHostingView(rootView: S2ArmAppleRootView(model: model, brand: "S2Arm")
+            .transaction { $0.animation = nil; $0.disablesAnimations = true })
+        let window = NSWindow(contentRect: CGRect(x: 80, y: 80, width: 1280, height: 800), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host; UIStage.show(window)
+        navigation.attach(window); navigation.source.stop(); navigation.source.isActive = { true }
+        defer { navigation.detach(); window.close() }
+        let first = "card." + model.games[0].id, console = "card." + S2ArmLauncherModel.consoleID
+        let press: (LauncherPadAction, @escaping () -> Bool) async throws -> Void = { action, done in
+            navigation.handle(action)
+            for _ in 0..<300 where !done() { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(10)) }
+        }
+        for _ in 0..<300 where !navigation.controlTargets(in: window).contains(where: { $0.id == first }) { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(10)) }
+        model.selectedID = model.games[0].id; navigation.focus(first)
+        try await press(.left) { model.consoleSelected }
+        XCTAssertEqual(navigation.focusedID, console)
+        XCTAssertTrue(model.consoleSelected, "焦点到总控台就选中它，下面换成总控台的内容")
+        try await press(.down) { navigation.focusedID != console }
+        XCTAssertNotEqual(navigation.focusedID, console, "总控台下面的内容走得进去")
+        for _ in 0..<12 where navigation.focusedID?.hasPrefix("card.") != true { try await press(.up) { true }; try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(navigation.focusedID, console, "往上回到选着的总控台")
+        try await press(.right) { !model.consoleSelected }
+        XCTAssertEqual(navigation.focusedID, first)
+    }
+
     func testConsoleDeviceSymbolFollowsKind() {
         // #1967：期望手写——作业认出 iPad 画 iPad；iPhone、读不到类型都画 iPhone
         XCTAssertEqual(S2ArmLauncherModel.deviceSymbol("iPad"), "ipad")

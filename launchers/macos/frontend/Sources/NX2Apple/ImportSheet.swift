@@ -445,7 +445,7 @@ struct UploadDiagnosticsSheet: View {
                     TextField("", text: $note, axis: .vertical)
                         .lineLimit(3...6).textFieldStyle(LauncherTextFieldStyle(verticalInset: LauncherTheme.Space.medium)).font(LauncherTheme.TypeStyle.detail)
                         .accessibilityLabel(loc.t("s2arm.diagUpload.noteLabel"))
-                        .accessibilityIdentifier("diag.upload.note")
+                        .controllerID("diag.upload.note")
                         .overlay(alignment: .topLeading) {   // 自己画提示字：多行输入框的 prompt 会被外层的文字颜色盖成和正文一样亮
                             if note.isEmpty { Text(loc.t("s2arm.diagUpload.notePlaceholder")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherTheme.Colors.tertiary).padding(LauncherTheme.Space.medium).allowsHitTesting(false).accessibilityHidden(true) }
                         }

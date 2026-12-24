@@ -376,6 +376,37 @@ import S2ArmAppleAdapter
         }
     }
 
+    /// ⓘ 停上去会弹出说明浮窗，不能把方向键带走；滚动区里的输入框不能被跳过，按 A 打开屏幕键盘、改的是它自己
+    func testDpadPassesInfoTipsAndTextFieldsInSettings() async throws {
+        let fixture = try SettingsFixture()
+        defer { fixture.remove() }
+        let (_, window) = try await render(AnyView(EnvironmentView(model: fixture.model)), fixture: fixture, language: .zh)
+        let navigation = fixture.navigation
+        navigation.source.controllers = { [] }
+        navigation.attach(window)
+        defer { navigation.detach(); window.close() }
+        navigation.focus("settings.tab.iphone"); navigation.handle(.confirm)
+        try await settled(window, navigation)
+        XCTAssertTrue(navigation.controlTargets(in: window).contains { $0.id == "settings.tab.iphone" })
+        navigation.focus("settings.diagCode.info")
+        try await settled(window, navigation)
+        navigation.handle(.down)
+        XCTAssertNotEqual(navigation.focusedID, "settings.diagCode.info", "说明浮窗开着时方向键仍然在设置里走")
+        XCTAssertTrue(navigation.activeWindow === window)
+        XCTAssertEqual(navigation.focusedID, "settings.diagCode.input", "ⓘ 下面就是输入框，不能跳过")
+        navigation.handle(.confirm)
+        let keyboard = try XCTUnwrap(navigation.keyboard, "输入框上按 A 要打开屏幕键盘")
+        keyboard.value = "S2A-DIAG1-TEST"
+        keyboard.close(apply: true)
+        try await settled(window, navigation)
+        XCTAssertEqual(navigation.focusedID, "settings.diagCode.input")
+        navigation.handle(.confirm)
+        XCTAssertEqual(try XCTUnwrap(navigation.keyboard).value, "S2A-DIAG1-TEST")
+        navigation.keyboard?.close(apply: false)
+        navigation.handle(.up)
+        XCTAssertNotEqual(navigation.focusedID, "settings.diagCode.input")
+    }
+
     func testExportLocationSurvivesReopeningAndRestartingWithAnUnchangedList() async throws {
         for language in [Lang.zh] {   // 断言只看状态 / 行为（不读几何、不读本地化文字）：只留中文 + 最窄宽度一个组合（11-28 维护者定的去重规则）
             let fixture = try SettingsFixture()

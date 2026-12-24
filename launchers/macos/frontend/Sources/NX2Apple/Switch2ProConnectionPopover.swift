@@ -177,7 +177,7 @@ struct Switch2ProConnectionPopover: View {
                 let colors = names.count == 1 ? systems.presentKeys.first.map(systemColors) ?? .none : .none   // 只有一只时照它的颜色画（同玩家那一行）；多只用缺省色
                 let state: NS2LauncherController.Status = names.isEmpty ? .notConnected : .connected
                 PanelSection {
-                    HStack(spacing: 4) {
+                    HStack(spacing: LauncherTheme.Space.info) {
                         SectionHeader(text: t("bluetooth"))
                         // 第三方手柄（八位堂、盖世小鸡等 Xbox 外形）切到 Switch 模式才有体感（11-16，同 iPhone 齿轮菜单「手柄与体感」）
                         LauncherInfoTip(text: LauncherCopy.note(t("thirdPartyMotion")), id: "controller.system.motionHint")
@@ -205,7 +205,7 @@ struct Switch2ProConnectionPopover: View {
             // 玩家（#520 UI 稿）：平时是玩家列表 +「分配玩家」；分配中换成分配块（system.html 第 5 栏）
             if controller.assigning {
                 VStack(alignment: .leading, spacing: 12) {   // 只剩这一块：上面不画分隔线
-                    HStack(spacing: LauncherTheme.Space.small) {   // 其他手柄（含 HID 兜底，#1151）接上即加入、不用按键：收进 ⓘ，下面只留要按键的两种
+                    HStack(spacing: LauncherTheme.Space.info) {   // 其他手柄（含 HID 兜底，#1151）接上即加入、不用按键：收进 ⓘ，下面只留要按键的两种
                         SectionHeader(text: t("assignPlayers")).accessibilityAddTraits(.isHeader)
                         LauncherInfoTip(text: t("howOther"), id: "controller.assign.info")
                     }
@@ -689,7 +689,7 @@ private struct PlayerRow: View {
                     Image(systemName: "xmark").font(.system(size: LauncherTheme.IconSize.tiny, weight: .bold)).foregroundStyle(.secondary)
                         .frame(width: 20, height: 20).contentShape(Rectangle())
                 }
-                .controllerButtonStyle(.plain)
+                .controllerButtonStyle(.plain).controllerRingRadius(.infinity)
                 .help(clearLabel)
                 .accessibilityLabel(clearLabel)
             }

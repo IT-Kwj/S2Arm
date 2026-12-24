@@ -31,6 +31,8 @@ package struct PadControl {
     /// 鼠标点它执行的动作，只有与 activate（手柄 A）不同时才给（如首页搜索钮：鼠标原位展开、A 开屏幕键盘）；nil = 同 activate。
     ///   单测不上屏、不接合成鼠标事件，「鼠标点了它」经这里走（LauncherPadNavigation.pointerActivate），与按钮自己的动作是同一个函数
     package var pointer: (() -> Void)? = nil
+    /// 输入框：按 A 打开屏幕键盘，改的是这块区域里的那个原生输入框
+    package var editsText = false
 }
 /// Identifiers of controls the controller navigation skips, including its accessibility fallback.
 @MainActor package enum PadExclusion { package static var ids: Set<String> = [] }
@@ -103,6 +105,10 @@ extension View {
     package func controllerConnectedOnly() -> some View { modifier(PadConnectedOnlyModifier()) }
     package func controllerButtonStyle<S: ButtonStyle>(_ style: S) -> some View { buttonStyle(PadVisualButtonStyle(style: style)) }
     package func controllerButtonStyle<S: PrimitiveButtonStyle>(_ style: S) -> some View { buttonStyle(PadPrimitiveButtonStyle(style: style)) }
+    /// 输入框向手柄登记：在滚动区里也走得到，按 A 打开屏幕键盘。共用输入框样式已经带上，各页不用另写
+    package func controllerTextField(radius: CGFloat) -> some View {
+        modifier(PadControlModifier(activate: {}, styleRadius: radius, editsText: true))
+    }
     package func controllerControl(id: String? = nil, activate: @escaping () -> Void, adjust: ((Int) -> Void)? = nil, pointer: (() -> Void)? = nil) -> some View {
         modifier(PadControlModifier(explicitID: id, activate: activate, adjust: adjust, pointer: pointer))
     }
@@ -173,6 +179,7 @@ private struct PadControlModifier: ViewModifier {
     var styleOutset: CGFloat = 0
     var forcedShortcuts: [PadShortcut]? = nil
     var shortcutOnly = false
+    var editsText = false
     @Environment(\.padRingOutset) private var ringOutsetOverride
     @State private var token = UUID()
     @Environment(\.padRingRadius) private var ringRadius
@@ -189,7 +196,7 @@ private struct PadControlModifier: ViewModifier {
                 PadControlFrame(registry: registry, id: explicitID ?? identifier ?? "control." + token.uuidString,
                     scope: scope, enabled: enabled, activate: activate, adjust: adjust, preferred: preferred && !shortcutOnly, shortcuts: forcedShortcuts ?? shortcuts,
                     shortcutsRequireFocus: shortcutsRequireFocus, ringRadius: ringRadius ?? styleRadius,
-                    ringOutset: ringRadius == nil ? styleOutset : (ringOutsetOverride ?? 0), shortcutOnly: shortcutOnly, pointer: pointer)
+                    ringOutset: ringRadius == nil ? styleOutset : (ringOutsetOverride ?? 0), shortcutOnly: shortcutOnly, pointer: pointer, editsText: editsText)
             }
         }
     }
@@ -233,6 +240,7 @@ private struct PadControlFrame: NSViewRepresentable {
     let ringOutset: CGFloat
     let shortcutOnly: Bool
     var pointer: (() -> Void)? = nil
+    var editsText = false
     final class Host: NSView {
         weak var registry: (any PadControlRegistry)?
         // SwiftUI can overlap old and new hosts during a button-style update.
@@ -245,7 +253,7 @@ private struct PadControlFrame: NSViewRepresentable {
     func updateNSView(_ view: Host, context: Context) {
         if let previous = view.registry, previous !== registry { previous.removeControl(view.token) }
         view.registry = registry
-        registry?.register(PadControl(token: view.token, id: id, scope: scope, view: view, enabled: enabled, activate: activate, adjust: adjust, preferred: preferred, shortcuts: shortcuts, shortcutsRequireFocus: shortcutsRequireFocus, ringRadius: ringRadius, ringOutset: ringOutset, shortcutOnly: shortcutOnly, pointer: pointer))
+        registry?.register(PadControl(token: view.token, id: id, scope: scope, view: view, enabled: enabled, activate: activate, adjust: adjust, preferred: preferred, shortcuts: shortcuts, shortcutsRequireFocus: shortcutsRequireFocus, ringRadius: ringRadius, ringOutset: ringOutset, shortcutOnly: shortcutOnly, pointer: pointer, editsText: editsText))
     }
     static func dismantleNSView(_ view: Host, coordinator: ()) {
         view.registry?.removeControl(view.token)

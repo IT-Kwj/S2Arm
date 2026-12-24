@@ -22,7 +22,7 @@ struct ControllerFaceMappingEditor: View {
         // 对照清单：左列是手里这只手柄的键，右列是游戏里当成哪个键，和别的设置一样一行一项、右边改。
         //   共用范围和游戏内怎么看收在标题旁的 ⓘ 里
         VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
-            HStack(spacing: LauncherTheme.Space.xSmall) {
+            HStack(spacing: LauncherTheme.Space.info) {
                 Text(t("title")).font(LauncherTheme.TypeStyle.section).lineLimit(1).minimumScaleFactor(0.85).accessibilityAddTraits(.isHeader)
                 LauncherInfoTip(text: t(family == .nintendo ? "sharedNintendo" : "sharedOther") + "\n" + t("hint"), id: "controller.face.info")
                 Spacer(minLength: LauncherTheme.Space.small)

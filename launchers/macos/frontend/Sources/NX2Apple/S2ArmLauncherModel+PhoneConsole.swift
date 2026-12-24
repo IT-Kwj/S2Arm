@@ -10,6 +10,13 @@ extension S2ArmLauncherModel {
     static let consoleID = "s2arm.console"
     var consoleSelected: Bool { selectedID == Self.consoleID }
 
+    /// 选中首位的总控台；刚选中时现查一次连着的手机（几秒）
+    func selectConsole() {
+        guard !consoleSelected else { return }
+        selectedID = Self.consoleID
+        refreshPhoneOverview(probe: true)
+    }
+
     func refreshPhoneOverview(probe: Bool = false) {
         backgroundReads += 1
         Task { await loadPhoneOverview(probe: probe); backgroundReads -= 1 }
