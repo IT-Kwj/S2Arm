@@ -298,7 +298,7 @@ static class AndroidEntryProbe
                 if (!ids.Contains("console.android.installedUnknown")) problems.Add("没写「装了哪些游戏暂时看不到」");
                 foreach (var g in new[] { fresh, ready }) if (!ids.Contains("console.android.game." + g.Id)) problems.Add(g.Name + " 没有勾选行");
                 if (Buttons(w).FirstOrDefault(b => Id(b) == "console.android.push") is not { IsEnabled: true } push || Text(push) != T(w, "console.android.push").Replace("{0}", "1"))
-                    problems.Add("「推所选到这台安卓手机（1 款）」不对");
+                    problems.Add("「推到安卓（1）」不对");
                 if (problems.Count > 0) throw new InvalidOperationException(string.Join("；", problems));
                 Shot(w, overview is null ? "console_android_only_nooverview" : "console_android_only");
             });

@@ -96,13 +96,14 @@ public sealed partial class EnvironmentWindow
         bool Bo(JsonElement e, string k) => e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.True;
         var items = list.TryGetProperty("items", out var its) && its.ValueKind == JsonValueKind.Array ? its.EnumerateArray().ToList() : [];
         if (items.Count == 0) { box.Children.Add(Label(B(S(list, "reason")), 14)); body.Children.Add(Card(box)); return; }
-        box.Children.Add(Label(T("cheats.page.count").Replace("{0}", items.Count(i => Bo(i, "ok")).ToString()), 14));
+        var count = Label(T("cheats.page.count").Replace("{0}", items.Count(i => Bo(i, "ok")).ToString()), 14); count.Margin = new Thickness(0, 10, 0, 0);
+        box.Children.Add(count);
         foreach (var file in items.GroupBy(i => S(i, "file")))
         {
             var first = file.First();
             var from = S(first, "from") == "library" ? T("display.cheats.library").Replace("{0}", S(first, "repo")) : T("display.cheats.player");
             var author = S(first, "author");
-            var t = new TextBlock { Text = file.Key, FontSize = 13.5, FontWeight = FontWeight.SemiBold };
+            var t = new TextBlock { Text = file.Key, FontSize = 13.5, FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 8, 0, 0) };
             box.Children.Add(t);
             box.Children.Add(Muted(from + (author.Length > 0 ? " · " + T("display.cheats.author").Replace("{0}", author) : ""), 12));
             foreach (var it in file)
@@ -110,7 +111,7 @@ public sealed partial class EnvironmentWindow
                 var line = S(it, "name");
                 if (Bo(it, "fixed")) line += " · " + T("display.cheats.fixedAddress");
                 if (!Bo(it, "ok")) line += " · " + B(S(it, "reason"));
-                box.Children.Add(new TextBlock { Text = "· " + line, FontSize = 13, TextWrapping = TextWrapping.Wrap,
+                box.Children.Add(new TextBlock { Text = line, FontSize = 13, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 0, 0, 0),
                     Foreground = Bo(it, "ok") ? Ink : Brush.Parse("#8C8A85") });
             }
         }

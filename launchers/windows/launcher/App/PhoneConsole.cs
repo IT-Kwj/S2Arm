@@ -403,12 +403,14 @@ public sealed partial class EnvironmentWindow
                 box.Children.Add(row);
             }
         var picked = (catalog?.Games ?? []).Where(g => !g.Hidden && consoleSelection.Contains(g.Id)).ToList();
-        var push = Action("console.android.push", () =>
+        void Push()
         {
             var serial = AndroidPhone;
             foreach (var g in picked) StartAndroidExport(g, serial, watch: false);
             Render();
-        }, picked.Count > 0 && AndroidPhone is not null && picked.All(g => !PhoneBlockedFor(g)));
+        }
+        var ready = picked.Count > 0 && AndroidPhone is not null && picked.All(g => !PhoneBlockedFor(g));
+        var push = games ? Primary("", Push, ready) : Action("console.android.push", Push, ready);   // 只有安卓手机时这颗就是这页的主按钮
         push.Content = T("console.android.push").Replace("{0}", picked.Count.ToString());
         AutomationId(push, "console.android.push");
         box.Children.Add(push);
@@ -434,7 +436,7 @@ public sealed partial class EnvironmentWindow
             top.Children.Add(Label(AndroidPhoneName(android), 24));
             top.Children.Add(Muted(T("console.section.android"), 13));
             page.Children.Add(top);
-            page.Children.Add(ConsoleSection("console.section.android", ConsoleAndroid(games: true)));
+            page.Children.Add(ConsoleSection("console.section.sync", ConsoleAndroid(games: true)));
             var intro = new StackPanel { Spacing = 8 };
             intro.Children.Add(WrappedMuted(T("console.intro.body"), 13));
             intro.Children.Add(Action("console.intro.start", () => _ = ConsoleIntroStartAsync()));
@@ -478,7 +480,7 @@ public sealed partial class EnvironmentWindow
         // ① 手机与 App：按钮集合与控制口 phoneConsole 同一个来源 PhoneOverview.Actions（启动器装的：安装 / 更新 / 续签 一颗；别的工具装的：导出 S2Arm.ipa）
         var actions = PhoneOverview.Actions(phone);
         var app = new StackPanel { Spacing = 8 };
-        app.Children.Add(Label(ConsoleStatusText() + (phone.SignMode is { } m ? " · " + T("console.sign." + m) : "")));
+        if (phone.Installed && phone.SignMode is { } m) app.Children.Add(Label(T("console.sign." + m)));   // 装没装页顶已写，这里只写怎么签的；还没装时没有签名可说
         var pushChoice = consolePushChoice?.Device == phone.Device ? consolePushChoice : null;   // 「更新所选」因没选停着：候选列在 ② 失败处，这里不重复
         if (pushChoice is not null) { /* 候选在 ② */ }
         else if (phone.NeedsChoice || (consoleRechoose && (phone.Candidates?.Count ?? 0) > 1)) app.Children.Add(ConsoleChooser(phone, offline));
@@ -494,7 +496,7 @@ public sealed partial class EnvironmentWindow
         {
             var appRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
             var needsPhone = appAction != PhoneOverview.Act.ExportShellIpa;   // 导出 S2Arm.ipa 不连手机，没连也能点
-            appRow.Children.Add(ConsoleButton(appAction, phone.Device, !(offline && needsPhone), primary: false));
+            appRow.Children.Add(ConsoleButton(appAction, phone.Device, !(offline && needsPhone), primary: !phone.Installed));   // 还没装：先装 S2Arm 才是这页的主按钮
             if (offline && needsPhone) appRow.Children.Add(Offline());
             app.Children.Add(appRow);
         }
@@ -512,7 +514,7 @@ public sealed partial class EnvironmentWindow
                 var row = new Grid { ColumnSpacing = 10 };
                 row.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto) { SharedSizeGroup = "consoleAppName" });   // 各行名字列同宽，状态列对齐
                 row.ColumnDefinitions.Add(new ColumnDefinition(1, GridUnitType.Star)); row.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
-                var names = new StackPanel { MinWidth = 180, MaxWidth = 320 };
+                var names = new StackPanel { MinWidth = 218, MaxWidth = 358 };   // 比下面「游戏同步」多一格勾选框的宽（28 + 10），两张表的状态列对齐
                 names.Children.Add(new TextBlock { Text = GameName(sa.GameId), Foreground = Ink, TextTrimming = TextTrimming.CharacterEllipsis });
                 names.Children.Add(new TextBlock { Text = sa.BundleId, Foreground = Brush.Parse("#8A8A92"), FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis });
                 row.Children.Add(names);
@@ -580,7 +582,7 @@ public sealed partial class EnvironmentWindow
             foreach (var a in actions.Where(a => a is PhoneOverview.Act.UpdateSelected or PhoneOverview.Act.PushS2arm or PhoneOverview.Act.ExportS2arm))
             {
                 var push = a != PhoneOverview.Act.ExportS2arm;
-                run.Children.Add(ConsoleButton(a, phone.Device, PhoneOverview.SelectionEnabled(a, consoleSelection.Count, offline), primary: push));
+                run.Children.Add(ConsoleButton(a, phone.Device, PhoneOverview.SelectionEnabled(a, consoleSelection.Count, offline), primary: push && phone.Installed));
             }
             if (offline) run.Children.Add(Offline());
             if (consoleLocalNote is { Length: > 0 } note)

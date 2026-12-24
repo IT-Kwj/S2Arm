@@ -166,8 +166,9 @@ public sealed partial class EnvironmentWindow
         Render();
     }
 
+    /// <summary>更新说明、公告、新功能只有 {zh-Hans, en}：中文界面用中文，其他语言用英文，缺哪个用另一个</summary>
     private string NoteText(JsonElement item) =>
-        (language == "en" && item.TryGetProperty("en", out var en) ? en.GetString() : null) ?? (item.TryGetProperty("zh-Hans", out var zh) ? zh.GetString() ?? "" : "");
+        (!language.StartsWith("zh", StringComparison.Ordinal) && item.TryGetProperty("en", out var en) ? en.GetString() : null) ?? (item.TryGetProperty("zh-Hans", out var zh) ? zh.GetString() ?? "" : "");
 
     private static IEnumerable<JsonElement> Items(JsonElement owner, string key) =>
         owner.ValueKind == JsonValueKind.Object && owner.TryGetProperty(key, out var list) && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray() : [];
@@ -217,7 +218,7 @@ public sealed partial class EnvironmentWindow
                 var choose = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 10, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right };
                 var cancel = Action("update.gate.confirm.cancel", () => { updateGate = ""; Render(); });
                 AutomationId(cancel, "update.gate.cancel"); cancel.IsDefault = true;
-                var restart = Action("update.gate.confirm.restart", () => RestartToUpdate(confirmed: true));
+                var restart = Primary(T("update.gate.confirm.restart"), () => RestartToUpdate(confirmed: true));
                 AutomationId(restart, "update.gate.restart");
                 choose.Children.Add(cancel); choose.Children.Add(restart);
                 gate.Children.Add(choose);
@@ -230,7 +231,7 @@ public sealed partial class EnvironmentWindow
         var buttons = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 12, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right };
         buttons.Children.Add(Action("update.popup.fullLog", () => _ = OpenOfficialAsync(ReleasePage(version))));
         if (after) buttons.Children.Add(Action("update.after.ok", CloseUpdatePopup));
-        else
+        else if (updateGate.Length == 0)   // 确认框开着时只留框里那两颗，不同时摆两组确认 / 取消
         {
             buttons.Children.Add(Action("update.popup.later", CloseUpdatePopup));
             // 装过 iPhone、自动更新开着：写「更新启动器和 iPhone App」，新版启动后自动把 iPhone App 也更新（PhoneAutoUpdate.cs）；自动化 id 照旧
@@ -275,8 +276,8 @@ public sealed partial class EnvironmentWindow
                 var unread = m.TryGetProperty("unread", out var u) && u.ValueKind == JsonValueKind.True;
                 row.Children.Add(Muted((unread ? "● " : "") + T(important ? "messages.kind.important" : "messages.kind.notice"), 12));
                 var texts = m.TryGetProperty("text", out var tx) ? tx : default;
-                if (texts.ValueKind == JsonValueKind.Object && texts.TryGetProperty(language == "en" ? "en" : "zh-Hans", out var said))
-                    row.Children.Add(new SelectableTextBlock { Text = said.GetString() ?? "", FontSize = 13.5, Foreground = Ink, TextWrapping = TextWrapping.Wrap });
+                if (texts.ValueKind == JsonValueKind.Object && NoteText(texts) is { Length: > 0 } said)
+                    row.Children.Add(new SelectableTextBlock { Text = said, FontSize = 13.5, Foreground = Ink, TextWrapping = TextWrapping.Wrap });
                 if (m.TryGetProperty("url", out var url) && Uri.TryCreate(url.GetString(), UriKind.Absolute, out var link))
                     row.Children.Add(Action("notice.details", () => _ = OpenOfficialAsync(link)));
             }
@@ -423,13 +424,13 @@ public sealed partial class EnvironmentWindow
 
     private void AddNoticeBar(StackPanel body)
     {
-        if (notice is not { } value || !value.TryGetProperty("text", out var texts) || !texts.TryGetProperty(language == "en" ? "en" : "zh-Hans", out var textValue)) return;
+        if (notice is not { } value || !value.TryGetProperty("text", out var texts) || NoteText(texts) is not { Length: > 0 } noticeText) return;
         var amber = Color.Parse("#FFC73D");
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto"), ColumnSpacing = 10 };
         row.Children.Add(new TextBlock { Text = "⚠", FontSize = 15, Foreground = new SolidColorBrush(amber), VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top });
         var message = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13, Foreground = Ink };
         message.Inlines!.Add(new Avalonia.Controls.Documents.Run(T("notice.label") + "  ") { FontWeight = FontWeight.Bold });
-        message.Inlines.Add(new Avalonia.Controls.Documents.Run(textValue.GetString() ?? ""));
+        message.Inlines.Add(new Avalonia.Controls.Documents.Run(noticeText));
         Avalonia.Automation.AutomationProperties.SetAutomationId(message, "notice.text");
         Grid.SetColumn(message, 1); row.Children.Add(message);
         if (value.TryGetProperty("url", out var url) && Uri.TryCreate(url.GetString(), UriKind.Absolute, out var link))

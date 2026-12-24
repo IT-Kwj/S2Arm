@@ -63,7 +63,7 @@ public static class AndroidResultCases
         var src = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "AppSource", "ExportPages.cs"));
         string Between(string from, string to) { var a = src.IndexOf(from, StringComparison.Ordinal); var b = a < 0 ? -1 : src.IndexOf(to, a, StringComparison.Ordinal); return a < 0 || b < 0 ? "" : src[a..b]; }
         var success = Between("if (android)\n            {\n                // 安卓主按钮", "else\n            {\n            // 主按钮只有「导出…」");
-        var failure = Between("if (pushFailed)\n            {", "var retry = Action(\"progress.again\"");
+        var failure = Between("if (pushFailed)\n            {", "var retry = Primary(T(\"progress.again\")");
         var howto = Between("private Control AndroidNext()", "private void RepushAndroid(");
         check(success.Length > 0 && failure.Length > 0 && howto.Length > 0, "android: success / failure / how-to blocks found in ExportPages.cs");
         // 旧的出 APK + adb 装机说法从结构上删掉：三段里不再有 APK、USB 调试五步、手机桌面图标、重新装到手机

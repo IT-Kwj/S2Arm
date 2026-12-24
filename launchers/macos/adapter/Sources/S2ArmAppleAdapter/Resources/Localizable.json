@@ -6292,8 +6292,12 @@
   "en": "The resource pack was pushed, but unpacking on the phone did not finish in time. Open the game and keep it in front until the import finishes; it will then start the game."
  },
  {
-  "source": "应用自带的预编壳缺失，请重新安装完整的 S2Arm。",
-  "en": "The app's prebuilt shell is missing. Reinstall the full S2Arm."
+  "source": "这份 S2Arm 没有附带 iPhone App，没法导出或装到 iPhone。",
+  "en": "This copy of S2Arm doesn't include the iPhone app, so it can't export or install to iPhone."
+ },
+ {
+  "source": "下载完整版 S2Arm 覆盖安装，然后重试。",
+  "en": "Download the full S2Arm, install it over this one, then try again."
  },
  {
   "source": "一键出包结束了，但没报告本轮交付的 IPA（或文件不在输出目录），请查看日志。",
@@ -10629,7 +10633,7 @@
  },
  {
   "source": "在启动器里登录装 S2Arm 用的那个 Apple ID（或选用和装 S2Arm 同一团队的证书），再点一次「把签名身份交给手机」。",
-  "en": "In the launcher, sign in with the Apple ID you used to install S2Arm (or choose a certificate from the same team as the one that installed S2Arm), then click “Give the signing identity to the phone” again."
+  "en": "In the launcher, sign in with the Apple ID you used to install S2Arm (or choose a certificate from the same team as the one that installed S2Arm), then click “Send signing identity” again."
  },
  {
   "source": "手机上的 S2Arm 是用另一个 Apple ID 或证书签的（团队 {0}），和这台电脑上的签名身份（团队 {1}）不是同一个团队，交过去也签不了游戏：请在启动器里登录装 S2Arm 用的那个 Apple ID，或选用同一团队的证书。",
@@ -10884,7 +10888,7 @@
   "en": "The profile uses an explicit App ID, so only its one bundle ID {0} can be used: every Standalone App and the universal S2Arm install as it, and installing one replaces the other."
  },
  {
-  "source": "现在用的证书缺「调试权限（get-task-allow）」（分发证书），通用 S2Arm 里的游戏打不开：在设置里把出法改成「独立 App」就能玩。",
+  "source": "现在用的证书缺「调试权限（get-task-allow）」（分发证书），通用 S2Arm 里的游戏打不开：在设置里把安装方式改成「独立 App」就能玩。",
   "en": "The certificate in use lacks the debugging entitlement (get-task-allow) (it's a distribution certificate), so games in the universal S2Arm can't open. Switch the install style to Standalone App in Settings to play."
  },
  {
@@ -10896,7 +10900,7 @@
   "en": "The Standalone App for \"{0}\" wasn't updated this time: {1}"
  },
  {
-  "source": "现在用的证书是分发（发布）证书，缺「调试权限（get-task-allow）」：通用 S2Arm 里的游戏用它签了打不开。在设置里把出法改成「独立 App」（一个 App 一款游戏）就能玩；或改用 Apple ID 登录签名、换成开发证书。",
+  "source": "现在用的证书是分发（发布）证书，缺「调试权限（get-task-allow）」：通用 S2Arm 里的游戏用它签了打不开。在设置里把安装方式改成「独立 App」（一个 App 一款游戏）就能玩；或改用 Apple ID 登录签名、换成开发证书。",
   "en": "The certificate in use is a distribution (release) certificate and lacks the debugging entitlement (get-task-allow): games in the universal S2Arm won't open when signed with it. Switch the install style to Standalone App (one app per game) in Settings to play, or sign with your Apple ID or a development certificate instead."
  },
  {

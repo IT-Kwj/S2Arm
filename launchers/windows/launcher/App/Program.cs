@@ -57,7 +57,7 @@ public sealed class LauncherApp : Application
     public override void Initialize()
     {
         RequestedThemeVariant = ThemeVariant.Dark;
-        Styles.Add(new FluentTheme());
+        Styles.Add(LauncherTheme.Create());
     }
     public override void OnFrameworkInitializationCompleted()
     {

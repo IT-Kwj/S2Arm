@@ -1370,7 +1370,7 @@ def chosen_layout(c, gid=None):
 
 
 def layout_set(c):
-    """作业 layoutSet（设置里「出法」/ 单款「这款用…」）：请求 layout = shell / standalone / null（null = 撤掉玩家的选择、回到缺省），带 gameId 只管这一款。
+    """作业 layoutSet（设置里「安装方式」/ 单款「这款用…」）：请求 layout = shell / standalone / null（null = 撤掉玩家的选择、回到缺省），带 gameId 只管这一款。
     → {layout（这款或缺省现在的出法）, default, games, distribution, freeLimit?}：不用自己的证书（Apple ID，可能是免费的）选独立 App 时带 freeLimit 那句（只提示不拦）"""
     want = c.r.get("layout")
     if want is not None and want not in LAYOUTS:
@@ -4021,7 +4021,7 @@ def bundle_occupants(c, ph, gid, bid, *, shell=False):
 def occupant_names(c, who):
     """bundle_occupants 的结果 → 玩家看到的名字（"" = 通用 S2Arm）"""
     return [app_meta(c, g)[1] if g else SHELL_NAME for g in who]
-SHELL_DISTRIBUTION = "现在用的证书缺「调试权限（get-task-allow）」（分发证书），通用 S2Arm 里的游戏打不开：在设置里把出法改成「独立 App」就能玩。"
+SHELL_DISTRIBUTION = "现在用的证书缺「调试权限（get-task-allow）」（分发证书），通用 S2Arm 里的游戏打不开：在设置里把安装方式改成「独立 App」就能玩。"
 APP_STALE = "「{0}」的独立 App 要按新版重新出包：先给它「打 iPhone 包」，再推到 iPhone。"
 APP_UPDATE_FAILED = "「{0}」的独立 App 这次没更新：{1}"
 

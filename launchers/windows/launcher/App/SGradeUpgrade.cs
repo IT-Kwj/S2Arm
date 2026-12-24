@@ -53,7 +53,7 @@ public sealed partial class EnvironmentWindow
         return !pending;
     }
 
-    /// <summary>升级页行按钮上的字：在升「正在升级 37%」、排着「排队中」、做完 / 已没有要补的「已完成」、轮到时在玩「正在玩，稍后再升」、被停 / 出错「继续升级」、其余「升级」</summary>
+    /// <summary>升级页行按钮上的字：在升「正在升级 37%」、排着「排队中」、做完 / 已没有要补的「已升级」、轮到时在玩「正在玩，稍后再升」、被停 / 出错「继续升级」、其余「升级」</summary>
     private string SGradeRowTitle(string id, bool pending = true)
     {
         var game = catalog?.Games.FirstOrDefault(g => g.Id == id);

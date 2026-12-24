@@ -344,20 +344,20 @@ public sealed partial class EnvironmentWindow
             Child = new TextBlock
             {
                 Text = done ? "✓" : ((int)step + 1).ToString(), FontSize = done ? 13 : 14,
-                FontWeight = FontWeight.Bold, Foreground = done ? Canvas : (active ? Accent : Brush.Parse("#FFFFFF60")),
+                FontWeight = FontWeight.Bold, Foreground = done ? Canvas : (active ? Accent : Brush.Parse("#60FFFFFF")),
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
             }
         };
         leftCol.Children.Add(circle);
         if (!last)
         {
-            var line = new Border { Width = 1, Background = Brush.Parse("#FFFFFF1A"),
+            var line = new Border { Width = 1, Background = Brush.Parse("#1AFFFFFF"),
                 HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 4, 0, 0) };
             Grid.SetRow(line, 1); leftCol.Children.Add(line);
         }
         var right = new StackPanel { Spacing = 10, Margin = new Thickness(0, 0, 0, last ? 0 : 30) };
         right.Children.Add(new TextBlock { Text = title, FontSize = active ? 22 : 18, FontWeight = FontWeight.Bold,
-            Foreground = active || done ? Ink : Brush.Parse("#FFFFFF80"), TextWrapping = TextWrapping.Wrap });
+            Foreground = active || done ? Ink : Brush.Parse("#80FFFFFF"), TextWrapping = TextWrapping.Wrap });
         right.Children.Add(content);
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 16 };
         row.Children.Add(leftCol);
@@ -424,7 +424,7 @@ public sealed partial class EnvironmentWindow
         var detail = new TextBlock { Text = plain, FontSize = 13, Foreground = Brush.Parse("#A8A6A1"), TextWrapping = TextWrapping.Wrap };
         if (plain != item.Message) ToolTip.SetTip(detail, item.Message);
         row.Children.Add(detail);
-        var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var btns = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 8, LineSpacing = 8 };
         if (item.OfficialUrl is { } url)
         {
             var official = Action("action.open_official", async () => await OpenOfficialAsync(url), !busy);

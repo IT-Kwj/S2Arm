@@ -117,6 +117,7 @@ public sealed partial class EnvironmentWindow
             body.Children.Add(Card(box)); return;
         }
         var items = mods.ValueKind == JsonValueKind.Array ? mods.EnumerateArray().ToList() : [];
+        box.Children.Add(new Border { Height = 1, Background = Brush.Parse("#12FFFFFF"), Margin = new Avalonia.Thickness(0, 6) });
         if (items.Count == 0) box.Children.Add(Label(T("mods.page.empty"), 14));
         foreach (var it in items)
         {
@@ -133,7 +134,7 @@ public sealed partial class EnvironmentWindow
             AutomationId(remove, "mods.remove." + name);
             remove.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(remove, 1); row.Children.Add(remove);
-            var toggle = new CheckBox { IsChecked = on, IsEnabled = !modsLoading && !libraryBusy, VerticalAlignment = VerticalAlignment.Center };
+            var toggle = new ToggleSwitch { IsChecked = on, OnContent = "", OffContent = "", IsEnabled = !modsLoading && !libraryBusy, VerticalAlignment = VerticalAlignment.Center };
             toggle.IsCheckedChanged += (_, _) => _ = RunModsAsync(new Dictionary<string, object?> { ["modsEnable"] = new Dictionary<string, object?> { [name] = toggle.IsChecked == true } });
             AutomationId(toggle, "mods.toggle." + name);
             Grid.SetColumn(toggle, 2); row.Children.Add(toggle);

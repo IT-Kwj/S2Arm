@@ -101,7 +101,7 @@ public static class PackJobClient
         if (!string.IsNullOrWhiteSpace(request.GameId)) payload["gameId"] = request.GameId;
         // 随包壳目录、Apple TV 壳、随包资源：所有作业一律带（同 Mac JobClient 每个请求都带 resources）。
         //   原先按作业名点名带，新加的 pushSelected（「更新这 N 款 / 更新所选」）漏了：ipa.bundled_shell 回落到私有目录下不存在的 Shell，
-        //   0.5 升上来的 Windows 玩家每款约 1.5 秒报 tool_missing「应用自带的预编壳缺失」（#1756，v0.6.1 热修）。作业要不要用由作业层自己判
+        //   0.5 升上来的 Windows 玩家每款约 1.5 秒报 tool_missing「没有附带 iPhone App」（#1756，v0.6.1 热修）。作业要不要用由作业层自己判
         // The bundled iPhone shell is a launcher path setting (Settings → Shell); ipa.bundled_shell reads shellDir.
         payload["shellDir"] = Path.GetFullPath(request.Paths.Shell);
         // Apple TV 预编壳（启动器目录 Shell-tvOS，安装包带了才有）：tvos.tv_shell / derive 读 tvShellDir，Windows 不能现出壳

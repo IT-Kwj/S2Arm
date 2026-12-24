@@ -19,7 +19,7 @@ public sealed partial class EnvironmentWindow
     {
         var box = new StackPanel { Spacing = 10 };
         box.Children.Add(Label(T("settings.diagCode"), 16));
-        box.Children.Add(Muted(T("settings.diagCode.hint"), 12.5));
+        box.Children.Add(Muted(T("settings.diagCode.hint.win"), 12.5));
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 10 };
         var input = new TextBox { PlaceholderText = "S2A-DIAG1-…", AcceptsReturn = false };
         AutomationId(input, "settings.diagCode.input");

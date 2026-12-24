@@ -101,7 +101,7 @@ internal sealed class PhoneJobTrack
         if (r.ValueKind != JsonValueKind.Object) return;
         var kind = r.TryGetProperty("deviceKind", out var k) ? k.GetString() ?? "" : "";
         var name = r.TryGetProperty("deviceName", out var dn) ? dn.GetString() ?? "" : "";
-        if (kind.Length > 0 || name.Length > 0) Device = name.Length > 0 ? (kind.Length > 0 ? kind : "iPhone / iPad") + "「" + name + "」" : kind;
+        if (kind.Length > 0 || name.Length > 0) Device = name.Length > 0 ? (kind.Length > 0 ? kind : "iPhone / iPad") + " “" + name + "”" : kind;
         if (r.TryGetProperty("packBytes", out var pb) && pb.ValueKind == JsonValueKind.Number) PackBytes = pb.GetInt64();
         if (r.TryGetProperty("packFiles", out var pf) && pf.ValueKind == JsonValueKind.Number) PackFiles = pf.GetInt32();
         if (r.TryGetProperty("skipped", out var sk) && sk.ValueKind == JsonValueKind.Array)
@@ -186,7 +186,7 @@ public sealed partial class EnvironmentWindow
     /// retry：失败时的「重试」；confirmDrop / cancelDrop：drop 态的「仍然继续」/「先不」（在这页里问，不弹散的对话框）</summary>
     private Control PhoneJobCard(PhoneJobTrack tr, string state, string message, string diagnostics, string? gameId, IReadOnlyList<string>? notes = null,
         Action? retry = null, Action? confirmDrop = null, Action? cancelDrop = null, string? dropTitle = null, bool showsOperation = true, Action? switchExport = null,
-        (string Label, Action Run)? alternateDrop = null, Action? finish = null)
+        (string Label, Action Run)? alternateDrop = null, Action? finish = null, Button? signIn = null)
     {
         var device = tr.Device.Length > 0 ? tr.Device : T("phone.device.unknown");
         var panel = new StackPanel { Spacing = 22, HorizontalAlignment = HorizontalAlignment.Stretch };   // 撑满卡片、贴左（同别的卡片对齐）：进度条、详细过程不被压窄
@@ -227,8 +227,8 @@ public sealed partial class EnvironmentWindow
         {
             var status = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             status.Children.Add(new Border { Width = 9, Height = 9, CornerRadius = new CornerRadius(4.5), Background = Brush.Parse("#FFC857"), VerticalAlignment = VerticalAlignment.Center });
-            status.Children.Add(new TextBlock { Text = T(exporting ? "phone.status.running.export" : tr.TextKey("phone.status.running.")), FontSize = 14, FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#FFC857") });
-            if (!exporting) status.Children.Add(Muted("· " + device, 13));
+            status.Children.Add(new TextBlock { Text = T(exporting ? "phone.status.running.export" : tr.TextKey("phone.status.running.")), FontSize = 14, FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#FFC857"), VerticalAlignment = VerticalAlignment.Center });
+            if (!exporting) { var on = Muted("· " + device, 13); on.VerticalAlignment = VerticalAlignment.Center; status.Children.Add(on); }
             panel.Children.Add(status);
             var value = tr.Overall ?? 0;
             var pct = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
@@ -377,9 +377,10 @@ public sealed partial class EnvironmentWindow
                 panel.Children.Add(next);
             }
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+            if (signIn is not null) actions.Children.Add(signIn);   // 没登录 Apple ID：登录才是该点的那颗，「重试」退成次要
             if (retry is not null)
             {
-                var again = Primary(T("phone.retry"), retry);
+                var again = signIn is null ? Primary(T("phone.retry"), retry) : Action("phone.retry", retry);
                 AutomationId(again, "phone.retry");
                 actions.Children.Add(again);
             }
@@ -387,6 +388,7 @@ public sealed partial class EnvironmentWindow
             {
                 var sw = Action("phone.switch_export", switchExport);
                 AutomationId(sw, "phone.switchExport");
+                ToolTip.SetTip(sw, T("phone.switch_export.tip"));
                 actions.Children.Add(sw);
             }
             actions.Children.Add(CopyReportButton(gameId, [tr.Kind], () => message + "\n" + diagnostics));
@@ -539,14 +541,14 @@ public sealed partial class EnvironmentWindow
 
     private static Border Seal(string glyph, string color) => new()
     {
-        Width = 84, Height = 84, CornerRadius = new CornerRadius(42), HorizontalAlignment = HorizontalAlignment.Left, Background = Brush.Parse(color),
-        Child = new TextBlock { Text = glyph, FontSize = 44, FontWeight = FontWeight.Black, Foreground = Brushes.Black,
+        Width = 40, Height = 40, CornerRadius = new CornerRadius(20), HorizontalAlignment = HorizontalAlignment.Left, Background = Brush.Parse(color),
+        Child = new TextBlock { Text = glyph, FontSize = 22, FontWeight = FontWeight.Black, Foreground = Brushes.Black,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
     };
 
     private TextBlock Headline(string text)
     {
-        var t = Label(text, 40); t.FontWeight = FontWeight.Black; t.TextWrapping = TextWrapping.Wrap;
+        var t = Label(text, 28); t.FontWeight = FontWeight.Black; t.TextWrapping = TextWrapping.Wrap;
         AutomationId(t, "phone.title");
         return t;
     }
