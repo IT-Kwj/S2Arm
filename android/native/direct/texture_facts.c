@@ -227,19 +227,34 @@ int s2a_nvn_default_texture_fact(int64_t id, int32_t pool_base, uint32_t pool_n,
     return in_pool;
 }
 
+// 三分量格式在编译器格式枚举里没有名字。采样缓冲贴图在编译器里只用格式定数值类与是否 SNORM，取同分量类型、同位宽的四分量名，
+//   编出的代码与那种四分量缓冲相同；视图格式仍由回放按真实 NVN 格式建（rp_draw.c tbuf_prepare）。#3515 一款游戏片元着色器的
+//   RGB32F 缓冲贴图原先因此整个着色器拒收、3D 场景全黑。SNORM 三分量不映射：回放只给六种 SNORM 换 SINT 视图，没有三分量的，照旧拒
+static uint32_t buffer_rgb_sibling(uint32_t f) {
+    switch (f) {
+    case NVN_FORMAT_RGB8: return NVN_FORMAT_RGBA8;
+    case NVN_FORMAT_RGB8UI: return NVN_FORMAT_RGBA8UI;
+    case NVN_FORMAT_RGB8I: return NVN_FORMAT_RGBA8I;
+    case NVN_FORMAT_RGB16F: return NVN_FORMAT_RGBA16F;
+    case NVN_FORMAT_RGB16: return NVN_FORMAT_RGBA16;
+    case NVN_FORMAT_RGB16UI: return NVN_FORMAT_RGBA16UI;
+    case NVN_FORMAT_RGB16I: return NVN_FORMAT_RGBA16I;
+    case NVN_FORMAT_RGB32F: return NVN_FORMAT_RGBA32F;
+    case NVN_FORMAT_RGB32UI: return NVN_FORMAT_RGBA32UI;
+    case NVN_FORMAT_RGB32I: return NVN_FORMAT_RGBA32I;
+    default: return 0;
+    }
+}
+
 int s2a_nvn_texture_buffer_fact(uint32_t nvn_format, struct s2a_nvn_texture_fact *out,
                                 char *why, size_t why_size) {
     // Producers may supply this fact; replay must still reject a BUFFER
     // resource until its binding is supported.
-    // 格式要是 NVN 认得的单元素格式（回放 tbuf_prepare 建视图同一条件）。编译器格式表里没有的非整数格式与普通采样贴图同一规则出
-    //   "Unknown"（采样声明为浮点，texelFetch 不查格式）：RGB32F 等三分量格式没有存储图像格式名，原先一律拒，
-    //   #3515 一款游戏片元着色器的 RGB32F 缓冲贴图因此整个着色器拒收、场景全黑。表外整数格式、UI2F / I2F 照旧在 compute 里拒
-    nvn_fmt_info info;
-    if (nvn_format == S2A_NVN_FORMAT_UNKNOWN ||
-        (!format_name(nvn_format) && (!nvn_fmt_info_of(nvn_format, &info) || !info.bytes ||
-                                      info.bw != 1 || info.bh != 1 || info.depth || info.stencil))) {
+    // 编译器对缓冲贴图要真格式名（Ryujinx ResourceManager 定数值类、TexturePass 判 SNORM 规范化都调 QueryTextureFormat，Unknown 即拒）
+    const uint32_t named = format_name(nvn_format) ? nvn_format : buffer_rgb_sibling(nvn_format);
+    if (nvn_format == S2A_NVN_FORMAT_UNKNOWN || !named || !format_name(named)) {
         setwhy(why, why_size, "buffer texture format is not mapped");
         return -1;
     }
-    return s2a_nvn_texture_fact_compute(nvn_format, NVN_TEXTURE_TARGET_BUFFER, 1, out, why, why_size);
+    return s2a_nvn_texture_fact_compute(named, NVN_TEXTURE_TARGET_BUFFER, 1, out, why, why_size);
 }

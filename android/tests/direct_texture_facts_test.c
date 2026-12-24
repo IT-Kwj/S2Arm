@@ -103,13 +103,19 @@ int main(void) {
         }
         CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGBA8_UI2F, &f, why, sizeof why) != 0,
               "buffer UI2F does not invent integer sampler semantics");
-        // #3515：编译器格式表外的三分量浮点缓冲贴图（RGB32F）按普通采样贴图的规则出 Unknown（浮点采样），不拒
-        memset(&f, 0, sizeof f);
-        CHECK(!s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGB32F, &f, why, sizeof why) &&
-              !strcmp(f.sampler_type, "buffer") && !strcmp(f.format, "Unknown") && f.is_buffer == 1 && f.array_length == 1,
-              "RGB32F buffer texture yields an Unknown (float-sampled) buffer fact");
-        CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGB32UI, &f, why, sizeof why) != 0,
-              "unmapped integer buffer format is still rejected");
+        // #3515：三分量缓冲贴图按同分量类型、同位宽的四分量名出事实（编译器 QueryTextureFormat 对 Unknown 即拒）
+        const struct { uint32_t format; const char *name; } rgb[] = {
+            { NVN_FORMAT_RGB32F, "R32G32B32A32Float" }, { NVN_FORMAT_RGB32UI, "R32G32B32A32Uint" },
+            { NVN_FORMAT_RGB16F, "R16G16B16A16Float" }, { NVN_FORMAT_RGB8I, "R8G8B8A8Sint" },
+        };
+        for (unsigned i = 0; i < sizeof rgb / sizeof rgb[0]; i++) {
+            memset(&f, 0, sizeof f);
+            CHECK(!s2a_nvn_texture_buffer_fact(rgb[i].format, &f, why, sizeof why) &&
+                  !strcmp(f.sampler_type, "buffer") && !strcmp(f.format, rgb[i].name) && f.is_buffer == 1 && f.array_length == 1,
+                  "three-component buffer texture takes the four-component name of the same component type");
+        }
+        CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGB8SN, &f, why, sizeof why) != 0,
+              "three-component SNORM buffer has no SINT view replacement and stays rejected");
         CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGBA_DXT1, &f, why, sizeof why) != 0,
               "block-compressed format cannot back a buffer texture");
         CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_DEPTH24_STENCIL8, &f, why, sizeof why) != 0,
