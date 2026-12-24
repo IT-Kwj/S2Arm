@@ -231,7 +231,13 @@ int s2a_nvn_texture_buffer_fact(uint32_t nvn_format, struct s2a_nvn_texture_fact
                                 char *why, size_t why_size) {
     // Producers may supply this fact; replay must still reject a BUFFER
     // resource until its binding is supported.
-    if (nvn_format == S2A_NVN_FORMAT_UNKNOWN || !format_name(nvn_format)) {
+    // 格式要是 NVN 认得的单元素格式（回放 tbuf_prepare 建视图同一条件）。编译器格式表里没有的非整数格式与普通采样贴图同一规则出
+    //   "Unknown"（采样声明为浮点，texelFetch 不查格式）：RGB32F 等三分量格式没有存储图像格式名，原先一律拒，
+    //   #3515 一款游戏片元着色器的 RGB32F 缓冲贴图因此整个着色器拒收、场景全黑。表外整数格式、UI2F / I2F 照旧在 compute 里拒
+    nvn_fmt_info info;
+    if (nvn_format == S2A_NVN_FORMAT_UNKNOWN ||
+        (!format_name(nvn_format) && (!nvn_fmt_info_of(nvn_format, &info) || !info.bytes ||
+                                      info.bw != 1 || info.bh != 1 || info.depth || info.stencil))) {
         setwhy(why, why_size, "buffer texture format is not mapped");
         return -1;
     }

@@ -103,6 +103,17 @@ int main(void) {
         }
         CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGBA8_UI2F, &f, why, sizeof why) != 0,
               "buffer UI2F does not invent integer sampler semantics");
+        // #3515：编译器格式表外的三分量浮点缓冲贴图（RGB32F）按普通采样贴图的规则出 Unknown（浮点采样），不拒
+        memset(&f, 0, sizeof f);
+        CHECK(!s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGB32F, &f, why, sizeof why) &&
+              !strcmp(f.sampler_type, "buffer") && !strcmp(f.format, "Unknown") && f.is_buffer == 1 && f.array_length == 1,
+              "RGB32F buffer texture yields an Unknown (float-sampled) buffer fact");
+        CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGB32UI, &f, why, sizeof why) != 0,
+              "unmapped integer buffer format is still rejected");
+        CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_RGBA_DXT1, &f, why, sizeof why) != 0,
+              "block-compressed format cannot back a buffer texture");
+        CHECK(s2a_nvn_texture_buffer_fact(NVN_FORMAT_DEPTH24_STENCIL8, &f, why, sizeof why) != 0,
+              "depth-stencil format cannot back a buffer texture");
         CHECK(s2a_nvn_texture_buffer_fact(S2A_NVN_FORMAT_UNKNOWN, &f, why, sizeof why) != 0,
               "buffer texture format must have a real mapping");
         CHECK(s2a_nvn_texture_buffer_fact(0x7fffffffu, &f, why, sizeof why) != 0,
