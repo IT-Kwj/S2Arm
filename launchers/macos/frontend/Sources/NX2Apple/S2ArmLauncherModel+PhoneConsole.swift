@@ -11,7 +11,8 @@ extension S2ArmLauncherModel {
     var consoleSelected: Bool { selectedID == Self.consoleID }
 
     func refreshPhoneOverview(probe: Bool = false) {
-        Task { await loadPhoneOverview(probe: probe) }
+        backgroundReads += 1
+        Task { await loadPhoneOverview(probe: probe); backgroundReads -= 1 }
     }
 
     func loadPhoneOverview(probe: Bool) async {

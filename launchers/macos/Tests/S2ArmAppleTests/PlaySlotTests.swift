@@ -33,9 +33,16 @@ import S2ArmAppleAdapter
     //   11-28：只关执行器还不够——搬家搬完模型会接着重读存放位置（loadLocations），高负载下这一单排到 close 之后，按空结果结束，
     //   模型报「读不到存放位置」走到模态提示框（门禁日志里的【红】行）。先等本用例已起的作业都回了结局（30 秒兜底）、断言没有在途，再关、再删；
     //   搬家类用例自己等到那次重读真发出去（waitOp("locations:")），不让它落到收尾之后
+    //   12-23：只看执行器的在途数会漏掉「模型已发起、还没到执行器」的作业——启动读完游戏库后另起 Task 读建议更新 / 安卓手机，
+    //   经非主线程的 provider 才调到执行器；用例跑得快时这两单正在路上，等待循环看到 0 就过，断言那一刻它们到了（在途 1、列出 2）。
+    //   所以等「模型这边全落地」：游戏库不在读（loading）、附带只读刷新都处理完（backgroundReads，发起时同步加一），且执行器没有在途
     override func tearDown() async throws {
-        for _ in 0..<1500 where runner.inflight > 0 { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertEqual(runner.inflight, 0, "tearDown 时本用例不该还有在途作业（在途：\(runner.openOps)；收到的：\(runner.ops)）")
+        func quiet() -> Bool { !model.loading && model.backgroundReads == 0 && runner.inflight == 0 }
+        for _ in 0..<1500 {
+            if quiet() { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(quiet(), "tearDown 时本用例不该还有在途作业（读游戏库中：\(model.loading)；附带刷新未落地：\(model.backgroundReads)；执行器在途：\(runner.openOps)；收到的：\(runner.ops)）")
         runner.close(); try? FileManager.default.removeItem(at: root)
     }
 
