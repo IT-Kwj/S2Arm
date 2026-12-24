@@ -18,4 +18,11 @@ if [ -n "${S2A_ANDROID_LINK_REMOTE:-}" ] && [ -z "${S2A_REMOTE_NAME:-}" ] && [ -
 fi
 . "$H/android/tools/ndk_toolchain.sh" 2> /dev/null && s2a_ndk_resolve > /dev/null 2>&1 || { echo "安卓 APK 链接核对：环境未就绪（找不到 NDK 29，设 ANDROID_NDK_HOME）"; exit 75; }
 command -v cmake > /dev/null && command -v ninja > /dev/null || { echo "安卓 APK 链接核对：环境未就绪（PATH 上没有 cmake / ninja）"; exit 75; }
+# 游戏档按 android/core-link/CodecArchives.cmake 的缓存约定找四份编解码静态库，缺任一份就整组不链、只告警，
+#   链接期报 s2a_avc_* 等「未定义符号」——像是 nvn2_codec.c 的错，其实是这台机器没跑过 android/codecs/build.sh：同缺 NDK，退 75
+cc_root=${S2A_BUILD_CACHE:-${HOME:-}/.cache/s2arm-build}/codecs; cc_miss=
+for g in "*/libs2a_avc.a" "*/s2a-*/libs2a_opus.a" "*/s2a-*/libs2a_vpx.a" "*/s2a-*/libs2a_dav1d.a"; do
+  compgen -G "$cc_root/$g" > /dev/null || cc_miss="$cc_miss ${g##*/}"
+done
+[ -z "$cc_miss" ] || { echo "安卓 APK 链接核对：环境未就绪（编解码缓存 ${cc_root} 缺${cc_miss}；跑一次 android/codecs/build.sh 补齐）"; exit 75; }
 exec python3 "$H/android/ctest-link/ctest_link.py" --parts apk

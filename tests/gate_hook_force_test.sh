@@ -15,7 +15,8 @@ cd "$T/r" || exit 1
 gc=$(git -C "$H" rev-parse --path-format=absolute --git-common-dir 2> /dev/null) && mkdir -p "$gc/s2a-gate-route" && ln -s "$gc/s2a-gate-route" "$(git rev-parse --git-common-dir)/s2a-gate-route" 2> /dev/null
 (cd "$H" && git diff HEAD) | git apply --whitespace=nowarn 2> /dev/null   # 手动跑时本组改动可能还没提交
 printf '#!/bin/bash\necho "✅ 工具齐全（单测桩）"\n' > tools/doctor.sh
-lst() { env GATE_LIST=1 GATE_TIER=full GATE_LAYER= GATE_CHANGED="$1" ${2:+GATE_HOOK_FORCE="$2"} bash tools/gate.sh 2> /dev/null | grep -v '^路由：'; }
+lst() { env GATE_LIST=1 GATE_TIER=full GATE_LAYER= GATE_CHANGED="$1" ${2:+GATE_HOOK_FORCE="$2"} bash tools/gate.sh 2> /dev/null | grep -v '^路由：' | cut -f1; }
+#   只比步名那一列：非 macOS 宿主（LINUX_LOCAL）给需苹果工具链的步（runtime 钩子即是）后缀「<制表符>需苹果工具链」，派是照样派、交 Mac 门禁证
 RT='钩子 runtime/gate.sh'
 L1=$(lst "graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/tests/t_nvn_tex_fixes.m" runtime/gate.sh)
 ck "① 改组自己的单测源 + 共用库，带 FORCE → 派 runtime 钩子" 'grep -qxF "$RT" <<< "$L1"'
