@@ -5404,10 +5404,15 @@ static void c59a_buffer_view(void) {
                                  : VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
         v = NULL;
         r = nvn_gpu_view_create_buf(b, 0, 16, NVN_FORMAT_R32UI, &v, &e);
-        CHECK(r.code == NVN_GPU_E_UNSUPPORTED && !v,
-              "C59a 模拟缺一种 texel 特性时不可创建双 usage 视图（%d）：%d", i, r.code);
+        // #3515：缺一种 texel 特性（Adreno 830 的 R32G32B32 只有采样纹素）→ 视图建在只声明另一种用途的别名缓冲上，照样建得出
+        CHECK(OK(r) && v != NULL, "C59a 模拟缺一种 texel 特性（%d）时视图应建在别名缓冲上：%d %s", i, r.code, e.why);
         if (v) nvn_gpu_view_release(v);
     }
+    g_texel_feature_mask = VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+    v = NULL;
+    r = nvn_gpu_view_create_buf(b, 0, 16, NVN_FORMAT_R32UI, &v, &e);
+    CHECK(r.code == NVN_GPU_E_UNSUPPORTED && !v, "C59a 两种 texel 特性都没有时不可创建视图：%d", r.code);
+    if (v) nvn_gpu_view_release(v);
     g_texel_feature_mask = 0;
     const uint64_t offsets[] = {0, 0, 16};
     const uint64_t lengths[] = {0, 15, 4};
@@ -13748,6 +13753,10 @@ int main(int argc, char **argv) {
     c58d_push_pipe_resize(argv[1]);
     c59a_buffer_view();
     c59_tbuf(argv[1]);
+    // #3515：只有采样纹素特性（存储位抹掉）时，采样读经别名缓冲上的视图，读回须与输入一致
+    g_texel_feature_mask = VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+    c59_tbuf(argv[1]);
+    g_texel_feature_mask = 0;
     c60_image_tbuf(argv[1]);
     c61_storage_image(argv[1]);
     c62_tsamp_cs(argv[1]);
