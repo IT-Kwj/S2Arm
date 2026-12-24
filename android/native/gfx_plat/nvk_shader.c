@@ -1426,7 +1426,7 @@ static void fill_facts(const struct rp_state *S, const struct rp_shader_req *q, 
         struct img_miss *miss = &f->combo[st][slot];
         *miss = (struct img_miss){m->snap.present ? IMGF_GIVEN : IMGF_DEFAULT, (int32_t)id, (uint32_t)h, 0, 0, 0};
         if (m->snap.present) { miss->fmt = m->snap.format; miss->target = m->snap.target; miss->layers = m->snap.layers; }
-        if (!m->valid) { miss->why = IMGF_NO_FACT; continue; }   // 表达不了的格式或目标由编译器按缺项拒绝，拒收时 combo_reject_context 说清原因
+        if (!m->valid) { f->combo[st][slot].why = IMGF_NO_FACT; continue; }   // 表达不了的格式或目标由编译器按缺项拒绝，拒收时 combo_reject_context 说清原因
         const struct s2a_nvn_texture_fact *nf = &m->fact;
         int n = f->ntex++;
         memcpy(f->tfmt[n], nf->format, sizeof f->tfmt[n]); memcpy(f->tsmp[n], nf->sampler_type, sizeof f->tsmp[n]);
@@ -3368,7 +3368,7 @@ static void combo_reject_context(const struct work_snap *s, const char *reason, 
     if (!p) return;
     char sn[8] = ""; long word = 0, cbuf = 0;
     if (sscanf(p, "(stage=%7[a-z],handle=%ld,cbufSlot=%ld)", sn, &word, &cbuf) != 3) return;
-    if ((cbuf != -1 && cbuf != 2) || word < 8 || word > 70 || (word & 1)) return;
+    if ((cbuf != 2 && cbuf != -1) || word < 8 || word > 70 || (word & 1)) return;
     int st = -1; for (int k = 0; k < RP_PROG_STAGES; k++) if (!strcmp(sn, ubo_st_name(k))) { st = k; break; }
     const int slot = (int)((word - 8) / 2);
     const struct img_miss *m = st >= 0 && st < RP_PROG_STAGES && (s->stages & (1u << st)) ? &s->f.combo[st][slot] : NULL;
@@ -3381,7 +3381,7 @@ static void combo_reject_context(const struct work_snap *s, const char *reason, 
     char line[480];
     int n = snprintf(line, sizeof line, "combo_fact_reject reason=%s stage=%s word=%ld cbuf=%ld slot=%d key=%s", name + strlen("combo_fact_"), sn, word, cbuf, slot, key);
     if (m && n > 0 && (size_t)n < sizeof line) {
-        n += snprintf(line + n, sizeof line - (size_t)n, " handle=0x%x texture=%d", m->handle, (int)m->id);
+        n += snprintf(line + n, sizeof line - (size_t)n, " handle=0x%x texture=%ld", m->handle, (long)m->id);
         if (m->why != IMGF_DEFAULT && n > 0 && (size_t)n < sizeof line)
             n += snprintf(line + n, sizeof line - (size_t)n, " format=0x%x target=%u layers=%u", m->fmt, m->target, m->layers);
         if (m->why == IMGF_NO_FACT && n > 0 && (size_t)n < sizeof line) {
