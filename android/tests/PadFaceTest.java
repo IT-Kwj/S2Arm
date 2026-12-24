@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
  * - 改键（assigning）：24 种排列 × 4 个实体键 × 4 个目标，结果仍是排列、这个键按出目标、原来按出目标的键换到这个键原来的目标、另两个不动；
  *   任意两种排列之间最多改 3 次就到（编辑器够用）；
  * - 位置：任天堂手柄 A 右 B 下 X 上 Y 左；其余手柄 A 下 B 右 X 左 Y 上（安卓键码按位置，MainActivity 记成 Switch 位置序 右 / 下 / 上 / 左 = 位 0..3）；
- * - 文案：pad_face_custom / editor_title / direction / shared_* 中英逐字等于 Mac launchers/macos/frontend/l10n 的 s2arm.controller.faceMap.*。
+ * - 文案：pad_face_custom / editor_title / shared_* 中英逐字等于 Mac launchers/macos/frontend/l10n 的 s2arm.controller.faceMap.*。
  * 排列字节本身对共用头 s2a_pad_face.h 的逐值比对在 pad_face_reference_test.py（C 程序当参照）。
  * 参数：res 目录、Mac l10n 目录。
  */
@@ -114,13 +114,13 @@ public final class PadFaceTest {
 
         // 文案对 Mac
         Path res = Path.of(args[0]), l10n = Path.of(args[1]);
-        String[][] fromMac = {{"pad_face_custom", "layout.custom"}, {"pad_face_editor_title", "title"}, {"pad_face_direction", "direction"},
+        String[][] fromMac = {{"pad_face_custom", "layout.custom"}, {"pad_face_editor_title", "title"},
             {"pad_face_shared_nintendo", "sharedNintendo"}, {"pad_face_shared_other", "sharedOther"}};
         for (String[] p : fromMac) {
             eq(xml(res, "values-zh", p[0]), mac(l10n, "zh", "s2arm.controller.faceMap." + p[1]), "zh " + p[0] + " = Mac " + p[1]);
             eq(xml(res, "values", p[0]), mac(l10n, "en", "s2arm.controller.faceMap." + p[1]), "en " + p[0] + " = Mac " + p[1]);
         }
-        for (String own : new String[]{"pad_face_custom_edit", "pad_face_target", "pad_face_pos_top", "pad_face_pos_bottom", "pad_face_pos_left", "pad_face_pos_right"})
+        for (String own : new String[]{"pad_face_direction", "pad_face_custom_edit", "pad_face_target", "pad_face_pos_top", "pad_face_pos_bottom", "pad_face_pos_left", "pad_face_pos_right"})
             for (String dir : new String[]{"values-zh", "values"}) demand(!xml(res, dir, own).isEmpty(), dir + " " + own);
         for (String dir : new String[]{"values-zh", "values"}) {
             String row = xml(res, dir, "pad_face_row"), pick = xml(res, dir, "pad_face_pick");

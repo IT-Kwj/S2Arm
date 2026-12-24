@@ -174,7 +174,7 @@
     <string name="pad_face_switch">Switch layout (right button confirms)</string>
     <string name="pad_face_xbox">Xbox layout (bottom button confirms)</string>
     <!-- #528 第 10 项：四键自定义布局。pad_face_custom / editor_title / direction / shared_* 逐字同 Mac launchers/macos/frontend/l10n 的 s2arm.controller.faceMap.*；其余安卓自己的 -->
-    <string name="pad_face_custom">Custom layout</string>
+    <string name="pad_face_custom">Custom</string>
     <string name="pad_face_editor_title">Button layout</string>
     <string name="pad_face_direction">Physical button → Switch</string>
     <string name="pad_face_shared_nintendo">Shared by all Switch Pro / Joy-Con controllers</string>

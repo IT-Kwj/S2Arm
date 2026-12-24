@@ -157,7 +157,7 @@
     <string name="pad_face_switch">Switch 布局（右键确认）</string>
     <string name="pad_face_xbox">Xbox 布局（下键确认）</string>
     <!-- #528 第 10 项：四键自定义布局。pad_face_custom / editor_title / direction / shared_* 逐字同 Mac launchers/macos/frontend/l10n 的 s2arm.controller.faceMap.*；其余安卓自己的 -->
-    <string name="pad_face_custom">自定义布局</string>
+    <string name="pad_face_custom">自定义</string>
     <string name="pad_face_editor_title">四键布局</string>
     <string name="pad_face_direction">实体按键 → Switch</string>
     <string name="pad_face_shared_nintendo">所有 Switch Pro / Joy-Con 手柄共用</string>

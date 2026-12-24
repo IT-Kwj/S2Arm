@@ -157,7 +157,7 @@
     <string name="pad_face_auto">自動（ボタンに印字された文字に従う）</string>
     <string name="pad_face_switch">Switchレイアウト（右ボタンが決定）</string>
     <string name="pad_face_xbox">Xboxレイアウト（下ボタンが決定）</string>
-    <string name="pad_face_custom">カスタム配置</string>
+    <string name="pad_face_custom">カスタム</string>
     <string name="pad_face_editor_title">ボタンレイアウト</string>
     <string name="pad_face_direction">手元のボタン → Switch</string>
     <string name="pad_face_shared_nintendo">すべての Switch Pro / Joy-Con コントローラーで共通</string>
