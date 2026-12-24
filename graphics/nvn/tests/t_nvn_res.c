@@ -230,8 +230,10 @@ static void t_linear_unarmed_retry(void) {
     uint64_t perf[RP_PERF_N];
     rp_perf_take(perf);
     nvn_gpu_tex image = rp_tex_resolve(&t, &g_fake_cmd);
-    CHECK(image != NULL && g_nup == 1 && g_up[0].img == sizeof expected &&
-          !memcmp(g_up[0].first, expected, sizeof expected));
+    // 线性单级二维贴图按游戏行距直接上传：两行各 8 字节，行首相隔 pitch = 贴图大小 / 行数
+    const size_t pitch = (size_t)t.L.size / 2;
+    CHECK(image != NULL && g_nup == 1 && g_up[0].img == t.L.size && g_up[0].pitch == pitch &&
+          !memcmp(g_up[0].first, expected, 8) && !memcmp(g_up[0].first + pitch, expected + 8, 8));
     rp_perf_take(perf);
     CHECK(perf[RP_PERF_TEX_UNARMED] == 1);
 
@@ -240,7 +242,7 @@ static void t_linear_unarmed_retry(void) {
     memset(expected + 8, 0xa7, 8);
     g_log_unarmed[0] = 0;   // 下一次加保护可成功
     CHECK(rp_tex_resolve(&t, &g_fake_cmd) == image);
-    CHECK(g_nup > 0 && !memcmp(g_up[g_nup - 1].first, expected, sizeof expected));
+    CHECK(g_nup > 0 && !memcmp(g_up[g_nup - 1].first, expected, 8) && !memcmp(g_up[g_nup - 1].first + pitch, expected + 8, 8));
     int recovered = g_nup;
     CHECK(rp_tex_resolve(&t, &g_fake_cmd) == image && g_nup == recovered);
 
@@ -1122,7 +1124,8 @@ static void t_linear_in_render_pool(void) {
                 printf("mixed pool RGBA8 phase=%d actual=(%u,%u,%u,%u)\n",
                        phase, actual[0], actual[1], actual[2], actual[3]);
             }
-            CHECK(g_up[g_nup - 1].img == bytes && !memcmp(actual, expected, bytes));
+            // 单行线性贴图按游戏行距（stride 32）整行交后端，有效像素在行首
+            CHECK(g_up[g_nup - 1].img == sample.d.stride && g_up[g_nup - 1].pitch == sample.d.stride && !memcmp(actual, expected, bytes));
         }
         // A GPU write takes ownership. Even a second texture object over this
         // storage must retain its GPU version after the guest page changes.

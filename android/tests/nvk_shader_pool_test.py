@@ -1396,7 +1396,7 @@ void main() {{
             ('sep-word-range-widened', 'word < 90 || word > 344', 'word < 90 || word > 346', 1, 'word 346 above the table: no separate-fact line'),
             ('sep-cbuf-ignored', '(cbuf != -1 && cbuf != 2) || ', '', 1, 'cbuf slot 1: no separate-fact line'),
             ('sep-odd-word-accepted', 'word > 344 || (word & 1)) return;', 'word > 344) return;', 1, 'odd word 127: no separate-fact line'),
-            ('sep-never-called', '    sep_reject_context(s, reason, message, key);\n', '', 1,
+            ('sep-never-called', '    sep_reject_context(s, reason, message, key);\n', '    if (0) sep_reject_context(s, reason, message, key);\n', 1,
              'constant handle 126, slot 18 handle names an unregistered texture: counter'),
             ('sep-texture-not-printed', '" handle=0x%x texture=%d", m->handle, (int)m->id', '" handle=0x%x texture=%d", m->handle, 0', 1,
              'constant handle 126, slot 18 handle names an unregistered texture: one separate-fact line that says why'),
