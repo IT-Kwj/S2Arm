@@ -108,11 +108,12 @@ static char g_tdiag_lines[32][320], g_tdiag_summary[320]; static int g_tdiag_n, 
 static int g_csd_lines; static char g_csd_line[256];   // 类型 3 句柄的采样器号没登记、绑默认采样器：每局首次的那一行（#1594 片 6）
 static int g_ubo_zero_lines; static char g_ubo_zero_line[256];   // 常量缓冲句柄指向没登记的号、绑零贴图：每局首次的那一行（#1594 片 4）
 static int g_dl_unread, g_dl_lines;   // 逐笔日志（cls "draw"）：含「读不到」的行数 / 含「存」字段的贴图行数
+static int g_cl_lines, g_cl_red; static char g_cl_last[400];   // #3395：「立方体视图层数不符」行数、其中红行数与最近一行
 static int g_mm_lines; static char g_mm_last[200];   // #1810：「贴图类型不符」行数与最近一行
 static char g_spill_line[300]; static const char *g_cs_note_stub;   // spill 派发日志行（回放层，cls "replay"）/ 后端给的「没走出库」原因替身
 const char *nvk_shader_cs_lib_note(const uint8_t key[8]) { (void)key; return g_cs_note_stub; }   // 弱符号的真实现在 nvk_shader.c；这里给回放核心用例一个可控替身
 static char g_rc_line[600]; static int g_rc_lines;   // 最近一行「[贴图回收]」常驻计数行
-void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "tex") && strstr(text, "[贴图回收]")) { g_rc_lines++; snprintf(g_rc_line, sizeof g_rc_line, "%s", text); } if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
+void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "tex") && strstr(text, "[贴图回收]")) { g_rc_lines++; snprintf(g_rc_line, sizeof g_rc_line, "%s", text); } if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "立方体视图层数不符")) { g_cl_lines++; g_cl_red += level == NVN_PLAT_LOG_RED; snprintf(g_cl_last, sizeof g_cl_last, "%s", text); } if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
 static int g_flag_reclaim_mb = -1;   // 用例设：开关 nvk_tex_reclaim_mb（主机贴图副本回收的余量门槛，-1 = 产品缺省）
 static int g_flag_pool_rb = -1;       // 用例设：开关 nvk_pool_read_build（读到才建，-1 = 产品缺省）
 static int g_flag_budget_pm = -1;     // 用例设：开关 nvk_tex_budget_permille（主机贴图副本回收的预算千分比，-1 = 产品缺省）
@@ -5086,6 +5087,58 @@ static void t_tex_gone_hold(void) {
     CHECK(g_tex_releases == r0);                       // 另一份窗口关了，回放线程这份还开着：照旧延后
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); CHECK(g_tex_releases == r0 + 1);
     res_fresh();
+}
+
+// #3395：立方体声明对立方体贴图、视图层范围凑不成整立方体：照旧记 tex/cube_view_layers、绑声明类型的零贴图，另打一行红行写明层数、起始层、尺寸与贴图槽。
+//   期望串全部手写，不从实现里推。
+static void t_cube_view_layers_log(void) {
+    nvn_be_sub_begin(); res_fresh(); nvn_unimpl_reset(); nvn_be_set_tex_pool_n(0);
+    rp_view_pin_begin();
+    const int n0 = g_cl_lines, r0 = g_cl_red;
+    tex_t t = mk_tex(8201, 0x10000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    t.d.target = NVN_TEXTURE_TARGET_CUBEMAP_ARRAY; t.d.depth = 12; nvn_tex_layout(&t.d, &t.L);
+    view_t sub = {0}; sub.set_target = 1; sub.target = NVN_TEXTURE_TARGET_CUBEMAP; sub.set_layers = 1; sub.min_layer = 6; sub.nlayers = 5;
+    nvn_be_reg_tex(40, &t, &sub);
+    // ① 视图从第 6 层起取 5 层：零贴图、计数 1、一行红行；没设诊断位置写「位置不明」
+    nvn_gpu_view z = rp_view_by_id_decl(40, NVN_TEXTURE_TARGET_CUBEMAP + 1, 0, 0, &g_fake_cmd, NULL);
+    CHECK(z && z->of->d.d.target == NVN_TEXTURE_TARGET_CUBEMAP && z->of->d.d.width == 1 && z->of->d.d.depth == 6);
+    CHECK(nvn_unimpl_count("tex", "cube_view_layers") == 1 && g_cl_lines - n0 == 1 && g_cl_red - r0 == 1);
+    CHECK(strstr(g_cl_last, "声明目标 8，贴图是 8（8x8x12、共 12 层，贴图号 40）；视图起始层 6、层数 5；位置不明："));
+    // ② 同一组合再取：同一张零贴图，计数 +1，不再打行
+    CHECK(rp_view_by_id_decl(40, NVN_TEXTURE_TARGET_CUBEMAP + 1, 0, 0, &g_fake_cmd, NULL) == z);
+    CHECK(nvn_unimpl_count("tex", "cube_view_layers") == 2 && g_cl_lines - n0 == 1);
+    // ③ 只差起始层就是新组合：再打一行，带片元贴图槽 3 与着色器键
+    sub.min_layer = 0; nvn_be_reg_tex(41, &t, &sub);
+    { const uint8_t k[8] = {0x81, 0x6c, 0xe9, 0x27, 0x85, 0xe8, 0xa8, 0x58}; rp_decl_where(1, 3, k); }
+    CHECK(rp_view_by_id_decl(41, NVN_TEXTURE_TARGET_CUBEMAP + 1, 0, 0, &g_fake_cmd, NULL) == z);
+    rp_decl_where(-1, -1, NULL);
+    CHECK(g_cl_lines - n0 == 2 && strstr(g_cl_last, "贴图号 41）；视图起始层 0、层数 5；fs 贴图槽 3、着色器键 816ce92785e8a858："));
+    // ④ 没有视图记录、立方体数组只有 8 层（不是 6 的倍数）：写「视图没设层范围」
+    tex_t a = mk_tex(8202, 0x20000, NVN_FORMAT_RGBA8, 4, 4, 1, 0);
+    a.d.target = NVN_TEXTURE_TARGET_CUBEMAP_ARRAY; a.d.depth = 8; nvn_tex_layout(&a.d, &a.L);
+    nvn_be_reg_tex(42, &a, NULL);
+    CHECK(rp_view_by_id_decl(42, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY + 1, 0, 0, &g_fake_cmd, NULL) != NULL);
+    CHECK(g_cl_lines - n0 == 3 && strstr(g_cl_last, "声明目标 9，贴图是 9（4x4x8、共 8 层，贴图号 42）；视图没设层范围；位置不明："));
+    // ⑤ 对照：整 6 层的视图照常交出，不计数、不打行
+    sub.min_layer = 6; sub.nlayers = 6; nvn_be_reg_tex(43, &t, &sub);
+    const uint64_t c5 = nvn_unimpl_count("tex", "cube_view_layers");
+    nvn_gpu_view ok = rp_view_by_id_decl(43, NVN_TEXTURE_TARGET_CUBEMAP + 1, 0, 0, &g_fake_cmd, NULL);
+    CHECK(ok && ok != z && ok->of->d.d.width == 8 && nvn_unimpl_count("tex", "cube_view_layers") == c5 && g_cl_lines - n0 == 3);
+    // ⑥ 不刷屏：再来 20 种起始层 / 层数组合，连同上面 3 种总共只打 16 行，计数照记
+    for (int i = 0; i < 20; i++) {
+        sub.min_layer = (uint16_t)(i % 5); sub.nlayers = (uint16_t)(1 + i / 5); nvn_be_reg_tex(44, &t, &sub);
+        CHECK(rp_view_by_id_decl(44, NVN_TEXTURE_TARGET_CUBEMAP + 1, 0, 0, &g_fake_cmd, NULL) == z);
+    }
+    CHECK(nvn_unimpl_count("tex", "cube_view_layers") == c5 + 20 && g_cl_lines - n0 == 16);
+    rp_view_pin_end();
+    // ⑦ 换局清零：同一组合重新打一行
+    res_fresh(); const int n7 = g_cl_lines;
+    t = mk_tex(8203, 0x10000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    t.d.target = NVN_TEXTURE_TARGET_CUBEMAP_ARRAY; t.d.depth = 12; nvn_tex_layout(&t.d, &t.L);
+    sub.min_layer = 6; sub.nlayers = 5; nvn_be_reg_tex(40, &t, &sub);
+    CHECK(rp_view_by_id_decl(40, NVN_TEXTURE_TARGET_CUBEMAP + 1, 0, 0, &g_fake_cmd, NULL) != NULL && g_cl_lines - n7 == 1);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    res_fresh(); nvn_unimpl_reset();
 }
 
 // #1810：一维 / 一维数组贴图。后端建不出目标 0 / 3（替身同真后端），翻译后的着色器一律把一维当二维采样（声明二维 / 二维数组）：
@@ -17254,6 +17307,7 @@ int main(int argc, char **argv) {
     CASE(t_samp_mirror_clamp);
     CASE(t_decl_view);
     CASE(t_decl_view_1d);
+    CASE(t_cube_view_layers_log);
     CASE(t_decl_array_numeric);
     CASE(t_stencil_sample_mode);
 #ifdef S2A_GPU_LAND_TEST
