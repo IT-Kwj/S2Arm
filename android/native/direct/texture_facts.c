@@ -135,7 +135,8 @@ static int int_to_float_format(uint32_t f) {   // UI2F / I2F：整数存储按�
 
 // 缓存：本函数是 (nvn_format, nvn_target, layers) 的纯函数，而逐笔 draw 会对同一批纹理
 // 反复调用它（实测 22 条/笔 × 274 笔/帧）。命中省掉格式表线性查找 + 两次 snprintf + strstr。
-// 直接映射、容量小、只由渲染线程访问；失败结果也缓存（否则未映射格式会每笔重算）。
+// 直接映射、容量小、只由渲染线程访问；失败结果也缓存（否则未映射格式会每笔重算），连同当时的具体原因：
+// 命中失败项时回原句，不回笼统的「已缓存」——拒收上下文（nvk_shader.c combo_reject_context）要按原因定是哪种格式 / 目标缺口（#3515）。
 static int s2a_nvn_texture_fact_compute(uint32_t nvn_format, uint32_t nvn_target, uint32_t layers,
                                         struct s2a_nvn_texture_fact *out, char *why, size_t why_size);
 #define FACT_MEMO 64
@@ -143,6 +144,7 @@ static struct {
     uint32_t fmt, target, layers;
     int ok;
     struct s2a_nvn_texture_fact v;
+    char why[96];
 } g_fact_memo[FACT_MEMO];
 
 int s2a_nvn_texture_fact(uint32_t nvn_format, uint32_t nvn_target, uint32_t layers,
@@ -157,13 +159,15 @@ int s2a_nvn_texture_fact(uint32_t nvn_format, uint32_t nvn_target, uint32_t laye
         if (g_fact_memo[k].fmt == nvn_format && g_fact_memo[k].target == nvn_target &&
             g_fact_memo[k].layers == layers) {
             if (g_fact_memo[k].ok) { *out = g_fact_memo[k].v; return 0; }
-            setwhy(why, why_size, "NVN 纹理格式/目标未映射（已缓存）");
+            setwhy(why, why_size, g_fact_memo[k].why);
             return -1;
         }
-        int rc = s2a_nvn_texture_fact_compute(nvn_format, nvn_target, layers, out, why, why_size);
+        char w[sizeof g_fact_memo[k].why] = "";
+        int rc = s2a_nvn_texture_fact_compute(nvn_format, nvn_target, layers, out, w, sizeof w);
         g_fact_memo[k].fmt = nvn_format; g_fact_memo[k].target = nvn_target; g_fact_memo[k].layers = layers;
         g_fact_memo[k].ok = (rc == 0);
         if (rc == 0) g_fact_memo[k].v = *out;
+        else { memcpy(g_fact_memo[k].why, w, sizeof w); setwhy(why, why_size, w); }
         return rc;
     }
 }
