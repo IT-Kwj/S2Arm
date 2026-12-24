@@ -3977,10 +3977,13 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
             nvn_unimpl("tex", "cube_view_of_2d_array", NULL);
             return decl_zero(dtt, dcls, c);
         }
-        const int new_pair = mismatch_pair_new(want, have, &t);   // 每种组合首次各打一行：修后还剩哪几种一眼看得出
-        if (nvn_unimpl("tex", "decl_type_mismatch", NULL) == 1 || new_pair) {
+        // 全量建表和增量补槽都会解析着色器未必读到的贴图，分开记账，也不占直接取槽的首次组合日志。
+        const int pool = g_rtls.in_pool_build;
+        const int new_pair = !pool && mismatch_pair_new(want, have, &t);   // 每种组合首次各打一行：修后还剩哪几种一眼看得出
+        if (nvn_unimpl("tex", pool ? "pool_decl_type_mismatch" : "decl_type_mismatch", NULL) == 1 || new_pair) {
             char m[320], at[96];
-            decl_where_text(at, sizeof at);
+            if (pool) snprintf(at, sizeof at, "贴图池建表或补槽");
+            else decl_where_text(at, sizeof at);
             snprintf(m, sizeof m, "贴图类型不符：着色器声明目标 %d，贴图是 %d（%ux%ux%u，贴图号 %d；%s）：按 iOS / Ryujinx 绑声明类型的零贴图", want, have,
                      (unsigned)t.d.width, (unsigned)t.d.height, (unsigned)t.d.depth, id, at);
             // 红行：玩家包只有红行进宿主日志（plat_nvn.c nvn_plat_log），这行原是黄行，玩家诊断里只剩计数、看不到是哪种组合（D-GGPT 4 局都缺）。
