@@ -12,6 +12,9 @@ sys.path.insert(0, str(ROOT / 'android/tests'))
 import host_link
 sys.path.insert(0, str(ROOT / 'android/core-link'))
 import link_symbols
+# Linux 上 TSan 程序关掉本进程地址随机化再跑：mmap_rnd_bits 调高的内核（WSL2 / Ubuntu 24.04 为 32）上
+# gcc 的 TSan 影子内存映射会撞上，起进程就 FATAL「unexpected memory mapping」，而且时好时坏；只改本进程，不动系统设置
+NORAND = ['setarch', os.uname().machine, '-R'] if sys.platform.startswith('linux') and shutil.which('setarch') else []
 
 def main():
     out = ROOT / 'build/nvk-shader-pool-test'
@@ -63,7 +66,8 @@ def main():
         exe = out/name
         src = [ROOT/'android/tests/nvk_shader_pool_test.c', source, *(extra_libs if extra_libs is not None else libs)]
         host_link.run(base + list(extra_flags) + [str(p) for p in src] + [strip, '-lm', '-o', str(exe)], check=True, timeout=60)
-        return subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=30, env=env)
+        tsan = '-fsanitize=thread' in base or '-fsanitize=thread' in extra_flags
+        return subprocess.run([*(NORAND if tsan else []), str(exe), *args], capture_output=True, text=True, timeout=30, env=env)
 
     if sys.argv[1:] in ([], ['--peek-queue']):
         result = run('peek-queue', ROOT/'android/tests/nvk_shader_peek_queue_test.c',

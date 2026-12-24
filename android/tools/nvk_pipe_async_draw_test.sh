@@ -70,8 +70,11 @@ weak=(); [ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(cd "$repo" && pyth
 flags=(-std=c11 -D_DEFAULT_SOURCE -DS2A_TEST_TS_ALLOC -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -Wall -Wextra -Werror)
 if [ "${1:-}" = --tsan ]; then
     "$cc" "${flags[@]}" -fsanitize=thread -fno-omit-frame-pointer "${incs[@]}" -o "$tmp/tt" "${srcs[@]}" ${weak[@]+"${weak[@]}"} -lm
+    # Linux 上关掉这一个进程的地址随机化再跑：mmap_rnd_bits 调高的内核（WSL2 / Ubuntu 24.04 为 32）上 gcc 的 TSan 影子内存映射会撞上，
+    # 起进程就 FATAL「unexpected memory mapping」，而且时好时坏（探针过了不代表正式跑过）；只改本进程，不动系统设置
+    norand=(); [ "$(uname -s)" = Linux ] && command -v setarch > /dev/null && norand=(setarch "$(uname -m)" -R)
     for mode in main unbounded reflect-default; do
-        (cd "$repo" && timeout 120 "$tmp/tt" "$mode")
+        (cd "$repo" && timeout 120 ${norand[@]+"${norand[@]}"} "$tmp/tt" "$mode")
     done
     exit 0
 fi

@@ -18,6 +18,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red imp
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
+# Linux 上 TSan 程序关掉本进程地址随机化再跑：mmap_rnd_bits 调高的内核（WSL2 / Ubuntu 24.04 为 32）上
+# gcc 的 TSan 影子内存映射会撞上，起进程就 FATAL「unexpected memory mapping」，而且时好时坏；只改本进程，不动系统设置
+NORAND = ['setarch', os.uname().machine, '-R'] if sys.platform.startswith('linux') and shutil.which('setarch') else []
 OUT = ROOT / 'build/gwp-seq-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -91,7 +94,7 @@ def run_concurrent(source, name, sanitizer=None):
                     '-Iruntime/include', f'-DGWP_TEST_SOURCE="{source}"', 'graphics/nvn/tests/t_gwp_seq_concurrent.c',
                     'graphics/nvn/gfx/nvn/nvn_dirty.c', *strip, *link, '-o', str(exe)], check=True, cwd=ROOT)
     env = {**os.environ, 'TSAN_OPTIONS': 'halt_on_error=1:exitcode=66'} if sanitizer == 'thread' else None
-    return subprocess.run([str(exe)], capture_output=True, text=True, cwd=ROOT, env=env, timeout=60)
+    return subprocess.run([*(NORAND if sanitizer == 'thread' else []), str(exe)], capture_output=True, text=True, cwd=ROOT, env=env, timeout=60)
 
 
 def fence_protocol(source):

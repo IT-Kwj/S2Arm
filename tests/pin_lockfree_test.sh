@@ -12,11 +12,16 @@ core = re.search(r'^NVN_REPLAY_CORE := (.*?)\n(?=[^ \t])', mk, re.M | re.S)[1].r
 weak = subprocess.check_output([sys.executable, 'tools/weak_link_decl.py', 'flags', 'replay'], text=True).split() if sys.platform == 'darwin' else []
 I = ['-I.', '-Igraphics/nvn/gfx/nvn', '-Igraphics/nvn/gfx/nvn/include', '-Igraphics/nvn/gfx/tex', '-Igraphics/nvn/replay', '-Igraphics/nvn/tests']
 F = ['-O1', '-g', '-w', '-DS2A_TEST_TS_ALLOC', '-DS2A_TEST_SEL_MEMO', '-std=c11', '-D_DEFAULT_SOURCE']   # 不开 TREG_SCRUB：走生产里的扩容（旧表留到收局）
+# Linux 上 TSan 程序关掉本进程地址随机化再跑：mmap_rnd_bits=32 的内核（WSL2 / Ubuntu 24.04）上 gcc 的 TSan 起进程时好时坏地 FATAL；只改本进程
+import shutil
+NORAND = ['setarch', os.uname().machine, '-R'] if sys.platform.startswith('linux') and shutil.which('setarch') else []
+TSAN = set()   # build() 记下编成 TSan 的程序，run() 给它们加 NORAND
 def build(srcs, out, san=None):
     subprocess.run([cc, *F, *(['-fsanitize=' + san] if san else []), *I, *srcs, 'graphics/nvn/tests/t_pin_lockfree.c', 'graphics/nvn/tests/nvn_clear_view_unused.c', *weak, '-lm', '-lpthread', '-o', out], check=True)
+    (TSAN.add if san == 'thread' else TSAN.discard)(out)
 def run(b, tries=1):
     for _ in range(tries):
-        r = subprocess.run([b], capture_output=True, text=True, timeout=300)
+        r = subprocess.run([*(NORAND if b in TSAN else []), b], capture_output=True, text=True, timeout=300)
         if r.returncode: return False, r.stdout + r.stderr[-400:]
     return True, r.stdout
 for san in (None, 'thread', 'address,undefined'):

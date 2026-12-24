@@ -134,10 +134,11 @@ echo '【负对照结束】'
 # TSan 并发 & 在途关机竞态验证（去除 VVL 层，专测 C 层锁/原子数据竞争）
 tsan_runner=()
 if cc -fsanitize=thread -x c - -o "$out/tsan_probe" <<< 'int main(void){return 0;}' 2>/dev/null; then
-    if "$out/tsan_probe" >/dev/null 2>&1; then
-        tsan_runner=(env)
-    elif command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R "$out/tsan_probe" >/dev/null 2>&1; then
+    # 有 setarch 就一律关本进程地址随机化再跑：WSL2 / Ubuntu 24.04 内核 mmap_rnd_bits=32 时 TSan 起进程时好时坏，裸跑探针碰巧过了、正式跑照样 FATAL
+    if command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R "$out/tsan_probe" >/dev/null 2>&1; then
         tsan_runner=(setarch "$(uname -m)" -R env)
+    elif "$out/tsan_probe" >/dev/null 2>&1; then
+        tsan_runner=(env)
     fi
 fi
 if [ "${#tsan_runner[@]}" -gt 0 ]; then
