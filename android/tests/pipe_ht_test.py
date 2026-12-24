@@ -2,6 +2,7 @@
 """Exercise the backend's pipeline table in a process without a Vulkan driver."""
 import argparse
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,10 @@ MUTANTS = (
     ("recovery drops unindexed pipes", "if (previous > g_pipe_ht_n)", "if (0)", "recovery restores every graphics pipe"),
     ("reset leaves the pipe count", "    g_pipe_cnt = 0;", "    (void)g_pipe_cnt;", "reset clears slots and count"),
 )
+
+# Linux 上 TSan 程序关掉本进程地址随机化再跑：mmap_rnd_bits 调高的内核（WSL2 / Ubuntu 24.04 为 32）上
+# gcc 的 TSan 影子内存映射会撞上，起进程就 FATAL「unexpected memory mapping」，而且时好时坏；只改本进程，不动系统设置
+NORAND = ['setarch', os.uname().machine, '-R'] if sys.platform.startswith('linux') and shutil.which('setarch') else []
 
 
 def main():
@@ -65,7 +70,7 @@ extern int pthread_getcpuclockid(pthread_t, clockid_t *);
             binary = tmp / "fixture"
             c_file.write_text(source + "\n" + fixture)
             subprocess.run([*flags, c_file, "-o", binary], cwd=ROOT, check=True)
-            result = subprocess.run([binary], text=True, capture_output=True, timeout=30, cwd=ROOT)
+            result = subprocess.run([*(NORAND if args.tsan else []), binary], text=True, capture_output=True, timeout=30, cwd=ROOT)
             if want:
                 # 变异体先触发预期断言、之后越界崩溃（被信号终止，退出码为负）也算拦住；仍要求预期那条 FAIL 行确实出现
                 if result.returncode == 0 or f"FAIL: {want}" not in result.stdout.splitlines():

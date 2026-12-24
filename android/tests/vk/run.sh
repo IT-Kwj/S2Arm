@@ -33,6 +33,12 @@ vk_fixture_reds=()   # 默认档独立夹具里红了的（见下面的夹具循
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 mode=${1:-}
+# --tsan 档在 Linux 上关掉地址随机化把整个脚本重起一次（子进程继承）：mmap_rnd_bits 调高的内核（WSL2 / Ubuntu 24.04 为 32）上
+#   gcc 的 TSan 影子内存映射会撞上，起进程就 FATAL「unexpected memory mapping」，而且时好时坏；只改这一棵进程树，不动系统设置
+if [ "$mode" = --tsan ] && [ "$(uname -s)" = Linux ] && command -v setarch > /dev/null \
+    && [ $((0x$(cat /proc/self/personality) & 0x0040000)) -eq 0 ]; then
+    exec setarch "$(uname -m)" -R bash "$0" "$@"
+fi
 # 独立夹具：android/tests/vk/standalone/<模式名>.sh（模式名不带前导 --），单独 `--<模式名>` 只跑它，默认档逐个跑。
 #   新夹具只加一个文件，不改本脚本：原先每支 PR 都往下面的模式名单和分派段里加一行，同一天十几支在这几行上互相冲突。
 vk_part=${S2A_VK_PART:-}
