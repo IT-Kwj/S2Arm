@@ -215,7 +215,7 @@ struct PlatformBuildView: View {
                     .platformButtonStyle(prominent:true).controlSize(.large).keyboardShortcut(.defaultAction)
             } else {
                 Label(L("开始导出"),systemImage:"square.and.arrow.up").font(.body.weight(.medium)).foregroundStyle(.secondary)
-                    .padding(.horizontal,16).padding(.vertical,7).background(Color.secondary.opacity(0.14),in:Capsule())
+                    .padding(.horizontal,16).padding(.vertical,7).background(Color.secondary.opacity(0.14),in:Capsule(style: .circular))
             }
         }.padding(WorkspaceLayout.cardInset).glassSurface(WorkspaceLayout.cardRadius)
     }
@@ -259,7 +259,7 @@ struct ExportChip: View {
     var body: some View {
         Label(text,systemImage:symbol).font(.caption.weight(.medium)).lineLimit(1)
             .padding(.horizontal,8).padding(.vertical,4)
-            .background((muted ? Color.secondary : Brand.accent).opacity(0.12),in:Capsule())
+            .background((muted ? Color.secondary : Brand.accent).opacity(0.12),in:Capsule(style: .circular))
             .foregroundStyle(muted ? Color.secondary : Brand.accent)
     }
 }

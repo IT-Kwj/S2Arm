@@ -546,7 +546,7 @@ private final class LauncherPadRing: NSView {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         if let clip { NSBezierPath(rect: clip).addClip() }
-        NSColor(srgbRed: 1, green: 0.94, blue: 0.84, alpha: 1).setStroke()
+        NSColor(LauncherTheme.Colors.focus).setStroke()
         let width = LauncherTheme.Focus.lineWidth
         guard let radius else {
             let r = LauncherTheme.Focus.plainRadius

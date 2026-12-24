@@ -14,8 +14,7 @@ extension LauncherView {
 
     func homeLibrary(size: CGSize) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            staleBanner
-            homeControls(size: size).padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.top, size.height < 740 ? 12 : 22).padding(.bottom, 18)
+            homeControls(size: size).padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.top, size.height < 740 ? 12 : 22).padding(.bottom, 16)
             if homeGames.isEmpty {
                 homeEmptyPreview
             } else {
@@ -24,7 +23,7 @@ extension LauncherView {
                 if consoleEnabled && model.consoleSelected {
                     consolePanel(size: size).padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.bottom, size.height < 740 ? 24 : 40)
                 } else if let game = homeSelected {
-                    homePreview(game, size: size).padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.bottom, size.height < 740 ? 52 : 74)
+                    homePreview(game, size: size).padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.bottom, LauncherTheme.Space.wide * 2)   // 底下留出一条浮动提示的高度，提示出现时不压住按钮
                 }
             }
             homeFooter
@@ -36,39 +35,35 @@ extension LauncherView {
     }
 
     private var homeEmptyPreview: some View {
-        VStack(spacing: 18) {
-            Image(systemName: home.group.symbol)
-                .font(.system(size: 38, weight: .light)).foregroundStyle(.secondary)
+        VStack(spacing: LauncherTheme.Space.medium) {
+            Image(systemName: home.search.isEmpty ? "tray" : "magnifyingglass")
+                .font(.system(size: LauncherTheme.IconSize.large, weight: .light)).foregroundStyle(.tertiary)
             Text(loc.t(home.search.isEmpty ? "home.empty." + home.group.rawValue : "home.noResults"))
-                .font(.manrope(20, .semibold)).multilineTextAlignment(.center)
-            Button { home.group = .all; home.search = "" } label: { Image(systemName: "square.grid.2x2") }
-                .controllerButtonStyle(ConsoleIconButtonStyle(size: 48))
-                .launcherTooltip(loc.t("home.showAll"), placement: .above).accessibilityLabel(loc.t("home.showAll")).controllerID("home.showAll")
-        }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(24)
+                .font(LauncherTheme.TypeStyle.panelTitle).multilineTextAlignment(.center)
+            Button { home.group = .all; home.search = "" } label: { Label(loc.t("home.showAll"), systemImage: "square.grid.2x2") }
+                .controllerButtonStyle(LauncherSecondaryButtonStyle(capsule: true)).controllerID("home.showAll").padding(.top, LauncherTheme.Space.small)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(LauncherTheme.Space.section).padding(.bottom, LauncherTheme.Space.wide)
     }
 
-    /// 游玩时间：玩家在意的数，单独一块放大——数字大号加粗，单位与「哪天」小一号；规则同 iPhone 游戏库（GamePlaytime）
+    /// 游玩时间：一行同一个字级、同一条基线，数字只用加粗和奶油色突出；「玩了多久」和「哪天」是两件事，中间一条细线。规则同 iPhone 游戏库（GamePlaytime）
     private func playtimeBadge(_ playtime: GamePlaytime) -> some View {
         let p = playtime.parts(now: Date(), calendar: .current, locale: Locale(identifier: uiLanguage), text: txt)
-        let template = txt(p.template)
-        let split = template.components(separatedBy: "{0}")
-        var line = AttributedString(split.first ?? "")
-        line.font = Font.manrope(15, .medium); line.foregroundColor = .white.opacity(0.75)
+        let split = txt(p.template).components(separatedBy: "{0}")
         var number = AttributedString(p.number)
-        number.font = Font.manrope(24, .bold); number.foregroundColor = LauncherPalette.cream
-        line.append(number)
-        var unit = AttributedString(split.dropFirst().joined(separator: "{0}"))
-        unit.font = Font.manrope(15, .medium); unit.foregroundColor = .white.opacity(0.75)
-        line.append(unit)
-        return HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: "clock.fill").font(.system(size: 15, weight: .semibold)).foregroundStyle(LauncherPalette.cream)
-                .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2 }
-            Text(line).monospacedDigit().lineLimit(1)
-            Text(p.when).font(.manrope(13, .medium)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
+        number.font = LauncherTheme.TypeStyle.button; number.foregroundColor = LauncherPalette.cream
+        let line = AttributedString(split.first ?? "") + number + AttributedString(split.dropFirst().joined(separator: "{0}"))
+        return HStack(spacing: LauncherTheme.Space.medium) {
+            HStack(spacing: LauncherTheme.Space.small) {
+                Image(systemName: "clock").font(.system(size: LauncherTheme.IconSize.button, weight: .semibold))
+                Text(line).monospacedDigit().lineLimit(1)
+            }
+            Rectangle().fill(LauncherTheme.Colors.border).frame(width: 1, height: 14).accessibilityHidden(true)
+            Text(p.when).lineLimit(1)
         }
-        .padding(.horizontal, 16).padding(.vertical, 8)
-        .background(Capsule().fill(.white.opacity(0.08)))
-        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+        .font(LauncherTheme.TypeStyle.body).foregroundStyle(LauncherTheme.Colors.secondary)
+        .padding(.horizontal, LauncherTheme.Space.large).padding(.vertical, LauncherTheme.Space.small)
+        .background(Capsule(style: .circular).fill(LauncherTheme.Colors.hover))
+        .overlay(Capsule(style: .circular).strokeBorder(LauncherTheme.Colors.border, lineWidth: 1))
         .fixedSize()
         .accessibilityElement(children: .combine).accessibilityIdentifier("hero.playtime")
     }
@@ -76,36 +71,36 @@ extension LauncherView {
     private func homePreview(_ game: GameSummary, size: CGSize) -> some View {
         let compact = size.height < 740
         return VStack(alignment: .leading, spacing: compact ? 10 : 16) {
-            Text(game.name).font(.manrope(compact ? 34 : min(48, size.width * 0.04), .bold)).tracking(-1)
+            Text(game.name).font(compact ? LauncherTheme.TypeStyle.hero : LauncherTheme.TypeStyle.display)
                 .lineLimit(1).minimumScaleFactor(0.62)
-                .shadow(color: .black.opacity(0.3), radius: 14, y: 2)
+                .launcherArtShadow()
             VStack(alignment: .leading, spacing: 8) {
                 if !compact {
-                    Text(game.id).font(.manrope(12, .medium)).monospaced().tracking(1.5).foregroundStyle(.white.opacity(0.65))
-                        .shadow(color: .black.opacity(0.45), radius: 6, y: 1)
+                    Text(game.id).font(LauncherTheme.TypeStyle.caption).monospaced().tracking(1.5).foregroundStyle(.secondary)
+                        .launcherArtShadow()
                 }
                 status(game).lineLimit(2)
-                    .shadow(color: .black.opacity(0.45), radius: 6, y: 1)
+                    .launcherArtShadow()
             }
             if let playtime = game.playtime { playtimeBadge(playtime) }
             if game.playable, game.hostUpdate == "incompatible" {
                 // 新版改了宿主读产物的约定、换不了宿主：旧版本照常能玩，重新出一次 Mac 版才能用上新版修复（host_update.py；主线游戏库同一句）
-                HStack(spacing: 10) {
-                    Text(txt("library.hostUpdate.incompatible")).font(.manrope(12.5)).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Text(txt("library.hostUpdate.incompatible")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherTheme.Colors.secondary).fixedSize(horizontal: false, vertical: true)
                     Button(txt("library.hostUpdate.prepare")) { model.exportFor = game.id }
                         .controllerButtonStyle(.link).disabled(model.mainBusy).controllerID("hero.hostUpdate")
                 }
             }
             if let error = model.actionError(for: game.id) {
-                Text(loc.backend(error)).font(.manrope(12)).foregroundStyle(LauncherPalette.danger).lineLimit(2)
+                Text(loc.backend(error)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.danger).lineLimit(2)
             }
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Button { homePrimary(game) } label: { Label(homePrimaryTitle(game), systemImage: homePrimarySymbol(game)) }
                     .controllerButtonStyle(ConsolePlayButtonStyle()).layoutPriority(2)   // 0.7.3：窄窗先保主按钮整句，「更新这款」（1）其次，放不下的收成图标
                     .disabled(model.cloudSyncing || model.sgradeUpgrading(game.id))
-                    .overlay(alignment: .bottom) { if model.sgradeUpgrading(game.id) { SGradeUpgradeBar(progress: model.sgradeProgress(game.id)).padding(.horizontal, 14).padding(.bottom, 5) } }
+                    .overlay(alignment: .bottom) { if model.sgradeUpgrading(game.id) { SGradeUpgradeBar(progress: model.sgradeProgress(game.id)).padding(.horizontal, 16).padding(.bottom, 4) } }
                     .keyboardShortcut(.return, modifiers: [])
-                    .launcherTooltip(homePrimaryTitle(game), placement: .above).accessibilityLabel(homePrimaryTitle(game))
+                    .accessibilityLabel(homePrimaryTitle(game))
                     .controllerID(Self.homePrimaryID(game)).controllerShortcut(.rightTrigger)
                 // 0.6.4 维护者：iPhone 这一侧只有「更新」「导出」两件事。更新只在电脑上做（没做过 iPhone 版不出这颗）；导出 = 导出确认页（签名 → 出法 → 设备多选）
                 HeroUpdateButton(model: model, game: game)
@@ -114,8 +109,10 @@ extension LauncherView {
                         fitLabel(txt("exportsheet.open"), "square.and.arrow.up")
                     }
                     .controllerButtonStyle(ConsolePillButtonStyle()).controllerID("hero.exportSheet")   // 只开确认页：别的作业在跑也能点，开始后排队
-                    .launcherTooltip(txt("exportsheet.open.help"), placement: .above).accessibilityLabel(txt("exportsheet.open"))
+                    .launcherTooltip(txt("exportsheet.open") + "\n" + txt("exportsheet.open.help"), placement: .above).accessibilityLabel(txt("exportsheet.open"))
                 }
+                // 安卓那一格（0.7.3）：「出安卓包」/ 安卓「更新这款」/「无需更新」同一个位置；放不下时最先收成安卓图标，这一排始终一行、不叠
+                HeroAndroidButton(model: model, game: game).layoutPriority(-1)
                 // 出包页（Mac / Apple TV / 安卓等其它平台）不再并排放在这里：游戏页只有「更新」「导出」两件事（维护者 11-21 定），
                 //   出包从「…」菜单和右键菜单进；还没准备的款主按钮「准备游戏」照旧去出包页
                 // 只留两个人人认得的圆钮（…、♡）；「查看出包结果」「启动设置」收进「…」菜单（11-16 维护者：三条横杠看不出是启动设置，一行三种形状不统一）
@@ -137,11 +134,9 @@ extension LauncherView {
             }.padding(.top, compact ? 4 : 10)
             deviceSigningStatus(game)
             HeroUpdateLines(model: model, game: game)
-            // 安卓那一格（0.7.3）：「出安卓包」/ 安卓「更新这款」/「无需更新」同一个位置，单独一行、不和 iPhone 那排挤（法语两颗「更新这款」并排会叠在一起）+ 原因
-            HeroAndroidButton(model: model, game: game)
             HeroAndroidUpdateLines(model: model, game: game)
         }
-        .frame(maxWidth: min(920, size.width * 0.78), alignment: .leading)
+        .frame(maxWidth: min(920, size.width - LauncherTheme.Metrics.libraryInset * 2), alignment: .leading)
         .accessibilityElement(children: .contain).accessibilityIdentifier("home.preview")
     }
 
@@ -149,25 +144,27 @@ extension LauncherView {
     private func fitLabel(_ title: String, _ symbol: String) -> some View {
         ViewThatFits(in: .horizontal) {
             Label(title, systemImage: symbol).lineLimit(1).fixedSize()
-            Image(systemName: symbol)
+            Image(systemName: symbol).heroIconOnly()
         }
     }
 
     private func homeControls(size: CGSize) -> some View {
-        HStack(spacing: 10) {
-            homeGroups(compact: size.width < 1200)
-            Text("\(homeGames.count) / \(model.games.count)").font(.manrope(11.5)).monospacedDigit()
-                .foregroundStyle(.white.opacity(0.78)).shadow(color: .black.opacity(0.35), radius: 4, y: 1)
-                .fixedSize().accessibilityIdentifier("home.count").padding(.leading, 24)
+        HStack(spacing: 8) {
+            homeGroups(compact: size.width < 1100)
+            Rectangle().fill(LauncherTheme.Colors.active).frame(width: 1, height: 14).padding(.horizontal, LauncherTheme.Space.small).accessibilityHidden(true)   // 右边是款数，不是又一个分组
+            Text(homeGames.count == model.games.count ? "\(model.games.count)" : "\(homeGames.count) / \(model.games.count)").font(LauncherTheme.TypeStyle.caption).monospacedDigit()
+                .foregroundStyle(LauncherTheme.Colors.secondary).launcherArtShadow()
+                .fixedSize().accessibilityIdentifier("home.count")
             Spacer(minLength: 16)
             HomeSearchControl(isExpanded: $showHomeSearch, text: $home.search,
-                              width: size.width < 1000 ? min(LauncherControl.width, max(140, size.width - 660))
+                              width: size.width < 1000 ? min(LauncherControl.width, max(180, size.width - 520))
                                   : size.width < 1200 ? LauncherControl.width : LauncherTheme.Metrics.navigationWidth) { finished in
                 navigation.focus("home.search.field")
                 navigation.editText(value: home.search, label: loc.t("home.search"), onClose: finished) { home.search = $0 }
             }
             Button { model.sgradeUpgradeOpen = true } label: {
-                Image(nsImage: SGradeCardView.sGold).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 18, height: 18)
+                Image(nsImage: SGradeCardView.sGold).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 20, height: 20)
+                    .brightness(0.32).saturation(1.35)   // 深色圆底上和旁边的白图标一样清楚
             }.controllerButtonStyle(ConsoleIconButtonStyle()).disabled(model.games.isEmpty)   // 有局 / 装机在跑也能打开：升级在作业层排队、玩游戏时降到 1 路，按款锁兜底（11-18 维护者「不阻断玩家干别的」）
                 .controllerID("library.sgradeUpgrade")
                 .launcherTooltip(txt("sgrade.upgrade.button"), placement: .below).accessibilityLabel(txt("sgrade.upgrade.button"))
@@ -193,12 +190,13 @@ extension LauncherView {
         let side = min(148, max(106, size.width * 0.105))
         return ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
+                LazyHStack(alignment: .top, spacing: 12) {
                     if consoleEnabled { consoleCard(side: side).id("card." + S2ArmLauncherModel.consoleID) }   // 首位固定，不算进游戏数
                     ForEach(homeGames) { game in
                         homeCard(game, side: side).id("card." + game.id)
                     }
-                }.padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.top, 6).padding(.bottom, 20)
+                }.padding(.horizontal, LauncherTheme.Metrics.libraryInset - LauncherTheme.Space.xSmall).padding(.top, 6)   // 卡片自带 4 pt 外距，扣掉才和标题、按钮左对齐
+                    .padding(.bottom, 20)
                     .background(HorizontalWheelScroll())
             }
             .frame(height: side * 1.36 + 36, alignment: .top)
@@ -236,22 +234,23 @@ extension LauncherView {
                     Group {
                         if compact {
                             Image(systemName: group.symbol)
-                                .frame(width: 40, height: 40)
+                                .frame(height: 40)
                         } else {
                             Label(loc.t("home.group." + group.rawValue), systemImage: group.symbol)
                                 .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }
                     }
-                        .font(.manrope(14, home.group == group ? .bold : .medium))
-                        .foregroundStyle(.white.opacity(home.group == group ? 1 : 0.6))
+                        .font(home.group == group ? LauncherTheme.TypeStyle.section : LauncherTheme.TypeStyle.body)
+                        .foregroundStyle(home.group == group ? LauncherTheme.Colors.text : LauncherTheme.Colors.secondary)
                         .padding(.vertical, compact ? 0 : 10)
-                        .overlay(alignment: .bottom) { Capsule().fill(.white.opacity(home.group == group ? 0.9 : 0)).frame(height: 2) }
+                        .overlay(alignment: .bottom) { LauncherTabUnderline(home.group == group) }
+                        .padding(.horizontal, compact ? LauncherTheme.Space.small : 0)   // 只有图标时点得到的范围比图标宽
                         .contentShape(Rectangle())
                 }.controllerButtonStyle(.plain).controllerID("home.group." + group.rawValue)
                     .help(loc.t("home.group." + group.rawValue)).accessibilityLabel(loc.t("home.group." + group.rawValue))
                     .accessibilityAddTraits(home.group == group ? .isSelected : [])
             }
-        }
+        }.padding(.leading, compact ? -LauncherTheme.Space.small : 0)   // 第一个图标和下面的封面、标题同一条左缘
     }
 
     /// 数据校验不过的说明（作业层原句，六种语言在对照表；同 Windows LibraryPage IntegritySkippedNote）
@@ -268,7 +267,7 @@ extension LauncherView {
         } label: {
             HomeCardSurface(selected: selected, focused: focused) {
                 GameArtwork(covers: covers, cover: game.cover).frame(width: artworkSide, height: artworkSide)
-                    .clipped().clipShape(RoundedRectangle(cornerRadius: 15))
+                    .clipped().clipShape(RoundedRectangle(cornerRadius: LauncherTheme.Radius.card))
                     .overlay(alignment: .topLeading) {
                         if game.sgrade { SGradeBadge(size: max(24, artworkSide / 9)) }
                     }
@@ -278,10 +277,10 @@ extension LauncherView {
                             // 可点：选中这款、焦点落到详情区的「更新这款」（11-21 定稿：角标原先只是字，点了等于点卡片）
                             if !model.updateReasons(game).isEmpty {
                                 Text(BackendText.launcherText("update.hint.badge", language: loc.lang.sharedCode))
-                                    .font(.manrope(10.5, .bold)).foregroundStyle(.orange)
-                                    .padding(.horizontal, 7).padding(.vertical, 4)
-                                    .background(.black.opacity(0.68), in: Capsule()).overlay(Capsule().strokeBorder(.orange.opacity(0.6)))
-                                    .contentShape(Capsule())
+                                    .font(LauncherTheme.TypeStyle.badge).foregroundStyle(LauncherPalette.warning).lineLimit(1).minimumScaleFactor(0.85)
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(LauncherTheme.Colors.scrim, in: Capsule(style: .circular)).overlay(Capsule(style: .circular).strokeBorder(LauncherPalette.warning.opacity(0.6)))
+                                    .contentShape(Capsule(style: .circular))
                                     .highPriorityGesture(TapGesture().onEnded { focusUpdate(game) })
                                     .accessibilityIdentifier("card.updateHint." + game.id)
                                     .accessibilityAddTraits(.isButton).accessibilityAction { focusUpdate(game) }
@@ -291,26 +290,26 @@ extension LauncherView {
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(LauncherPalette.favorite)
                                     .padding(6.5)
-                                    .background(.black.opacity(0.58), in: Circle())
+                                    .background(LauncherTheme.Colors.scrim, in: Circle())
                                     .overlay(Circle().strokeBorder(LauncherPalette.favorite.opacity(0.38), lineWidth: 0.75))
-                                    .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+                                    
                             }
                         }.padding(8)
                     }
-                    .overlay { if model.sgradeUpgrading(game.id) { SGradeUpgradeRing(progress: model.sgradeProgress(game.id), side: artworkSide, queuedText: model.sgradeQueued(game.id) ? txt("sgrade.upgrade.queued") : nil) } }
+                    .overlay { if model.sgradeUpgrading(game.id) { SGradeUpgradeOverlay(progress: model.sgradeProgress(game.id), side: artworkSide, queuedText: model.sgradeQueued(game.id) ? txt("sgrade.upgrade.queued") : nil) } }
                     .overlay(alignment: .bottomLeading) {   // 0.7.2：出过安卓两件套的款（catalog androidReady）左下角「安卓（Beta）」，同「建议更新」胶囊、用「可装到 iPhone」那种就绪绿
                         if game.androidReady {
                             Text(BackendText.launcherText("batch.android", language: loc.lang.sharedCode))
-                                .font(.manrope(10.5, .bold)).foregroundStyle(LauncherPalette.ready).lineLimit(1).fixedSize()
-                                .padding(.horizontal, 7).padding(.vertical, 4)
-                                .background(.black.opacity(0.68), in: Capsule()).overlay(Capsule().strokeBorder(LauncherPalette.ready.opacity(0.6)))
+                                .font(LauncherTheme.TypeStyle.badge).foregroundStyle(LauncherPalette.ready).lineLimit(1).fixedSize()
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(LauncherTheme.Colors.scrim, in: Capsule(style: .circular)).overlay(Capsule(style: .circular).strokeBorder(LauncherPalette.ready.opacity(0.6)))
                                 .padding(8).accessibilityIdentifier("card.android." + game.id)
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {   // 导入时数据校验不过、照常导入的款（11-17）：黄色提示角标，悬停 / 读屏说明见卡片 help
                         if game.integritySkipped {
-                            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11, weight: .semibold)).foregroundStyle(.yellow)
-                                .padding(6).background(.black.opacity(0.6), in: Circle()).padding(8).accessibilityHidden(true)
+                            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: LauncherTheme.IconSize.small, weight: .semibold)).foregroundStyle(LauncherPalette.warning)
+                                .padding(6).background(LauncherTheme.Colors.scrim, in: Circle()).padding(8).accessibilityHidden(true)
                         }
                     }
                     .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84), value: selected)
@@ -331,14 +330,14 @@ extension LauncherView {
             let text = days == 0 ? kind + " · " + loc.t("home.card.expired")
                 : txt("library.status.installed").replacingOccurrences(of: "{0}", with: "\(days)")
                     .replacingOccurrences(of: "{1}", with: kind)
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Label(text, systemImage: S2ArmLauncherModel.deviceSymbol(game.iphoneInstallKind))
-                    .font(.manrope(12, .medium))
-                    .foregroundStyle(days == 0 ? LauncherPalette.danger : days <= 2 ? .orange : .secondary)
+                    .font(LauncherTheme.TypeStyle.caption).labelStyle(LauncherLabelStyle(iconSize: LauncherTheme.IconSize.small, spacing: 6))
+                    .foregroundStyle(days == 0 ? LauncherPalette.danger : days <= 2 ? LauncherPalette.warning : .secondary)
                     .accessibilityIdentifier("hero.deviceSigningStatus")
                 if days <= 1, Self.homePrimaryID(game) != "hero.renew" {
                     Button(txt("library.hero.renew")) { openRenew(game) }
-                        .controllerButtonStyle(LauncherSecondaryButtonStyle())
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact))
                         .controllerID("hero.deviceRenew")
                 }
             }
@@ -347,12 +346,12 @@ extension LauncherView {
 
     private var homeFooter: some View {
         HStack(spacing: 20) {
-            Label(loc.t("home.navigate"), systemImage: "dpad").font(.manrope(11.5))
+            Label(loc.t("home.navigate"), systemImage: "dpad").font(LauncherTheme.TypeStyle.caption)
             Spacer(minLength: 8)
             homeHint(.rightTrigger, homeSelected.map(homePrimaryTitle) ?? loc.t("home.select"))
             homeHint(.back, loc.t("home.back"))
             homeHint(.tertiary, loc.t("home.details"))
-        }.foregroundStyle(.white.opacity(0.6)).padding(.horizontal, LauncherTheme.Metrics.libraryInset).frame(height: 48)
+        }.foregroundStyle(.secondary).padding(.horizontal, LauncherTheme.Metrics.libraryInset).frame(height: 48)
             .accessibilityIdentifier("home.controller-hints").controllerConnectedOnly()
     }
     private func homeHint(_ shortcut: PadShortcut, _ title: String) -> some View {
@@ -498,8 +497,8 @@ private struct HomeControllerHint: View {
     let title: String
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: presentation.symbols[shortcut.displayed] ?? shortcut.displayed.symbol).font(.system(size: 19))
-            Text(title).font(.manrope(11.5))
+            Image(systemName: presentation.symbols[shortcut.displayed] ?? shortcut.displayed.symbol).font(.system(size: LauncherTheme.IconSize.row))
+            Text(title).font(LauncherTheme.TypeStyle.caption)
         }.fixedSize()
     }
 }
@@ -507,7 +506,7 @@ private struct HomeControllerHint: View {
 /// 角标里的小图标 + 字
 struct ConsoleBadgeLabelStyle: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) { configuration.icon.font(.system(size: 10, weight: .bold)); configuration.title }
+        HStack(spacing: 4) { configuration.icon.font(.system(size: LauncherTheme.IconSize.tiny, weight: .bold)); configuration.title }
     }
 }
 
@@ -527,14 +526,13 @@ struct HomeCardSurface<Label: View>: View {
         let rimColor: Color = active ? LauncherPalette.cream : .white
         label()
             .overlay(
-                RoundedRectangle(cornerRadius: 15)
+                RoundedRectangle(cornerRadius: LauncherTheme.Radius.card)
                     .strokeBorder(rimColor.opacity(rimOpacity), lineWidth: rimWidth)
             )
             .scaleEffect(!reduceMotion && hovered && !active ? 1.03 : 1)
-            .shadow(color: active ? LauncherPalette.cream.opacity(0.18) : .clear, radius: 10, y: 2)
-            .shadow(color: .black.opacity(active ? 0.48 : (hovered ? 0.34 : 0.22)), radius: active ? 18 : (hovered ? 10 : 6), y: active ? 9 : 5)
-            .padding(5)
-            .contentShape(RoundedRectangle(cornerRadius: 20))
+            .launcherArtShadow()
+            .padding(4)
+            .contentShape(RoundedRectangle(cornerRadius: LauncherTheme.Radius.large))
             .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84), value: active)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: hovered)
             .onHover { hovered = $0 }
@@ -617,15 +615,12 @@ struct HomeMoreMenu: View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(items, id: \.id) { item in
                 Button { dismiss(); item.action() } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: item.symbol).font(.system(size: 14, weight: .medium)).frame(width: 20, height: 20)
-                        Text(item.title).lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8).contentShape(Rectangle())
+                    Label(item.title, systemImage: item.symbol).labelStyle(LauncherLabelStyle()).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
                 }
                 .controllerButtonStyle(.plain).controllerID(item.id).disabled(item.disabled)
             }
         }
-        .padding(8).frame(width: 220).font(.manrope(13.5, .semibold)).preferredColorScheme(.dark)
+        .padding(8).fixedSize().font(LauncherTheme.TypeStyle.body).launcherText().preferredColorScheme(.dark)
     }
 }

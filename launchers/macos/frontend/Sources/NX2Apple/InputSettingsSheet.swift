@@ -73,17 +73,32 @@ struct InputSettingsSheet: View {
     }
     private var names: InputNames { InputNames(text: t) }
     private var game: GameSummary? { model.games.first { $0.id == gameID } }
+    /// 选中的这个键和上次保存的不一样，「还原」才能点
+    private var selectedChanged: Bool {
+        var restored = config
+        restored.restoreTarget(selected, from: baseline)
+        return restored != config
+    }
     private var canSave: Bool { loaded && !saving && recording == nil && config.conflicts.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+            LauncherSheetScroll {
+                VStack(alignment: .leading, spacing: LauncherTheme.Space.section) {
+                    if loadProblem {
+                        Text(t("loadProblem")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if defaultProblem {
+                        Text(t("defaultProblem")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("input.defaultProblem")
+                    }
                     HStack(alignment: .top, spacing: LauncherTheme.Space.section) {
                         InputControllerMap(config: config, selected: $selected, recording: recording, names: names, text: t) { _ in recording = nil }
                         selectedPanel.frame(maxWidth: .infinity)
-                    }
+                    }.fixedSize(horizontal: false, vertical: true)   // 两张卡一样高
                     if !config.conflicts.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(Array(config.conflicts.enumerated()), id: \.offset) { _, c in
@@ -91,24 +106,9 @@ struct InputSettingsSheet: View {
                             }
                         }
                     }
-                    CardGroup(t("backButtons.title"),
-                              footnote: t("backButtons.note")) {
-                        ForEach(["GL", "GR"], id: \.self) { side in
-                            CardRow(side) {
-                                LauncherDropdown(options: [("", t("unbound"))] + Array(zip(InputConfig.padCodes, InputConfig.targets.prefix(16))).map { ($0.0, names.target($0.1)) },
-                                                 selection: config.backButtons?[side] ?? "", label: side) { value in
-                                    var back = config.backButtons ?? [:]
-                                    back[side] = value.isEmpty ? nil : value
-                                    config.backButtons = back.isEmpty ? nil : back
-                                    failure = nil
-                                }
-                            }
-                        }
-                    }
                     options
                     manage
                 }
-                .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.section)
             }
             footer
         }
@@ -146,64 +146,64 @@ struct InputSettingsSheet: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            LauncherSheetHeading(t("title"), subtitle: game?.name ?? gameID, note: t("subtitle"))
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+            LauncherSheetHeading(t("title"), subtitle: (game?.name ?? gameID) + " · " + t("subtitle"))
             // 玩家选择（本地最多 4 位玩家）：每位玩家一份键位、各自保存；切玩家不丢没保存的改动
-            HStack(spacing: 10) {
-                Text(t("player")).font(LauncherTheme.TypeStyle.section).foregroundStyle(.secondary)
-                LauncherSegmented(options: (1...4).map { (value: String($0), label: t("player\($0)")) },
-                                  selection: String(player), choose: { value in
+                LauncherTabs(options: (1...4).map { (value: String($0), label: t("player\($0)")) },
+                                  selection: String(player), idPrefix: "input.player.", choose: { value in
                     guard let p = Int(value), p != player, !saving else { return }
                     configs[player] = config   // 保险：切之前把这位的改动先记下（平时 onChange(of: config) 已记）
                     player = p
                 })
-                    .frame(width: 320)
                     .disabled(saving)
-                    .accessibilityIdentifier("input.player")
-            }
-            .padding(.top, 6)
-            Text(t("player.note")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             // 这位还没单独保存过：显示的就是玩家 1 的键位（与起局一致），保存后单独生效
             if inherited {
-                Text(t("player.inherit")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.building).fixedSize(horizontal: false, vertical: true)
+                Text(t("player.inherit")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.warning).fixedSize(horizontal: false, vertical: true)
             }
             // #1987：页内标玩家 1 这款用的是哪一套（同 iPad 页顶）：单独存过的 = 自定义，跟着所有游戏的默认 = 默认；初始状态（标准键位）不标
             if player == 1, let tag = sourceTag {
                 Text(tag).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("input.source")
             }
-            if loadProblem {
-                Text(t("loadProblem")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.building)
-                    .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
-            }
-            if defaultProblem {
-                Text(t("defaultProblem")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.building)
-                    .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
-                    .accessibilityIdentifier("input.defaultProblem")
-            }
         }
-        .padding(.horizontal, LauncherTheme.Space.page).padding(.top, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.section)
+        .launcherSheetHeader()
     }
 
     // ---- 选中的那个键 ----
 
     private var selectedPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(t("selected")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
-                Text(names.target(selected)).font(.manrope(20, .heavy)).foregroundStyle(LauncherPalette.cream)
-            }
-            VStack(alignment: .leading, spacing: 7) {
-                Label(t("keyboard"), systemImage: "keyboard").font(LauncherTheme.TypeStyle.section)
-                keyField
-                LauncherDropdown(options: [("", t("key.common"))] + Self.commonKeys.map { (String($0), names.key(KeyBinding(code: $0))) },
-                                 selection: "", label: t("key.common"), fill: true) { value in
-                    if let code = Int(value) { setKey(KeyBinding(code: code), for: selected) }
-                    recording = nil
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {   // 和左边「手柄按键」同一套：标题一行、说明一行，两栏对着看
+                HStack {
+                    Text(names.target(selected)).launcherLabel()
+                    Spacer(minLength: 12)
+                    if selectedChanged {   // 改过才出现：放在标题行尾，不占一行、不推动下面
+                        Button { config.restoreTarget(selected, from: baseline); recording = nil } label: {
+                            Label(t("restoreKey"), systemImage: "arrow.uturn.backward")
+                        }
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact)).controllerID("input.restoreKey")
+                    }
+                }
+                .frame(height: 24)
+                if ControllerFaceMapping.labels.contains(selected) {
+                    Text(t("sharedFaces")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("input.sharedFaces")
                 }
             }
-            VStack(alignment: .leading, spacing: 7) {
-                Label(t("mouse"), systemImage: "computermouse").font(LauncherTheme.TypeStyle.section)
+            VStack(alignment: .leading, spacing: 8) {
+                Label(t("keyboard"), systemImage: "keyboard").launcherLabel()
+                HStack(spacing: LauncherTheme.Space.small) {
+                    keyField
+                    // 录不进去的键（Esc 录入时是取消）从这里选：和键位同一行，看得出是同一项的另一种选法
+                    LauncherDropdown(options: Self.commonKeys.map { (String($0), names.key(KeyBinding(code: $0))) },
+                                     selection: "", label: t("key.common"), title: t("key.common")) { value in
+                        if let code = Int(value) { setKey(KeyBinding(code: code), for: selected) }
+                        recording = nil
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Label(t("mouse"), systemImage: "computermouse").launcherLabel()
                 LauncherDropdown(options: [("", t("unbound"))] + (0...4).map { (String($0), names.mouseButton($0)) },
                                  selection: config.mouse[selected].map(String.init) ?? "", label: t("mouse"), fill: true) { value in
                     recording = nil
@@ -215,28 +215,48 @@ struct InputSettingsSheet: View {
                     }
                 }
             }
-            Text(loc.lang == .zh ? "手柄四键统一在顶栏手柄弹窗设置，所有玩家共用" : "Set the four face buttons in the top-bar controller popover; the layout is shared by all players")
-                .font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("input.sharedFaces")
-            if !ControllerFaceMapping.labels.contains(selected) {
-                gamepadField
-            }
+            if !ControllerFaceMapping.labels.contains(selected) { gamepadField }
             if config.conflictingTargets.contains(selected) {
                 Label(t("conflict.here"), systemImage: "exclamationmark.triangle").font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.danger)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Button { config.restoreTarget(selected, from: baseline); recording = nil } label: { Text(t("restoreKey")).frame(maxWidth: .infinity) }
-                .controllerButtonStyle(LauncherSecondaryButtonStyle())
-            Text(t("iconNote")).font(.manrope(11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            CardDivider().padding(.horizontal, -LauncherTheme.Metrics.rowInset)
+            backButtons
         }
-        .padding(LauncherTheme.Metrics.cardInset)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .launcherPanel()
+        .padding(.leading, LauncherTheme.Space.section)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .overlay(alignment: .leading) { Rectangle().fill(LauncherTheme.Colors.border).frame(width: 1) }   // 左边是手柄图，中间一条细线隔开
+    }
+
+    /// Switch 2 Pro 背后的 GL / GR：不跟着左边选中的键变，用一条细线和上面隔开；名字紧挨着自己的选单，两个并排一行
+    private var backButtons: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 2) {
+                Text(t("backButtons.title")).launcherLabel()
+                LauncherInfoTip(text: t("backButtons.note"), id: "input.back.info")
+            }
+            HStack(spacing: LauncherTheme.Space.section) {
+                ForEach(["GL", "GR"], id: \.self) { side in
+                    HStack(spacing: LauncherTheme.Space.small) {
+                        Text(side).font(LauncherTheme.TypeStyle.body)
+                        LauncherDropdown(options: [("", t("unbound"))] + Array(zip(InputConfig.padCodes, InputConfig.targets.prefix(16))).map { ($0.0, names.target($0.1)) },
+                                         selection: config.backButtons?[side] ?? "", label: side, fill: true) { value in
+                            var back = config.backButtons ?? [:]
+                            back[side] = value.isEmpty ? nil : value
+                            config.backButtons = back.isEmpty ? nil : back
+                            failure = nil
+                        }
+                        .controllerID("input.back." + side)
+                    }
+                }
+            }
+        }
     }
 
     private var gamepadField: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Label(t("gamepad"), systemImage: "gamecontroller").font(LauncherTheme.TypeStyle.section)
+        VStack(alignment: .leading, spacing: 8) {
+            Label(t("gamepad"), systemImage: "gamecontroller").launcherLabel()
             let codes = Array(InputConfig.padCodes.dropFirst(4))
             let binding = config.gamepad[selected] ?? ""
             LauncherDropdown(options: [("", t("unbound"))] + codes.map { ($0, names.pad($0)) },
@@ -260,7 +280,7 @@ struct InputSettingsSheet: View {
             Button { recording = on ? nil : selected } label: {
                 Text(on ? t("key.record") : names.key(config.keyboard[selected]))
                     .font(LauncherTheme.TypeStyle.button).lineLimit(1).minimumScaleFactor(0.8)
-                    .padding(.horizontal, LauncherTheme.Space.medium)
+                    .padding(.horizontal, LauncherTheme.Space.large)   // 和下面的下拉框同一条左缘
                     .frame(maxWidth: .infinity, minHeight: LauncherControl.height, alignment: .leading)
                     .contentShape(Rectangle())
             }
@@ -272,21 +292,24 @@ struct InputSettingsSheet: View {
             .controllerButtonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel(t("key.clear"))
             .controllerID("input.keyboard.clear")
         }
-        .background(on ? LauncherPalette.cream.opacity(0.10) : LauncherTheme.Colors.control,
+        .background(on ? LauncherTheme.Colors.active : LauncherTheme.Colors.control,
                     in: RoundedRectangle(cornerRadius: LauncherTheme.Metrics.controlRadius))
         .overlay(RoundedRectangle(cornerRadius: LauncherTheme.Metrics.controlRadius)
-            .strokeBorder(on ? LauncherPalette.cream : LauncherTheme.Colors.border, lineWidth: on ? 1.5 : 1).allowsHitTesting(false))
+            .strokeBorder(on ? LauncherTheme.Colors.focus : LauncherTheme.Colors.border, lineWidth: 1).allowsHitTesting(false))
+        .launcherControlHover()
         .accessibilityElement(children: .contain)
     }
 
-    /// 「常用键」里给的键（Return、Esc、空格、Tab、Shift、Ctrl、Option）：Esc 录入时是取消键，只能从这里选。
+    /// 「特殊键」里给的键（Return、Esc、空格、Tab、Shift、Ctrl、Option）：Esc 录入时是取消键，只能从这里选。
     private static let commonKeys = [36, 53, 49, 48, 56, 59, 58]
 
     // ---- 鼠标与摇杆 ----
 
+    private func info(_ group: String) -> AnyView { AnyView(LauncherInfoTip(text: t(group + ".note"), id: "input." + group + ".info")) }
+
     private var options: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            CardGroup(t("mouseOptions"), footnote: t("mouseOptions.note")) {
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.section) {
+            CardGroup(t("mouseOptions"), accessory: info("mouseOptions")) {
                 CardRow(t("mouse.mode")) {
                     LauncherSegmented(options: [("camera", t("mouse.mode.camera")), ("off", t("mouse.mode.off"))],
                                       selection: config.mouseOptions.mode) { config.mouseOptions.mode = $0 }
@@ -305,7 +328,7 @@ struct InputSettingsSheet: View {
                 CardDivider()
                 toggle(t("mouse.recenter"), $config.mouseOptions.recenter)
             }
-            CardGroup(t("sticks"), footnote: t("sticks.note")) {
+            CardGroup(t("sticks"), accessory: info("sticks")) {
                 slider(t("deadzone"), value: config.deadzone, range: 0...0.8, step: 0.01,
                        readout: String(format: "%.0f%%", config.deadzone * 100)) { config.deadzone = $0 }
                 ForEach(InputConfig.axisTargets, id: \.self) { target in
@@ -313,7 +336,7 @@ struct InputSettingsSheet: View {
                     CardRow(names.axis(target)) {
                         HStack(spacing: 8) {
                             Text(t("axis.invert")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
-                                .frame(width: 40, alignment: .leading)
+                                .frame(width: 40, alignment: .trailing)
                             Toggle("", isOn: Binding(get: { config.axes[target]?.invert ?? false },
                                                      set: { config.axes[target] = AxisBinding(source: config.axes[target]?.source ?? Self.ownSource(target), invert: $0) }))
                                 .toggleStyle(LauncherSwitchStyle()).labelsHidden().accessibilityLabel(names.axis(target) + " " + t("axis.invert"))
@@ -347,7 +370,7 @@ struct InputSettingsSheet: View {
             HStack(spacing: 12) {
                 LauncherSlider(value: value, range: range, step: step, change: change)
                     .accessibilityLabel(title).accessibilityValue(readout)
-                Text(readout).font(.manrope(12.5, .semibold)).monospacedDigit().foregroundStyle(.secondary).frame(width: 40, alignment: .trailing)
+                Text(readout).font(LauncherTheme.TypeStyle.detailStrong).monospacedDigit().foregroundStyle(.secondary).frame(width: 40, alignment: .trailing)
             }
             .frame(width: LaunchControl.width)
         }
@@ -368,7 +391,7 @@ struct InputSettingsSheet: View {
     }
 
     private var manage: some View {
-        CardGroup(t("manage"), footnote: t("manage.note")) {
+        CardGroup(t("manage"), accessory: info("manage")) {
             CardRow(t("manage.import"), detail: t("manage.import.detail")) {
                 Button(t("manage.import.button")) { importFile() }
                     .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(!loaded || saving)
@@ -423,23 +446,23 @@ struct InputSettingsSheet: View {
 
     private var footer: some View {
         LauncherSheetFooter {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             if saving {
-                ProgressView().progressViewStyle(.linear).tint(LauncherPalette.cream)
+                LauncherSpinner()
             }
             if let failure {
                 Text(failure).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.danger).fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button(t("restoreDefault")) { config = restoreTarget; if player == 1 { pendingDefault = false }; recording = nil; failure = nil }
                     .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(saving).controllerShortcut(.secondary)
                     .controllerID("input.restoreDefault")
-                LauncherDropdown(options: [("", t("preset"))] + InputConfig.Preset.allCases.map { ($0.rawValue, t("preset." + $0.rawValue)) },
-                                 selection: "", label: t("preset")) { value in
+                LauncherDropdown(options: InputConfig.Preset.allCases.map { ($0.rawValue, t("preset." + $0.rawValue)) },
+                                 selection: "", label: t("preset"), title: t("preset")) { value in
                     if let p = InputConfig.Preset(rawValue: value) { config = .preset(p); failure = nil }
                     recording = nil
                 }
-                .disabled(saving)
+                .disabled(saving).launcherTooltip(t("preset.help"))
                 Spacer(minLength: 8)
                 if saving {
                     Text(t("saving")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
@@ -593,7 +616,7 @@ enum ControllerMapLayout {
 /// 一代 Joy-Con 正面比例（任天堂规格 H102 × W35.9 mm），各键位置按任天堂支持页正面图标定（同旧启动器 ControllerMap），
 /// 整体缩到弹窗里放得下的高度；圆形按键保持正圆。
 enum JoyConGeometry {
-    static let height: CGFloat = 340
+    static let height: CGFloat = 276
     static let width: CGFloat = height * 35.9 / 102
     static let upperY: CGFloat = height * 0.255
     static let lowerY: CGFloat = height * 0.535
@@ -643,18 +666,17 @@ struct InputControllerMap: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(text("map.title")).font(LauncherTheme.TypeStyle.section)
-                Text(text("map.hint")).font(.manrope(11.5)).foregroundStyle(.secondary)
+                HStack(spacing: 2) {   // 少用到的限制收进 ⓘ，不在图下面再排两三行小字
+                    Text(text("map.title")).launcherLabel()
+                    LauncherInfoTip(text: text("map.note") + "\n" + text("player.note"), id: "input.map.info")
+                }
+                Text(text("map.hint")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherTheme.Colors.tertiary)
             }
             HStack(alignment: .top, spacing: 20) {
                 joycon(right: false)
                 joycon(right: true)
             }
-            Text(text("map.note")).font(.manrope(11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                .frame(width: JoyConGeometry.width * 2 + 20, alignment: .leading)
         }
-        .padding(LauncherTheme.Metrics.cardInset)
-        .launcherPanel()
     }
 
     private func pick(_ target: String) { selected = target; onSelect?(target) }
@@ -679,7 +701,7 @@ struct InputControllerMap: View {
                     cluster(ControllerMapLayout.dpad).position(x: w / 2, y: JoyConGeometry.lowerY)
                 }
                 Image(systemName: right ? "house.fill" : "record.circle")
-                    .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.82))
+                    .font(.system(size: LauncherTheme.IconSize.small, weight: .medium)).foregroundStyle(LauncherTheme.Colors.secondary)
                     .frame(width: 20, height: 20)
                     .background(JoyConGeometry.ink.opacity(0.84), in: right ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: 4)))
                     .position(x: w * (right ? 0.35 : 0.65), y: JoyConGeometry.auxiliaryY).accessibilityHidden(true)
@@ -718,11 +740,11 @@ struct InputControllerMap: View {
     private func direction(_ target: String, symbol: String) -> some View {
         let active = selected == target
         return Button { pick(target) } label: {
-            Image(systemName: symbol).font(.system(size: 10, weight: .bold))
+            Image(systemName: symbol).font(.system(size: LauncherTheme.IconSize.tiny, weight: .bold))
                 .frame(width: 24, height: 24)
                 .foregroundStyle(config.conflictingTargets.contains(target) ? LauncherPalette.danger : JoyConGeometry.ink)
-                .background(active ? Color.white.opacity(0.95) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(active ? LauncherPalette.cream : .clear, lineWidth: 2))
+                .background(active ? Color.white.opacity(0.95) : .clear, in: RoundedRectangle(cornerRadius: LauncherTheme.Radius.small))
+                .overlay(RoundedRectangle(cornerRadius: LauncherTheme.Radius.small).strokeBorder(active ? LauncherPalette.cream : .clear, lineWidth: 2))
                 .contentShape(Rectangle())
         }
         .controllerButtonStyle(.plain)
@@ -738,22 +760,22 @@ struct InputControllerMap: View {
         let symbol: String? = ["UP": "arrow.up", "DOWN": "arrow.down", "LEFT": "arrow.left", "RIGHT": "arrow.right"][target]
         let label = ["MINUS": "−", "PLUS": "+", "LS": "L3", "RS": "R3"][target] ?? target
         let diameter = onStick ? JoyConGeometry.stickDiameter : auxiliary ? 18 : JoyConGeometry.buttonDiameter
-        let shape = RoundedRectangle(cornerRadius: wide ? 7 : diameter / 2)
+        let shape = RoundedRectangle(cornerRadius: wide ? 7 : diameter / 2, style: .circular)   // 连续曲率的圆角画不出正圆
         return Button { pick(target) } label: {
-            VStack(spacing: 3) {
+            VStack(spacing: 4) {
                 Group {
-                    if let symbol { Image(systemName: symbol).font(.system(size: 11, weight: .semibold)) }
+                    if let symbol { Image(systemName: symbol).font(.system(size: LauncherTheme.IconSize.small, weight: .semibold)) }
                     else { Text(label).font(.system(size: onStick ? 12 : auxiliary ? 13 : 10.5, weight: .semibold, design: .rounded)) }
                 }
                 .frame(width: wide ? 52 : diameter, height: wide ? 26 : diameter)
                 .foregroundStyle(.white)
                 .background(JoyConGeometry.ink, in: shape)
                 .overlay(shape.strokeBorder(conflict ? LauncherPalette.danger : active ? LauncherPalette.cream : .black.opacity(0.30),
-                                            lineWidth: active || conflict ? 2.5 : 1))
+                                            lineWidth: active || conflict ? 2 : 1))
                 .shadow(color: .black.opacity(onStick ? 0.25 : 0.08), radius: onStick ? 3 : 1, y: onStick ? 3 : 1)
                 if wide {
                     Text(recording == target ? "…" : names.short(config, target))
-                        .font(.manrope(10, active ? .bold : .medium))
+                        .font(active ? LauncherTheme.TypeStyle.badge : LauncherTheme.TypeStyle.micro)
                         .foregroundStyle(conflict ? LauncherPalette.danger : .secondary)
                         .lineLimit(1).minimumScaleFactor(0.7).frame(width: 54)
                 }

@@ -70,11 +70,17 @@ struct Switch2ProConnectionPopover: View {
         if case .keyboard = unit { return false }
         return true
     }
+    /// 系统给的名字常带「Wireless Controller」后缀：旁边就是手柄图，去掉后一行放得下；只有这几个字时照原样
+    static func shortName(_ name: String) -> String {
+        let suffix = " Wireless Controller"
+        return name.hasSuffix(suffix) ? String(name.dropLast(suffix.count)) : name
+    }
+
     private func unitName(_ unit: PlayerAssignment.Unit) -> String {
         switch unit {
         case .pair: return NS2LauncherController.title(kind: 4, lang: lang)
         case .single(_, let kind), .whole(_, let kind): return NS2LauncherController.title(kind: kind, lang: lang)
-        case .system(let name, _): return name
+        case .system(let name, _): return Self.shortName(name)
         case .keyboard: return t("keyboard")
         case let .gen1(_, side): return side == 0 ? "Joy-Con (L)" : "Joy-Con (R)"
         case .gen1Pair: return "Joy-Con (L/R)"
@@ -130,8 +136,8 @@ struct Switch2ProConnectionPopover: View {
                                                             right: controller.allDevices.first { $0.kind == 3 }.flatMap { ns2Tint($0.id) }))
                         .frame(width: 48, height: 36)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(title).font(.manrope(20, .bold)).lineLimit(1).truncationMode(.tail).help(title)   // 太长一行截断（同蓝牙那块），悬停看全名
-                        StatusLine(color: NS2LauncherController.dotColor(status), text: NS2LauncherController.statusText(status, lang: lang, bluetoothDenied: controller.bluetoothDenied))
+                        Text(title).font(LauncherTheme.TypeStyle.panelTitle).lineLimit(1).truncationMode(.tail).help(title)   // 太长一行截断（同蓝牙那块），悬停看全名
+                        StatusLine(color: NS2LauncherController.dotColor(status), text: NS2LauncherController.statusText(status, lang: lang, bluetoothDenied: controller.bluetoothDenied), busy: status == .searching)
                     }
                 }
                 .accessibilityElement(children: .combine)
@@ -139,14 +145,16 @@ struct Switch2ProConnectionPopover: View {
 
                 // 主按钮（连接 / 停止 / 断开 / 重新连接）在左、齿轮在右，不论状态都一样；两个开关收进齿轮选单（之后新设定也加进去，面板不再变高）
                 HStack(spacing: 8) {
-                    Button(NS2LauncherController.mainButton(status, lang: lang, bluetoothDenied: controller.bluetoothDenied)) { controller.mainAction() }
-                        .buttonStyle(LauncherSecondaryButtonStyle(fill: true))
+                    let main = Button(NS2LauncherController.mainButton(status, lang: lang, bluetoothDenied: controller.bluetoothDenied)) { controller.mainAction() }
+                    Group {   // 没连上时「重新连接」是唯一要点的，用主按钮；其余状态是次要动作
+                        if status == .failed { main.buttonStyle(LauncherPrimaryButtonStyle(fill: true)) } else { main.buttonStyle(LauncherSecondaryButtonStyle(fill: true)) }
+                    }
                         // ⚠️ 不要改回 controllerButtonStyle / controllerID（不要把这颗注册进手柄导航）。
                         //   连接 / 断开只给鼠标点：连着时它是「断开」，面板一开手柄焦点若落在这里，玩家按 A（例如想认手柄、看玩家行亮键）
                         //   就把正在用的 Joy-Con 2 自己断掉（11-16 实机踩过）；没连时手柄本来就按不到「连接」，注册了也没用。
                         //   要断开请按手柄上的 sync 钮，或用鼠标点这颗。controllerExcluded 连 AX 兜底扫描也一起排除，见 PadExclusion
                         .controllerExcluded("controller.main-action")
-                    Button { setSettings(!showSettings) } label: { Image(systemName: "gearshape").font(.system(size: 15, weight: .semibold)) }
+                    Button { setSettings(!showSettings) } label: { Image(systemName: "gearshape").font(.system(size: LauncherTheme.IconSize.button, weight: .semibold)) }
                         .controllerButtonStyle(LauncherIconButtonStyle())   // 方钮，高度同左边主按钮
                         .help(t("settings"))
                         .accessibilityLabel(t("settings"))
@@ -163,26 +171,28 @@ struct Switch2ProConnectionPopover: View {
                 let names = systems.pads.map(\.name) + fallback
                 let families = systems.pads.map(\.family) + fallback.map { HIDFallbackPads.isPro($0) ? SystemControllers.Family.nintendoPro : .other }
                 let title = names.isEmpty ? t("gameController")
-                    : names.count == 1 ? names[0] : t("bluetoothCount").replacingOccurrences(of: "{0}", with: "\(names.count)")
+                    : names.count == 1 ? Self.shortName(names[0]) : t("bluetoothCount").replacingOccurrences(of: "{0}", with: "\(names.count)")
                 let glyph: ControllerIcon.Glyph = names.isEmpty ? .unknown
                     : ControllerIcon.system(Set(families).count == 1 ? families[0] : .other)   // 多只同一类用那一类的图，混着用通用手柄图
                 let colors = names.count == 1 ? systems.presentKeys.first.map(systemColors) ?? .none : .none   // 只有一只时照它的颜色画（同玩家那一行）；多只用缺省色
                 let state: NS2LauncherController.Status = names.isEmpty ? .notConnected : .connected
                 PanelSection {
-                    SectionHeader(text: t("bluetooth"))
+                    HStack(spacing: 4) {
+                        SectionHeader(text: t("bluetooth"))
+                        // 第三方手柄（八位堂、盖世小鸡等 Xbox 外形）切到 Switch 模式才有体感（11-16，同 iPhone 齿轮菜单「手柄与体感」）
+                        LauncherInfoTip(text: LauncherCopy.note(t("thirdPartyMotion")), id: "controller.system.motionHint")
+                    }
+                    .frame(height: 20)   // ⓘ 的点按范围比字高，不把标题行撑开
                     HStack(spacing: 12) {
                         ControllerIcon(glyph: glyph, colors: colors).frame(width: 48, height: 36)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(title).font(.manrope(20, .bold)).lineLimit(1).truncationMode(.tail)   // 蓝牙手柄名字太长照截断（缩字太小），悬停看全名
+                            Text(title).font(LauncherTheme.TypeStyle.panelTitle).lineLimit(1).truncationMode(.tail)   // 蓝牙手柄名字太长照截断（缩字太小），悬停看全名
                                 .help(names.isEmpty ? title : names.joined(separator: "\n"))
                             StatusLine(color: NS2LauncherController.dotColor(state), text: NS2LauncherController.statusText(state, lang: lang))
                         }
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("controller.system.status")
-                    // 第三方手柄（八位堂、盖世小鸡等 Xbox 外形）切到 Switch 模式才有体感（11-16，同 iPhone 齿轮菜单「手柄与体感」）
-                    Text(t("thirdPartyMotion")).font(.manrope(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("controller.system.motionHint")
                     // 四键布局的按钮挪到玩家那一行最右边（11-20：Switch 2 也能自定按键，每位玩家各开各的）
                     Button(t("openBluetooth")) { SystemControllers.openBluetoothSettings() }
                         .controllerButtonStyle(LauncherSecondaryButtonStyle(fill: true))
@@ -195,13 +205,15 @@ struct Switch2ProConnectionPopover: View {
             // 玩家（#520 UI 稿）：平时是玩家列表 +「分配玩家」；分配中换成分配块（system.html 第 5 栏）
             if controller.assigning {
                 VStack(alignment: .leading, spacing: 12) {   // 只剩这一块：上面不画分隔线
-                    SectionHeader(text: t("assignPlayers"))
+                    HStack(spacing: LauncherTheme.Space.small) {   // 其他手柄（含 HID 兜底，#1151）接上即加入、不用按键：收进 ⓘ，下面只留要按键的两种
+                        SectionHeader(text: t("assignPlayers")).accessibilityAddTraits(.isHeader)
+                        LauncherInfoTip(text: t("howOther"), id: "controller.assign.info")
+                    }
                     HStack(spacing: 8) {
                         HowToTile(title: t("howPair"), keys: t("howPairKeys"))
                         HowToTile(title: t("howSingle"), keys: t("howSingleKeys"))
-                        HowToTile(title: t("howOther"), keys: t("howOtherKeys"))   // #1151：其他手柄（含 HID 兜底）接上即加入，不用按 L + R
                     }
-                    .fixedSize(horizontal: false, vertical: true)   // 高度取最高那张，三张拉齐
+                    .fixedSize(horizontal: false, vertical: true)   // 高度取最高那张，两张拉齐
                     VStack(spacing: 8) {
                         let slots = controller.assignment.slots
                         // 至少 4 行（同稿），有更高槽位玩家（如 P8）时一直显示到该槽位（未满 8 时多露一行「等待中」）；确认后面全空才省略 P5–P8
@@ -261,7 +273,7 @@ struct Switch2ProConnectionPopover: View {
                                     let faceMappable = unit.map(faceMappable) ?? false
                                     ZStack(alignment: .trailing) {
                                     Button { selectedPlayer = index } label: {
-                                        PlayerRow(number: index + 1, glyph: row.glyph, colors: row.colors, name: row.name, selected: currentPlayer == index,
+                                        PlayerRow(number: index + 1, glyph: row.glyph, colors: row.colors, name: row.name, selected: showFaceMap && currentPlayer == index,
                                                   flashing: controller.flashingPlayers.contains(index), showKey: true, key: controller.flashingKeys[index],
                                                   reserve: faceMappable ? 32 : 0)
                                     }
@@ -275,9 +287,9 @@ struct Switch2ProConnectionPopover: View {
                                     .accessibilityAddTraits(currentPlayer == index ? .isSelected : [])
                                     if faceMappable {
                                         Button { selectedPlayer = index; setFaceMap(!(showFaceMap && currentPlayer == index)) } label: {
-                                            Image(systemName: "circle.grid.cross").font(.system(size: 13, weight: .semibold))
+                                            Image(systemName: "circle.grid.cross").font(.system(size: LauncherTheme.IconSize.small, weight: .semibold))
                                         }
-                                        .controllerButtonStyle(LauncherIconButtonStyle(size: 28, cornerRadius: 8))
+                                        .controllerButtonStyle(LauncherIconButtonStyle(size: 28, cornerRadius: LauncherTheme.Radius.small))
                                         .help(faceMapTitle)
                                         .accessibilityLabel("P\(index + 1) \(faceMapTitle)")
                                         .controllerID("controller.player.\(index).faceMap")
@@ -340,25 +352,26 @@ struct Switch2ProConnectionPopover: View {
                 if showFaceMap, let anchor {
                     let button = g[anchor]
                     let below = button.maxY + 8
-                    let y = below + faceMapHeight + 10 <= g.size.height ? below : max(10, g.size.height - faceMapHeight - 10)
+                    let y = below + faceMapHeight + 12 <= g.size.height ? below : max(12, g.size.height - faceMapHeight - 12)
                     ZStack(alignment: .topLeading) {
-                        Color.black.opacity(0.001).contentShape(Rectangle()).onTapGesture { setFaceMap(false) }
+                        LauncherTheme.Colors.scrim.contentShape(Rectangle()).onTapGesture { setFaceMap(false) }
                             .accessibilityHidden(true)
                         // 改了立刻生效（11-20：不要取消 / 确认，手柄操作才不会断一下）；B 由面板的返回键关浮层
                         ControllerFaceMappingEditor(store: controller.faceMaps, family: faceMapFamily, lang: lang)
                             .id(faceMapFamily)
                             .padding(20)   // 同面板内边距
-                            .frame(width: Switch2SettingsMenu.width)
+                            .frame(width: ControllerFaceMappingEditor.width)
                             .launcherDropdownSurface()
                             .controllerScope("layer")   // 手柄方向键只在浮层里走（B 照样由面板接住、关浮层）
                             .onExitCommand { setFaceMap(false) }   // 键盘 Esc；手柄 B 由面板的 PanelBack 处理
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { faceMapHeight = $0 }
-                            .offset(x: (g.size.width - Switch2SettingsMenu.width) / 2, y: y)
+                            .offset(x: (g.size.width - ControllerFaceMappingEditor.width) / 2, y: y)
                     }
                 }
             }
         }
-        .background(.regularMaterial)
+        .background(LauncherWindowMaterial(raised: true))
+        .launcherText()
         .launcherDropdownHost()
         .preferredColorScheme(.dark)
     }
@@ -481,26 +494,29 @@ private struct PanelSection<Content: View>: View {
     @ViewBuilder let content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+            Rectangle().fill(LauncherTheme.Colors.divider).frame(height: 1)
             content
         }
     }
 }
 
-// 区块小标头（Switch 2 / 蓝牙 / 玩家）：13 semibold、次要色
+// 区块小标头（手柄连接 / 蓝牙 / 玩家）：和别处的组标签同一个样式
 private struct SectionHeader: View {
     let text: String
-    var body: some View { Text(text).font(.manrope(13, .semibold)).foregroundStyle(.secondary) }
+    var body: some View { Text(text).launcherLabel() }
 }
 
 // 状态行：8×8 圆点 + 15 semibold 次要色
 private struct StatusLine: View {
     let color: NSColor
     let text: String
+    var busy = false
     var body: some View {
         HStack(spacing: 8) {
+            if busy { LauncherSpinner(size: 12) } else {
             Circle().fill(Color(nsColor: color)).frame(width: 8, height: 8)
-            Text(text).font(.manrope(15, .semibold)).foregroundStyle(.secondary)
+            }
+            Text(text).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
         }
     }
 }
@@ -510,7 +526,7 @@ struct Switch2SettingsMenu: View {
     @ObservedObject var controller: NS2LauncherController
     let lang: String
     let close: () -> Void
-    static let width: CGFloat = 360   // 稿上 300；Manrope 15 下英文开关字会折行，放宽到 360
+    static let width: CGFloat = 320
     private func t(_ key: String) -> String { NS2LauncherController.text("s2arm.controller." + key, lang) }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -535,7 +551,7 @@ private struct ToggleRow: View {
     let isOn: Binding<Bool>
     var body: some View {
         HStack(spacing: 16) {
-            Text(label).font(.manrope(15, .semibold))
+            Text(label).font(LauncherTheme.TypeStyle.body)
             Spacer(minLength: 8)
             Toggle("", isOn: isOn).toggleStyle(LauncherSwitchStyle()).labelsHidden().accessibilityLabel(label)
         }
@@ -549,12 +565,12 @@ private struct HowToTile: View {
     var body: some View {
         VStack(spacing: 2) {   // 两行字间距 2（使用者 11-15 指定保留，不套 4 倍数）
             // 标题照文案里的换行固定两行（l10n 写死折在哪里）；长的语言（法 / 西）放不下就缩小字，不再多折一行
-            Text(title).font(.manrope(13, .semibold)).foregroundStyle(.primary).lineLimit(2).minimumScaleFactor(0.7)
+            Text(title).font(LauncherTheme.TypeStyle.detailStrong).foregroundStyle(.primary).lineLimit(2).minimumScaleFactor(0.7)
             // 「L + R」「SL + SR」是一组键，不能折成两行：加号两边换成不换行空格（各语言文案都照这样写，不用改 l10n）
-            Text(keys.replacingOccurrences(of: " + ", with: "\u{00A0}+\u{00A0}")).font(.manrope(12)).foregroundStyle(.secondary)
+            Text(keys.replacingOccurrences(of: " + ", with: "\u{00A0}+\u{00A0}")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
         }
-        .multilineTextAlignment(.center)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)   // 三张一样高（外层 HStack 定高）
+        .multilineTextAlignment(.center).lineSpacing(0)   // 小方块里的两行是一个词组，不用正文行距
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)   // 两张一样高（外层 HStack 定高）
         .padding(8)
         // 主题的半透明控件底 + 边框（同按钮），不用不透明深灰：面板的材质与背景色透得出来
         .background(LauncherTheme.Colors.control, in: RoundedRectangle(cornerRadius: LauncherTheme.Metrics.controlRadius, style: .continuous))
@@ -577,7 +593,7 @@ private struct WaitingRow: View {
     var selected: Bool = false
     var body: some View {
         HStack(spacing: 8) {
-            Text("P\(number)").font(.manrope(12, .bold)).foregroundStyle(selected ? .primary : .secondary).frame(width: 20, alignment: .leading)
+            Text("P\(number)").font(LauncherTheme.TypeStyle.captionStrong).foregroundStyle(selected ? .primary : .secondary).frame(width: 20, alignment: .leading)
             HStack(spacing: 4) {
                 ForEach(0..<4, id: \.self) { i in
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
@@ -585,8 +601,9 @@ private struct WaitingRow: View {
                         .frame(width: 8, height: 8)
                 }
             }
-            Color.clear.frame(width: 40, height: 28).accessibilityHidden(true)   // 手柄图示的位置（同 PlayerRow）：「等待中」对齐名字那一栏，行高也一样
-            Text(label).font(.manrope(13, .semibold)).foregroundStyle(selected ? .primary : .secondary)
+            .opacity(selected ? 1 : 0.4)   // 还没连上：灯是暗的，和已连接的一眼分得开
+            Color.clear.frame(width: 32, height: 24).accessibilityHidden(true)   // 手柄图示的位置（同 PlayerRow）：「等待中」对齐名字那一栏，行高也一样
+            Text(label).font(LauncherTheme.TypeStyle.detailStrong).foregroundStyle(selected ? .primary : .secondary)
             Spacer(minLength: 0)
         }
         .padding(.vertical, 8)
@@ -596,7 +613,7 @@ private struct WaitingRow: View {
         .overlay(
             RoundedRectangle(cornerRadius: LauncherTheme.Metrics.controlRadius, style: .continuous)
                 .strokeBorder(selected ? LauncherPalette.cream.opacity(0.7) : LauncherTheme.Colors.border,
-                              style: selected ? StrokeStyle(lineWidth: 1.5) : StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                              style: selected ? StrokeStyle(lineWidth: 1) : StrokeStyle(lineWidth: 1, dash: [4, 3]))
         )
     }
 }
@@ -635,36 +652,41 @@ private struct PlayerRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("P\(number)").font(.manrope(12, .bold)).foregroundStyle(.secondary).frame(width: 20, alignment: .leading)
+            Text("P\(number)").font(LauncherTheme.TypeStyle.captionStrong).foregroundStyle(.secondary).frame(width: 20, alignment: .leading)
             HStack(spacing: 4) {
                 ForEach(0..<4, id: \.self) { i in
                     RoundedRectangle(cornerRadius: 2, style: .continuous).fill(playerLights(number)[i] ? Self.ledOn : Self.ledOff).frame(width: 8, height: 8)
                 }
             }
-            ControllerIcon(glyph: glyph, colors: colors).frame(width: 40, height: 28)
-            Text(name).font(.manrope(13, .semibold)).lineLimit(1).truncationMode(.tail).help(name)   // 列表里的名称太长照截断（悬停看全名）
+            ControllerIcon(glyph: glyph, colors: colors).frame(width: 32, height: 24)
+            HStack(spacing: 0) {
+            Text(name).font(LauncherTheme.TypeStyle.detailStrong).lineLimit(1).truncationMode(.tail).help(name)   // 列表里的名称太长照截断（悬停看全名）
                 .foregroundStyle(flashing ? Self.ledOn : Color.primary)
                 .animation(.easeOut(duration: flashing ? 0.05 : 0.35), value: flashing)
-            Spacer(minLength: 8)
-            // 按键小框：有边线的 chip，宽度跟字走（至少两个字宽）；亮着才显示（按的哪个键），平时透明但位置保留，名字截断在它前面
-            if showKey {
+            Spacer(minLength: 0)
+            }
+            // 按键小框（按的哪个键）：盖在名字栏的右端，不占位置，名字平时能写全、按键时也不跳
+            .overlay(alignment: .trailing) {
+                if showKey {
                 Group {
                     // 「sf:」开头 = 长宽一致的图示（方向、PlayStation ✕ ○ □ △），其余照字写
-                    if let key, key.hasPrefix("sf:") { Image(systemName: String(key.dropFirst(3))).font(.system(size: 10, weight: .bold)).frame(width: 12, height: 12) }
-                    else { Text(key ?? "").font(.manrope(12, .bold)).lineLimit(1).fixedSize() }
+                    if let key, key.hasPrefix("sf:") { Image(systemName: String(key.dropFirst(3))).font(.system(size: LauncherTheme.IconSize.tiny, weight: .bold)).frame(width: 12, height: 12) }
+                    else { Text(key ?? "").font(LauncherTheme.TypeStyle.captionStrong).lineLimit(1).fixedSize() }
                 }
                     .foregroundStyle(Self.ledOn)
                     .padding(.horizontal, 8)
                     .frame(minWidth: 32, minHeight: 20)
-                    .overlay(Capsule().stroke(Self.ledOn, lineWidth: 1))
+                    .background(LauncherPalette.raised, in: Capsule(style: .circular))
+                    .overlay(Capsule(style: .circular).strokeBorder(Self.ledOn, lineWidth: 1))
                     .opacity(flashing && key != nil ? 1 : 0)
                     .animation(.easeOut(duration: flashing ? 0.05 : 0.35), value: flashing)
                     .accessibilityHidden(true)
+                }
             }
             // 最右边一个小 ×：清空这一位；名字截断在它前面，不会盖住
             if let onClear {
                 Button(action: onClear) {
-                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                    Image(systemName: "xmark").font(.system(size: LauncherTheme.IconSize.tiny, weight: .bold)).foregroundStyle(.secondary)
                         .frame(width: 20, height: 20).contentShape(Rectangle())
                 }
                 .controllerButtonStyle(.plain)

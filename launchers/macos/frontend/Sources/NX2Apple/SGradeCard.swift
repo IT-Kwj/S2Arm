@@ -85,76 +85,37 @@ struct SGradeCardView: View {
     let x: (String) -> String
     /// 金色 S（缺省读 App 资源 s-gold.png；单测传仓库里的原图）
     var sImage: NSImage = SGradeCardView.sGold
-    @State private var detailsOpen = false
     private func catName(_ c: String) -> String { x("cat." + c) }
+    /// 单独当标题用时首字母大写（英文等的类名是写在句子里的小写）
+    private func catTitle(_ c: String) -> String { let n = catName(c); return n.prefix(1).uppercased() + n.dropFirst() }
 
     // 金色（11-13 维护者：这个功能很牛，做得精致高级、显眼一点，用金色版 logo 的 S）：高光 / 主金 / 古铜三档，命中时整张卡亮起来
     //   配色跟金色 S 同一套双色：上半香槟金、下半玫瑰金（launchers/macos/Branding/make_s_gold.py），标题 / 描边 / 图标钮都从香槟金过渡到玫瑰金
-    static let goldHi = Color(red: 1, green: 0.92, blue: 0.70), gold = Color(red: 0.93, green: 0.77, blue: 0.42), rose = Color(red: 0.86, green: 0.66, blue: 0.35), goldDeep = Color(red: 0.55, green: 0.36, blue: 0.24)
-    static let sGold: NSImage = Bundle.main.url(forResource: "s-gold", withExtension: "png").flatMap(NSImage.init(contentsOf:)) ?? NSImage()
+    static let goldHi = LauncherPalette.goldLight, gold = LauncherPalette.gold, rose = LauncherPalette.goldDeep
+    static let sGold = BrandArt.sGold
     private var lit: Bool { ((match?.total ?? 0) > 0 || match?.port == true || match?.ownWiden == true) && on?.wrappedValue != false }
 
+    /// 和启动设置那张金卡同一种排法：标题行（右边是勾选）→ 一句说明 → 金线 → 补丁和 Mod
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 16) {
-                Image(nsImage: sImage).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
-                    .frame(width: lit ? 50 : 40, height: lit ? 50 : 40)
-                    .shadow(color: Self.gold.opacity(lit ? 0.55 : 0.18), radius: lit ? 16 : 6)
-                    .saturation(match == nil || lit ? 1 : 0.55)
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .center, spacing: 8) {
-                        Text(x("title")).font(.manrope(18, .bold)).lineLimit(1).minimumScaleFactor(0.8)
-                            .foregroundStyle(LinearGradient(colors: [Self.goldHi, Self.gold, Self.rose], startPoint: .leading, endPoint: .trailing))
-                        LauncherBadge("BETA", foreground: Self.gold, background: .clear, border: Self.gold.opacity(0.55),
-                                      font: .manrope(9.5, .bold), tracking: 1.4, horizontalPadding: 8, height: 20)
-                        if hasCollapsibleDetails {
-                            Button {
-                                withAnimation(.easeOut(duration: 0.2)) { detailsOpen.toggle() }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "info.circle").font(.system(size: 11, weight: .semibold))
-                                    Text(x(detailsOpen ? "details.hide" : "details.show"))
-                                        .font(.manrope(11.5, .medium))
-                                    Image(systemName: detailsOpen ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .semibold))
-                                }
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 9)
-                                .frame(height: 20)
-                                .background(Color.white.opacity(0.06), in: Capsule(style: .circular))
-                            }
-                            .controllerButtonStyle(.plain).controllerRingRadius(.infinity)
-                            .controllerID("export.sgrade.details")
-                        }
-                        Spacer(minLength: 12)
-                        if let on {
-                            Toggle(x("toggle"), isOn: on).toggleStyle(.checkbox).font(.manrope(12.5, .medium)).tint(Self.gold)
-                                .controllerControl(id: "export.sgrade.toggle", activate: { on.wrappedValue.toggle() })
-                                .accessibilityIdentifier("export.sgrade.toggle")
-                        }
-                    }
-                    if on?.wrappedValue == false { note(x("off")) } else { content }
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.medium) {
+            SGradeHeading(x("title"), note: summary, sImage: sImage, lit: match == nil || lit, busy: loading) {
+                if let on {
+                    Toggle(x("toggle"), isOn: on).toggleStyle(LauncherCheckboxStyle()).font(LauncherTheme.TypeStyle.detailStrong)
+                        .controllerControl(id: "export.sgrade.toggle", activate: { on.wrappedValue.toggle() })
+                        .accessibilityIdentifier("export.sgrade.toggle")
                 }
             }
-            if on?.wrappedValue != false, !failed, match != nil, let importMod {
-                Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Spacer(minLength: 0)
-                        modActionGroup(importMod)
-                    }
-                    ForEach(modNotes, id: \.self) { note($0) }
+            if on?.wrappedValue != false, !failed {   // 还在匹配时，标题下那句就是「正在匹配」
+                if let m = match {
+                    let chips = hitChips(m)
+                    if !chips.isEmpty || importMod != nil { SGradeLine() }
+                    if !chips.isEmpty { patches(chips, m) }
+                    if let importMod { modRow(importMod, divided: !chips.isEmpty) }
                 }
             }
         }
-        .padding(.horizontal, 22).padding(.vertical, 18)
-        .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16).fill(LauncherPalette.surface.opacity(0.92))
-                RoundedRectangle(cornerRadius: 16).fill(RadialGradient(colors: [Self.gold.opacity(lit ? 0.18 : 0.06), .clear], center: .topLeading, startRadius: 0, endRadius: 420))
-            }
-        }
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(LinearGradient(colors: [Self.goldHi.opacity(lit ? 0.75 : 0.30), Self.gold.opacity(0.12), Self.rose.opacity(lit ? 0.55 : 0.18)],
-                                                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
+        .padding(LauncherTheme.Space.large).padding(.bottom, hasModRow ? -LauncherTheme.Space.medium : 0)   // 和下面的平台卡同一条内边；最后一行自己带行距
+        .sgradeSurface(lit: lit)
         .shadow(color: Self.gold.opacity(lit ? 0.14 : 0), radius: 22, y: 6)
         .animation(.easeOut(duration: 0.35), value: lit)
         .accessibilityIdentifier("export.sgrade")
@@ -177,7 +138,7 @@ struct SGradeCardView: View {
         var chips: [HitChip] = []
         for c in ["widescreen", "fps", "gfx", "cheat", "mod"] {
             let sym = Self.catSymbol[c] ?? "checkmark"
-            let title = catName(c)
+            let title = catTitle(c)
             if let n = m.exact[c], n > 0 {
                 let status: String = switch c {
                 case "widescreen", "fps": x("status.on")
@@ -196,79 +157,76 @@ struct SGradeCardView: View {
         return chips
     }
 
-    private var hasCollapsibleDetails: Bool {
-        guard on?.wrappedValue != false, !failed, let m = match else { return false }
-        return m.total > 0 || m.port || m.ownWiden || importMod != nil
+    private var loading: Bool { on?.wrappedValue != false && !failed && match == nil }
+    private var hasModRow: Bool { on?.wrappedValue != false && !failed && match != nil && importMod != nil }
+
+    /// 标题下那一句：现在会怎样。有命中的补丁时写崩溃兜底（同启动设置），没有时写为什么
+    private var summary: String {
+        if on?.wrappedValue == false { return x("off") }
+        if failed { return x("unknown") }
+        guard let m = match else { return x("loading") }
+        if !hitChips(m).isEmpty { return x("hit.note") }
+        var lines = [m.build.isEmpty ? x("later") : x("none").replacingOccurrences(of: "{0}", with: mine(m))]
+        if !m.others.isEmpty {
+            lines.append(x(m.build.isEmpty ? "listed" : "others") + m.others.prefix(6).map { "\($0.version)\(zh ? "（" : " (")\($0.cats.map(catName).joined(separator: zh ? "、" : ", "))\(zh ? "）" : ")")" }
+                .joined(separator: zh ? "；" : "; "))
+        }
+        return lines.map(LauncherCopy.note).joined(separator: "\n")
     }
 
-    @ViewBuilder private var content: some View {
-        if failed {
-            note(x("unknown"))
-        } else if let m = match {
-            let chips = hitChips(m)
-            if !chips.isEmpty {
-                LauncherFlowRow(spacing: 12, rowSpacing: 8) {
-                    ForEach(chips) { chip in hitChipView(chip) }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    note(m.build.isEmpty ? x("later") : x("none").replacingOccurrences(of: "{0}", with: mine(m)))
-                    if !m.others.isEmpty {
-                        note(x(m.build.isEmpty ? "listed" : "others") + m.others.prefix(6).map { "\($0.version)\(zh ? "（" : " (")\($0.cats.map(catName).joined(separator: zh ? "、" : ", "))\(zh ? "）" : ")")" }
-                            .joined(separator: zh ? "；" : "; "))
-                    }
-                }
+    /// 命中的几类补丁，下面写清对应哪个版本、怎么来的
+    private func patches(_ chips: [HitChip], _ m: PatchMatch) -> some View {
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+            LauncherFlowRow(spacing: 12, rowSpacing: 8) { ForEach(chips) { chip in hitChipView(chip) } }
+            if m.total > 0 { note(x("hit.version").replacingOccurrences(of: "{0}", with: mine(m))) }
+            else if m.build.isEmpty { note(x("later")) }
+            if m.port {
+                note(x("port").replacingOccurrences(of: "{0}", with: m.portVersions.isEmpty ? x("port.any") : m.portVersions.prefix(3).joined(separator: zh ? "、" : ", ")))
+            } else if m.ownWiden, m.total == 0 {
+                note(x("ownWiden"))
             }
-            if detailsOpen {
-                VStack(alignment: .leading, spacing: 5) {
-                    if !chips.isEmpty {
-                        if m.total > 0 { note(x("hit.version").replacingOccurrences(of: "{0}", with: mine(m))) }
-                        else if m.build.isEmpty { note(x("later")) }
-                        if m.port {
-                            note(x("port").replacingOccurrences(of: "{0}", with: m.portVersions.isEmpty ? x("port.any") : m.portVersions.prefix(3).joined(separator: zh ? "、" : ", ")))
-                        } else if m.ownWiden, m.total == 0 {
-                            note(x("ownWiden"))
-                        }
-                        note(x("hit.note"))
-                    }
-                    if importMod != nil { note(x("mod.note")) }
-                }
-                .padding(.top, 2)
-                .transition(.opacity)
-            }
-        } else {
-            HStack(spacing: 8) { ProgressView().controlSize(.small).tint(Self.gold); Text(x("loading")).font(.manrope(12.5)).foregroundStyle(.secondary) }
         }
     }
 
-    @ViewBuilder private func modActionGroup(_ importMod: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
-            if let modHelp { ModHelpButton(text: modHelp.text, label: modHelp.label, id: "export.sgrade.mod.help") }
-            Button(x("mod.import"), action: importMod).controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerID("export.sgrade.mod.import")
+    private func modRow(_ importMod: @escaping () -> Void, divided: Bool) -> some View {
+        VStack(spacing: 0) {
+            if divided { CardDivider() }
+            SGradeTopRow(catTitle("mod"), note: ([x("mod.note")] + modNotes).map(LauncherCopy.note).joined(separator: "\n")) {
+                HStack(spacing: LauncherTheme.Space.small) {
+                    if let modHelp { ModHelpButton(text: modHelp.text, label: modHelp.label, id: "export.sgrade.mod.help") }
+                    Button(x("mod.import"), action: importMod).controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerID("export.sgrade.mod.import")
+                }
+            }
         }
+        .launcherList()
+        .padding(.top, divided ? 0 : -LauncherTheme.Space.medium)   // 没有补丁时直接接在金线下面
     }
 
     private func hitChipView(_ chip: HitChip) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: chip.symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(Self.goldHi)
-                Text(chip.title).font(.manrope(13, .semibold)).foregroundStyle(LauncherPalette.cream).lineLimit(1).fixedSize()
-                if let badge = chip.badge {
-                    Text(badge).font(.manrope(11.5, .bold)).monospacedDigit().foregroundStyle(Self.goldHi)
-                        .lineLimit(1).fixedSize()
-                        .padding(.horizontal, 6.5).padding(.vertical, 1)
-                        .background(Self.gold.opacity(0.22), in: Capsule(style: .circular))
+        HStack(spacing: 6) {   // 图标对着名字加状态上下居中；状态对齐名字
+            Image(systemName: chip.symbol).font(.system(size: LauncherTheme.IconSize.small, weight: .semibold)).foregroundStyle(Self.goldHi)
+                .frame(width: LauncherTheme.IconSize.row, height: 18)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(chip.title).font(LauncherTheme.TypeStyle.detailStrong).foregroundStyle(LauncherPalette.cream).lineLimit(1).fixedSize()
+                    if let badge = chip.badge {
+                        Text(badge).font(LauncherTheme.TypeStyle.captionStrong).monospacedDigit().foregroundStyle(Self.goldHi)
+                            .lineLimit(1).fixedSize()
+                            .padding(.horizontal, 6.5).padding(.vertical, 1)
+                            .background(Self.gold.opacity(0.22), in: Capsule(style: .circular))
+                    }
                 }
+                .frame(height: 18)
+                Text(chip.status).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherTheme.Colors.secondary).lineLimit(1).fixedSize()
             }
-            Text(chip.status).font(.manrope(10.5, .medium)).foregroundStyle(LauncherTheme.Colors.secondary).lineLimit(1).fixedSize()
         }
         .fixedSize()
         .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(LinearGradient(colors: [Self.gold.opacity(0.18), Self.rose.opacity(0.12)], startPoint: .topLeading, endPoint: .bottomTrailing)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(LinearGradient(colors: [Self.goldHi.opacity(0.48), Self.rose.opacity(0.32)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.9))
+        .background(RoundedRectangle(cornerRadius: LauncherTheme.Radius.control, style: .continuous).fill(LinearGradient(colors: [Self.gold.opacity(0.18), Self.rose.opacity(0.12)], startPoint: .topLeading, endPoint: .bottomTrailing)))
+        .overlay(RoundedRectangle(cornerRadius: LauncherTheme.Radius.control, style: .continuous).strokeBorder(LinearGradient(colors: [Self.goldHi.opacity(0.48), Self.rose.opacity(0.32)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.9))
     }
     private func note(_ text: String) -> some View {
-        Text(text).font(.manrope(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text(LauncherCopy.note(text)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -289,6 +247,66 @@ struct SGradeBadge: View {
     }
 }
 
+/// S 级的金卡底：深色卡 + 左上一层金光 + 金色细描边。出包页和启动设置用同一份；没点亮时淡一档
+extension View {
+    func sgradeSurface(lit: Bool = true) -> some View {
+        self
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: LauncherTheme.Radius.card).fill(LauncherTheme.Colors.card)
+                RoundedRectangle(cornerRadius: LauncherTheme.Radius.card).fill(RadialGradient(colors: [SGradeCardView.gold.opacity(lit ? 0.18 : 0.06), .clear], center: .topLeading, startRadius: 0, endRadius: 420))
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: LauncherTheme.Radius.card).strokeBorder(LinearGradient(colors: [SGradeCardView.goldHi.opacity(lit ? 0.75 : 0.30), SGradeCardView.gold.opacity(0.12), SGradeCardView.rose.opacity(lit ? 0.55 : 0.18)],
+                                                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
+    }
+}
+
+/// 金卡的标题：S、标题、BETA 同一行，右边可放一个控件；说明在下面、和标题的字对齐
+struct SGradeHeading<Trailing: View>: View {
+    let title: String, note: String
+    let sImage: NSImage
+    let lit: Bool
+    /// 说明那句是「正在……」：后面跟一个小转圈
+    let busy: Bool
+    let trailing: Trailing
+    init(_ title: String, note: String, sImage: NSImage = SGradeCardView.sGold, lit: Bool = true, busy: Bool = false, @ViewBuilder trailing: () -> Trailing) {
+        self.title = title; self.note = note; self.sImage = sImage; self.lit = lit; self.busy = busy; self.trailing = trailing()
+    }
+    private typealias G = SGradeCardView
+    var body: some View {
+        HStack(spacing: LauncherTheme.Space.medium) {   // S 挂在左边、对着标题加说明上下居中；说明和标题的字对齐
+            Image(nsImage: sImage).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 22, height: 22)
+                .shadow(color: G.gold.opacity(lit ? 0.5 : 0.18), radius: lit ? 10 : 4).saturation(lit ? 1 : 0.55)
+            VStack(alignment: .leading, spacing: LauncherTheme.Space.xSmall) {
+                HStack(spacing: LauncherTheme.Space.small) {
+                    Text(title).font(LauncherTheme.TypeStyle.card).foregroundStyle(LauncherPalette.goldSheen).lineLimit(1).layoutPriority(1)
+                    LauncherBadge("BETA", foreground: G.gold, background: .clear, border: G.gold.opacity(0.55), font: LauncherTheme.TypeStyle.micro,
+                                  tracking: 1, horizontalPadding: 5, height: 16)
+                    Spacer(minLength: LauncherTheme.Space.medium)
+                    trailing
+                }
+                .frame(height: 22)
+                if !note.isEmpty {
+                    HStack(spacing: LauncherTheme.Space.small) {
+                        Text(LauncherCopy.note(note)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if busy { LauncherSpinner(size: 10, color: G.gold) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 金卡标题下的金色细线
+struct SGradeLine: View {
+    private typealias G = SGradeCardView
+    var body: some View {
+        Rectangle().fill(LinearGradient(colors: [G.goldHi.opacity(0.7), G.gold.opacity(0.35), G.rose.opacity(0.25)], startPoint: .leading, endPoint: .trailing))
+            .frame(height: 1).accessibilityHidden(true)
+    }
+}
+
 /// 启动设置里的「S 级优化」一组（社区补丁 + 金手指，11-13 维护者：各界面入口与样式统一一次）：同出包页卡片一套金色——
 ///   金色毛玻璃 S、香槟金到玫瑰金的标题与描边、一句崩溃兜底的说明；下面的行照常（CardRow / 开关），只是放在金色描边的卡里
 struct SGradeGroupCard<Content: View>: View {
@@ -301,59 +319,48 @@ struct SGradeGroupCard<Content: View>: View {
     typealias G = SGradeCardView
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 12) {
-                Image(nsImage: sImage).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 34, height: 34)
-                    .shadow(color: G.gold.opacity(0.5), radius: 10)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(title).font(.manrope(16, .bold))
-                            .foregroundStyle(LinearGradient(colors: [G.goldHi, G.gold, G.rose], startPoint: .leading, endPoint: .trailing))
-                        Text("BETA").font(.manrope(9, .bold)).tracking(1.3).padding(.horizontal, 6).padding(.vertical, 2)
-                            .foregroundStyle(G.gold).overlay(Capsule().strokeBorder(G.gold.opacity(0.55), lineWidth: 1))
-                    }
-                    if !note.isEmpty { Text(note).font(.manrope(11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                }
+            SGradeHeading(title, note: note, sImage: sImage) { EmptyView() }
+            VStack(spacing: 0) {   // 卡里的行照常，上面那条线是金色
+                SGradeLine().padding(.horizontal, LauncherTheme.Metrics.rowInset)
+                content
             }
-            VStack(spacing: 0) { content }
-                .background {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 14).fill(LauncherPalette.surface.opacity(0.85))
-                        RoundedRectangle(cornerRadius: 14).fill(RadialGradient(colors: [G.gold.opacity(0.12), .clear], center: .topLeading, startRadius: 0, endRadius: 360))
-                    }
-                }
-                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(LinearGradient(colors: [G.goldHi.opacity(0.6), G.gold.opacity(0.10), G.rose.opacity(0.45)],
-                                                                                         startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
-                .shadow(color: G.gold.opacity(0.10), radius: 16, y: 4)
+            .launcherList()
         }
+        .padding(.horizontal, LauncherTheme.Space.large).padding(.top, LauncherTheme.Space.large).padding(.bottom, LauncherTheme.Space.xSmall)
+        .sgradeSurface()
         .accessibilityElement(children: .contain).accessibilityIdentifier("launch.sgrade")
     }
 }
 
-/// S 级金卡最上面的一行（满屏 / 帧率解锁，11-15 维护者定：金色字 + 金色 S，复用现有开关）：标题金色渐变、左边小 S，
+/// S 级金卡最上面的一行（满屏 / 帧率解锁，复用现有开关）：
 ///   副标题一句写现在用的是什么（SGradeStateText.rowNote）；右边是开关，自动关的换成「重新打开」，真用不了置灰
 struct SGradeTopRow<Trailing: View>: View {
     let title: String
     let note: String
     var dim = false
-    var sImage: NSImage = SGradeCardView.sGold
     let trailing: Trailing
-    init(_ title: String, note: String, dim: Bool = false, sImage: NSImage = SGradeCardView.sGold, @ViewBuilder trailing: () -> Trailing) {
-        self.title = title; self.note = note; self.dim = dim; self.sImage = sImage; self.trailing = trailing()
+    init(_ title: String, note: String, dim: Bool = false, @ViewBuilder trailing: () -> Trailing) {
+        self.title = title; self.note = note; self.dim = dim; self.trailing = trailing()
     }
-    typealias G = SGradeCardView
     var body: some View {
-        HStack(spacing: 12) {
-            Image(nsImage: sImage).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 20, height: 20)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.manrope(14, .bold))
-                    .foregroundStyle(LinearGradient(colors: [G.goldHi, G.gold], startPoint: .leading, endPoint: .trailing))
-                if !note.isEmpty { Text(note).font(.manrope(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-            }
-            Spacer(minLength: 12)
+        HStack(spacing: LauncherTheme.Space.section) {
+            SGradeRowText(title: title, note: LauncherCopy.note(note))
             trailing.launcherRowControls()
         }
-        .padding(.horizontal, 18).padding(.vertical, 12)
+        .launcherRow()
         .opacity(dim ? 0.55 : 1)
+    }
+}
+
+/// 金卡一行左边的字：组标题已经有 S 和金色，行里不再重复，和普通设置行同一种样子
+private struct SGradeRowText: View {
+    let title: String, note: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.xSmall) {
+            Text(title).font(LauncherTheme.TypeStyle.body)
+            if !note.isEmpty { Text(note).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -392,11 +399,10 @@ struct SGradeSettingsRows: View {
     var clearSearchTitle = "清除搜索"
     var patchesSummary: (Int, Int) -> String = { on, all in "已开 \(on) · 共 \(all)" }
     /// 金手指小标题前的金色 S（与金卡最上面两行同一个标志）；nil = 不画（老样式 / 单测）
-    var cheatsIcon: NSImage? = nil
 
     var body: some View {
         VStack(spacing: 0) {
-            subhead(cheatsTitle, note: cheatsNote, icon: cheatsIcon) {
+            subhead(cheatsTitle, note: LauncherCopy.note(cheatsNote)) {
                 Button(importTitle) { onImport() }.controllerButtonStyle(LauncherSecondaryButtonStyle()).accessibilityIdentifier("launch.cheats.import").disabled(busy)
             }
             if !cheats.isEmpty {
@@ -408,12 +414,14 @@ struct SGradeSettingsRows: View {
                 if open {
                     if cheats.count > 10 {
                         LauncherSearchField(searchPrompt, text: $query, clearTitle: clearSearchTitle)
-                            .padding(.horizontal, LauncherTheme.Metrics.cardInset).padding(.bottom, LauncherTheme.Space.small)
+                            .padding(.horizontal, LauncherTheme.Metrics.rowInset).padding(.bottom, LauncherTheme.Space.small)
                             .accessibilityIdentifier("launch.cheats.search")
                     }
                     let shown = query.isEmpty ? cheats : cheats.filter { $0.label.localizedCaseInsensitiveContains(query) || $0.detail.localizedCaseInsensitiveContains(query) }
-                    ScrollView { VStack(spacing: 0) { rows(shown, prefix: "launch.cheat.", disabled: cheatTogglesBusy ?? busy, onCheat) } }
+                    ScrollView { VStack(spacing: 0) { rows(shown, prefix: "launch.cheat.", disabled: cheatTogglesBusy ?? busy, onCheat) }.padding(.bottom, LauncherTheme.Space.large).launcherScrollContent() }
+                        .launcherScrollFade(top: LauncherTheme.Space.small, bottom: LauncherTheme.Space.large)   // 每行自带的留白比淡出宽
                         .frame(maxHeight: Self.listMaxHeight)
+                        .launcherScrollGutter()
                         .fixedSize(horizontal: false, vertical: shown.count <= 4)   // 条数少就按内容高，不留空白
                 }
             }
@@ -424,30 +432,20 @@ struct SGradeSettingsRows: View {
                 }
                 .controllerButtonStyle(.plain).accessibilityIdentifier("launch.patches.toggleList")
                 if patchesOpen {
-                    if !patchesNote.isEmpty { Text(patchesNote).font(.manrope(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, 18 + 7 + 12).padding(.trailing, 18).padding(.bottom, 4).frame(maxWidth: .infinity, alignment: .leading) }
+                    if !patchesNote.isEmpty { Text(patchesNote).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, LauncherTheme.Metrics.rowInset).padding(.bottom, LauncherTheme.Space.xSmall).frame(maxWidth: .infinity, alignment: .leading) }
                     rows(patches, prefix: "launch.patch.", disabled: busy, onPatch)
                 }
             }
         }
     }
 
-    private func subhead<T: View>(_ title: String, note: String, icon: NSImage? = nil, @ViewBuilder trailing: () -> T) -> some View {
-        // 带金色 S 时与金卡上面的满屏 / 帧率解锁（SGradeTopRow）同一套尺寸：边距 18、图标后 12、副标题 12 号，图标和字才对得齐
-        let gold = icon != nil
-        return HStack(spacing: gold ? 12 : LauncherTheme.Space.section) {
-            if let icon { Image(nsImage: icon).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 20, height: 20) }
-            else { Color.clear.frame(width: 7, height: 7) }
-            VStack(alignment: .leading, spacing: gold ? 3 : LauncherTheme.Space.xSmall) {
-                Text(title).font(.manrope(gold ? 14 : 13, .bold)).tracking(gold ? 0 : 0.4)
-                    .foregroundStyle(LinearGradient(colors: [G.goldHi, G.gold], startPoint: .leading, endPoint: .trailing))
-                if !note.isEmpty { Text(note).font(gold ? .manrope(12) : LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private func subhead<T: View>(_ title: String, note: String, @ViewBuilder trailing: () -> T) -> some View {
+        HStack(spacing: LauncherTheme.Space.section) {
+            SGradeRowText(title: title, note: note)
             trailing().launcherRowControls()
         }
-        .padding(.horizontal, gold ? 18 : LauncherTheme.Metrics.cardInset)
-        .padding(.top, gold ? 12 : LauncherTheme.Space.large).padding(.bottom, gold ? 12 : LauncherTheme.Space.small)
+        .launcherRow()
     }
 
     @ViewBuilder private func rows(_ list: [SGradeToggle], prefix: String, disabled: Bool, _ set: @escaping (String, Bool) -> Void) -> some View {

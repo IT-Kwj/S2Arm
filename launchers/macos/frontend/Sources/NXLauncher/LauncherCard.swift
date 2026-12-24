@@ -12,9 +12,9 @@ extension StepState {
     package var color: Color {
         switch self {
         case .pending: return .gray
-        case .running: return .yellow
-        case .done: return .green
-        case .failed: return .red
+        case .running: return LauncherTheme.Colors.progress
+        case .done: return LauncherPalette.ready
+        case .failed: return LauncherPalette.danger
         }
     }
 }
@@ -31,36 +31,45 @@ package struct CardPageHeading: View {
 
     package var body: some View {
         LauncherHeadingLine {
-            Text(title).font(.manrope(44, .heavy)).tracking(-1.3)
+            Text(title).font(LauncherTheme.TypeStyle.display)
         } subtitle: {
-            Text(note).font(.manrope(15)).foregroundStyle(.secondary).help(note)
+            Text(note).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).help(note)
         }
     }
 }
 
-/// A titled group: a small tracked label over one card of rows.
+/// 一组设置：标题、一条细线、无框的行；行与行之间放 CardDivider
 package struct CardGroup<Content: View>: View {
     let label: String
     let footnote: String
+    let accessory: AnyView?   // 标题旁的小控件（ⓘ）：少用到的说明放这里，不在列表下面再排一行小字
     let content: Content
 
-    package init(_ label: String, footnote: String = "", @ViewBuilder _ content: () -> Content) {
+    package init(_ label: String, footnote: String = "", accessory: AnyView? = nil, @ViewBuilder _ content: () -> Content) {
         self.label = label
+        self.accessory = accessory
         self.footnote = footnote
         self.content = content()
     }
 
     package var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(label).font(LauncherTheme.TypeStyle.section).foregroundStyle(.secondary)
-                .padding(.leading, LauncherTheme.Metrics.cardInset)
-                .accessibilityAddTraits(.isHeader)
-            VStack(spacing: 0) { content }
-                .frame(maxWidth: .infinity)
-                .launcherPanel()
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+            if !label.isEmpty {   // 只有一行、行名就是分区名时不重复写标题
+                HStack(spacing: 2) {
+                    Text(label).launcherLabel()
+                    accessory
+                }
+            }
+            VStack(spacing: 0) {
+                if !label.isEmpty {   // 没有标题的一组不画线：上面已经有页头的线
+                    Rectangle().fill(LauncherTheme.Colors.border).frame(height: 1).padding(.horizontal, LauncherTheme.Metrics.rowInset).accessibilityHidden(true)
+                }
+                content
+            }
+            .frame(maxWidth: .infinity)
+            .launcherList()
             if !footnote.isEmpty {
                 Text(LauncherCopy.note(footnote)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
-                    .padding(.horizontal, LauncherTheme.Metrics.cardInset)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -70,7 +79,7 @@ package struct CardGroup<Content: View>: View {
 
 /// A card row: title, optional status/disclosure indicator, description, and one trailing control column.
 /// Rows without status indicators keep the full reading width instead of reserving an empty icon slot.
-/// Its buttons and dropdowns are all LauncherControl.width wide, so they line up in one column across the cards.
+/// Its buttons are as wide as their label, its dropdowns LauncherControl.width; all of them end at the card inset.
 package struct CardRow<Trailing: View>: View {
     let title: String
     let detail: String
@@ -78,13 +87,10 @@ package struct CardRow<Trailing: View>: View {
     let dot: Color?
     let help: String
     let open: Bool?
-    /// 控件另起一行（11-14 体验梳理第二轮）：说明长、右边又有两个按钮时，横排会把说明挤成一条窄栏折五六行
-    let stacked: Bool
     let trailing: Trailing
 
     package init(_ title: String, detail: String = "", detail2: String = "", dot: Color? = nil, help: String = "", open: Bool? = nil,
-                 stacked: Bool = false, @ViewBuilder trailing: () -> Trailing) {
-        self.stacked = stacked
+                 @ViewBuilder trailing: () -> Trailing) {
         self.title = title
         self.detail = detail
         self.detail2 = detail2
@@ -95,47 +101,43 @@ package struct CardRow<Trailing: View>: View {
     }
 
     package var body: some View {
-        Group {
-            if stacked {
-                VStack(alignment: .leading, spacing: LauncherTheme.Space.medium) {
-                    texts
-                    HStack { Spacer(minLength: 0); trailing.launcherRowControls() }
-                }
-            } else {
-                HStack(spacing: LauncherTheme.Space.section) {
-                    texts
-                    trailing.launcherRowControls()
-                }
-            }
+        // 有说明的行：控件和标题同一行，靠右上；只有标题的行上下居中
+        HStack(alignment: detail.isEmpty && detail2.isEmpty ? .center : .top, spacing: LauncherTheme.Space.section) {
+            texts
+            trailing.launcherRowControls()
         }
-        .padding(.horizontal, LauncherTheme.Metrics.cardInset).padding(.vertical, LauncherTheme.Space.large)
-        .frame(minHeight: 68)
+        .launcherRow(interactive: open != nil)   // 能展开的行整行可点；右边有控件的行，亮框在控件上
     }
+
+    private static var dotSize: CGFloat { 7 }
 
     private var texts: some View {
             VStack(alignment: .leading, spacing: LauncherTheme.Space.xSmall) {
                 HStack(spacing: 6) {
-                    if let dot { Circle().fill(dot).frame(width: 7, height: 7).accessibilityHidden(true) }
+                    if let dot { Circle().fill(dot).frame(width: Self.dotSize, height: Self.dotSize).accessibilityHidden(true) }
                     Text(title).font(LauncherTheme.TypeStyle.body).fixedSize(horizontal: false, vertical: true)
                     if let open {
-                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").font(.system(size: LauncherTheme.IconSize.tiny, weight: .bold)).foregroundStyle(.secondary)
                             .rotationEffect(.degrees(open ? 90 : 0))
                     }
                 }
-                if !detail.isEmpty {
-                    // A path is technical text: the system's monospaced face, on one line, cut in the middle when
-                    // too long. Everything else is prose in Manrope and wraps, so no word is ever cut.
-                    if detail.hasPrefix("/") || detail.hasPrefix("~") {
-                        PathLink(detail, help: help)
-                    } else {
-                        Text(LauncherCopy.note(detail)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true).help(LauncherCopy.note(help.isEmpty ? detail : help))
+                Group {
+                    if !detail.isEmpty {
+                        // A path is technical text: the system's monospaced face, on one line, cut in the middle when
+                        // too long. Everything else is prose in Manrope and wraps, so no word is ever cut.
+                        if detail.hasPrefix("/") || detail.hasPrefix("~") {
+                            PathLink(detail, help: help)
+                        } else {
+                            Text(LauncherCopy.note(detail)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true).help(LauncherCopy.note(help.isEmpty ? detail : help))
+                        }
+                    }
+                    if !detail2.isEmpty {
+                        if detail2.hasPrefix("/") || detail2.hasPrefix("~") { PathLink(detail2) }
+                        else { Text(detail2).font(.mono(12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(detail2) }
                     }
                 }
-                if !detail2.isEmpty {
-                    if detail2.hasPrefix("/") || detail2.hasPrefix("~") { PathLink(detail2) }
-                    else { Text(detail2).font(.mono(12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(detail2) }
-                }
+                .padding(.leading, dot == nil ? 0 : Self.dotSize + 6)   // 说明和标题的字对齐，不对齐前面的状态点
             }
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -179,8 +181,8 @@ package struct PathLink: View {
 package struct CardDivider: View {
     package init() {}
     package var body: some View {
-        Rectangle().fill(LauncherTheme.Colors.border).frame(height: 1)
-            .padding(.horizontal, LauncherTheme.Metrics.cardInset).accessibilityHidden(true)
+        Rectangle().fill(LauncherTheme.Colors.divider).frame(height: 1)
+            .padding(.horizontal, LauncherTheme.Metrics.rowInset).accessibilityHidden(true)
     }
 }
 
@@ -217,7 +219,7 @@ package struct LauncherPageScroll<Content: View>: View {
     package var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: LauncherTheme.Space.section) { content }
+                VStack(alignment: .leading, spacing: LauncherTheme.Space.page) { content }
                     .padding(LauncherTheme.Space.page)
                     .frame(maxWidth: 900)
                     .frame(maxWidth: .infinity)

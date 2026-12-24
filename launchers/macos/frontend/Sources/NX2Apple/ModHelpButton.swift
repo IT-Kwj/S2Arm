@@ -13,7 +13,7 @@ struct ModHelpButton: View {
 
     var body: some View {
         Button { shown.toggle() } label: {
-            Image(systemName: "questionmark.circle").font(.system(size: 15, weight: .semibold))
+            Image(systemName: "questionmark.circle").font(.system(size: LauncherTheme.IconSize.button, weight: .semibold))
                 .foregroundStyle(hovered ? LauncherPalette.cream : .secondary)
                 .contentShape(Rectangle())
         }
@@ -22,8 +22,8 @@ struct ModHelpButton: View {
         .help(label)
         .popover(isPresented: $shown, arrowEdge: .bottom) {
             ScrollView {
-                Text(text).font(.manrope(13)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(18)
+                Text(text).font(LauncherTheme.TypeStyle.detail).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(16)
             }
             .frame(width: 440).frame(maxHeight: 520)
         }

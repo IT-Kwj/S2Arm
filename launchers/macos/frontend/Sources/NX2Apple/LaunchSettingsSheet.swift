@@ -188,24 +188,23 @@ struct LaunchSettingsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            LauncherSheetHeading(t("display.title"), subtitle: gameName, note: t("display.hint"))
-                .padding(LauncherTheme.Space.page)
+            LauncherSheetHeading(t("display.title"), subtitle: gameName).launcherSheetHeader()
             if let failure {
                 Label { Text(loc.backend(failure)).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "exclamationmark.circle.fill") }
                     .font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.danger)
-                    .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.large)
+                    .launcherSheetBanner()
             }
             if !loaded && failure == nil {
-                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                LauncherSpinner().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if loaded {
-                ScrollView {
+                LauncherSheetScroll {
                     VStack(alignment: .leading, spacing: LauncherTheme.Space.section) {
                         // 分组顺序：画面 → S 级优化（社区补丁 + 金手指，金色卡）→ 手柄 → 其他（定义表 launchers/shared/game_settings.v1.json 的 group）
                         ForEach(["display", "sgrade", "controls", "other"], id: \.self) { group in
                             let rows = items.filter { groupOf($0) == group && visible($0) }
                             if !rows.isEmpty {
                                 if group == "sgrade" {
-                                    SGradeGroupCard(t("display.group.sgrade"), note: t("export.sgrade.hit.note")) { sgradeRows(rows) }
+                                    SGradeGroupCard(t("display.group.sgrade"), note: t("launch.sgrade.note")) { sgradeRows(rows) }
                                 } else {
                                     CardGroup(t("display.group." + group)) { groupRows(rows) }
                                 }
@@ -213,12 +212,11 @@ struct LaunchSettingsSheet: View {
                         }
                         PreviousSaveRow(model: model, gameID: gameID, t: t)   // 回到上一份存档（有上一份才显示）
                     }
-                    .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.section)
                 }
             }
             Spacer(minLength: 0)
             LauncherSheetFooter {
-                Spacer()
+                LauncherSheetNote(t("display.hint"))
                 Button(t("display.done")) { dismiss() }.controllerButtonStyle(LauncherPrimaryButtonStyle()).keyboardShortcut(.defaultAction).controllerShortcut(.rightTrigger, .back)
                     .controllerID("launch.done")
             }
@@ -264,8 +262,7 @@ struct LaunchSettingsSheet: View {
             onImport: { importCheats() },
             summary: { on, all in t("display.cheats.summary").replacingOccurrences(of: "{0}", with: String(on)).replacingOccurrences(of: "{1}", with: String(all)) },
             searchPrompt: t("display.cheats.search"), clearSearchTitle: loc.t("home.clearSearch"),
-            patchesSummary: { on, all in t("display.cheats.summary").replacingOccurrences(of: "{0}", with: String(on)).replacingOccurrences(of: "{1}", with: String(all)) },
-            cheatsIcon: SGradeCardView.sGold)
+            patchesSummary: { on, all in t("display.cheats.summary").replacingOccurrences(of: "{0}", with: String(on)).replacingOccurrences(of: "{1}", with: String(all)) })
     }
 
     /// 金卡最上面的满屏 / 帧率解锁：同一个开关（作业层 widescreen / fps60），副标题写现在用的是什么；自动关给「重新打开」；真用不了置灰
@@ -355,7 +352,7 @@ struct LaunchSettingsSheet: View {
             }
         case "mods":
             CardRow(title, detail: modsNote(item)) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     ModHelpButton(text: t("mods.help"), label: t("mods.help.label"), id: "launch.mods.help")   // mod 格式说明（11-17 维护者：玩家不知道支持什么、去哪找）
                     Button(t("display.mods.import")) { importMods() }.controllerButtonStyle(LauncherSecondaryButtonStyle())
                         .controllerID("launch.mods.import").disabled(held)
@@ -364,7 +361,7 @@ struct LaunchSettingsSheet: View {
             ForEach(mods.items) { m in
                 CardRow("  " + m.id, detail: t("display.mods.files").replacingOccurrences(of: "{0}", with: String(m.files))
                             .replacingOccurrences(of: "{1}", with: ByteCountFormatter.string(fromByteCount: m.bytes, countStyle: .file))) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Button(t("display.mods.remove")) { submit { await load(nil, modsRemove: [m.id]) } }.controllerButtonStyle(LauncherSecondaryButtonStyle())
                             .controllerID("launch.mods.remove." + m.id).disabled(held)
                         Toggle("", isOn: Binding(get: { flag("mod." + m.id, m.enabled) }, set: { on in submit(["mod." + m.id: on]) { await load(nil, modsEnable: [m.id: on]) } }))

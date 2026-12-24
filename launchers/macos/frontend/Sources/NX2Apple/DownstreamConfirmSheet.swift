@@ -21,16 +21,17 @@ struct DownstreamConfirmSheet: View {
     private var platforms: [ExportPlatform] { model.downstreamPending?.platforms ?? model.exportTargets }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: LauncherTheme.Space.section) {
+        VStack(alignment: .leading, spacing: 0) {
             if let game, let offer = game.downstream, let text = offer.text(lang) {
-                LauncherSheetHeading(text.title, subtitle: game.name)
+                LauncherSheetHeading(text.title, subtitle: game.name).launcherSheetHeader()
+                VStack(alignment: .leading, spacing: LauncherTheme.Space.section) {
                 LauncherReadingPane {
                     VStack(alignment: .leading, spacing: LauncherTheme.Space.large) {
                         Text(LauncherCopy.note(text.body)).font(LauncherTheme.TypeStyle.body).fixedSize(horizontal: false, vertical: true)
                         VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
                             ForEach(text.points(for: platforms), id: \.self) { point in
                                 Label(LauncherCopy.note(point), systemImage: "checkmark.circle")
-                                    .font(LauncherTheme.TypeStyle.detail).fixedSize(horizontal: false, vertical: true)
+                                    .font(LauncherTheme.TypeStyle.detail).labelStyle(LauncherLabelStyle(iconSize: LauncherTheme.IconSize.small)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }
@@ -40,7 +41,9 @@ struct DownstreamConfirmSheet: View {
                     Label(LauncherCopy.note(offer.why(lang)), systemImage: "info.circle").font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("downstream.reason")
                 }
-                HStack(spacing: 12) {
+                }
+                .launcherSheetBody()
+                LauncherSheetFooter {
                     Spacer()
                     Button(text.original) { model.chooseDownstream(gameID, scheme: ""); dismiss() }
                         .controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerID("downstream.original").controllerShortcut(.rightTrigger, focused: true)
@@ -50,7 +53,7 @@ struct DownstreamConfirmSheet: View {
                 }
             }
         }
-        .padding(LauncherTheme.Space.page).launcherSheet(.form, height: nil)
+        .launcherSheet(.form, height: nil)
     }
 }
 

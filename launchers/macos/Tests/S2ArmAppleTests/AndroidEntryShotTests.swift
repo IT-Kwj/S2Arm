@@ -139,6 +139,7 @@ final class AndroidShotRunner: JobProcessRunner {
         switch request["operation"] as? String {
         case "catalog": result = ["games": games, "keys": [:]]
         case "preflight": result = ["checks": checks]
+        case "locations": result = ["locations": [["id": "default", "path": NSHomeDirectory() + "/S2Arm", "default": true, "connected": true, "freeBytes": 183_000_000_000]], "last": "default"]
         case "export": if let plan = request["plan"] as? [String: Any] { plans.append(plan) }
         case "androidDevices":   // 旧作业层的样子：不认 games 开关、不回 games
             androidRequests.append(request)

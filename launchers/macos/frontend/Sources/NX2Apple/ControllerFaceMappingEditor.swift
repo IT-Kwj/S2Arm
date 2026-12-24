@@ -4,6 +4,7 @@ import SwiftUI
 import NXLauncher
 
 struct ControllerFaceMappingEditor: View {
+    static let width: CGFloat = 356   // 比面板（380）两边各窄一点，看得出是浮在上面的一层
     @ObservedObject var store: ControllerFaceMapStore
     let family: ControllerFaceFamily
     let lang: String   // 界面语言代码（Lang.code），文案走 l10n 的 s2arm.controller.faceMap.*
@@ -18,44 +19,50 @@ struct ControllerFaceMappingEditor: View {
     private var layoutSelection: String { presets.first { $0.mapping == mapping }?.value ?? "custom" }
 
     var body: some View {
-        // 由上到下：标题 + 布局选单 → 四键对应 → 说明小字（共用范围、怎么看、游戏内查看，一块放）。区块间距 16，块内 4（4 的倍数）
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                Text(t("title")).font(.manrope(15, .semibold))
-                Spacer(minLength: 8)
+        // 对照清单：左列是手里这只手柄的键，右列是游戏里当成哪个键，和别的设置一样一行一项、右边改。
+        //   共用范围和游戏内怎么看收在标题旁的 ⓘ 里
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+            HStack(spacing: LauncherTheme.Space.xSmall) {
+                Text(t("title")).font(LauncherTheme.TypeStyle.section).lineLimit(1).minimumScaleFactor(0.85).accessibilityAddTraits(.isHeader)
+                LauncherInfoTip(text: t(family == .nintendo ? "sharedNintendo" : "sharedOther") + "\n" + t("hint"), id: "controller.face.info")
+                Spacer(minLength: LauncherTheme.Space.small)
                 LauncherDropdown(options: presets.map { ($0.value, t("layout." + $0.value)) } + [("custom", t("layout.custom"))],
                                  selection: layoutSelection, label: t("title"), fill: true, artwork: nil) { value in
                     if let preset = presets.first(where: { $0.value == value }) { store.set(preset.mapping, for: family) }
                 }
-                .frame(width: 168).controllerID("controller.face.layout")
+                .frame(width: Self.choiceWidth).controllerID("controller.face.layout")
             }
-            let positions = family.diamond
-            VStack(spacing: 4) {
-                binding(positions[0])
-                HStack(spacing: 8) { binding(positions[1]); Spacer(minLength: 0); binding(positions[3]) }
-                binding(positions[2])
-            }.frame(maxWidth: .infinity)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(t("direction"))
-                Text(t(family == .nintendo ? "sharedNintendo" : "sharedOther"))
-                Text(t("hint"))
-                if let problem = store.problem {
-                    Text(t("problem").replacingOccurrences(of: "{0}", with: problem)).foregroundStyle(LauncherPalette.danger)
+            VStack(spacing: 0) {
+                divider
+                HStack(spacing: 0) {
+                    Text(t("columnPad")); Spacer(minLength: LauncherTheme.Space.small)
+                    Text(t("columnGame")).frame(width: Self.choiceWidth, alignment: .leading)
+                }
+                .font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).lineLimit(1).padding(.top, LauncherTheme.Space.medium).padding(.bottom, LauncherTheme.Space.xSmall)
+                ForEach(0..<4, id: \.self) { source in
+                    if source > 0 { divider }
+                    binding(source)
                 }
             }
-            .font(.manrope(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }.accessibilityIdentifier("controller.face-mapping")
+            if let problem = store.problem {
+                Text(t("problem").replacingOccurrences(of: "{0}", with: problem)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.accessibilityElement(children: .contain).accessibilityIdentifier("controller.face-mapping")
     }
+    private static let choiceWidth: CGFloat = 144
+    private var divider: some View { Rectangle().fill(LauncherTheme.Colors.divider).frame(height: 1).accessibilityHidden(true) }
     private func binding(_ source: Int) -> some View {
-        HStack(spacing: 8) {
-            ControllerFaceButton(family: family, source: source)
-            Image(systemName: "arrow.right").font(.system(size: 10)).foregroundStyle(.secondary)
+        HStack(spacing: 0) {
+            ControllerFaceButton(family: family, source: source, size: 28)
+            Spacer(minLength: LauncherTheme.Space.small)
             LauncherDropdown(options: ControllerFaceMapping.labels.enumerated().map { (String($0.offset), $0.element) },
                 selection: String(mapping.target(for: source)), label: family.label(source: source), fill: true,
-                artwork: { value in AnyView(ControllerFaceButton(family: .nintendo, source: Int(value) ?? 0, size: 30)) }) { target in
+                artwork: { value in AnyView(ControllerFaceButton(family: .nintendo, source: Int(value) ?? 0, size: 28)
+                    .overlay(Circle().strokeBorder(LauncherTheme.Colors.borderStrong))) }) { target in
                 if let target = Int(target) { store.set(mapping.assigning(source: source, to: target), for: family) }
-            }.frame(width: 88).controllerID("controller.face.\(source)")
-        }.frame(width: 148)
+            }.frame(width: Self.choiceWidth).controllerID("controller.face.\(source)")
+        }
+        .padding(.vertical, LauncherTheme.Space.xSmall)
     }
 }

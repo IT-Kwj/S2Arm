@@ -56,19 +56,19 @@ struct ControllerFaceButton: View {
             let symbol = playstationSymbol(source)
             var etching = face
             etching.translateBy(x: 0, y: 1)
-            etching.stroke(symbol, with: .color(.white.opacity(0.45)), style: StrokeStyle(lineWidth: 4.8, lineCap: .square, lineJoin: .miter))
-            face.stroke(symbol, with: .color(color(0x92999d)), style: StrokeStyle(lineWidth: 4.6, lineCap: .square, lineJoin: .miter))
+            etching.stroke(symbol, with: .color(.white.opacity(0.45)), style: StrokeStyle(lineWidth: 7.7, lineCap: .square, lineJoin: .miter))
+            face.stroke(symbol, with: .color(color(0x14181c)), style: StrokeStyle(lineWidth: 7.5, lineCap: .square, lineJoin: .miter))
         } else {
             let ink: Color = xbox ? [color(0xa8d62f), color(0xeb5943), color(0x43addc), color(0xe5d738)][source]
-                : family == .nintendo ? color(0xa3a9b2) : color(0xe0e4e8)
-            let font = Font.custom(xbox ? "HelveticaNeue-Medium" : "HelveticaNeue", size: xbox ? 65 : 51)
+                : color(0xf4f6f8)   // 小尺寸也要一眼认得：字用近白，PlayStation 的符号用近黑、线加粗
+            let font = Font.custom("HelveticaNeue-Medium", size: xbox ? 65 : 58)
             let letter = Text(ControllerFaceMapping.labels[source]).font(font)
             face.draw(letter.foregroundColor(.black.opacity(0.5)), at: CGPoint(x: 50, y: 53))
             face.draw(letter.foregroundColor(ink), at: CGPoint(x: 50, y: 51))
         }
 
         // A clear DualSense rim, a glossy Xbox dome, and a softer Joy-Con sheen.
-        let shine: Double = ps ? 0.52 : xbox ? 0.58 : 0.17
+        let shine: Double = ps ? 0.32 : xbox ? 0.58 : 0.17
         face.fill(Path(ellipseIn: CGRect(x: 19, y: 10, width: 49, height: 29)),
             with: .linearGradient(Gradient(colors: [.white.opacity(shine), .white.opacity(0)]),
                 startPoint: CGPoint(x: 30, y: 12), endPoint: CGPoint(x: 43, y: 39)))

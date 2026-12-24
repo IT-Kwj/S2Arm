@@ -29,7 +29,6 @@ enum ControllerFaceFamily: String, CaseIterable {
     func label(source: Int) -> String {
         self == .playstation ? ["×", "○", "□", "△"][source] : ControllerFaceMapping.labels[source]
     }
-    var diamond: [Int] { self == .nintendo ? [2, 3, 1, 0] : [3, 2, 0, 1] } // top, left, bottom, right
 }
 
 struct ControllerFaceMapping: Equatable {

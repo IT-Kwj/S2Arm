@@ -25,7 +25,6 @@ struct LauncherView: View {
     @ObservedObject var navigation: LauncherPadNavigation
     @EnvironmentObject var loc: Localizer
     @Environment(\.accessibilityReduceMotion) var reduceMotion
-    @Namespace var consoleSpace   // iPhone 总控台：首位卡手机轮廓升到页顶的共享元素过渡（LauncherView+PhoneConsole）
     @StateObject var padFocus = PadFocus()
     @StateObject var covers = CoverCache()
     @State var updatePopupIsFeature = false
@@ -62,9 +61,14 @@ struct LauncherView: View {
     /// What the host's own messages use: the launch job takes zh-Hans or en.
     var uiLanguage: String { loc.lang.sharedCode }
 
+    @State private var fullScreen = false
+
     var body: some View {
-        presentedContent
+        let art = HomeBackdrop.art(backdropGame, covers)
+        LauncherGlow.current = art
+        return presentedContent
             .environment(\.padControls, navigation)
+            .environment(\.launcherGlowArt, art)
             .controllerButtonStyle(DefaultButtonStyle())
             .toggleStyle(PadToggleStyle(SwitchToggleStyle()))
     }
@@ -72,11 +76,7 @@ struct LauncherView: View {
     private var presentedContent: some View {
         VStack(spacing: 0) {
             topBar
-            if !showingHome { Divider().opacity(0.3) }
-            noticeBar
-            phoneUpdateBar
-            libraryNoticeBar
-            sideJobsBar
+            if !homeVisible { Rectangle().fill(LauncherTheme.Colors.border).frame(height: 1) }
             if model.batchShown {
                 BatchExportView(model: model, covers: covers, install: { model.openExportSheet($0) }, freeSpace: { spaceFor = $0 }, uiLanguage: uiLanguage)
             } else if let result = model.viewingResult, let run = result.export {
@@ -95,7 +95,7 @@ struct LauncherView: View {
                 libraryPage
                     .overlay {
                         if dropTargeted {
-                            RoundedRectangle(cornerRadius: 18).strokeBorder(LauncherPalette.cream, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                            RoundedRectangle(cornerRadius: LauncherTheme.Radius.large).strokeBorder(LauncherTheme.Colors.focus, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
                                 .padding(16).allowsHitTesting(false)
                         }
                     }
@@ -108,7 +108,7 @@ struct LauncherView: View {
                     }
             }
         }
-        .overlay(alignment: .bottom) { updateErrorToast }
+        .overlay(alignment: .topTrailing) { toasts }
         .animation(.easeOut(duration: 0.2), value: model.updateState)
         .animation(.easeOut(duration: 0.2), value: model.checkError)
         .onChange(of: model.updateState) { _ in updateErrorDismissed = false }
@@ -117,12 +117,10 @@ struct LauncherView: View {
         .launcherDropdownHost()
         .ignoresSafeArea(.container, edges: .top)
         .background {
-            if showingHome {
-                HomeBackdrop(game: homeSelected, covers: covers).ignoresSafeArea()
-            } else if let backdropGame {
-                HomeBackdrop(game: backdropGame, covers: covers, frosted: true).ignoresSafeArea()
+            if homeVisible {   // 清晰的封面只给首页；别的整页（手机作业也是）用柔光，字才看得清
+                HomeBackdrop(game: homeSelected, covers: covers, fetching: model.fetchingArtwork).ignoresSafeArea()
             } else {
-                LauncherWindowMaterial().ignoresSafeArea()
+                LauncherWindowMaterial(); DriftingGlow.quiet.ignoresSafeArea()
             }
         }
         .background(LauncherWindowChrome())
@@ -130,6 +128,7 @@ struct LauncherView: View {
         .onReceive(model.controller.$deviceCount.dropFirst()) { _ in
             DispatchQueue.main.async { navigation.source.refreshPresentation() }
         }
+        .launcherText()
         .preferredColorScheme(.dark)
         .tint(LauncherPalette.cream)
         .font(LauncherTheme.TypeStyle.detail)
@@ -223,76 +222,104 @@ struct LauncherView: View {
         }
     }
 
+    /// 所有随时会出现 / 消失的提示都浮在右上、往下叠（首页让开搜索那排按钮）：不占版面，出现和收起都不挪动下面的内容（原先各占标题栏下一行，整页跟着跳，底色还漫进标题栏）
+    private var toasts: some View {
+        VStack(alignment: .trailing, spacing: 12) {
+            announcementToast
+            if showingHome { staleToast }
+            if !showingPhonePage { phoneUpdateToast }
+            sideJobToasts
+            libraryNoticeToast
+            updateErrorToast
+        }
+        .padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.top, homeVisible ? 140 : 68)   // 标题栏 52；首页再加筛选那一排，和封面上缘齐平
+        .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.82), value: toastState)
+    }
+
+    /// 决定哪些卡片在场、各是什么状态的全部输入：一变就播滑入 / 滑出，其余卡片平顺让位（进度数字不算，免得一直在动）
+    private var toastState: [AnyHashable] {
+        var updateFailure = ""
+        if case .failed(let code) = model.updateState { updateFailure = code }
+        return [model.notice == nil, showingHome, model.showingSnapshot, model.libraryError ?? "", model.phoneUpdatePercent == nil, showingPhonePage,
+                model.sideJobs.map(\.id), model.libraryNotice.map { "\($0.kind)" + $0.key + $0.name } ?? "",
+                model.checkError ?? "", updateFailure, model.updatePopup == nil]
+    }
+
+    /// 整页就是更新 iPhone 的进度（presentedContent 里排在它前面的页都没占着）：不再叠一张同样的进度卡片，免得盖住那页的「取消」
+    private var showingPhonePage: Bool {
+        guard let phone = model.phoneSession, phone.wholePage, !model.phoneHidden else { return false }
+        let playing = model.playSession != nil && !model.playHidden
+        let working = model.session.map { !model.sessionHidden && !model.isInline($0) } ?? false
+        return !model.batchShown && model.viewingResult?.export == nil && !playing && !working
+    }
+
+    /// 眼前真的是首页，没有被手机作业的整页占着
+    private var homeVisible: Bool { showingHome && !showingPhonePage }
+
     /// 只有玩家发起更新后才显示进度。可用更新由顶栏的按钮提示。
-    @ViewBuilder private var phoneUpdateBar: some View {
+    @ViewBuilder private var phoneUpdateToast: some View {
         if let percent = model.phoneUpdatePercent {
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
+            HStack(spacing: 12) {
+                LauncherSpinner(size: 18).frame(width: 24, height: 24)
                 Text(txt("phone.update.banner.progress").replacingOccurrences(of: "{0}", with: "\(percent)"))
-                    .font(.manrope(13, .semibold)).monospacedDigit()
+                    .font(LauncherTheme.TypeStyle.detailStrong).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
             }
-            .padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.vertical, 10)
-            .background(LauncherPalette.cream.opacity(0.10))
+            .toastCard(.white, fill: 0.06, border: 0.2)
             .accessibilityIdentifier("notice.phoneUpdate")
         }
     }
 
     /// 删除游戏 / 清除缓存的进行中与结果。
-    @ViewBuilder private var libraryNoticeBar: some View {
+    @ViewBuilder private var libraryNoticeToast: some View {
         if let n = model.libraryNotice {
             let text = loc.t(n.key + "." + { switch n.kind { case .running: "running"; case .done: "done"; case .failed: "failed"; case .queued: "queued" } }())
                 .replacingOccurrences(of: "{0}", with: n.name).replacingOccurrences(of: "{1}", with: loc.backend(n.detail))
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 switch n.kind {
-                case .running: ProgressView().controlSize(.small)
-                case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LauncherPalette.danger)
-                case .queued: Image(systemName: "clock").foregroundStyle(.secondary)
+                case .running: LauncherSpinner(size: 18).frame(width: 24, height: 24)
+                case .done: ToastIcon("checkmark.circle.fill", LauncherPalette.ready)
+                case .failed: ToastIcon("exclamationmark.triangle.fill", LauncherPalette.danger)
+                case .queued: ToastIcon("clock.fill", LauncherTheme.Colors.text)
                 }
-                Text(text).font(.manrope(13, .semibold)).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
+                Text(text).font(LauncherTheme.TypeStyle.detailStrong).fixedSize(horizontal: false, vertical: true)
                 if n.kind == .queued {   // 排着等出完包再删：能取消（不删了）
-                    Button(loc.t("s2arm.job.cancel")) { model.cancelQueuedDelete() }.controllerButtonStyle(.plain).foregroundStyle(.secondary)
+                    Button(loc.t("s2arm.job.cancel")) { model.cancelQueuedDelete() }.controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact))
                         .accessibilityIdentifier("notice.library.cancel")
                 } else if n.kind != .running {
-                    Button { model.libraryNotice = nil } label: { Image(systemName: "xmark") }.controllerButtonStyle(.plain).foregroundStyle(.secondary)
+                    ToastCloseButton(label: txt("notice.close")) { model.libraryNotice = nil }
                         .accessibilityIdentifier("notice.library.close")
                 }
             }
-            .padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.vertical, 10)
-            .background((n.kind == .failed ? LauncherPalette.danger : LauncherPalette.cream).opacity(0.10))
+            .toastCard(n.kind == .failed ? LauncherPalette.danger : .white, fill: n.kind == .failed ? 0.10 : 0.06, border: n.kind == .failed ? 0.3 : 0.2)
             .accessibilityIdentifier("notice.library")
             .task(id: n) { if n.kind == .done { try? await Task.sleep(nanoseconds: 6_000_000_000); if model.libraryNotice == n { model.libraryNotice = nil } } }
         }
     }
 
     /// 按款作业槽（主槽出包时同时跑的别的款的搬家；删除的进度与结果走上面那条提示）：每条一行，各自的阶段、进度、取消 / 关闭，互不覆盖
-    @ViewBuilder private var sideJobsBar: some View {
+    @ViewBuilder private var sideJobToasts: some View {
         ForEach(model.sideJobs.filter { !model.isInline($0.session) }) { side in
             let s = side.session
             let running = s.phase == .running || s.phase == .stopping
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 switch s.phase {
-                case .running, .stopping: ProgressView().controlSize(.small)
-                case .finished(.completed): Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                case .finished: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LauncherPalette.danger)
+                case .running, .stopping: LauncherSpinner(size: 18).frame(width: 24, height: 24)
+                case .finished(.completed): ToastIcon("checkmark.circle.fill", LauncherPalette.ready)
+                case .finished: ToastIcon("exclamationmark.triangle.fill", LauncherPalette.danger)
                 }
                 Text(s.name + " · " + (running ? loc.t(s.phase == .stopping ? "s2arm.job.stopping" : "s2arm.job.running")
                                        : JobSessionView.text(loc, "s2arm.job.done." + s.kind.rawValue, fallback: "s2arm.job.done"))
                      + (s.message.isEmpty ? "" : " · " + loc.backend(s.message)))
-                    .font(.manrope(13, .semibold)).lineLimit(2)
-                Spacer(minLength: 8)
-                if let f = s.progress.fraction, running { ProgressView(value: f).frame(width: 120) }
+                    .font(LauncherTheme.TypeStyle.detailStrong).lineLimit(2)
+                if let f = s.progress.fraction, running { LauncherProgressBar(value: f).frame(width: 120) }
                 if running {
-                    Button(loc.t("s2arm.job.cancel")) { model.stopSide(side.id) }.controllerButtonStyle(.plain).disabled(s.phase == .stopping)
+                    Button(loc.t("s2arm.job.cancel")) { model.stopSide(side.id) }.controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact)).disabled(s.phase == .stopping)
                 } else {
-                    Button { model.dismissSide(side.id) } label: { Image(systemName: "xmark") }.controllerButtonStyle(.plain).foregroundStyle(.secondary)
+                    ToastCloseButton(label: txt("notice.close")) { model.dismissSide(side.id) }
                 }
             }
-            .padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.vertical, 10)
-            .background(LauncherPalette.cream.opacity(0.10))
+            .toastCard(.white, fill: 0.06, border: 0.2)
             .accessibilityIdentifier("side.job")
         }
     }
@@ -308,11 +335,11 @@ struct LauncherView: View {
     }
     // 界面作者署名；名字带作者主页链接，不加提示，当小彩蛋
     private var credit: some View {
-        Text(Self.uiCredit).font(.manrope(9, .medium)).foregroundStyle(.secondary).tint(.secondary)
+        Text(Self.uiCredit).font(LauncherTheme.TypeStyle.micro).foregroundStyle(LauncherTheme.Colors.secondary).tint(LauncherTheme.Colors.secondary)
             .lineLimit(1).fixedSize().accessibilityIdentifier("topbar.credit")
     }
     private var version: some View {
-        Text(verbatim: Self.displayVersion).font(.manrope(8.5, .medium)).monospacedDigit().foregroundStyle(.tertiary)
+        Text(verbatim: Self.displayVersion).font(LauncherTheme.TypeStyle.micro).monospacedDigit().foregroundStyle(.tertiary)
             .lineLimit(1).fixedSize().textSelection(.enabled).help(Self.displayVersion).accessibilityIdentifier("topbar.version")
     }
     /// 「UI by NX2Apple, SkyRiN & shenxianmq」：两位界面作者的名字各自链到主页，样式与正文一样（shenxianmq：11-17 首页 / 出包页 / 更新流程交互设计，#1498）。
@@ -328,12 +355,13 @@ struct LauncherView: View {
         return text
     }()
 
-    /// 非首页（出包页、批量出包、游玩/作业进度与结果页）复用当前游戏的高斯模糊背景，保持与首页一致的磨砂质感。
+    /// 非首页（出包页、批量出包、游玩/作业进度与结果页）的柔光取自正在处理的那款游戏；其余取首页选中的那款。
     private var backdropGame: GameSummary? {
         let id: String?
         if model.batchShown { id = model.batchSeed }
         else if let result = model.viewingResult, result.export != nil { id = result.gameID }
         else if let session = model.session, !model.sessionHidden, !model.isInline(session) { id = session.gameID }
+        else if showingPhonePage { id = model.phoneSession?.gameID }
         else if let idExport = model.exportFor { id = idExport }
         else { id = nil }
         return id.flatMap { gid in model.games.first { $0.id == gid } } ?? homeSelected
@@ -344,6 +372,7 @@ struct LauncherView: View {
             .appleLoginSheet(model, host: "main")   // 主窗口上没有别的弹层时（欢迎页、手机总控台的失败页）从这里弹登录面板
     }   // 控制口 /show install（单独一层：挂在 body 长链上编译器类型检查超时）
 
+    private static let titlebarID = "s2arm.titlebar"
     private var topBarRow: some View {
         HStack(spacing: 12) {
             // 点品牌字标回欢迎页（社区贡献者补丁 #2）
@@ -365,16 +394,19 @@ struct LauncherView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.leading, 90).padding(.trailing, max(24, titlebarActionsWidth + LauncherTheme.Space.medium))
+        .padding(.leading, fullScreen ? LauncherTheme.Metrics.libraryInset : LauncherTheme.Metrics.trafficLights).padding(.trailing, max(24, titlebarActionsWidth + LauncherTheme.Space.medium))
         .frame(height: 52)   // = a unified toolbar's title bar: the system centres the traffic lights in it, so they share this bar's midline
         .background(TitlebarDoubleClick())
+        // 全屏时没有红绿灯，字标回到和下面内容同一条左缘
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { if ($0.object as? NSWindow)?.toolbar?.identifier == Self.titlebarID { fullScreen = true } }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { if ($0.object as? NSWindow)?.toolbar?.identifier == Self.titlebarID { fullScreen = false } }
         .background(UnifiedTitlebar(actions: topActions, actionsWidth: $titlebarActionsWidth))
     }
 
     /// 顶栏右侧的按钮放进标题栏本身：工具栏盖在窗口内容上，内容里的按钮收不到真实点击（11-08 维护者）。
     private var topActions: some View {
         HStack(spacing: 8) {
-                if model.loading { ProgressView().controlSize(.small) }
+                if model.loading { LauncherSpinner() }
                 exportPill
                 backgroundTaskPill
                 batchPill
@@ -382,26 +414,24 @@ struct LauncherView: View {
                 phonePill
                 updateButton
                 HStack(spacing: 4) {
-                    // 0.6.0 动态窗口（通用壳开关后面，iPhone 总控台「五」）：有和 App 相关的作业时出现一颗圆钮——外圈进度环 + 一行小字，做完闪 ✓，
+                    // 0.6.0 动态窗口（通用壳开关后面，iPhone 总控台「五」）：有和 App 相关的作业时出现一颗圆钮——一行小字 + 下面一条进度条，做完闪 ✓，
                     //   失败 / 停下留橙色「!」，点它到总控台；没有作业、开关关着：不出现（顶栏照 #1402 只留玩家 → 手柄 → 消息 → 设置 → 报修）
                     if consoleEnabled && (model.dynamicJob != nil || model.dynamicDone || model.dynamicAlert) {
                         Button { installFor = nil; model.openConsoleFromTopBar() } label: {
-                            HStack(spacing: 6) {
-                                ZStack {
-                                    Image(systemName: model.dynamicAlert ? "exclamationmark" : model.dynamicDone ? "checkmark" : "square.grid.2x2")
-                                        .foregroundStyle(model.dynamicAlert ? .orange : model.dynamicDone ? .green : .white)
-                                    if let job = model.dynamicJob {
-                                        Circle().trim(from: 0, to: CGFloat(job.fraction ?? 0.25)).stroke(LauncherPalette.cream, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                                            .rotationEffect(.degrees(-90)).frame(width: 26, height: 26)   // 拿不到进度时显示一段静止的环
-                                    }
-                                }
-                                if let job = model.dynamicJob {
-                                    Text(job.label + (job.fraction.map { " \(Int($0 * 100))%" } ?? "")).font(.manrope(11)).monospacedDigit().lineLimit(1).frame(maxWidth: 150)
+                            Group {
+                                if let job = model.dynamicJob {   // 一行小字，下面一条直的进度条；拿不到进度时是走动的光
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(job.label + (job.fraction.map { " \(Int($0 * 100))%" } ?? "")).monospacedDigit().lineLimit(1).truncationMode(.middle)
+                                        LauncherProgressBar(value: job.fraction)
+                                    }.frame(maxWidth: 150).fixedSize(horizontal: true, vertical: false)
+                                } else {
+                                    Image(systemName: model.dynamicAlert ? "exclamationmark" : "checkmark")
+                                        .foregroundStyle(model.dynamicAlert ? LauncherPalette.warning : LauncherPalette.ready)
                                 }
                             }
                             .accessibilityLabel(loc.t("s2arm.nav.library")).accessibilityValue(model.dynamicJob?.label ?? "")
                         }
-                        .controllerButtonStyle(ConsoleIconButtonStyle(backgroundless: true)).launcherTooltip(model.dynamicJob.map(\.label) ?? loc.t("s2arm.nav.library"), placement: .below)
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact, shape: .capsule)).launcherTooltip(model.dynamicJob.map(\.label) ?? loc.t("s2arm.nav.library"), placement: .below)
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: model.dynamicDone)
                         .controllerID("top.library")
                     }
@@ -418,7 +448,7 @@ struct LauncherView: View {
                         }
                     }
                     .controllerButtonStyle(ConsoleIconButtonStyle(backgroundless: true))
-                    .launcherTooltip(environmentNeedsAction ? txt("nav.settings") + "：" + loc.t("s2arm.env.missing") : txt("nav.settings"), placement: .below)
+                    .launcherTooltip(environmentNeedsAction ? txt("nav.settings") + " · " + loc.t("settings.tab.environment") : txt("nav.settings"), placement: .below)
                     .accessibilityLabel(txt("nav.settings"))
                     .accessibilityValue(environmentNeedsAction ? loc.t("s2arm.env.missing") : "")
                     .controllerID("top.settings")
@@ -483,7 +513,7 @@ struct LauncherView: View {
             override func viewDidMoveToWindow() {
                 super.viewDidMoveToWindow()
                 guard let window, window.toolbar == nil else { return }
-                let toolbar = NSToolbar(identifier: "s2arm.titlebar")
+                let toolbar = NSToolbar(identifier: LauncherView.titlebarID)
                 toolbar.delegate = coordinator
                 toolbar.displayMode = .iconOnly
                 toolbar.allowsUserCustomization = false
@@ -509,23 +539,19 @@ struct LauncherView: View {
     private var environmentNeedsAction: Bool { model.environmentState == .missing }
 
     /// 顶部公告条（v0.2.3）：醒目的琥珀色底、整条宽，压在内容上方但不盖住任何按钮；× 关掉后同一条不再出现。文字取自 notice.json，代码里不写公告内容
-    @ViewBuilder private var noticeBar: some View {
+    @ViewBuilder private var announcementToast: some View {
         if let notice = model.notice, let text = (notice["text"] as? [String: String])?[uiLanguage] {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LauncherPalette.building)
-                (Text(txt("notice.label") + "  ").font(.manrope(13, .bold)) + Text(text).font(.manrope(13)))
-                    .foregroundStyle(LauncherPalette.cream).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                Spacer(minLength: 8)
+            HStack(spacing: 12) {
+                ToastIcon("exclamationmark.triangle.fill", LauncherPalette.warning)
+                (Text(txt("notice.label") + " · ").font(LauncherTheme.TypeStyle.detailStrong) + Text(text).font(LauncherTheme.TypeStyle.detail))
+                    .foregroundStyle(LauncherTheme.Colors.text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 if let link = (notice["url"] as? String).flatMap(URL.init(string:)) {
-                    Button { NSWorkspace.shared.open(link) } label: { Text(txt("notice.details")).font(.manrope(12.5, .semibold)).underline() }
+                    Button { NSWorkspace.shared.open(link) } label: { Text(txt("notice.details")).font(LauncherTheme.TypeStyle.detailStrong).underline() }
                         .controllerButtonStyle(.plain).foregroundStyle(LauncherPalette.cream)
                 }
-                Button { model.dismissNotice() } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).frame(width: 22, height: 22).contentShape(Rectangle()) }
-                    .controllerButtonStyle(.plain).foregroundStyle(LauncherPalette.cream.opacity(0.8)).help(txt("notice.close")).accessibilityLabel(txt("notice.close"))
+                ToastCloseButton(label: txt("notice.close")) { model.dismissNotice() }
             }
-            .padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.vertical, 10)
-            .background(LauncherPalette.building.opacity(0.16))
-            .overlay(alignment: .bottom) { Rectangle().fill(LauncherPalette.building.opacity(0.45)).frame(height: 1) }
+            .toastCard(LauncherPalette.warning, fill: 0.10, border: 0.3)
         }
     }
 
@@ -534,10 +560,7 @@ struct LauncherView: View {
         case .working(_, let percent):
             let tip = downloadTooltip(percent: percent)
             Button { model.showUpdatePopup() } label: {
-                // 平时就是这颗 arrow.down.circle；下载中外圈调成半透明当底轨，实色进度叠在同一圈上（和头像等圆形图标一样大）
-                Image(systemName: "arrow.down.circle")
-                    .symbolRenderingMode(.palette).foregroundStyle(.white.opacity(0.95), .white.opacity(0.3))
-                    .overlay { downloadRing(percent: percent).padding(2.5).allowsHitTesting(false) }
+                downloadIcon(percent.map { Double($0) / 100 })
             }
             .controllerButtonStyle(ConsoleIconButtonStyle(backgroundless: true))
             .launcherTooltip(tip, placement: .below).accessibilityLabel(tip).controllerID("top.update")
@@ -549,11 +572,7 @@ struct LauncherView: View {
             .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact, shape: .capsule))
             .launcherTooltip(title, placement: .below).controllerID("top.update")
         case .ready:
-            Image(systemName: "arrow.down.circle")
-                .font(.system(size: 16, weight: .medium))
-                .symbolRenderingMode(.palette).foregroundStyle(.white.opacity(0.95), .white.opacity(0.3))
-                .overlay { downloadRing(percent: 100).padding(2.5) }
-                .frame(width: 40, height: 40)
+            downloadIcon(1).foregroundStyle(LauncherTheme.Colors.text).frame(width: 40, height: 40)
                 .accessibilityHidden(true)
         case .idle where model.availableUpdate != nil:
             let version = model.availableUpdate?["version"] as? String ?? ""
@@ -580,24 +599,12 @@ struct LauncherView: View {
             ?? txt("update.menu.downloadingPlain")
     }
 
-    @ViewBuilder private func downloadRing(percent: Int?) -> some View {
-        if let percent {
-            downloadArc(fraction: CGFloat(min(max(percent, 0), 100)) / 100)
-                .animation(.easeOut(duration: 0.2), value: percent)
-        } else if reduceMotion {
-            downloadArc(fraction: 0.26)
-        } else {
-            TimelineView(.animation) { context in
-                let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2
-                downloadArc(fraction: 0.26).rotationEffect(.degrees(turn * 360))
-            }
+    /// 下载中：箭头下面一条直的进度条，和别处的进度条同一个样子
+    private func downloadIcon(_ fraction: Double?) -> some View {
+        VStack(spacing: LauncherTheme.Space.xSmall) {
+            Image(systemName: "arrow.down").font(.system(size: LauncherTheme.IconSize.button, weight: .semibold))
+            LauncherProgressBar(value: fraction).frame(width: LauncherTheme.IconSize.row)
         }
-    }
-
-    private func downloadArc(fraction: CGFloat) -> some View {
-        Circle().trim(from: 0, to: fraction)
-            .stroke(LauncherPalette.cream, style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
-            .rotationEffect(.degrees(-90))
     }
 
     private var isUpdatePopupPresented: Bool {
@@ -617,29 +624,24 @@ struct LauncherView: View {
 
     private func updateErrorToast(code: String, checkFailure: Bool) -> some View {
         VStack(alignment: .trailing, spacing: LauncherTheme.Space.small) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(LauncherPalette.danger)
-                    .padding(.top, 2).accessibilityHidden(true)
+            HStack(alignment: .top, spacing: 8) {
+                ToastIcon("exclamationmark.circle.fill", LauncherPalette.danger)
                 VStack(alignment: .leading, spacing: 4) {
                     if checkFailure {
-                        Text(txt("update.checkFailed.title")).font(.manrope(13, .bold)).foregroundStyle(LauncherPalette.cream)
+                        Text(txt("update.checkFailed.title")).font(LauncherTheme.TypeStyle.detailStrong).foregroundStyle(LauncherPalette.cream)
                     }
-                    Text(txt("update.error." + code)).font(.manrope(13, checkFailure ? .regular : .semibold))
+                    Text(txt("update.error." + code)).font(checkFailure ? LauncherTheme.TypeStyle.detail : LauncherTheme.TypeStyle.detailStrong)
                         .foregroundStyle(LauncherPalette.cream).fixedSize(horizontal: false, vertical: true)
-                    Text(txt("update.code").replacingOccurrences(of: "{0}", with: code)).font(.manrope(11.5)).foregroundStyle(.secondary)
+                    Text(txt("update.code").replacingOccurrences(of: "{0}", with: code)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                 }
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
+                ToastCloseButton(label: txt("notice.close")) {
                     withAnimation(.easeOut(duration: 0.2)) {
                         if checkFailure { model.checkError = nil }
                         else { updateErrorDismissed = true }
                     }
-                } label: {
-                    Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).frame(width: 22, height: 22).contentShape(Rectangle())
                 }
-                .controllerButtonStyle(.plain).foregroundStyle(LauncherPalette.cream.opacity(0.8))
-                .help(txt("notice.close")).accessibilityLabel(txt("notice.close"))
             }
             HStack(spacing: LauncherTheme.Space.small) {
                 Button(txt("update.popup.retryNow")) {
@@ -651,14 +653,7 @@ struct LauncherView: View {
                     .controllerButtonStyle(LauncherSecondaryButtonStyle())
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
-        .frame(maxWidth: 560)
-        .background(LauncherPalette.danger.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(LauncherPalette.danger.opacity(0.5), lineWidth: 1).allowsHitTesting(false))
-        .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
-        .padding(.horizontal, 24).padding(.bottom, 24)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .toastCard(LauncherPalette.danger, fill: 0.14, border: 0.5)
     }
 
     func txt(_ id: String) -> String { BackendText.launcherText(id, language: uiLanguage) }
@@ -707,7 +702,7 @@ struct LauncherView: View {
         if !model.batchShown, model.batchRunning || model.batchUnfinished > 0 {
             Button { model.batchShown = true } label: {
                 HStack(spacing: 6) {
-                    if model.batchRunning { ProgressView().controlSize(.mini) } else { Image(systemName: "list.bullet.rectangle") }
+                    if model.batchRunning { LauncherSpinner(size: 12) } else { Image(systemName: "list.bullet.rectangle") }
                     Text(model.batchRunning ? BackendText.launcherText("batch.title", language: uiLanguage)
                          : BackendText.launcherText("batch.unfinished", language: uiLanguage).replacingOccurrences(of: "{0}", with: "\(model.batchUnfinished)"))
                         .lineLimit(1)
@@ -722,10 +717,10 @@ struct LauncherView: View {
         if let session = model.session, session.export != nil, model.sessionHidden || model.playVisible {   // 被一局的页面压着也给入口
             Button { model.sessionHidden = false; model.playHidden = true } label: {
                 HStack(spacing: 6) {
-                    if model.mainBusy { ProgressView().controlSize(.mini) } else { Image(systemName: "checkmark.circle.fill").foregroundStyle(LauncherPalette.ready) }
+                    if model.mainBusy { LauncherSpinner(size: 12) } else { Image(systemName: "checkmark.circle.fill").foregroundStyle(LauncherPalette.ready) }
                     Text(txt(model.mainBusy ? "export.pill.running" : "export.pill.done").replacingOccurrences(of: "{0}", with: session.name)).lineLimit(1)
                     if !model.exportQueue.isEmpty {
-                        Text(txt("export.pill.queue").replacingOccurrences(of: "{0}", with: "\(model.exportQueue.count)")).font(.manrope(12)).foregroundStyle(.secondary).lineLimit(1)
+                        Text(txt("export.pill.queue").replacingOccurrences(of: "{0}", with: "\(model.exportQueue.count)")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
             }
@@ -740,9 +735,9 @@ struct LauncherView: View {
             if let s = model.phoneSession, S2ArmLauncherModel.phoneKinds.contains(s.kind), let id = s.gameID {
                 Button { openPhoneResult(id) } label: {
                     HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
+                        LauncherSpinner(size: 12)
                         Text(txt(model.selfSigning && s.kind == .install ? "install.pill.exporting" : "install.pill.running").replacingOccurrences(of: "{0}", with: s.name).replacingOccurrences(of: "{1}", with: pillTarget(id))).lineLimit(1)
-                        if let f = s.progress.fraction { Text("\(Int(f * 100))%").font(.manrope(12)).monospacedDigit().foregroundStyle(.secondary) }
+                        if let f = s.progress.fraction { Text("\(Int(f * 100))%").font(LauncherTheme.TypeStyle.caption).monospacedDigit().foregroundStyle(.secondary) }
                     }
                 }
                 .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact, shape: .capsule)).accessibilityIdentifier("install.pill")
@@ -816,7 +811,7 @@ private struct ControllerToolbarButton: View {
         // 开着「模擬手把」面板（本地 / 自测构建的开发工具）时，点面板外面不收手柄面板，方便两个对着测；点手柄钮 / 按 B 照常收
         .background(AppKitPopover(isPresented: $show, stayOpen: { ControllerSimulatorPanel.isOpen }) {
             Switch2ProConnectionPopover(controller: controller, systems: systems, lang: lang, onClose: { show = false })
-                .environment(\.padControls, padControls)
+                .environment(\.padControls, padControls).environment(\.launcherGlowArt, LauncherGlow.current)
         })
         // 蓝牙手柄接上 / 断开：分配跟着整理（新连上的自动排进玩家位，#520 E）；HID 兜底手柄同样（#1151）
         .onReceive(systems.$pads.combineLatest(systems.$hidNames)) { pads, hid in controller.updateSystem(SystemControllers.assignmentKeys(pads: pads, hidNames: hid)) }
@@ -879,4 +874,39 @@ private struct AppKitPopover<Content: View>: NSViewRepresentable {
         }
     }
     static func dismantleNSView(_ view: NSView, coordinator: Coordinator) { if let popover = coordinator.popover { LauncherWindowPresenter.current.dismissPopover(popover) } }
+}
+
+/// 浮动提示卡片左边的状态图标：各种提示同一个大小
+struct ToastIcon: View {
+    let symbol: String, color: Color
+    init(_ symbol: String, _ color: Color) { self.symbol = symbol; self.color = color }
+    var body: some View {
+        Image(systemName: symbol).font(.system(size: LauncherTheme.IconSize.row, weight: .semibold)).foregroundStyle(color)
+            .frame(width: 24, height: 24).accessibilityHidden(true)
+    }
+}
+
+private struct ToastCloseButton: View {
+    let label: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark").font(.system(size: LauncherTheme.IconSize.button, weight: .bold)).frame(width: 24, height: 24).contentShape(Rectangle())
+        }
+        .controllerButtonStyle(.plain).foregroundStyle(LauncherTheme.Colors.text).help(label).accessibilityLabel(label)
+    }
+}
+
+extension View {
+    /// 右上的浮动提示卡片（见 toasts）
+    func toastCard(_ color: Color, fill: Double, border: Double) -> some View {
+        let shape = RoundedRectangle(cornerRadius: LauncherTheme.Radius.card, style: .continuous)
+        return padding(.horizontal, 16).padding(.vertical, 12)
+            .background(color.opacity(fill), in: shape)
+            .launcherFloatingSurface(radius: LauncherTheme.Radius.card)
+            .overlay(shape.strokeBorder(color.opacity(border), lineWidth: 1).allowsHitTesting(false))
+            .launcherFloatingShadow()
+            .frame(maxWidth: 440, alignment: .trailing)   // 卡片跟内容走，最宽 440
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+    }
 }

@@ -50,13 +50,6 @@ struct DevCertRow: View {
             if external { Text(sx(loc, "externalNote")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             Text(sx(loc, "switchNote")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(embedded ? 0 : LauncherTheme.Metrics.cardInset)
-        .background {
-            if !embedded {
-                RoundedRectangle(cornerRadius: LauncherTheme.Metrics.cardRadius).fill(LauncherTheme.Colors.card)
-                    .overlay(RoundedRectangle(cornerRadius: LauncherTheme.Metrics.cardRadius).strokeBorder(LauncherTheme.Colors.border))
-            }
-        }
         .onAppear { model.refreshDevCert(); model.refreshInstallMode(silent: true) }
         .onChange(of: model.selectedDevice?["udid"] as? String) { _ in model.refreshDevCert() }
         .sheet(isPresented: $model.showDevCertImport, onDismiss: {
@@ -82,12 +75,12 @@ struct DevCertRow: View {
                 Label(loc.backend(t), systemImage: "xmark.octagon").font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.danger).fixedSize(horizontal: false, vertical: true)
             }
             ForEach(c.warnings, id: \.self) { t in
-                Label(loc.backend(t), systemImage: "exclamationmark.triangle").font(LauncherTheme.TypeStyle.caption).foregroundStyle(.yellow).fixedSize(horizontal: false, vertical: true)
+                Label(loc.backend(t), systemImage: "exclamationmark.triangle").font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.warning).fixedSize(horizontal: false, vertical: true)
             }
             if !c.requestText.isEmpty || c.distribution {
                 DevCertFixActions(request: c.requestText, idPrefix: "export.sign") { model.switchToAppleIdLogin(host: loginHost) }
             }
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if (model.devCert?.certs.count ?? 0) > 1 || model.selectedDevice?["udid"] as? String != nil {
                     Button(sx(loc, "change")) { model.openDevCertChoice() }.controllerButtonStyle(LauncherSecondaryButtonStyle())
                         .accessibilityIdentifier("export.sign.change")
@@ -105,7 +98,7 @@ struct DevCertRow: View {
             }
             .padding(.top, 4)
         }
-        .padding(.leading, 28)
+        .padding(.leading, 24)
         .accessibilityIdentifier("export.sign.details")
     }
 
@@ -116,9 +109,9 @@ struct DevCertRow: View {
     }
 
     private func line(_ k: String, _ v: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(k).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).frame(width: 96, alignment: .leading)
-            Text(v.isEmpty ? "-" : v).font(.manrope(12.5, .semibold)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Text(v.isEmpty ? "-" : v).font(LauncherTheme.TypeStyle.detailStrong).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -144,17 +137,15 @@ struct DevCertSheet: View {
     var body: some View {
         // 标题、按钮固定，中间可滚：外窗口矮（设置页约 560 pt）时弹窗被压到约 420 pt，原先整列居中被裁、标题和按钮都看不到
         VStack(alignment: .leading, spacing: 0) {
-            LauncherSheetHeading(sx(loc, "sheet.title"))
-                .padding(LauncherTheme.Space.page)
+            LauncherSheetHeading(sx(loc, "sheet.title")).launcherSheetHeader()
             ScrollViewReader { proxy in
-                ScrollView { fields.padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.section) }
+                LauncherSheetScroll { fields }
                     // 结果（成功 / 失败）写在表单最下面：矮窗口里滚过去，不让人以为没反应
                     .onChange(of: (adopted ?? "") + (failure ?? "")) { _ in withAnimation { proxy.scrollTo("result", anchor: .bottom) } }
             }
-            Spacer(minLength: 0)
             LauncherSheetFooter {
                 if working {
-                    ProgressView().controlSize(.small)
+                    LauncherSpinner()
                     Text(sx(loc, "sheet.working")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -175,12 +166,11 @@ struct DevCertSheet: View {
     }
 
     private var fields: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.xLarge) {
             pick(sx(loc, "sheet.p12"), path: $p12, types: ["p12", "pfx"], id: "p12")
-            pick(sx(loc, "sheet.profile"), path: $profile, types: ["mobileprovision"], id: "profile")
-            Text(sx(loc, "sheet.profileNote")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)   // #2015：只选 .p12 也能导入
-            VStack(alignment: .leading, spacing: 6) {
-                Text(sx(loc, "sheet.password")).font(LauncherTheme.TypeStyle.section)
+            pick(sx(loc, "sheet.profile"), path: $profile, types: ["mobileprovision"], id: "profile", note: sx(loc, "sheet.profileNote"))   // #2015：只选 .p12 也能导入
+            VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+                Text(sx(loc, "sheet.password")).launcherLabel()
                 SecureField("", text: $password).textFieldStyle(LauncherTextFieldStyle())
                     .accessibilityLabel(sx(loc, "sheet.password")).accessibilityIdentifier("export.sign.sheet.password")
                 Text(sx(loc, "sheet.passwordNote")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -211,10 +201,10 @@ struct DevCertSheet: View {
         }
     }
 
-    private func pick(_ title: String, path: Binding<String>, types: [String], id: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(LauncherTheme.TypeStyle.section)
-            HStack(spacing: 10) {
+    private func pick(_ title: String, path: Binding<String>, types: [String], id: String, note: String = "") -> some View {
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+            Text(title).launcherLabel()
+            HStack(spacing: 8) {
                 Text(path.wrappedValue.isEmpty ? sx(loc, "sheet.drop") : (path.wrappedValue as NSString).abbreviatingWithTildeInPath)
                     .font(LauncherTheme.TypeStyle.detail).foregroundStyle(path.wrappedValue.isEmpty ? .secondary : .primary)
                     .lineLimit(1).truncationMode(.middle)
@@ -228,8 +218,8 @@ struct DevCertSheet: View {
                 .controllerButtonStyle(LauncherSecondaryButtonStyle())
                 .accessibilityIdentifier("export.sign.sheet.choose." + id)
             }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .launcherPanel()
+            .padding(12)
+            .launcherTile()   // 能把文件拖进来，所以看得出一块
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
                 guard let item = providers.first else { return false }
                 _ = item.loadObject(ofClass: URL.self) { url, _ in
@@ -238,6 +228,7 @@ struct DevCertSheet: View {
                 }
                 return true
             }
+            if !note.isEmpty { Text(note).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         }
     }
 }
@@ -260,21 +251,21 @@ struct DevCertChooseSheet: View {
     private var installedBundle: String? { certs.first { $0.installedHere }?.bundleId }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            LauncherSheetHeading(sx(loc, "choose.title").replacingOccurrences(of: "{0}", with: choice.name.isEmpty ? "iPhone / iPad" : choice.name))
-            ScrollView {
-                VStack(spacing: 8) { ForEach(certs) { row($0) } }
+        VStack(alignment: .leading, spacing: 0) {
+            LauncherSheetHeading(sx(loc, "choose.title").replacingOccurrences(of: "{0}", with: choice.name.isEmpty ? "iPhone / iPad" : choice.name)).launcherSheetHeader()
+            LauncherSheetScroll {
+                VStack(spacing: 0) { ForEach(certs) { c in if c.id != certs.first?.id { CardDivider() }; row(c) } }.launcherList()
             }
-            .frame(maxHeight: 280)
             if let c = current, let installed = installedBundle, c.bundleId != installed {
-                Label(sx(loc, "choose.newApp"), systemImage: "exclamationmark.triangle").font(LauncherTheme.TypeStyle.caption).foregroundStyle(.yellow)
+                Label(sx(loc, "choose.newApp"), systemImage: "exclamationmark.triangle").font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.warning)
                     .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("export.sign.choose.newApp")
+                    .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.medium)
             }
             if let failure {
                 Text(loc.backend(failure)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.danger).fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, LauncherTheme.Space.page).padding(.bottom, LauncherTheme.Space.medium)
             }
-            Spacer(minLength: 0)
-            HStack {
+            LauncherSheetFooter {
                 Button(sx(loc, "add")) { importing = true }.controllerButtonStyle(LauncherSecondaryButtonStyle())
                     .accessibilityIdentifier("export.sign.choose.import")
                 Spacer()
@@ -286,7 +277,6 @@ struct DevCertChooseSheet: View {
                     .accessibilityIdentifier("export.sign.choose.use")
             }
         }
-        .padding(LauncherTheme.Space.page)
         .launcherSheet(.form, height: 460)
         .onAppear { picked = picked ?? choice.status.chosen ?? (certs.first { $0.installedHere } ?? certs.first { $0.deviceListed == true } ?? certs.first)?.entry }
         .onChange(of: model.connectedDevices.contains { $0["udid"] as? String == choice.udid }) { here in if !here { model.devCertChoice = nil } }   // 这台拔走了：不再问
@@ -310,10 +300,11 @@ struct DevCertChooseSheet: View {
         let on = c.entry == picked
         return Button { picked = c.entry } label: {
             HStack(spacing: 12) {
-                Image(systemName: on ? "largecircle.fill.circle" : "circle").foregroundStyle(on ? Color.accentColor : .secondary)
-                VStack(alignment: .leading, spacing: 3) {
+                Image(systemName: on ? "largecircle.fill.circle" : "circle").font(.system(size: LauncherTheme.IconSize.button, weight: .semibold)).frame(width: 16, height: 16)
+                    .foregroundStyle(on ? LauncherPalette.cream : .secondary)
+                VStack(alignment: .leading, spacing: 4) {
                     Text([c.teamName.isEmpty ? c.teamId : c.teamName, c.profileName].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.manrope(13, .semibold)).lineLimit(1)
+                        .font(LauncherTheme.TypeStyle.detailStrong).lineLimit(1)
                     Text([c.bundleId, c.profileExpires].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -323,18 +314,15 @@ struct DevCertChooseSheet: View {
                         .accessibilityLabel(sx(loc, "choose.installed"))
                 }
                 if c.allDevices || c.deviceListed == true {
-                    Image(systemName: "checkmark.seal").foregroundStyle(.green)
+                    Image(systemName: "checkmark.seal").foregroundStyle(LauncherPalette.ready)
                 } else if c.deviceListed == false {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.yellow).help(sx(loc, "choose.notListed"))
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(LauncherPalette.warning).help(sx(loc, "choose.notListed"))
                         .accessibilityLabel(sx(loc, "choose.notListed"))
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .launcherPanel()
+            .launcherRow(interactive: true)
         }
-        .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Metrics.cardRadius)
+        .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Focus.rowRadius)
         .controllerID("export.sign.choose.row." + c.entry)
     }
 }
@@ -348,7 +336,7 @@ struct DevCertFixActions: View {
     @State private var copied = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if !request.isEmpty {
                 Button(sx(loc, copied ? "copied" : "copyRequest")) {
                     NSPasteboard.general.clearContents(); NSPasteboard.general.setString(loc.backend(request), forType: .string); copied = true

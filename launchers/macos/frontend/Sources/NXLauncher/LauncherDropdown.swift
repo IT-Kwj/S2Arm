@@ -93,11 +93,11 @@ extension View {
 }
 
 extension View {
-    /// The list's own surface: the app's dark card with its border, radius and shadow.
+    /// The list's own surface: the floating surface with its border, radius and shadow.
     package func launcherDropdownSurface() -> some View {
-        background(.regularMaterial, in: RoundedRectangle(cornerRadius: LauncherTheme.Metrics.cardRadius))
-            .overlay(RoundedRectangle(cornerRadius: LauncherTheme.Metrics.cardRadius).strokeBorder(LauncherTheme.Colors.border))
-            .shadow(color: .black.opacity(0.5), radius: 18, y: 6)
+        launcherFloatingSurface()
+            .overlay(RoundedRectangle(cornerRadius: LauncherTheme.Metrics.cardRadius, style: .continuous).strokeBorder(LauncherTheme.Colors.border))
+            .launcherFloatingShadow()
     }
 }
 
@@ -191,21 +191,21 @@ package struct LauncherDropdownList: View {
     private func row(_ option: (value: String, label: String), index: Int) -> some View {
         let selected = option.value == selection
         return Button { choose(option.value) } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if let artwork { artwork(option.value) }
-                else { Text(option.label).font(.manrope(13, selected ? .bold : .medium)).lineLimit(1) }
+                else { Text(option.label).font(selected ? LauncherTheme.TypeStyle.detailStrong : LauncherTheme.TypeStyle.detail).lineLimit(1) }
                 Spacer(minLength: 16)
-                Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(LauncherPalette.cream)
+                Image(systemName: "checkmark").font(.system(size: LauncherTheme.IconSize.small, weight: .bold)).foregroundStyle(LauncherPalette.cream)
                     .opacity(selected ? 1 : 0)
             }
-            .foregroundStyle(Color.white.opacity(0.92))
+            .foregroundStyle(LauncherTheme.Colors.text)
             .padding(.horizontal, 12).frame(height: LauncherDropdownLayout.rowHeight)
-            .background(highlighted == index ? Color.white.opacity(0.09) : (selected ? Color.white.opacity(0.045) : .clear),
-                        in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .background(highlighted == index ? LauncherTheme.Colors.hover : (selected ? LauncherTheme.Colors.card : .clear),
+                        in: RoundedRectangle(cornerRadius: LauncherTheme.Radius.control))
+            .contentShape(RoundedRectangle(cornerRadius: LauncherTheme.Radius.control))
         }
         .controllerButtonStyle(.plain)
-        .controllerRingRadius(8)
+        .controllerRingRadius(LauncherTheme.Radius.control)
         .disabled(disabledOptions.contains(option.value))
         .opacity(disabledOptions.contains(option.value) ? 0.45 : 1)
         .onHover { inside in
@@ -246,14 +246,16 @@ package struct LauncherDropdownList: View {
 /// `label` names the setting for VoiceOver, which then reads the choice as the value.
 package struct LauncherDropdown: View {
     package init(options: [(value: String, label: String)], selection: String, label: String = "",
-                  fill: Bool = false, artwork: ((String) -> AnyView)? = nil, disabledOptions: Set<String> = [], choose: @escaping (String) -> Void) {
-        self.options = options; self.selection = selection; self.label = label; self.fill = fill
+                  title: String? = nil, fill: Bool = false, artwork: ((String) -> AnyView)? = nil, disabledOptions: Set<String> = [], choose: @escaping (String) -> Void) {
+        self.options = options; self.selection = selection; self.label = label; self.title = title; self.fill = fill
         self.artwork = artwork; self.disabledOptions = disabledOptions
         self.choose = choose
     }
     package let options: [(value: String, label: String)]
     package let selection: String
     package var label = ""
+    /// 按钮上固定写的字：选单是「套用一组设置」这种动作，不是在几个值里选一个。不要把它当成选单里的第一项
+    package var title: String?
     package var fill = false
     package let artwork: ((String) -> AnyView)?
     package let disabledOptions: Set<String>
@@ -269,11 +271,11 @@ package struct LauncherDropdown: View {
         }
     }
 
-    fileprivate var current: String { options.first { $0.value == selection }?.label ?? selection }
+    fileprivate var current: String { options.first { $0.value == selection }?.label ?? (selection.isEmpty ? "-" : selection) }   // 还没读到值时不留一个空框
 
     @ViewBuilder private var choiceLabel: some View {
         if let artwork { artwork(selection) }
-        else { Text(current).font(LauncherTheme.TypeStyle.button) }
+        else { Text(title ?? current).font(LauncherTheme.TypeStyle.button) }
     }
 
     fileprivate func face(open: Bool, rowWidth: CGFloat?) -> some View {
@@ -284,22 +286,22 @@ package struct LauncherDropdown: View {
                 .minimumScaleFactor(width == nil ? 1 : 0.85)
                 .fixedSize(horizontal: !fill && width == nil, vertical: false)
                 .frame(maxWidth: fill || width != nil ? .infinity : nil, alignment: .leading)
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+            Image(systemName: "chevron.down").font(.system(size: LauncherTheme.IconSize.tiny, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: 10).rotationEffect(.degrees(open ? 180 : 0)).accessibilityHidden(true)
         }
         .padding(.horizontal, LauncherTheme.Space.large)
         .frame(width: width, height: LauncherControl.height)
         .frame(maxWidth: fill ? .infinity : nil)
-        .background(open ? LauncherTheme.Colors.pressed : LauncherTheme.Colors.control, in: shape)
+        .background(open ? LauncherTheme.Colors.active : LauncherTheme.Colors.control, in: shape)
         .overlay(shape.strokeBorder(open ? LauncherPalette.cream.opacity(0.4) : LauncherTheme.Colors.border))
         .foregroundStyle(LauncherTheme.Colors.text)
-        .help(current)
-        .contentShape(shape)
+        .help(title == nil ? current : "")   // 固定写字的按钮由外面给悬停提示
+        .launcherControlHover()
         .launcherMeasured(label: choiceLabel, room: LauncherControl.choiceWidth)
     }
 
     fileprivate func accessible<V: View>(_ view: V) -> some View {
-        view.accessibilityLabel(label.isEmpty ? current : label).accessibilityValue(label.isEmpty ? "" : current)
+        view.accessibilityLabel(label.isEmpty ? current : label).accessibilityValue(label.isEmpty || title != nil ? "" : current)
     }
 
     private struct Hosted: View {

@@ -1,5 +1,6 @@
 // S2Arm（不是上游文件）：「地址空间不够这款」提示条（Mac）。宿主命中时只打黄行、照常起局（Mac 没有确认页），启动器收到作业层 notice addr_short 后
 //   在屏幕顶部弹这条：不抢焦点（非激活面板）、浮在全屏游戏之上、15 秒后自己收，点一下也收。不用系统通知（要先弹授权框）
+import NXLauncher
 import AppKit
 import SwiftUI
 
@@ -31,14 +32,14 @@ enum AddrShortBanner {
         let title: String, detail: String, close: () -> Void
         var body: some View {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow).font(.system(size: 22))
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LauncherPalette.warning).font(.system(size: LauncherTheme.IconSize.status))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
-                    Text(detail).font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
+                    Text(title).font(.system(size: LauncherTheme.IconSize.button, weight: .semibold)).foregroundStyle(.white)
+                    Text(detail).font(.system(size: 12.5)).foregroundStyle(LauncherTheme.Colors.text).fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(16).frame(width: 560, alignment: .leading)
-            .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
+            .launcherFloatingSurface(radius: LauncherTheme.Radius.card)
             .contentShape(Rectangle()).onTapGesture { close() }
             .accessibilityElement(children: .combine).accessibilityIdentifier("play.addrShort")
         }

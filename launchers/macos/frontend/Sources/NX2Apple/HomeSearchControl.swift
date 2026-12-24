@@ -22,9 +22,9 @@ struct HomeSearchControl: View {
         HStack(spacing: 0) {
             Button(action: toggleFromPointer) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: LauncherTheme.IconSize.button, weight: .semibold))
                     .frame(width: 40, height: 40)
-                    .background(.white.opacity(hovered ? 0.08 : 0), in: Circle())
+                    .background(hovered ? LauncherTheme.Colors.hover : .clear, in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain).controllerControl(id: "home.search", activate: editFromController, pointer: toggleFromPointer).controllerRingRadius(.infinity)
@@ -52,16 +52,16 @@ struct HomeSearchControl: View {
                     .launcherTooltip(loc.t("home.clearSearch"), placement: .below).accessibilityLabel(loc.t("home.clearSearch"))
                 }
             }
-            .padding(.leading, LauncherTheme.Space.xSmall).padding(.trailing, LauncherTheme.Space.medium)
+            .padding(.trailing, 6)   // 清除钮的圆心和右端圆弧同心
             .opacity(isExpanded ? 1 : 0).disabled(!isExpanded).allowsHitTesting(isExpanded).accessibilityHidden(!isExpanded)
         }
         // Keep the icon in the same leading slot while the outer capsule reveals the field.
         .frame(width: width, height: 40, alignment: .leading)
         .frame(width: isExpanded ? width : 40, height: 40, alignment: .leading)
         .foregroundStyle(LauncherTheme.Colors.text)
-        .background(.thinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(focused || hovered ? 0.4 : 0.12)))
-        .clipShape(Capsule())
+        .background(.thinMaterial, in: Capsule(style: .circular))
+        .overlay(Capsule(style: .circular).strokeBorder(isExpanded || focused || hovered ? LauncherTheme.Colors.borderStrong : LauncherTheme.Colors.border))
+        .clipShape(Capsule(style: .circular))
         .background(HomeSearchDismissal(isExpanded: isExpanded && !editingWithController) {
             guard !editingWithController else { return }
             focused = false; isExpanded = false

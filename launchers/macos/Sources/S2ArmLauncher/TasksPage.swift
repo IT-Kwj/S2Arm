@@ -331,7 +331,7 @@ struct StageTimeline: View {
                                 .frame(width: barWidth(g.size.width, segs.count, s.1, total))
                                 .help(L(s.0) + " " + durationText(s.1))
                         }
-                    }.clipShape(Capsule())
+                    }.clipShape(Capsule(style: .circular))
                 }.frame(height:10)
                 FlowRow(spacing:16, lineSpacing:4) {
                     ForEach(Array(segs.enumerated()), id:\.offset) { i, s in

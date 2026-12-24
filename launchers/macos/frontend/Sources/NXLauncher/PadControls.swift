@@ -125,9 +125,12 @@ private struct PadPrimitiveButtonStyle<Style: PrimitiveButtonStyle>: PrimitiveBu
 private struct PadButtonLabel<Label: View>: View {
     let label: Label
     @Environment(\.padShortcuts) private var shortcuts
+    @Environment(\.padShortcutsRequireFocus) private var requireFocus
     @Environment(\.padControls) private var registry
+    /// 要有焦点才响应确认键的按钮，焦点框已经说明了，不再画 A：一排里只有主按钮带 A，不会两颗按钮都写 A
+    private var hint: PadShortcut? { requireFocus ? shortcuts.first { $0.displayed != .primary } : shortcuts.first }
     @ViewBuilder var body: some View {
-        if let shortcut = shortcuts.first, let presentation = registry?.presentation {
+        if let shortcut = hint, let presentation = registry?.presentation {
             PadConnectedButtonLabel(label: label, shortcut: shortcut, presentation: presentation)
         } else { label }
     }
@@ -140,7 +143,7 @@ private struct PadConnectedButtonLabel<Label: View>: View {
         if presentation.connected {
             HStack(spacing: 6) {
                 Image(systemName: presentation.symbols[shortcut.displayed] ?? shortcut.displayed.symbol)
-                    .font(.system(size: 16, weight: .medium)).accessibilityHidden(true)
+                    .font(.system(size: LauncherTheme.IconSize.row, weight: .medium)).accessibilityHidden(true)
                 label
             }
         } else { label }
@@ -181,7 +184,7 @@ private struct PadControlModifier: ViewModifier {
     @Environment(\.padShortcuts) private var shortcuts
     @Environment(\.padShortcutsRequireFocus) private var shortcutsRequireFocus
     func body(content: Content) -> some View {
-        content.background {
+        content.background { if !enabled, !shortcutOnly { DisabledCursor() } }.background {
             if registry != nil {
                 PadControlFrame(registry: registry, id: explicitID ?? identifier ?? "control." + token.uuidString,
                     scope: scope, enabled: enabled, activate: activate, adjust: adjust, preferred: preferred && !shortcutOnly, shortcuts: forcedShortcuts ?? shortcuts,
@@ -190,6 +193,31 @@ private struct PadControlModifier: ViewModifier {
             }
         }
     }
+}
+/// 置灰的控件：鼠标移上去换成「禁止」游标，移开或变成可点就还原。所有按钮、下拉、开关都经过 PadControlModifier，各页不用另写
+private struct DisabledCursor: NSViewRepresentable {
+    final class Host: NSView {
+        private var inside = false
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func isAccessibilityElement() -> Bool { false }
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach(removeTrackingArea)
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .cursorUpdate, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect], owner: self))
+        }
+        private func forbid() { inside = true; NSCursor.operationNotAllowed.set() }
+        private func restore() { if inside { inside = false; NSCursor.arrow.set() } }
+        override func cursorUpdate(with event: NSEvent) { forbid() }
+        override func mouseEntered(with event: NSEvent) { forbid() }
+        override func mouseMoved(with event: NSEvent) { forbid() }
+        override func mouseExited(with event: NSEvent) { restore() }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { restore() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+    }
+    func makeNSView(context: Context) -> Host { Host() }
+    func updateNSView(_ view: Host, context: Context) {}
 }
 private struct PadControlFrame: NSViewRepresentable {
     let registry: (any PadControlRegistry)?
@@ -245,11 +273,11 @@ private struct PadCheckboxToggleBody<Style: ToggleStyle>: View {
     let style: Style
     let configuration: ToggleStyleConfiguration
     @Environment(\.labelsVisibility) private var labelsVisibility
+    @Environment(\.isEnabled) private var enabled
     var body: some View {
         HStack(spacing: labelsVisibility == .hidden ? 0 : 6) {
-            Toggle("", isOn: configuration.$isOn)
-                .toggleStyle(style)
-                .labelsHidden()
+            Button { configuration.isOn.toggle() } label: { LauncherCheckmark(configuration.isOn).contentShape(Rectangle()) }
+                .buttonStyle(.plain)
                 .modifier(PadControlModifier(activate: { configuration.isOn.toggle() }, adjust: { configuration.isOn = $0 > 0 },
                                              styleRadius: LauncherTheme.Focus.checkboxRadius, styleOutset: LauncherTheme.Focus.checkboxOutset))
             if labelsVisibility != .hidden {
@@ -258,6 +286,7 @@ private struct PadCheckboxToggleBody<Style: ToggleStyle>: View {
                     .onTapGesture { configuration.isOn.toggle() }
             }
         }
+        .opacity(enabled ? 1 : 0.45)
         .accessibilityRepresentation {
             Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(style)
         }

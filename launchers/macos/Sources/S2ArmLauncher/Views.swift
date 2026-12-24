@@ -739,7 +739,7 @@ struct OnboardingView: View {
                         .buttonStyle(.borderedProminent).controlSize(.small).keyboardShortcut(.defaultAction)
                 } else {
                     Label(L("开始编译"),systemImage:"shippingbox").font(.body.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal,16).padding(.vertical,7).background(Color.secondary.opacity(0.14),in:Capsule())
+                        .padding(.horizontal,16).padding(.vertical,7).background(Color.secondary.opacity(0.14),in:Capsule(style: .circular))
                 }
             }
         }.padding(WorkspaceLayout.pageInset).frame(width:820,height:560).background(LibraryBackdrop())

@@ -17,10 +17,10 @@ struct ExportPageLayout<Content: View, Actions: View>: View {
             ScrollView(.vertical) {
                 content
                     .padding(.horizontal, LauncherTheme.Metrics.libraryInset)
-                    .padding(.top, 22).padding(.bottom, 40)
+                    .padding(.top, 24).padding(.bottom, 48)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Divider().opacity(0.3)
+            Rectangle().fill(LauncherTheme.Colors.border).frame(height: 1)
             actions
                 .padding(.horizontal, LauncherTheme.Metrics.libraryInset).padding(.vertical, 16)
                 .frame(maxWidth: .infinity)

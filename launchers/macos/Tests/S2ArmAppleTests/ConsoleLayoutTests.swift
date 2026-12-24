@@ -34,7 +34,8 @@ import S2ArmAppleAdapter
     }
 
     private func render(_ model: S2ArmLauncherModel, size: CGSize, name: String) async throws -> NSHostingView<some View> {
-        let host = NSHostingView(rootView: S2ArmAppleRootView(model: model, brand: "S2Arm × NX2Apple"))
+        let host = NSHostingView(rootView: S2ArmAppleRootView(model: model, brand: "S2Arm × NX2Apple")
+            .transaction { $0.animation = nil; $0.disablesAnimations = true })   // 不进窗口时动画走不完，会拍到字和图标飞到一半
         host.frame = NSRect(origin: .zero, size: size)
         host.appearance = NSAppearance(named: .darkAqua)   // App 整窗深色（LauncherView preferredColorScheme）；离屏不进窗口，外观要自己给
         // 原先固定等 250 ms + 3 × 250 ms（每次渲染 1 秒，状态用例 24 次渲染约 24 秒，11-28 定因）：改成按状态等——
@@ -52,6 +53,7 @@ import S2ArmAppleAdapter
         }
         XCTAssertTrue(model.consoleSelected)
         if let out = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] {
+            try await Task.sleep(for: .milliseconds(800))   // 只在出图时：等选卡动画（0.3 秒）走完再拍，不拍到一半
             let bitmap = try XCTUnwrap(TestPixels.render(host))
             try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: out).appendingPathComponent(name + ".png"))
         }

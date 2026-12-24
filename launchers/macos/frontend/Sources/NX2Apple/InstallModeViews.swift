@@ -18,9 +18,9 @@ struct InstallModeCard: View {
 
     var body: some View {
         CardGroup(ix(loc, "install.mode.device"), footnote: ix(loc, "install.mode.device_note")) {
-            identity.padding(LauncherTheme.Metrics.cardInset)
+            identity.launcherRow(vertical: LauncherTheme.Space.large)
             CardDivider()
-            InstallLayoutRow(model: model).padding(LauncherTheme.Metrics.cardInset)
+            InstallLayoutRow(model: model).launcherRow(vertical: LauncherTheme.Space.large)
         }
         .onAppear { model.refreshInstallMode(); model.refreshDevCert() }
         .accessibilityElement(children: .contain)
@@ -50,10 +50,9 @@ struct InstallLayoutRow: View {
     /// 导出确认页 ① 当前选的签名方式（appleId / devCert / none）：给了就按它取独立 App 那句提示（InstallModeInfo.standaloneHints），
     ///   不再用设置里签名方式那句（两句会打架）；设置页不给，照旧按设置
     var exportSign: String? = nil
+    /// 外层页面的小节标题；给了就用它，不再另起一行「这款装成」
+    var title: String? = nil
     @State private var showWhy = false
-
-    static let gold = Color(red: 0.93, green: 0.77, blue: 0.42)
-    static let orange = Color(red: 1.0, green: 0.62, blue: 0.04)
 
     /// 卡片下方那一行（只出一行，按顺序取第一个）：(文字, 颜色)
     static func note(now: String, why: String, hint: String?) -> (String, String)? {
@@ -78,34 +77,24 @@ struct InstallLayoutRow: View {
         let name = { (v: String) in ix(loc, v == "standalone" ? "install.layout.standalone" : "install.layout.shell") }
         let own = gameId.flatMap { m.layoutGames[$0.uppercased()] }
         let now = selection?.wrappedValue ?? gameId.map { m.layout(for: $0) } ?? m.layout
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                if gameId == nil { LauncherRowIcon("square.stack.3d.up") }
-                Text(ix(loc, gameId == nil ? "install.layout.title" : "install.layout.game")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
-                Spacer(minLength: 12)
-                Button { showWhy.toggle() } label: { Label(ix(loc, "layout.card.whyLabel"), systemImage: "questionmark.circle").font(LauncherTheme.TypeStyle.caption) }
-                    .controllerButtonStyle(.plain).foregroundStyle(.secondary).help(ix(loc, "layout.card.why"))
-                    .popover(isPresented: $showWhy, arrowEdge: .bottom) {
-                        Text(ix(loc, "layout.card.why")).font(.manrope(13)).fixedSize(horizontal: false, vertical: true).frame(width: 360).padding(16)
-                            .controllerBackAction("install.layout.why.close") { showWhy = false }
+        Group {
+            if let title {   // 导出确认页：这是第 ② 步
+                LauncherFormStep(title) { whyButton } content: { choices(m, now: now, name: name) }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        Text(ix(loc, gameId == nil ? "install.layout.title" : "install.layout.game")).launcherLabel()
+                        Spacer(minLength: 12)
+                        whyButton
+                        if let gameId, own != nil, selection == nil {
+                            Button(ix(loc, "install.layout.follow")) { model.setLayout(nil, gameId: gameId) }
+                                .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact))
+                                .controllerID("install.layout.follow")
+                                .launcherTooltip(ix(loc, "install.layout.follow.tip").replacingOccurrences(of: "{0}", with: name(m.layout)))
+                        }
                     }
-                    .controllerID("install.layout.why")
-                if let gameId, own != nil, selection == nil {
-                    Button(ix(loc, "install.layout.follow").replacingOccurrences(of: "{0}", with: name(m.layout))) { model.setLayout(nil, gameId: gameId) }
-                        .controllerButtonStyle(.plain).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).underline()
-                        .controllerID("install.layout.follow")
+                    choices(m, now: now, name: name)
                 }
-            }
-            HStack(alignment: .top, spacing: 12) {
-                card("standalone", name("standalone"), "layout.card.standalone.body", "layout.card.standalone.badge", gold: true, now: now, m: m)
-                card("shell", name("shell"), "layout.card.shell.body", "layout.card.shell.badge", gold: false, now: now, m: m)
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            // 导出确认页只按这次的签名方式给（没有就不出），不退回设置那句
-            if let (key, tone) = exportSign.map({ Self.exportNote(now: now, sign: $0, hints: m.standaloneHints, why: m.recommendWhy) }) ?? (exportSign == nil ? Self.note(now: now, why: m.recommendWhy, hint: m.standaloneHint) : nil) {
-                Text(ix(loc, key)).font(LauncherTheme.TypeStyle.caption)
-                    .foregroundStyle(tone == "orange" ? Self.orange : tone == "yellow" ? Color.yellow : Color.secondary)
-                    .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("install.layout.note")
             }
         }
         .accessibilityElement(children: .contain)
@@ -113,31 +102,58 @@ struct InstallLayoutRow: View {
         .onAppear { if gameId != nil && refreshOnAppear { model.refreshInstallMode() } }   // 设置卡自己已刷新；装机页 / 出包页打开时读一次（按款选过的、证书换过）
     }
 
-    private func card(_ value: String, _ title: String, _ body: String, _ badge: String, gold: Bool, now: String, m: InstallModeInfo) -> some View {
+    private var whyButton: some View {
+        Button { showWhy.toggle() } label: { Label(ix(loc, "layout.card.whyLabel"), systemImage: "questionmark.circle").font(LauncherTheme.TypeStyle.caption).labelStyle(LauncherLabelStyle(iconSize: LauncherTheme.IconSize.small, spacing: LauncherTheme.Space.xSmall)) }
+            .controllerButtonStyle(.plain).foregroundStyle(.secondary).help(ix(loc, "layout.card.why"))
+            .popover(isPresented: $showWhy, arrowEdge: .bottom) {
+                Text(ix(loc, "layout.card.why")).font(LauncherTheme.TypeStyle.detail).fixedSize(horizontal: false, vertical: true).frame(width: 360).padding(16)
+                    .controllerBackAction("install.layout.why.close") { showWhy = false }
+            }
+            .controllerID("install.layout.why")
+    }
+
+    private func choices(_ m: InstallModeInfo, now: String, name: (String) -> String) -> some View {
+        VStack(alignment: .leading, spacing: LauncherTheme.Space.medium) {
+            HStack(alignment: .top, spacing: 12) {
+                card("standalone", name("standalone"), "layout.card.standalone.body", "layout.card.standalone.badge", now: now, m: m)
+                card("shell", name("shell"), "layout.card.shell.body", "layout.card.shell.badge", now: now, m: m)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            // 导出确认页只按这次的签名方式给（没有就不出），不退回设置那句
+            if let (key, tone) = exportSign.map({ Self.exportNote(now: now, sign: $0, hints: m.standaloneHints, why: m.recommendWhy) }) ?? (exportSign == nil ? Self.note(now: now, why: m.recommendWhy, hint: m.standaloneHint) : nil) {
+                Text(LauncherCopy.note(ix(loc, key))).font(LauncherTheme.TypeStyle.caption)
+                    .foregroundStyle(tone == "orange" ? LauncherPalette.warning : tone == "yellow" ? LauncherPalette.warning : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("install.layout.note")
+            }
+        }
+    }
+
+    private func card(_ value: String, _ title: String, _ body: String, _ badge: String, now: String, m: InstallModeInfo) -> some View {
         let on = (m.loaded || selection != nil || gameId.flatMap { m.layoutGames[$0.uppercased()] } != nil) && now == value   // 没读回不画选中（InstallModeInfo.loaded）
         let recommended = m.recommend == value
         return Button { if let selection { selection.wrappedValue = value } else if !on { model.setLayout(value, gameId: gameId) } } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(ix(loc, badge)).font(.manrope(11, .bold)).padding(.horizontal, 8).padding(.vertical, 3)
-                    .foregroundStyle(gold ? Color.black : Color.white)
-                    .background(gold ? Self.gold : Color.white.opacity(0.18), in: Capsule())
-                HStack(spacing: 8) {
-                    Image(systemName: on ? "largecircle.fill.circle" : "circle").font(.system(size: 15, weight: .semibold)).foregroundStyle(on ? Self.gold : .secondary)
-                    Text(title).font(.manrope(16, .bold))
+            // 由上到下：选哪种 → 是什么 → 适合谁 → 推荐理由；只有名字是大字
+            VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+                HStack(spacing: LauncherTheme.Space.small) {
+                    Image(systemName: on ? "largecircle.fill.circle" : "circle").font(.system(size: LauncherTheme.IconSize.button, weight: .semibold)).frame(width: 16, height: 16).foregroundStyle(on ? LauncherPalette.cream : .secondary)
+                    Text(title).font(LauncherTheme.TypeStyle.section)
                 }
-                Text(ix(loc, body)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: LauncherTheme.Space.xSmall) {
+                    Text(ix(loc, body)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherTheme.Colors.text).fixedSize(horizontal: false, vertical: true)
+                    Text(ix(loc, badge)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.leading, 16 + LauncherTheme.Space.small)   // 下面的字和标题的字对齐，圆点单独挂在左边
                 Spacer(minLength: 0)
                 if recommended {
                     Label(ix(loc, ["distribution", "devCertDebug"].contains(m.recommendWhy) ? "layout.card.recommendCert" : "layout.card.recommendSign"), systemImage: "checkmark")
-                        .font(.manrope(12, .semibold)).foregroundStyle(Self.gold).accessibilityIdentifier("install.layout.recommended." + value)
+                        .font(LauncherTheme.TypeStyle.captionStrong).labelStyle(LauncherLabelStyle(iconSize: LauncherTheme.IconSize.small, spacing: LauncherTheme.Space.xSmall))
+                        .foregroundStyle(LauncherTheme.Colors.text).padding(.leading, 16 + LauncherTheme.Space.small).accessibilityIdentifier("install.layout.recommended." + value)
                 }
             }
-            .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(Color.white.opacity(on ? 0.07 : 0.03), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(on ? Self.gold : Color.white.opacity(0.14), lineWidth: on ? 2 : 1))
-            .contentShape(RoundedRectangle(cornerRadius: 12))
+            .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .launcherTile(selected: on)
         }
-        .controllerButtonStyle(.plain).controllerRingRadius(12)
+        .controllerButtonStyle(.plain).controllerRingRadius(LauncherTheme.Radius.card)
         .controllerID((gameId == nil ? "install.layout." : "install.layout.game.") + value)
         .accessibilityIdentifier("install.layout.card." + value)
     }
@@ -157,19 +173,17 @@ struct AppleTVXcodeTeam: View {
         VStack(alignment: .leading, spacing: LauncherTheme.Space.large) {
             Button { showTeam.toggle() } label: {
                 HStack(spacing: 6) {
-                    Text(loc.t("s2arm.install.teamManual")).font(.manrope(12.5, .semibold))
-                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)).rotationEffect(.degrees(showTeam ? 90 : 0))
+                    Text(loc.t("s2arm.install.teamManual")).font(LauncherTheme.TypeStyle.detailStrong)
+                    Image(systemName: "chevron.right").font(.system(size: LauncherTheme.IconSize.tiny, weight: .bold)).rotationEffect(.degrees(showTeam ? 90 : 0))
                 }
-                .foregroundStyle(LauncherPalette.cream.opacity(0.85))
+                .foregroundStyle(LauncherTheme.Colors.text)
             }
             .controllerButtonStyle(.plain).controllerID("env.teamManual")
             if showTeam {
             VStack(alignment: .leading, spacing: LauncherTheme.Space.large) {
                 VStack(alignment: .leading, spacing: LauncherTheme.Space.medium) {
                     Text(loc.t("s2arm.install.teamGuide.intro")).font(LauncherTheme.TypeStyle.detail)
-                    ForEach(1...3, id: \.self) { step in
-                        LauncherGuideStep(step, loc.t("s2arm.install.teamGuide.step\(step)"))
-                    }
+                    LauncherGuideSteps((1...3).map { loc.t("s2arm.install.teamGuide.step\($0)") })
                     Button {
                         openingGuide = true; guideFailure = nil
                         model.openSigningProject { error in
@@ -178,22 +192,21 @@ struct AppleTVXcodeTeam: View {
                         }
                     } label: {
                         HStack(spacing: LauncherTheme.Space.small) {
-                            if openingGuide { ProgressView().controlSize(.small).frame(width: LauncherTheme.Metrics.icon) }
+                            if openingGuide { LauncherSpinner().frame(width: LauncherTheme.Metrics.icon) }
                             Text(loc.t("s2arm.install.teamGuideOpen"))
                         }
                     }
                         .controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerID("env.teamGuideOpen")
                         .disabled(openingGuide)
-                        .padding(.leading, 22 + LauncherTheme.Space.medium)
                     if let guideFailure {
                         Text(loc.t("s2arm.install.teamGuide.failed").replacingOccurrences(of: "{0}", with: guideFailure))
                             .font(LauncherTheme.TypeStyle.caption).foregroundStyle(LauncherPalette.danger)
                             .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("env.teamGuide.failure")
                     }
                 }
-                CardDivider()
+                Rectangle().fill(LauncherTheme.Colors.divider).frame(height: 1)
                 VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
-                    Text("Team ID").font(LauncherTheme.TypeStyle.section)
+                    Text("Team ID").launcherLabel()
                     Text(loc.t("s2arm.install.teamManualHelp")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     TextField(loc.t("s2arm.install.teamManualField"), text: $enteredTeamCode,
@@ -202,7 +215,6 @@ struct AppleTVXcodeTeam: View {
                         .accessibilityLabel("Team ID").accessibilityIdentifier("env.teamId")
                 }
             }
-            .padding(LauncherTheme.Space.large).launcherPanel()
             }
         }
         .onAppear { showTeam = !enteredTeamCode.isEmpty }
@@ -220,14 +232,11 @@ struct InstallModeLine: View {
             Text(ix(loc, "install.mode.summary").replacingOccurrences(of: "{0}", with: summary)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
             Spacer(minLength: 12)
             Button(ix(loc, "install.mode.change")) { model.showEnvironment = true }
-                .controllerButtonStyle(.plain).font(.manrope(12.5, .semibold)).foregroundStyle(LauncherPalette.cream.opacity(0.85))
+                .controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact))
                 .controllerID("export.installMode.change")
                 .accessibilityIdentifier("export.installMode.change")
         }
-        .padding(.horizontal, 14).padding(.vertical, 12)
-        .background(LauncherPalette.surface.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(LauncherTheme.Colors.border, lineWidth: 1))
-        .padding(.top, 4)
+        .launcherRow().launcherList()
         .onAppear { model.refreshInstallMode(); model.refreshDevCert() }
     }
 

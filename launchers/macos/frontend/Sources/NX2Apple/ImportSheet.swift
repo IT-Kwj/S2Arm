@@ -51,15 +51,14 @@ struct ImportSheet: View {
                         if let detail { sourceDetails(detail) }
                     }
                 } else {
-                    ScrollView { picker }
+                    picker
                 }
-                Spacer(minLength: 16)
+                Spacer(minLength: page == .results ? 16 : LauncherTheme.Space.section)
             }
-            .padding(.horizontal, LauncherTheme.Space.page).padding(.top, LauncherTheme.Space.page)
             footer
                 .layoutPriority(1)
         }
-        .launcherSheet(.form, height: page == .results ? 560 : 460)
+        .launcherSheet(.form, height: page == .results ? 560 : 450)
         .onExitCommand {
             if let detail { backFromDetails(detail) }
             else if page == .results { model.cancelImport() }
@@ -86,15 +85,17 @@ struct ImportSheet: View {
             LauncherSheetHeading(resultText(count == 0 ? "none" : count == 1 ? "one" : "many", count: count),
                                  subtitle: resultText(remaining == 1 ? "pendingOne" : "pendingMany", count: remaining) +
                                      (count == 0 ? "" : " " + resultText("inLibrary")))
+                .launcherSheetHeader()
+            VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(model.pendingSources) { source in
-                        HStack(spacing: 13) {
+                        HStack(spacing: 12) {
                             Image(systemName: "exclamationmark.triangle")
-                                .font(.system(size: 19)).foregroundStyle(.yellow)
+                                .font(.system(size: LauncherTheme.IconSize.row)).foregroundStyle(LauncherPalette.warning)
                                 .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(source.name).font(.manrope(14, .bold)).lineLimit(1).truncationMode(.middle)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(source.name).font(LauncherTheme.TypeStyle.section).lineLimit(1).truncationMode(.middle)
                                 Text(reason(source)).foregroundStyle(.secondary).lineLimit(1)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -109,7 +110,7 @@ struct ImportSheet: View {
                         Divider()
                     }
                 }
-                .padding(.horizontal, 13)
+                .padding(.horizontal, 12)
             }
             .scrollIndicators(.visible)
             // Let long lists use the available space above the fixed footer.
@@ -121,10 +122,10 @@ struct ImportSheet: View {
                 Text(loc.backend(message)).foregroundStyle(LauncherPalette.danger)
                     .lineLimit(3).padding(.top, 12)
             }
+            }
+            .padding(.horizontal, LauncherTheme.Space.page)
         }
     }
-
-    private static let footerButtonWidth: CGFloat = 136
 
     private var footer: some View {
         LauncherSheetFooter {
@@ -149,26 +150,23 @@ struct ImportSheet: View {
                     .disabled(job?.phase == .stopping)
             }
         }
-        .environment(\.launcherControlWidth, Self.footerButtonWidth)
     }
 
     private var fieldBackground: some View {
-        RoundedRectangle(cornerRadius: 9)
-            .fill(LauncherPalette.surface.opacity(0.45))
-            .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(Color.white.opacity(0.17)) }
+        RoundedRectangle(cornerRadius: LauncherTheme.Radius.control).fill(LauncherTheme.Colors.card)
     }
 
     private func sourceDetails(_ source: ImportSource) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(reason(source)).font(LauncherTheme.TypeStyle.title).tracking(-0.6)
-                .accessibilityAddTraits(.isHeader)
-            Text(resultText("fileName")).font(.manrope(14, .bold)).padding(.top, 22)
+            LauncherSheetHeading(reason(source)).launcherSheetHeader()
+            VStack(alignment: .leading, spacing: 0) {
+            Text(resultText("fileName")).launcherLabel().padding(.top, LauncherTheme.Space.xLarge)
             Text(source.fileName)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10).background(fieldBackground).padding(.top, 6)
+                .padding(12).background(fieldBackground).padding(.top, 6)
             HStack {
-                Text(resultText("details")).font(.manrope(14, .bold))
+                Text(resultText("details")).launcherLabel()
                 Spacer()
                 Button {
                     if Self.copyDiagnostic(source) { copyFeedback = UUID() }
@@ -176,7 +174,7 @@ struct ImportSheet: View {
                     Image(systemName: copyFeedback == nil ? "document.on.document" : "checkmark")
                         .frame(width: 30, height: 30)
                         .background(fieldBackground)
-                        .contentShape(RoundedRectangle(cornerRadius: 9))
+                        .contentShape(RoundedRectangle(cornerRadius: LauncherTheme.Radius.control))
                 }
                 .controllerButtonStyle(.plain)
                 .disabled(source.diagnostic.isEmpty)
@@ -190,12 +188,14 @@ struct ImportSheet: View {
                     copyFeedback = nil
                 }
             }
-            .padding(.top, 14)
+            .padding(.top, 12)
             ImportDiagnosticView(text: source.diagnostic.isEmpty ? reason(source) : source.diagnostic) {
                 backFromDetails(source)
             }
-                .padding(3).frame(height: 194)
-                .background(fieldBackground).padding(.top, 5)
+                .padding(4).frame(height: 194)
+                .background(fieldBackground).padding(.top, 4)
+            }
+            .padding(.horizontal, LauncherTheme.Space.page)
         }
     }
 
@@ -215,14 +215,15 @@ struct ImportSheet: View {
 
     private var picker: some View {
         VStack(alignment: .leading, spacing: 0) {
-            LauncherSheetHeading(w("title"), subtitle: w("what"))
+            LauncherSheetHeading(w("title"), subtitle: w("what")).launcherSheetHeader()
+            VStack(alignment: .leading, spacing: 0) {
             Group {
                 if let job {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(job.name).font(.manrope(16, .bold)).lineLimit(1)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(job.name).font(LauncherTheme.TypeStyle.card).lineLimit(1)
                         InlineProgress(session: job)
                         if !job.message.isEmpty, job.message != job.stage, job.message != "操作完成" {
-                            Text(loc.backend(job.message)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text(loc.backend(job.message)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .padding(24)
@@ -231,16 +232,35 @@ struct ImportSheet: View {
                     dropZone
                 }
             }
-            .frame(height: 220)
+            .frame(minHeight: 96, maxHeight: .infinity)   // 占满标题和底栏之间，跟着弹窗高度伸缩；整页不滚
             .padding(.top, 20)
             .animation(.easeOut(duration: 0.2), value: job == nil)
+            if hasMessages {   // 投放区先让出高度；不够时报错和按钮并成一行；还放不下才让这一段滚，滚到底栏那条线为止
+                ViewThatFits(in: .vertical) {
+                    messages(compact: false)
+                    messages(compact: true)
+                    ScrollView { messages(compact: true).padding(.bottom, LauncherTheme.Space.section).launcherScrollContent() }
+                        .launcherScrollGutter().padding(.bottom, -LauncherTheme.Space.section)
+                }.layoutPriority(1)
+            }
+            }
+            .padding(.horizontal, LauncherTheme.Space.page)
+        }
+    }
+
+    private var hasMessages: Bool {
+        failure != nil || (job == nil && (dropHint != nil || (page == .keys && model.keysRejected) || (page == .selection && !model.importNoBase.isEmpty)))
+    }
+
+    private func messages(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             if page == .keys, model.keysRejected, job == nil {
                 Text(BackendText.launcherText("welcome.keys.unusable", language: loc.lang.sharedCode)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.danger)
                     .fixedSize(horizontal: false, vertical: true).padding(.top, 12)
             }
             if page == .selection, job == nil, !model.importNoBase.isEmpty {   // #797：刚添加的款缺本体
                 Text(model.importNoBase.map { BackendText.launcherText("import.noBase", language: loc.lang.sharedCode).replacingOccurrences(of: "{0}", with: $0) }.joined(separator: "\n"))
-                    .font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.building)
+                    .font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.warning)
                     .fixedSize(horizontal: false, vertical: true).padding(.top, 12).accessibilityIdentifier("import.noBase")
             }
             if let dropHint, job == nil {
@@ -248,27 +268,39 @@ struct ImportSheet: View {
                     .fixedSize(horizontal: false, vertical: true).padding(.top, 12)
             }
             if let failure {
-                Text(loc.backend(failure)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.danger)
-                    .fixedSize(horizontal: false, vertical: true).padding(.top, 12)
-                CopyReportButton(model: model, gameID: nil, operations: ["import", "keys", "setup"], fallback: failure).padding(.top, 8)
-                ReportHint().padding(.top, 4)
+                let text = Text(loc.backend(failure)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                let report = CopyReportButton(model: model, gameID: nil, operations: ["import", "keys", "setup"], fallback: failure)
+                if compact {
+                    HStack(spacing: 12) { text; Spacer(minLength: 0); report }.padding(.top, 12)
+                } else {
+                    text.padding(.top, 12)
+                    report.padding(.top, 8)
+                    ReportHint().padding(.top, 4)
+                }
             }
         }
     }
 
     private var dropZone: some View {
-        VStack(spacing: 12) {
-            Image(systemName: page == .selection ? "square.and.arrow.down" : "key").font(.system(size: 34, weight: .light))
-                .foregroundStyle(LauncherPalette.cream)
-            Text(w("drop")).font(.manrope(18, .bold))
-            Text(common("or")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
-            Button(w("browse")) { browse() }
-                .controllerButtonStyle(LauncherPrimaryButtonStyle())
-                .disabled(model.busy)
+        let icon = Image(systemName: page == .selection ? "square.and.arrow.down" : "key").foregroundStyle(targeted ? LauncherTheme.Colors.text : LauncherTheme.Colors.secondary)
+        let title = Text(w("drop")).font(LauncherTheme.TypeStyle.panelTitle)
+        let button = Button(w("browse")) { browse() }.controllerButtonStyle(LauncherPrimaryButtonStyle()).disabled(model.busy).controllerShortcut(.rightTrigger)
+        return ViewThatFits(in: .vertical) {
+            VStack(spacing: 12) {
+                icon.font(.system(size: LauncherTheme.Metrics.largeIcon, weight: .light))
+                title
+                Text(common("or")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary)
+                button
+            }.padding(.vertical, 16)
+            VStack(spacing: 8) {   // 弹窗矮：图标和标题并成一行，省掉「或」
+                HStack(spacing: 8) { icon.font(.system(size: LauncherTheme.IconSize.status)); title }
+                button
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(targeted ? LauncherPalette.cream.opacity(0.07) : LauncherPalette.surface.opacity(0.45), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(targeted ? LauncherPalette.cream : Color.white.opacity(0.18), style: StrokeStyle(lineWidth: targeted ? 1.5 : 1, dash: [7, 5])))
+        .background(targeted ? LauncherTheme.Colors.hover : LauncherTheme.Colors.card, in: RoundedRectangle(cornerRadius: LauncherTheme.Radius.card))
+        .overlay(RoundedRectangle(cornerRadius: LauncherTheme.Radius.card).strokeBorder(targeted ? LauncherTheme.Colors.focus : LauncherTheme.Colors.borderStrong, style: StrokeStyle(lineWidth: targeted ? 1.5 : 1, dash: [7, 5])))
         .animation(.easeOut(duration: 0.15), value: targeted)
         .onDrop(of: [UTType.fileURL], isTargeted: $targeted) { providers in
             LauncherView.fileURLs(providers) { accept($0) }
@@ -341,16 +373,12 @@ struct InlineProgress: View {
     var body: some View {
         let p = session.progress
         VStack(alignment: .leading, spacing: 6) {
-            if let fraction = p.fraction {
-                ProgressView(value: fraction).progressViewStyle(.linear).tint(LauncherPalette.cream)
-            } else {
-                ProgressView().progressViewStyle(.linear).tint(LauncherPalette.cream)
-            }
+            LauncherProgressBar(value: p.fraction)
             TimelineView(.periodic(from: .now, by: 1)) { timeline in
                 let parts = [p.fraction.map { "\(Int($0 * 100))%" }, p.unit == "%" ? "" : p.countText, p.unit == "B" ? p.rateText : "",
                              p.fraction == nil ? loc.backend(session.stage) : p.clock(at: timeline.date, left: loc.t("prog.eta"))]
                 Text(parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.manrope(12.5, .medium)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                    .font(LauncherTheme.TypeStyle.detail).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
             }
         }
     }
@@ -363,7 +391,7 @@ struct InlineProgress: View {
 struct ReportHint: View {
     @EnvironmentObject var loc: Localizer
     var body: some View {
-        Text(loc.reportHint).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text(loc.reportHint).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("report.hint")
     }
 }
@@ -403,61 +431,66 @@ struct UploadDiagnosticsSheet: View {
     @State private var work: Task<Void, Never>?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            LauncherSheetHeading(loc.t("s2arm.diagUpload.title"))
+        VStack(alignment: .leading, spacing: 0) {
+            LauncherSheetHeading(loc.t("s2arm.diagUpload.title")).launcherSheetHeader()
+            VStack(alignment: .leading, spacing: LauncherTheme.Space.large) {
             switch phase {
             case .confirm:
-                Text(loc.t("s2arm.diagUpload.what")).font(LauncherTheme.TypeStyle.detail).fixedSize(horizontal: false, vertical: true)
-                Text(loc.t("s2arm.diagUpload.not")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(loc.t("s2arm.diagUpload.noteLabel")).font(LauncherTheme.TypeStyle.section)
-                    TextField("", text: $note, prompt: Text(loc.t("s2arm.diagUpload.notePlaceholder")).foregroundColor(LauncherTheme.Colors.secondary), axis: .vertical)
-                        .lineLimit(3...6).textFieldStyle(LauncherTextFieldStyle(topInset: LauncherTheme.Space.small)).font(LauncherTheme.TypeStyle.detail)
+                VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+                    Text(loc.t("s2arm.diagUpload.what")).font(LauncherTheme.TypeStyle.detail).fixedSize(horizontal: false, vertical: true)
+                    Text(loc.t("s2arm.diagUpload.not")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(alignment: .leading, spacing: LauncherTheme.Space.small) {
+                    Text(loc.t("s2arm.diagUpload.noteLabel")).launcherLabel()
+                    TextField("", text: $note, axis: .vertical)
+                        .lineLimit(3...6).textFieldStyle(LauncherTextFieldStyle(verticalInset: LauncherTheme.Space.medium)).font(LauncherTheme.TypeStyle.detail)
                         .accessibilityLabel(loc.t("s2arm.diagUpload.noteLabel"))
                         .accessibilityIdentifier("diag.upload.note")
+                        .overlay(alignment: .topLeading) {   // 自己画提示字：多行输入框的 prompt 会被外层的文字颜色盖成和正文一样亮
+                            if note.isEmpty { Text(loc.t("s2arm.diagUpload.notePlaceholder")).font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherTheme.Colors.tertiary).padding(LauncherTheme.Space.medium).allowsHitTesting(false).accessibilityHidden(true) }
+                        }
                 }
-                HStack {
-                    Spacer()
+            case .uploading:
+                HStack(spacing: 8) { LauncherSpinner(); Text(loc.t("s2arm.diagUpload.sending")).font(LauncherTheme.TypeStyle.detail) }
+                // 11-13：卡在这一步（网慢 / 代理半通）原先没有任何出口；作业层另有 90 秒总时限兜底
+            case .done(let receipt):
+                Text(loc.t("s2arm.diagUpload.done")).font(LauncherTheme.TypeStyle.detail).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Text(receipt.code).font(LauncherTheme.TypeStyle.code).textSelection(.enabled).accessibilityIdentifier("diag.upload.code")
+                    Button(copied ? loc.t("s2arm.export.copied") : loc.t("s2arm.diagUpload.copy")) { copy(receipt.code) }.controllerButtonStyle(LauncherSecondaryButtonStyle()).accessibilityIdentifier("diag.upload.copy").controllerShortcut(.secondary)
+                }
+                Text(loc.t("s2arm.diagUpload.repo").replacingOccurrences(of: "{0}", with: receipt.repo)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).textSelection(.enabled)
+            case .failed(let why):
+                Label(why, systemImage: "exclamationmark.triangle").font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.danger).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("diag.upload.failed")
+            }
+            }
+            .launcherSheetBody()
+            LauncherSheetFooter {
+                Spacer()
+                switch phase {
+                case .confirm:
                     Button(loc.t("s2arm.diagUpload.cancel")) { close() }.controllerButtonStyle(LauncherSecondaryButtonStyle()).keyboardShortcut(.cancelAction).controllerShortcut(.back)
                     Button(loc.t("s2arm.diagUpload.send")) { send() }.controllerButtonStyle(LauncherPrimaryButtonStyle()).keyboardShortcut(.defaultAction).controllerShortcut(.rightTrigger)
                         .disabled(!noteWritten)   // 故障描述必填（11-19 维护者定：写清哪款游戏、做了什么、看到了什么，才能快速定位）
                         .accessibilityIdentifier("diag.upload.send")
-                }
-            case .uploading:
-                HStack(spacing: 10) { ProgressView().controlSize(.small); Text(loc.t("s2arm.diagUpload.sending")).font(LauncherTheme.TypeStyle.detail) }
-                // 11-13：卡在这一步（网慢 / 代理半通）原先没有任何出口；作业层另有 90 秒总时限兜底
-                HStack {
-                    Spacer()
+                case .uploading:
                     Button(loc.t("s2arm.diagUpload.cancel")) { cancelUpload() }.controllerButtonStyle(LauncherSecondaryButtonStyle()).keyboardShortcut(.cancelAction).controllerShortcut(.back)
                         .accessibilityIdentifier("diag.upload.cancelSending")
-                }
-            case .done(let receipt):
-                Text(loc.t("s2arm.diagUpload.done")).font(LauncherTheme.TypeStyle.detail).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 12) {
-                    Text(receipt.code).font(.system(size: 26, weight: .semibold, design: .monospaced)).textSelection(.enabled).accessibilityIdentifier("diag.upload.code")
-                    Button(copied ? loc.t("s2arm.export.copied") : loc.t("s2arm.diagUpload.copy")) { copy(receipt.code) }.controllerButtonStyle(LauncherSecondaryButtonStyle()).accessibilityIdentifier("diag.upload.copy").controllerShortcut(.secondary)
-                }
-                Text(loc.t("s2arm.diagUpload.repo").replacingOccurrences(of: "{0}", with: receipt.repo)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(.secondary).textSelection(.enabled)
-                HStack {
-                    Spacer()
+                case .done(let receipt):
                     Button(loc.t("s2arm.diagUpload.close")) { close() }.controllerButtonStyle(LauncherSecondaryButtonStyle()).keyboardShortcut(.cancelAction).controllerShortcut(.back)
                     if let url = receipt.issueURL {   // 主按钮：系统浏览器打开预填好诊断码 / 版本 / 平台的新帖页
                         Button(loc.t("s2arm.diagUpload.github")) { NSWorkspace.shared.open(url) }.controllerButtonStyle(LauncherPrimaryButtonStyle()).keyboardShortcut(.defaultAction).controllerShortcut(.rightTrigger)
                             .accessibilityIdentifier("diag.upload.github")
                     }
-                }
-            case .failed(let why):
-                Label(why, systemImage: "exclamationmark.triangle").font(LauncherTheme.TypeStyle.detail).foregroundStyle(LauncherPalette.danger).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("diag.upload.failed")
-                HStack {
-                    Spacer()
+                case .failed:
                     Button(loc.t("s2arm.diagUpload.close")) { close() }.controllerButtonStyle(LauncherSecondaryButtonStyle()).keyboardShortcut(.cancelAction).controllerShortcut(.back)
                     Button(loc.t("s2arm.play.diagnostics")) { exportInstead() }.controllerButtonStyle(LauncherPrimaryButtonStyle()).keyboardShortcut(.defaultAction).controllerShortcut(.rightTrigger)
                         .accessibilityIdentifier("diag.upload.export")
                 }
             }
         }
-        .padding(LauncherTheme.Space.page).launcherSheet(.compact, height: nil)
+        .launcherSheet(.compact, height: nil)
         .onReceive(model.$diagUploadCommand) { command in   // 控制口替玩家点（只认当前这一步有的按钮）
             guard let command else { return }
             model.diagUploadCommand = nil

@@ -36,12 +36,12 @@ struct SGradeResultView: View {
         let shown = results.filter { !$0.outcome.isEmpty }
         if !shown.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
-                Text(text("sgrade.result.title")).font(.manrope(15, .semibold))
+                Text(text("sgrade.result.title")).launcherLabel()
                 ForEach(Array(shown.enumerated()), id: \.offset) { _, r in
                     VStack(alignment: .leading, spacing: 6) {
-                        if shown.count > 1 { Text(r.name).font(.manrope(13.5, .semibold)) }
+                        if shown.count > 1 { Text(r.name).font(LauncherTheme.TypeStyle.section) }
                         if !r.outcome.error.isEmpty {
-                            row("xmark.circle.fill", .orange, text("sgrade.result.error"))
+                            row("xmark.circle.fill", LauncherPalette.warning, text("sgrade.result.error"))
                         }
                         if !r.outcome.applied.isEmpty {
                             row("checkmark.circle.fill", SGradeCardView.gold, text("sgrade.result.applied") + r.outcome.applied.map { "\(cat($0.cat)) · \($0.name)" }.joined(separator: "、"))
@@ -50,24 +50,23 @@ struct SGradeResultView: View {
                             row("checkmark.circle.fill", SGradeCardView.gold, text("export.sgrade.hit.cheat").replacingOccurrences(of: "{0}", with: "\(r.outcome.cheats)"))
                         }
                         ForEach(Array(r.outcome.failed.enumerated()), id: \.offset) { _, f in
-                            row("exclamationmark.triangle.fill", .orange, text("sgrade.result.failed")
+                            row("exclamationmark.triangle.fill", LauncherPalette.warning, text("sgrade.result.failed")
                                 .replacingOccurrences(of: "{0}", with: f.name).replacingOccurrences(of: "{1}", with: cat(f.cat))
                                 .replacingOccurrences(of: "{2}", with: text("sgrade." + f.why)))
                         }
                     }
                 }
-                Text(text("sgrade.result.note")).font(.manrope(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(text("sgrade.result.note")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 14).fill(Color.primary.opacity(0.04)))
+            .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("result.sgrade")
         }
     }
 
     private func row(_ symbol: String, _ color: Color, _ s: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol).foregroundStyle(color).font(.system(size: 12, weight: .semibold))
-            Text(s).font(.manrope(13)).fixedSize(horizontal: false, vertical: true)
+            Image(systemName: symbol).foregroundStyle(color).font(.system(size: LauncherTheme.IconSize.small, weight: .semibold))
+            Text(s).font(LauncherTheme.TypeStyle.detail).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

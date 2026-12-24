@@ -141,6 +141,6 @@ struct StatusPill: View {
     var body: some View {
         Label(L(title), systemImage: symbol).font(.caption.weight(.medium))
             .foregroundStyle(color).padding(.horizontal, 10).padding(.vertical, 6)
-            .background(color.opacity(0.09), in: Capsule())
+            .background(color.opacity(0.09), in: Capsule(style: .circular))
     }
 }

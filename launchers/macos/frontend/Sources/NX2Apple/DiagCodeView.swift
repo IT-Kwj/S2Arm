@@ -15,21 +15,22 @@ struct DiagCodeView: View {
     @State private var working = false
 
     var body: some View {
-        CardGroup(s("settings.diagCode")) {
-            VStack(alignment: .leading, spacing: 8) {
+        CardGroup(s("settings.diagCode"), accessory: AnyView(LauncherInfoTip(text: s("settings.diagCode.tip"), id: "settings.diagCode.info"))) {
+            VStack(alignment: .leading, spacing: LauncherTheme.Space.medium) {
                 Text(s("settings.diagCode.hint")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
-                    TextField("S2A-DIAG1-…", text: $code).textFieldStyle(LauncherTextFieldStyle())
+                HStack(spacing: LauncherTheme.Space.small) {
+                    TextField(s("settings.diagCode"), text: $code, prompt: Text(verbatim: "S2A-DIAG1-…").foregroundColor(LauncherTheme.Colors.tertiary)).textFieldStyle(LauncherTextFieldStyle())
                         .accessibilityLabel(s("settings.diagCode")).accessibilityIdentifier("settings.diagCode.input")
                     Button(s("settings.diagCode.use")) { use() }
                         .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(working || code.isEmpty)
                         .accessibilityIdentifier("settings.diagCode.use")
                 }
                 if let said {
-                    Text(loc.backend(said)).font(LauncherTheme.TypeStyle.detail).foregroundStyle(failed ? LauncherPalette.danger : .primary)
+                    Text(loc.backend(said)).font(LauncherTheme.TypeStyle.caption).foregroundStyle(failed ? LauncherPalette.danger : .primary)
                         .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("settings.diagCode.result")
                 }
             }
+            .launcherRow()   // 和别的行同一条左右缘
         }
     }
 

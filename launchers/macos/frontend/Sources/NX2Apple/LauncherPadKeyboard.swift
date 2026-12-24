@@ -79,26 +79,26 @@ private struct LauncherPadKeyboardView: View {
             : ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm-_", "@./:!?+=()"]
     }
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             Text(keyboard.label.isEmpty ? keyboard.t("home.keyboard.title") : keyboard.label)
-                .font(.manrope(13, .semibold)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                .font(LauncherTheme.TypeStyle.section).frame(maxWidth: .infinity, alignment: .leading)
             Text(keyboard.secure ? String(repeating: "•", count: keyboard.value.count) : keyboard.value + "│")
-                .font(.manrope(19, .medium)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8)).accessibilityHidden(true)
-            VStack(spacing: 7) {
+                .font(LauncherTheme.TypeStyle.panelTitle).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                .background(LauncherTheme.Colors.control, in: RoundedRectangle(cornerRadius: LauncherTheme.Radius.control)).accessibilityHidden(true)
+            VStack(spacing: 8) {
                 ForEach(rows, id: \.self) { row in
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         ForEach(Array(row), id: \.self) { char in
                             let value = keyboard.uppercase ? String(char).uppercased() : String(char)
                             Button { keyboard.value.append(value) } label: {
-                                Text(value).font(.manrope(15, .semibold)).frame(width: 50, height: 33).contentShape(Rectangle())
-                                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                                Text(value).font(LauncherTheme.TypeStyle.section).frame(width: 50, height: 33).contentShape(Rectangle())
+                                    .background(LauncherTheme.Colors.hover, in: RoundedRectangle(cornerRadius: LauncherTheme.Radius.small))
                             }.controllerButtonStyle(.plain).controllerID("pad.key." + String(char))
                         }
                     }.frame(maxWidth: .infinity)
                 }
             }
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button(keyboard.symbols ? "abc" : "#+=") { keyboard.symbols.toggle() }.controllerID("pad.keyboard.symbols")
                 Button(keyboard.uppercase ? "abc" : "ABC") { keyboard.uppercase.toggle() }
                 Button(keyboard.t("home.keyboard.space")) { keyboard.value.append(" ") }.controllerShortcut(.tertiary)
