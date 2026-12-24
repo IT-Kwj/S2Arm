@@ -1,6 +1,7 @@
 import XCTest
 import SwiftUI
 @testable import S2ArmLauncher
+import TestPixels
 
 @MainActor final class InputGuideTests: XCTestCase {
     func testPreferenceChangesNotifyTheVisibleGuideInBothDirections() {
@@ -120,8 +121,7 @@ import SwiftUI
                 view.frame = NSRect(x: 0, y: 0, width: 1040, height: 790)
                 view.layoutSubtreeIfNeeded()
                 XCTAssertGreaterThan(view.fittingSize.height, 0)
-                let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-                view.cacheDisplay(in: view.bounds, to: image)
+                let image = try XCTUnwrap(TestPixels.render(view))
                 XCTAssertGreaterThan(image.pixelsWide, 0)
             }
         }

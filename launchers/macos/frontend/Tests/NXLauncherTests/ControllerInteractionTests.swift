@@ -6,6 +6,7 @@ import SwiftUI
 import XCTest
 @testable import NXLauncher
 @testable import NX2AppleUI
+import TestPixels
 
 @MainActor final class ControllerInteractionTests: XCTestCase {
     func testVerticalNavigationVisitsTheAdjacentRowBeforePreservingTheColumn() {
@@ -63,8 +64,7 @@ import XCTest
                 XCTAssertEqual(aliases, plain, accuracy: 0.5)
             }
             if let output = ProcessInfo.processInfo.environment["S2A_SETTINGS_SHOTS"] {
-                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let bitmap = try XCTUnwrap(TestPixels.render(host))
                 try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                     .write(to: URL(fileURLWithPath: output).appendingPathComponent(connected ? "hints-connected.png" : "hints-disconnected.png"))
             }

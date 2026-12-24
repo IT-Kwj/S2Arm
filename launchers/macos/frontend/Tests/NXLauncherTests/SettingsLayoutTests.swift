@@ -1042,8 +1042,10 @@ import S2ArmAppleAdapter
             let texts = try renderedText(host, language: language)
             try snapshot(host, "welcome-tools-" + language.code)
             let names = try ["Xcode", "Metal", "iOS", "Apple ID"].map { title in
-                let item = try XCTUnwrap(texts.first { $0.text.localizedCaseInsensitiveContains(title) }, title)
-                let range = try XCTUnwrap(item.text.range(of: title, options: .caseInsensitive))
+                // 文字识别的空格不稳（2× 出图时「Apple ID」认成「AppleID」）：字之间空白可有可无（同 normalizedText）
+                let pattern = title.filter { !$0.isWhitespace }.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "\\s*")
+                let item = try XCTUnwrap(texts.first { $0.text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }, title)
+                let range = try XCTUnwrap(item.text.range(of: pattern, options: [.regularExpression, .caseInsensitive]))
                 let bounds = try XCTUnwrap(item.candidate.boundingBox(for: range)).boundingBox
                 return CGRect(x: bounds.minX * host.bounds.width, y: bounds.minY * host.bounds.height,
                               width: bounds.width * host.bounds.width, height: bounds.height * host.bounds.height)
@@ -1210,8 +1212,7 @@ import S2ArmAppleAdapter
         let target = try XCTUnwrap(fixture.navigation.controlTargets(in: window).first { $0.id == "home.search" })
         let rect = host.convert(window.convertFromScreen(target.frame), from: nil)
         func pixels() throws -> Data {
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: rect))
-            host.cacheDisplay(in: rect, to: bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(host, in: rect))
             return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         }
         let empty = try pixels()
@@ -1389,8 +1390,7 @@ import S2ArmAppleAdapter
         let host = NSHostingView(rootView: menu.environment(\.padControls, fixture.navigation))
         host.frame = CGRect(x: 0, y: 0, width: 240, height: 120)
         host.layoutSubtreeIfNeeded()
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let bitmap = try XCTUnwrap(TestPixels.render(host))
         if let output = ProcessInfo.processInfo.environment["S2A_SETTINGS_SHOTS"] {
             try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: output).appendingPathComponent("home-more-menu.png"))
         }
@@ -1770,7 +1770,7 @@ import S2ArmAppleAdapter
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
             host.layoutSubtreeIfNeeded()
-            return try renderedText(host, language: .en).map(\.text).joined(separator: " ").contains("default for all games could not")
+            return normalizedText(try renderedText(host, language: .en).map(\.text).joined(separator: " ")).contains(normalizedText("default for all games could not"))
         }
         for problem in [nil, false, true] as [Bool?] {
             let fixture = try SettingsFixture()
@@ -1988,8 +1988,7 @@ import S2ArmAppleAdapter
             XCTAssertEqual(button.frame.minY - bounds.minY, 16, accuracy: 1, "升级弹窗应使用与设置页一致的 16 pt 底边距")
             XCTAssertEqual(bounds.maxX - button.frame.maxX, 32, accuracy: 1)
             let document = try XCTUnwrap(scrollViews(in: host).first?.documentView)
-            let bitmap = try XCTUnwrap(document.bitmapImageRepForCachingDisplay(in: document.bounds))
-            document.cacheDisplay(in: document.bounds, to: bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(document))
             // Only the two gray descriptions occupy the middle column; names are on the left, the per-game buttons and
             //   「全选」 on the far right (scan stops before them).
             var rows: [(firstY: Int, lastY: Int, minX: Int)] = []
@@ -2550,8 +2549,7 @@ import S2ArmAppleAdapter
 
     /// SwiftUI 的滚动内容没有完整暴露静态 AX 文本，用实际字形核对文案与对齐。
     private func renderedText(_ host: NSView, language: Lang) throws -> [(text: String, candidate: VNRecognizedText)] {
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let bitmap = try XCTUnwrap(TestPixels.render(host))
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = language == .zh ? ["zh-Hans", "en-US"] : ["en-US"]
@@ -2564,8 +2562,7 @@ import S2ArmAppleAdapter
 
     private func snapshot(_ host: NSView, _ name: String) throws {
         guard let output = ProcessInfo.processInfo.environment["S2A_SETTINGS_SHOTS"] else { return }
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let bitmap = try XCTUnwrap(TestPixels.render(host))
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
             .write(to: URL(fileURLWithPath: output).appendingPathComponent(name + ".png"))
     }

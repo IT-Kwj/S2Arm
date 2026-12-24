@@ -2,6 +2,7 @@ import XCTest
 import AppKit
 import SwiftUI
 @testable import S2ArmLauncher
+import TestPixels
 
 /// #377：合成 plist 的期望来自出包元数据契约；ZIP 夹具走真实 unzip 与完成事件。
 @MainActor final class PackModeTests: XCTestCase {
@@ -194,8 +195,7 @@ import SwiftUI
                 let view = NSHostingView(rootView: PackModeCard(mode: mode).frame(width: 640))
                 view.frame = NSRect(x: 0, y: 0, width: 640, height: 180)
                 view.layoutSubtreeIfNeeded()
-                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-                view.cacheDisplay(in: view.bounds, to: bitmap)
+                let bitmap = try XCTUnwrap(TestPixels.render(view))
                 XCTAssertGreaterThan(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).count, 0)
             }
         }

@@ -26,8 +26,7 @@ import NXModel
             defer { window.close() }
             host.layoutSubtreeIfNeeded()
             try await settledUI(window, navigation)
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(host))
             if let output = ProcessInfo.processInfo.environment["S2A_SETTINGS_SHOTS"] {
                 try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: output).appendingPathComponent("heading-editable-\(Int(width)).png"))
             }
@@ -103,8 +102,7 @@ import NXModel
         XCTAssertLessThan(titleFrame.height, 40)
         XCTAssertLessThan(subtitleFrame.height, 24, "长副标题不能换行或将标题挤成两行")
         if let output = ProcessInfo.processInfo.environment["S2A_SETTINGS_SHOTS"] {
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(host))
             try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                 .write(to: URL(fileURLWithPath: output).appendingPathComponent(name + ".png"))
         }

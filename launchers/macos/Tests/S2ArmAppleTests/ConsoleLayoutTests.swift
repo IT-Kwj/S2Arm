@@ -3,6 +3,7 @@
 import AppKit
 import SwiftUI
 import XCTest
+import TestPixels
 @testable import NX2AppleUI
 import S2ArmAppleAdapter
 
@@ -51,8 +52,7 @@ import S2ArmAppleAdapter
         }
         XCTAssertTrue(model.consoleSelected)
         if let out = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] {
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(host))
             try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: out).appendingPathComponent(name + ".png"))
         }
         return host

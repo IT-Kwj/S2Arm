@@ -1,5 +1,5 @@
 #!/bin/bash
-# 门禁只看：launchers/macos/Tests/input_test.m launchers/macos/Tests/textinput_test.m macos/*.c macos/*.m macos/*.h runtime/src/input_config.c runtime/src/pad.c runtime/include/*.h ios/input_config.m ios/*.h runtime/ns2pro/*
+# 门禁只看：launchers/macos/Tests/input_test.m launchers/macos/Tests/textinput_test.m macos/*.c macos/*.m macos/*.h macos/tests/offscreen_render.h runtime/src/input_config.c runtime/src/pad.c runtime/include/*.h ios/input_config.m ios/*.h runtime/ns2pro/*
 # Mac 原生输入单测（编 + 链 + 跑 launchers/macos/Tests/input_test.m 与 textinput_test.m，约 20 秒）：bash tests/macos_native_input_test.sh
 # 起因（11-10）：这两段原在 launchers/macos/test.sh 里，只在合入后层（守望）跑，路由也只认 launchers/macos/ 与 pack/jobs/；
 #   #417 Joy-Con 体感改走 HID（macos/joycon_imu.m）后 input_test 漏链这个文件，合进 main 后守望才红。挪到合入前层，改到它依赖的文件就跑。

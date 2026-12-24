@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import S2ArmLauncher
+import TestPixels
 
 // 社区资源一节（10-27 维护者 01:4x 口径）：后端 JSON 解得出；宽屏 / 60 帧勾选框 + 固定耗电提示、跨版本定位说明、画面互斥单选都能渲染。
 //   设 S2A_SNAPSHOT_OUT=<目录> 时存 community_zh.png 供肉眼核对（数据是单测夹具，不是真游戏的补丁）
@@ -24,7 +25,7 @@ import XCTest
         let game = Game(id:"0100C2500FC20000", name:"Splatoon 3", display:"4.1.0", packages:[], hidden:false)
         let view = NSHostingView(rootView:CommunitySection(game:game, state:state).environmentObject(store).padding(20).frame(width:360).background(Color(white:0.95)))
         view.frame = NSRect(x:0, y:0, width:360, height:640); view.layoutSubtreeIfNeeded()
-        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds)); view.cacheDisplay(in:view.bounds, to:bitmap)
+        let bitmap = try XCTUnwrap(TestPixels.render(view))
         if let out = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] { try XCTUnwrap(bitmap.representation(using:.png, properties:[:])).write(to:URL(fileURLWithPath:out).appendingPathComponent("community_zh.png")) }
     }
 }

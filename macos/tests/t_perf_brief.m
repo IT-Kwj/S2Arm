@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #include <stdio.h>
 #import "../perf_brief.h"
+#import "offscreen_render.h"
 
 static int g_set = -1, g_fails;
 void s2a_hud_brief_set(int on) { g_set = on; }
@@ -30,7 +31,7 @@ int main(int argc, char **argv) {
         ck("帧率旁带内存：仍只一枚、文字带内存", briefs(view).count == 1 && [s2a_perf_brief_refresh() isEqual:@"57 帧 · 进程 1.2 GB · GPU 0.8 GB"], s2a_perf_brief_refresh());
         if (argc > 1) {   // 离屏渲图（人眼看样式）
             [view layoutSubtreeIfNeeded];
-            NSBitmapImageRep *rep = [view bitmapImageRepForCachingDisplayInRect:view.bounds]; [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
+            NSBitmapImageRep *rep = s2a_render_offscreen(view);
             [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(argv[1]) atomically:YES];
         }
         s2a_perf_brief_apply(view, YES, NO);

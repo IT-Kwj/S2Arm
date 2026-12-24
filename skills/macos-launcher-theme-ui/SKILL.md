@@ -78,7 +78,7 @@ LauncherBadge("BETA", foreground: Self.gold, background: .clear,
 ## 4. Visual Verification Workflow
 
 When changing UI styles, spacing, or button layouts:
-1. Render the affected SwiftUI view(s) across all 6 languages (`zh`, `zh-Hant`, `en`, `ja`, `es`, `fr`) at minimum window width via `NSHostingView` + `NSWindow` + `bitmapImageRepForCachingDisplay` (same pattern as `SettingsLayoutTests.swift`) and inspect **BEFORE vs AFTER** side-by-side comparison images.
+1. Render the affected SwiftUI view(s) across all 6 languages (`zh`, `zh-Hant`, `en`, `ja`, `es`, `fr`) at minimum window width via `NSHostingView` + `NSWindow` + `TestPixels.render` (fixed 2× scale, independent of the attached display; same pattern as `SettingsLayoutTests.swift`) and inspect **BEFORE vs AFTER** side-by-side comparison images.
 2. Verify visually:
    - No square + capsule or height mismatch in any row
    - No vertical straight-line artifacts on capsules/badges

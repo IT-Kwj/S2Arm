@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import S2ArmLauncher
+import TestPixels
 
 // 打包任务页（10-26 维护者 重排）：一层平铺（进行中卡片 + 已结束一行一条）、实时计数、日志末行、左栏当前任务卡片；中英文都能渲染。
 //   设 S2A_SNAPSHOT_OUT=<目录> 时把整窗口存成 tasks_zh.png / tasks_en.png 供肉眼核对
@@ -35,8 +36,7 @@ import XCTest
             Localization.preference = language
             let view = NSHostingView(rootView:ContentView().environmentObject(store))
             view.frame = NSRect(x:0, y:0, width:1400, height:900); view.layoutSubtreeIfNeeded()
-            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds))
-            view.cacheDisplay(in:view.bounds, to:bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(view))
             let png = try XCTUnwrap(bitmap.representation(using:.png, properties:[:]))
             if let out = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] { try png.write(to:URL(fileURLWithPath:out).appendingPathComponent("tasks_\(tag).png")) }
         }
@@ -60,7 +60,7 @@ import XCTest
             view.frame = NSRect(x:0, y:0, width:1400, height:960); view.layoutSubtreeIfNeeded()
             RunLoop.main.run(until:Date().addingTimeInterval(0.6))   // 完成页后台读 IPA / 资源包大小
             view.layoutSubtreeIfNeeded()
-            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds)); view.cacheDisplay(in:view.bounds, to:bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(view))
             if let o = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] { try XCTUnwrap(bitmap.representation(using:.png, properties:[:])).write(to:URL(fileURLWithPath:o).appendingPathComponent("tasks_done_\(tag).png")) }
         }
         store.dismissCompletionHero(done)
@@ -69,7 +69,7 @@ import XCTest
         Localization.preference = .simplifiedChinese
         let side = NSHostingView(rootView:VStack(alignment:.leading, spacing:16) { BrandMark(); SidebarTaskCard(task:running).environmentObject(store) }.padding(20).frame(width:240).background(Color.gray.opacity(0.15)))
         side.frame = NSRect(x:0, y:0, width:240, height:260); side.layoutSubtreeIfNeeded()
-        let sb = try XCTUnwrap(side.bitmapImageRepForCachingDisplay(in:side.bounds)); side.cacheDisplay(in:side.bounds, to:sb)
+        let sb = try XCTUnwrap(TestPixels.render(side))
         if let out = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] { try XCTUnwrap(sb.representation(using:.png, properties:[:])).write(to:URL(fileURLWithPath:out).appendingPathComponent("sidebar_parts.png")) }
     }
 }

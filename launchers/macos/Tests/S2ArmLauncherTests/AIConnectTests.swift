@@ -2,6 +2,7 @@ import XCTest
 import AppKit
 import SwiftUI
 @testable import S2ArmLauncher
+import TestPixels
 
 // 11-02 用户体验线：AI 代劳（统一出包入口、装机前清单进状态快照、连接到 Claude）。期望按接口约定手写
 @MainActor final class AIConnectTests: XCTestCase {
@@ -71,8 +72,7 @@ import SwiftUI
             Localization.preference = language
             let view = NSHostingView(rootView: InstallGuideView().environmentObject(store))
             view.frame = NSRect(x: 0, y: 0, width: 600, height: 540); view.layoutSubtreeIfNeeded()
-            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(view))
             let png: Data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
             if let dir = ProcessInfo.processInfo.environment["S2ARM_GUI_PREVIEW_DIR"] {
                 try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)

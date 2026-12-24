@@ -34,8 +34,9 @@ public struct TestPixels {
     /// 把视图画进固定倍率的位图：像素数 = 点数 × scale，与这台机器接的屏幕无关。
     ///   bitmapImageRepForCachingDisplay 按主屏的倍率出位图（Retina 2×、普通屏 1×），同一视图在拔掉 Retina 屏后像素只剩四分之一；
     ///   按像素数算阈值的用例（「墨量 > N」）因此跟着机器的显示器变红 / 变绿（12-23 门禁机拔掉外接屏后 testDetailAreaStates 连红）
-    public static func render(_ view: NSView, scale: CGFloat = 2) -> NSBitmapImageRep? {
-        let b = view.bounds
+    ///   仓里离屏出图一律走这里（tests/offscreen_scale_lint_test.sh 每次合入扫全仓，别处直接调 bitmapImageRepForCachingDisplay 就红）
+    public static func render(_ view: NSView, in rect: NSRect? = nil, scale: CGFloat = 2) -> NSBitmapImageRep? {
+        let b = rect ?? view.bounds
         guard b.width > 0, b.height > 0, let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int((b.width * scale).rounded()), pixelsHigh: Int((b.height * scale).rounded()),
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
@@ -45,10 +46,9 @@ public struct TestPixels {
         return rep
     }
 
-    /// 把视图按当前样子画进位图再读（同 bitmapImageRepForCachingDisplay + cacheDisplay；倍率随主屏，按像素数下判据的用 render(_:scale:)）
+    /// 把视图按当前样子画进固定 2× 位图再读（见 render）
     public init?(view: NSView, space: Space = .sRGB) {
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
-        view.cacheDisplay(in: view.bounds, to: rep)
+        guard let rep = TestPixels.render(view) else { return nil }
         self.init(rep, space: space)
     }
 

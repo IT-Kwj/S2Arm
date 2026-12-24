@@ -59,8 +59,7 @@ import Darwin
                 XCTAssertEqual(store.displayedBuildPlatform,.ios,label)   // 安卓未开放：探测到支持也选不中
                 let view = NSHostingView(rootView:PlatformBuildView().environmentObject(store).frame(width:1000,height:900).background(LibraryBackdrop()))
                 view.frame = NSRect(x:0,y:0,width:1000,height:900); view.layoutSubtreeIfNeeded()
-                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds))
-                view.cacheDisplay(in:view.bounds,to:bitmap)
+                let bitmap = try XCTUnwrap(TestPixels.render(view))
                 if let directory = ProcessInfo.processInfo.environment["S2A_TEST_ANDROID_PREVIEWS"] {
                     try XCTUnwrap(bitmap.representation(using:.png,properties:[:])).write(to:URL(fileURLWithPath:directory).appendingPathComponent("android-\(label).png"))
                 }
@@ -306,8 +305,7 @@ import Darwin
                 let view = NSHostingView(rootView:PlatformBuildView().environmentObject(store).frame(width:870,height:1150).background(LibraryBackdrop()))
                 view.frame = NSRect(x:0,y:0,width:870,height:1150)
                 view.layoutSubtreeIfNeeded()
-                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds))
-                view.cacheDisplay(in:view.bounds,to:bitmap)
+                let bitmap = try XCTUnwrap(TestPixels.render(view))
                 let png = try XCTUnwrap(bitmap.representation(using:.png,properties:[:]))
                 if let directory = ProcessInfo.processInfo.environment["S2ARM_GUI_PREVIEW_DIR"] {
                     let output = URL(fileURLWithPath:directory)
@@ -355,8 +353,7 @@ import Darwin
                 let view = NSHostingView(rootView:page)
                 view.frame = NSRect(x:0,y:0,width:870,height:height)
                 view.layoutSubtreeIfNeeded()
-                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds))
-                view.cacheDisplay(in:view.bounds,to:bitmap)
+                let bitmap = try XCTUnwrap(TestPixels.render(view))
                 let png = try XCTUnwrap(bitmap.representation(using:.png,properties:[:]))
                 if let directory = ProcessInfo.processInfo.environment["S2ARM_GUI_PREVIEW_DIR"] {
                     let output = URL(fileURLWithPath:directory)
@@ -369,7 +366,7 @@ import Darwin
                         .environment(\.colorScheme,.light))
                     probe.appearance = NSAppearance(named:.aqua)
                     probe.frame = NSRect(x:0,y:0,width:870,height:height); probe.layoutSubtreeIfNeeded()
-                    let rep = try XCTUnwrap(probe.bitmapImageRepForCachingDisplay(in:probe.bounds)); probe.cacheDisplay(in:probe.bounds,to:rep)
+                    let rep = try XCTUnwrap(TestPixels.render(probe))
                     let scale = Double(rep.pixelsHigh) / height
                     func inkBottom(_ rep:NSBitmapImageRep)->Int {
                         guard let image = TestPixels(rep) else { return 0 }
@@ -383,8 +380,7 @@ import Darwin
                     // Empty-image negative control replaces a minimum page height: compact content may be <600 pt.
                     let blank=NSHostingView(rootView:Color.white.frame(width:870,height:height))
                     blank.frame=probe.frame;blank.layoutSubtreeIfNeeded()
-                    let blankRep=try XCTUnwrap(blank.bitmapImageRepForCachingDisplay(in:blank.bounds))
-                    blank.cacheDisplay(in:blank.bounds,to:blankRep)
+                    let blankRep=try XCTUnwrap(TestPixels.render(blank))
                     XCTAssertEqual(inkBottom(blankRep),0,"空白负控必须被判为空白")
                     let contentHeight=Double(inkBottom(rep))/scale
                     print("ios-packing \(language.rawValue): content bottom at \(contentHeight) pt")

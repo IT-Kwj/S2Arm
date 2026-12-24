@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import S2ArmLauncher
+import TestPixels
 
 // 已出好的 iPhone 包整页渲染：三款（一款两次出包、一款产物已清理）+ 失败 / 取消任务留在历史；设 S2A_SNAPSHOT_OUT=<目录> 存 shelf_zh.png / shelf_en.png 供肉眼核对
 @MainActor final class PackShelfSnapshotTests: XCTestCase {
@@ -44,7 +45,7 @@ import XCTest
             let window = NSWindow(contentRect:NSRect(x:0, y:0, width:1100, height:1500), styleMask:[.borderless], backing:.buffered, defer:false)
             window.contentView = view; view.layoutSubtreeIfNeeded()
             RunLoop.main.run(until:Date().addingTimeInterval(0.8)); view.layoutSubtreeIfNeeded()
-            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in:view.bounds)); view.cacheDisplay(in:view.bounds, to:bitmap)
+            let bitmap = try XCTUnwrap(TestPixels.render(view))
             if let o = ProcessInfo.processInfo.environment["S2A_SNAPSHOT_OUT"] { try XCTUnwrap(bitmap.representation(using:.png, properties:[:])).write(to:URL(fileURLWithPath:o).appendingPathComponent("shelf_\(tag).png")) }
         }
     }

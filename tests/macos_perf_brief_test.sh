@@ -1,7 +1,7 @@
 #!/bin/bash
 # Mac 帧率浮层（#2207）单测：macos/perf_brief.m 离屏行为（macos/tests/t_perf_brief.m）+ front_mac.m 菜单接线。
-# 门禁只看：macos/perf_brief.h macos/perf_brief.m macos/tests/t_perf_brief.m macos/front_mac.m tests/macos_perf_brief_test.sh
-# 门禁覆盖：macos/perf_brief.h macos/perf_brief.m macos/tests/t_perf_brief.m tests/macos_perf_brief_test.sh
+# 门禁只看：macos/perf_brief.h macos/perf_brief.m macos/tests/t_perf_brief.m macos/tests/offscreen_render.h macos/front_mac.m tests/macos_perf_brief_test.sh
+# 门禁覆盖：macos/perf_brief.h macos/perf_brief.m macos/tests/t_perf_brief.m macos/tests/offscreen_render.h tests/macos_perf_brief_test.sh
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd)
 [ "$(uname -s)" = Darwin ] || { echo "跳过：Mac 专用（环境未就绪）"; exit 75; }
