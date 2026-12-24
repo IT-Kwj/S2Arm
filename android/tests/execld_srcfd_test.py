@@ -169,6 +169,6 @@ echo ALL-OK''')
 
 if __name__ == '__main__':
     if sys.platform != 'linux':
-        print('【红】execld_srcfd_test 只能在 Linux / glibc 上跑', file=sys.stderr)
-        sys.exit(1)
+        print(f'环境未就绪：缺 Linux / glibc 宿主（本机 {sys.platform}）')   # 缺环境退 75、不判红（tests/android_env75_test.sh）
+        sys.exit(75)
     unittest.main(verbosity=2)
