@@ -153,6 +153,47 @@ import S2ArmAppleAdapter
         }
     }
 
+    /// 导入 / 启动后商店横图由作业层后台抓、不发事件：catalog.json 内容变了，列表自己换上封面；内容没变（断网时原样重写）不重读
+    func testCoverFetchedInBackgroundShowsWithoutManualRefresh() async throws {
+        _ = NSApplication.shared
+        let fixture = try SettingsFixture()
+        defer { fixture.remove() }
+        let catalog = fixture.root.appendingPathComponent("library/catalog.json")
+        func reads() -> Int { fixture.runner.requests.filter { $0["operation"] as? String == "catalog" }.count }
+        try Data("before".utf8).write(to: catalog)
+        fixture.model.refresh()
+        try await waitForUI { !fixture.model.games.isEmpty && !fixture.model.loading }
+        XCTAssertNotEqual(fixture.model.games.first?.cover, "store-banner")
+        fixture.model.watchStoreMeta(every: .milliseconds(20), times: 500)
+        try await Task.sleep(for: .milliseconds(200))
+        let before = reads()
+        try Data("before".utf8).write(to: catalog, options: .atomic)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(reads(), before, "内容没变：不重读")
+        fixture.runner.catalogCover = "store-banner"
+        try Data("after".utf8).write(to: catalog, options: .atomic)
+        try await waitForUI { fixture.model.games.first?.cover == "store-banner" }
+        XCTAssertEqual(reads(), before + 1, "变一次只重读一次")
+    }
+
+    /// 导入作业结束就开始盯（玩家路径：添加游戏 → 后台抓到横图 → 封面出现）
+    func testImportFinishStartsWatchingForStoreArtwork() async throws {
+        _ = NSApplication.shared
+        let fixture = try SettingsFixture()
+        defer { fixture.remove() }
+        let catalog = fixture.root.appendingPathComponent("library/catalog.json")
+        try Data("before".utf8).write(to: catalog)
+        fixture.model.refresh()
+        try await waitForUI { !fixture.model.games.isEmpty && !fixture.model.loading }
+        fixture.model.storeMetaWatch?.cancel()   // 只验导入这条路：不让启动那次的盯守代劳
+        fixture.model.importGames([fixture.root], partialResults: false)
+        try await waitForUI { fixture.runner.requests.contains { $0["operation"] as? String == "import" } && !fixture.model.busy && !fixture.model.loading }
+        try await Task.sleep(for: .milliseconds(300))
+        fixture.runner.catalogCover = "store-banner"
+        try Data("after".utf8).write(to: catalog, options: .atomic)
+        try await waitForUI { fixture.model.games.first?.cover == "store-banner" }
+    }
+
     func testPlayResultAlignsWithPageInsetsAndTheSharedPrimaryAction() async throws {
         let fixture = try SettingsFixture()
         defer { fixture.remove() }
